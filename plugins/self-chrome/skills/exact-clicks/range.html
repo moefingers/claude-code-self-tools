@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aim range</title>
+<!--
+  The aim range: a test page for an agent that clicks by coordinates. It sends nothing anywhere.
+
+  ?mode=pixel   (default) One magenta pixel (#ff00ff) at a random place, inside a blue ring. A click
+                counts only on that exact pixel. N trials (?n=10); a new place each trial. Find it
+                from captures alone: the page tells you nothing about where it is until the end.
+                Pass: every trial hit on its FIRST click.
+  ?mode=targets Twelve numbered 24 px circles, no rulers: how well plain screenshot reading does.
+  ?mode=probe   The page lists coordinates to send and fits where they land: the click tool's frame.
+
+  ?seed=<text>  repeats a run. Press r, or reload, to start again.
+  Read the outcome from window.calibration (result, summary), from #result, or from the title.
+-->
+<style>
+  :root { --ink: #10131a; --muted: #4a5568; --paper: #ffffff; --grid: #dfe4ec; --grid-strong: #a6afbf;
+    --target: #1d4ed8; --hit: #0a7d32; --miss: #c62828; --panel: #f6f8fb; --line: #c9d1dc; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--paper); color: var(--ink);
+    font: 13px/1.4 ui-monospace, "Cascadia Mono", Consolas, monospace; user-select: none; cursor: crosshair; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: none; }
+  body[data-mode="pixel"] canvas { display: block; }
+  #grid { position: fixed; inset: 0; pointer-events: none; display: none; background-image:
+      linear-gradient(to right, var(--grid-strong) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--grid-strong) 1px, transparent 1px),
+      linear-gradient(to right, var(--grid) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--grid) 1px, transparent 1px);
+    background-size: 100px 100px, 100px 100px, 50px 50px, 50px 50px; }
+  body[data-mode="probe"] #grid { display: block; }
+  .tick { position: fixed; font-size: 11px; color: var(--muted); background: var(--paper); padding: 0 2px; pointer-events: none; }
+  .target { position: fixed; width: 24px; height: 24px; margin: -12px 0 0 -12px; border: 2px solid var(--target); border-radius: 50%; pointer-events: none; }
+  .label { position: fixed; margin: -30px 0 0 16px; font-size: 16px; font-weight: 700; color: var(--target); pointer-events: none; }
+  .dot { position: fixed; width: 8px; height: 8px; margin: -4px 0 0 -4px; border-radius: 50%; pointer-events: none; background: var(--miss); outline: 1px solid var(--paper); }
+  .dot.hit { background: var(--hit); }
+  .dot b { position: absolute; left: 9px; top: 2px; font-size: 11px; color: var(--miss); }
+  .dot.hit b { color: var(--hit); }
+  #panel { position: fixed; width: min(560px, calc(100vw - 24px)); padding: 10px 12px; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 8px; pointer-events: none; }
+  #panel[data-at="bl"] { left: 12px; bottom: 12px; } #panel[data-at="br"] { right: 12px; bottom: 12px; }
+  #panel[data-at="tl"] { left: 12px; top: 12px; } #panel[data-at="tr"] { right: 12px; top: 12px; }
+  #panel h1 { margin: 0 0 4px; font-size: 14px; }
+  #panel p { margin: 2px 0; }
+  #panel .muted { color: var(--muted); }
+  #result { display: block; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); white-space: pre-wrap; font-weight: 700; }
+  #result:empty { display: none; }
+</style>
+</head>
+<body>
+<canvas id="field"></canvas>
+<div id="grid"></div>
+<div id="panel" data-at="bl">
+  <h1 id="heading">Aim range</h1>
+  <p id="how"></p>
+  <p class="muted" id="frame"></p>
+  <p class="muted" id="last">No click yet.</p>
+  <output id="result" role="status"></output>
+</div>
+<script>
+(() => {
+  const query = new URLSearchParams(location.search)
+  const asked = query.get('mode')
+  const mode = asked === 'probe' || asked === 'targets' ? asked : 'pixel'
+  document.body.dataset.mode = mode
+  const W = innerWidth
+  const H = innerHeight
+  const HIT_RADIUS = 12
+  const round1 = n => Math.round(n * 10) / 10
+  const round3 = n => Math.round(n * 1000) / 1000
+  const byId = id => document.getElementById(id)
+
+  // A seeded generator, so a run can be repeated with ?seed=. The seed is shown only at the end.
+  const seed = query.get('seed') ?? Array.from(crypto.getRandomValues(new Uint32Array(2)), n => n.toString(36)).join('')
+  let hashed = 2166136261
+  for (const ch of seed) hashed = Math.imul(hashed ^ ch.charCodeAt(0), 16777619) >>> 0
+  const random = () => {
+    hashed = (hashed + 0x6d2b79f5) >>> 0
+    let t = hashed
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+  const whole = (low, high) => low + Math.floor(random() * (high - low + 1))
+
+  const state = { mode, viewport: { width: W, height: H }, devicePixelRatio, result: null, summary: '' }
+  window.calibration = state
+  byId('frame').textContent = `viewport ${W} x ${H} CSS px · devicePixelRatio ${devicePixelRatio} · screen ${screen.width} x ${screen.height}`
+  addEventListener('keydown', event => { if (event.key === 'r') location.reload() })
+  const done = summary => {
+    state.summary = summary
+    byId('result').textContent = summary
+    document.title = 'Aim range: done'
+  }
+
+  // ---------------------------------------------------------------- pixel: one exact pixel per trial
+  if (mode === 'pixel') {
+    const trials = Math.max(1, Math.min(50, Number(query.get('n')) || 10))
+    const MAX_CLICKS = 5
+    const canvas = byId('field')
+    const ctx = canvas.getContext('2d')
+    // The page's size and pixel ratio are read again whenever they change (a zoom, a resize).
+    let vw = W, vh = H, ratio = devicePixelRatio
+    const measure = () => {
+      vw = innerWidth; vh = innerHeight; ratio = devicePixelRatio
+      canvas.width = Math.round(vw * ratio)
+      canvas.height = Math.round(vh * ratio)
+      state.viewport = { width: vw, height: vh }
+      state.devicePixelRatio = ratio
+      byId('frame').textContent = `viewport ${vw} x ${vh} CSS px · devicePixelRatio ${ratio} · screen ${screen.width} x ${screen.height}`
+    }
+    measure()
+    // The place lives here, in a closure: nothing on window or in the DOM says where the pixel is.
+    let target = null
+    let clicks = 0
+    const record = []
+    state.trials = trials
+    state.trial = 0
+    state.firstClickHits = 0
+
+    const place = index => {
+      // Three trials sit on the page's own edges and corner; the rest fall anywhere.
+      if (index === 1) return { x: whole(0, 2), y: whole(0, 2) }
+      if (index === 3) return { x: vw - 1, y: whole(40, vh - 40) }
+      if (index === 5) return { x: whole(40, vw - 40), y: vh - 1 }
+      return { x: whole(0, vw - 1), y: whole(0, vh - 1) }
+    }
+
+    const draw = () => {
+      ctx.setTransform(ratio, 0, 0, ratio, 0, 0)
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(0, 0, vw, vh)
+      // A page is never blank: faint specks, bars like lines of text, and single pixels of other colors.
+      for (let i = 0; i < 500; i++) { ctx.fillStyle = ['#d5d9e0', '#c3c9d3', '#e3e6eb'][whole(0, 2)]; ctx.fillRect(whole(0, vw - 1), whole(0, vh - 1), 1, 1) }
+      for (let i = 0; i < 26; i++) { ctx.fillStyle = '#e9ecf1'; ctx.fillRect(whole(0, vw - 200), whole(0, vh - 10), whole(60, 320), whole(6, 10)) }
+      for (let i = 0; i < 60; i++) { ctx.fillStyle = ['#1d4ed8', '#0a7d32', '#d97706', '#111111', '#dc2626', '#7c3aed'][whole(0, 5)]; ctx.fillRect(whole(0, vw - 1), whole(0, vh - 1), 1, 1) }
+      // The ring finds it in a wide capture; only the magenta pixel counts.
+      ctx.fillStyle = '#ffffff'
+      ctx.beginPath(); ctx.arc(target.x + 0.5, target.y + 0.5, 17, 0, Math.PI * 2); ctx.fill()
+      ctx.strokeStyle = '#1d4ed8'
+      ctx.lineWidth = 2
+      ctx.beginPath(); ctx.arc(target.x + 0.5, target.y + 0.5, 18, 0, Math.PI * 2); ctx.stroke()
+      ctx.fillStyle = '#ff00ff'
+      ctx.fillRect(target.x, target.y, 1, 1)
+    }
+
+    // A place for the current trial, drawn, with the panel in the corner farthest from it.
+    const set = () => {
+      target = place(state.trial)
+      draw()
+      byId('panel').dataset.at = (target.y < vh / 2 ? 'b' : 't') + (target.x < vw / 2 ? 'r' : 'l')
+    }
+    // A zoom or a resize moves every CSS pixel: the trial gets a new place in the new geometry
+    // (its clicks so far still count), so what is drawn and what is judged never part ways.
+    let redraw = 0
+    addEventListener('resize', () => {
+      if (state.result) return
+      cancelAnimationFrame(redraw)
+      redraw = requestAnimationFrame(() => { measure(); state.resized = (state.resized || 0) + 1; set() })
+    })
+    const next = () => {
+      if (record.length === trials) {
+        const first = record.filter(r => r.clicks === 1 && r.hit).length
+        const rawFloor = record.filter(r => r.clicks === 1 && r.hit && r.firstRaw.floorHit).length
+        state.result = { mode, seed, trials, firstClickHits: first, firstClickHitsByRawFloor: rawFloor, hits: record.filter(r => r.hit).length, resized: state.resized || 0, record }
+        const misses = record.filter(r => !(r.clicks === 1 && r.hit)).map(r => `trial ${r.trial}: first click off by (${r.firstOffset.dx}, ${r.firstOffset.dy})`)
+        byId('last').textContent = `seed ${seed} · the view changed ${state.resized || 0} times during the run`
+        done(`PIXEL: ${first} of ${trials} trials hit on the first click.` + (first === trials ? ' Pass.' : ' ' + misses.join('; ') + '.') +
+          (rawFloor < first ? ` (Judged at layout precision, 1/64 px. Flooring the raw coordinates would count ${rawFloor}: at this zoom the browser reports some whole coordinates a float32 hair low.)` : ''))
+        return
+      }
+      state.trial = record.length + 1
+      clicks = 0
+      set()
+      byId('heading').textContent = `Aim range: pixel trial ${state.trial} of ${trials}`
+      byId('how').textContent = 'Click the one magenta pixel inside the blue ring. Only that exact pixel counts; find it from captures alone.'
+      document.title = `Aim range: trial ${state.trial} of ${trials}`
+    }
+
+    // The pixel a click point is in, judged at layout precision (1/64 px), as the browser's own hit
+    // testing does. At a fractional zoom the browser reports a click on whole coordinate 1101 as
+    // 1100.99988 (float32), and flooring that raw number would read the pixel before.
+    const pixelOf = value => Math.floor(Math.round(value * 64) / 64)
+    let firstOffset = null
+    let firstRaw = null
+    addEventListener('pointerdown', event => {
+      if (event.button !== 0 || state.result) return
+      clicks++
+      const dx = pixelOf(event.clientX) - target.x
+      const dy = pixelOf(event.clientY) - target.y
+      const hit = dx === 0 && dy === 0
+      if (clicks === 1) {
+        firstOffset = { dx, dy }
+        firstRaw = { x: event.clientX, y: event.clientY, floorHit: Math.floor(event.clientX) === target.x && Math.floor(event.clientY) === target.y }
+      }
+      if (hit && clicks === 1) state.firstClickHits++
+      // During a run a miss says only that it missed: no direction, no distance.
+      byId('last').textContent = hit ? `Trial ${state.trial}: hit on click ${clicks}.` : `Trial ${state.trial}: click ${clicks} missed.`
+      if (hit || clicks === MAX_CLICKS) {
+        record.push({ trial: state.trial, target: { ...target }, clicks, hit, firstOffset, firstRaw, devicePixelRatio: ratio })
+        next()
+      }
+    }, true)
+    next()
+    return
+  }
+
+  // ---------------------------------------------------------------- probe and targets
+  const el = (tag, cls, text) => { const node = document.createElement(tag); if (cls) node.className = cls; if (text !== undefined) node.textContent = text; return node }
+  const put = (node, x, y) => { node.style.left = x + 'px'; node.style.top = y + 'px'; document.body.append(node); return node }
+  const probe = []
+  for (const fy of [0.15, 0.5, 0.85]) for (const fx of [0.08, 0.3, 0.5, 0.7, 0.85]) probe.push({ x: Math.round((fx * W * 0.8) / 10) * 10, y: Math.round((fy * H * 0.8) / 10) * 10 })
+  const targets = [[0.07, 0.12], [0.31, 0.2], [0.55, 0.1], [0.83, 0.16], [0.95, 0.38], [0.68, 0.36], [0.42, 0.42], [0.12, 0.48], [0.27, 0.6], [0.52, 0.66], [0.77, 0.72], [0.93, 0.9]]
+    .map(([fx, fy]) => ({ x: Math.round(fx * W), y: Math.round(fy * H) }))
+  const expected = mode === 'probe' ? probe : targets
+  state.clicks = []
+  if (mode === 'probe') {
+    state.probe = probe
+    for (let x = 100; x < W; x += 100) put(el('span', 'tick', String(x)), x + 2, 1)
+    for (let y = 100; y < H; y += 100) put(el('span', 'tick', String(y)), 1, y + 1)
+  } else {
+    targets.forEach((t, i) => { put(el('div', 'target'), t.x, t.y); put(el('span', 'label', String(i + 1)), t.x, t.y) })
+  }
+  byId('heading').textContent = mode === 'probe' ? 'Aim range: probe (what a sent coordinate hits)' : 'Aim range: targets (reading a place off a screenshot)'
+  byId('how').textContent = mode === 'probe'
+    ? `Send these ${probe.length} clicks, in order: ` + probe.map(p => `(${p.x}, ${p.y})`).join(' ')
+    : `Take a screenshot, then click the centre of each circle in order, 1 to ${targets.length}. A click within ${HIT_RADIUS} px is a hit.`
+
+  const mean = list => list.reduce((a, b) => a + b, 0) / list.length
+  const fit = (xs, ys) => {
+    const mx = mean(xs), my = mean(ys)
+    let sxx = 0, sxy = 0
+    xs.forEach((x, i) => { sxx += (x - mx) ** 2; sxy += (x - mx) * (ys[i] - my) })
+    const a = sxx === 0 ? 1 : sxy / sxx
+    const b = my - a * mx
+    return { a: round3(a), b: round1(b), residual: round1(Math.max(...xs.map((x, i) => Math.abs(ys[i] - (a * x + b))))) }
+  }
+  const finish = () => {
+    const fx = fit(expected.map(p => p.x), state.clicks.map(c => c.x))
+    const fy = fit(expected.map(p => p.y), state.clicks.map(c => c.y))
+    const offsets = state.clicks.map((c, i) => ({ dx: round1(c.x - expected[i].x), dy: round1(c.y - expected[i].y) }))
+    const hits = offsets.filter(o => Math.hypot(o.dx, o.dy) <= HIT_RADIUS).length
+    const meanError = round1(mean(offsets.map(o => Math.hypot(o.dx, o.dy))))
+    state.result = { mode, clicks: state.clicks.length, hits, meanError, x: fx, y: fy, offsets }
+    if (mode === 'probe') {
+      done(`PROBE: a click sent to (x, y) lands on CSS pixel (${fx.a} * x + ${fx.b}, ${fy.a} * y + ${fy.b}); the fit leaves at most ${Math.max(fx.residual, fy.residual)} px. ` +
+        `The click frame is about ${Math.round(W / fx.a)} x ${Math.round(H / fy.a)} for this ${W} x ${H} viewport.`)
+    } else {
+      done(`TARGETS: ${hits} of ${expected.length} hit, mean error ${meanError} px` +
+        (hits === expected.length ? '. Plain screenshot reading is good enough for a target this size.' : `. Clicks land at (${fx.a} * X + ${fx.b}, ${fy.a} * Y + ${fy.b}) for a target at (X, Y).`))
+    }
+  }
+  addEventListener('pointerdown', event => {
+    if (event.button !== 0 || state.result) return
+    const index = state.clicks.length
+    const click = { n: index + 1, x: round1(event.clientX), y: round1(event.clientY) }
+    state.clicks.push(click)
+    const want = expected[index]
+    const hit = mode === 'targets' && Math.hypot(click.x - want.x, click.y - want.y) <= HIT_RADIUS
+    put(el('div', 'dot' + (hit ? ' hit' : '')), click.x, click.y).append(el('b', '', String(click.n)))
+    byId('last').textContent = `Click ${click.n} of ${expected.length} landed at (${click.x}, ${click.y}) CSS px.`
+    document.title = `Aim range: ${click.n} of ${expected.length}`
+    if (state.clicks.length === expected.length) finish()
+  }, true)
+})()
+</script>
+</body>
+</html>
