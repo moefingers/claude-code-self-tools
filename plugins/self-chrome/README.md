@@ -1,6 +1,6 @@
 # self-chrome
 
-Lets a session make sure Chrome runs for Claude in Chrome, then reconnect it, without asking you. A session sometimes decides Claude in Chrome isn't connected when all it needs is Chrome started, or the MCP reconnected. Part of [claude-code-self-tools](../../README.md).
+Lets a session make sure Chrome runs for Claude in Chrome, then reconnect it, without asking you. A session sometimes decides Claude in Chrome isn't connected when all it needs is Chrome started, or the MCP reconnected. It also ships a skill, `claude-in-chrome-features`: exact clicks by coordinates, silent debugging, and narrow windows ([below](#skill)). Part of [claude-code-self-tools](../../README.md).
 
 ## The flag's cost, first
 
@@ -11,6 +11,23 @@ The plugin can start Chrome with `--silent-debugger-extension-api`, which stops 
 - **for as long as that Chrome runs.**
 
 So the flag is opt-in, and off unless you turn it on. Some people want the banner. See [Turning the flag on](#turning-the-flag-on).
+
+What the flag buys, reasoned and not measured: the banner takes height from the page while an extension is attached, and gives it back when it detaches, so the page's view can change between a screenshot and a click at coordinates. The [skill](#skill)'s guard catches that change; the flag removes its cause ([Silent debugging](skills/claude-in-chrome-features/SKILL.md#silent-debugging)).
+
+## Skill
+
+`claude-in-chrome-features` (Claude sees `self-chrome:claude-in-chrome-features`; you can run it as `/self-chrome:claude-in-chrome-features`). Claude loads it when it is about to click by coordinates in Claude in Chrome (a canvas, an iframe, a streamed screen, a small target, anything with no `ref`), when it needs a window it can resize on its own, or phone width when a page refuses frames, and when Chrome's "is debugging this browser" banner or the `--silent-debugger-extension-api` flag comes up. Each claim in it is marked measured or reasoned. It covers:
+
+- **Exact clicks.** Click by `ref` where there is one. Where there is none: the coordinate frame, four steps (look, capture, aim, commit), and a guard that stops the click when the view changed. [`aim.py`](skills/claude-in-chrome-features/aim.py), in the skill's folder, turns a saved capture into the exact coordinates to send; [`range.html`](skills/claude-in-chrome-features/range.html) is a test page for it. Measured in November 2026: the four steps hit one random pixel on the first click 8 of 8 at 100% and at 110% zoom, and 3 of 3 at 150%; below 100%, untested.
+- **Silent debugging.** What the flag does and reaches, that it is opt-in and applies only to a Chrome that `chrome_ensure` starts, and why it helps clicks.
+- **A window you can resize on its own.** A narrow window for phone width when a page refuses frames: opened on a real click, driven and read through its same-origin handle, and closed.
+
+How it behaves:
+
+- **The skill is text Claude reads.** Nothing in it starts, stops or changes Chrome, and it clicks nothing by itself.
+- **`aim.py` needs Python 3 with numpy and Pillow** (`python -m pip install numpy pillow`). Without either, it says which is missing and stops before any other work. It reads the capture it is given and writes one picture, beside the capture or at `--out`. It touches nothing on the page.
+- **`range.html` sends nothing anywhere.** A session serves it on 127.0.0.1 to measure clicking.
+- **Tests.** [`aim.test.mjs`](skills/claude-in-chrome-features/aim.test.mjs) checks `aim.py`'s arithmetic on captures it makes, and its clear failure, with no browser. `node scripts/test-all.mjs` runs it. Without Python 3, numpy or Pillow, it skips, saying what is missing.
 
 ## Tool
 
