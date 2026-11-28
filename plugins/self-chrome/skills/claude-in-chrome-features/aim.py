@@ -23,6 +23,9 @@ The loop (look, aim, commit), all in the browser tool's own frame:
                    [--mark x,y] [--shift dx,dy] [--pick '#rrggbb'|dark|light|odd [--near x,y,r]]
                    [--radius cells] [--out view.png]
 
+It needs Python 3 with numpy and Pillow (python -m pip install numpy pillow). Without either, it says
+which is missing and stops before any other work.
+
 Without --view (a page where scripts can't run): start the region at the frame's left and top edge
 (x0 = 0, y0 = 0); the capture then calibrates itself, assuming devicePixelRatio 1.
 
@@ -42,8 +45,20 @@ import math
 import os
 import sys
 
-import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+# numpy and Pillow are the only modules it needs beyond Python's own. Without either, it says which is
+# missing and how to install them, and stops before any other work.
+try:
+    import numpy as np
+except ImportError:
+    np = None
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:
+    Image = None
+MISSING = [name for name, module in (('numpy', np), ('Pillow', Image)) if module is None]
+if MISSING:
+    sys.exit(f'aim: missing {" and ".join(MISSING)}. aim.py needs Python 3 with numpy and Pillow; '
+             'install them with: python -m pip install numpy pillow')
 
 RED = (220, 38, 38)
 INK = (16, 19, 26)
