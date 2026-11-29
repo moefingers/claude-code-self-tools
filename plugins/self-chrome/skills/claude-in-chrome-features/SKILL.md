@@ -64,7 +64,7 @@ python -I "${CLAUDE_SKILL_DIR}/aim.py" <capture.png> --region x0,y0,x1,y1 --fram
 - `--mark x,y` is where you mean to click, in the frame (default: the middle of the capture). `--pick '#rrggbb'`, `dark`, `light` or `odd` lets the pixels choose the mark, within `--near x,y,r`. `--shift=dx,dy` moves the mark by the view's columns and rows. `--out` names the view's file (default: beside the capture).
 - **Write `--shift` with `=`.** Reasoned from Python's argparse rules: after a space, a value such as `-4,3` reads as an option, and the run stops with an error.
 - Without `--view` (a page where scripts can't run), start the region at the frame's left and top edge (`x0 = 0`, `y0 = 0`). The capture then calibrates itself, assuming devicePixelRatio 1.
-- **A known limit**, reasoned from its code: at a fractional devicePixelRatio such as 1.1 (110% zoom), `--mark` alone can box the CSS pixel before the one it lands on. The box and `SEND` agree, so the view shows it: `--shift` as in step 3.
+- **A known limit**, shown by its tests (a todo test in `aim.test.mjs` that fails as it predicts) and reasoned from its code: at a fractional devicePixelRatio such as 1.1 (110% zoom), `--mark` alone can box the CSS pixel before the one it lands on. The box and `SEND` agree, so the view shows it: `--shift` as in step 3.
 - It touches nothing on the page. The top of `aim.py` is its manual.
 
 ### The test range
