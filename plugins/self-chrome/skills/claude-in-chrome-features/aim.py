@@ -23,7 +23,8 @@ The loop (look, aim, commit), all in the browser tool's own frame:
                    [--mark x,y] [--shift dx,dy] [--pick '#rrggbb'|dark|light|odd [--near x,y,r]]
                    [--radius cells] [--out view.png]
 
-It needs Python 3 with numpy and Pillow (python -m pip install numpy pillow). Without either, it says
+It needs Python 3 with numpy and Pillow, in this Python's own environment (python -m pip install numpy pillow;
+not --user, since -I skips the user site). Without either, it says
 which is missing and stops before any other work.
 
 Without --view (a page where scripts can't run): start the region at the frame's left and top edge
@@ -58,7 +59,8 @@ except ImportError:
 MISSING = [name for name, module in (('numpy', np), ('Pillow', Image)) if module is None]
 if MISSING:
     sys.exit(f'aim: missing {" and ".join(MISSING)}. aim.py needs Python 3 with numpy and Pillow; '
-             'install them with: python -m pip install numpy pillow')
+             "install them into this Python's own environment, not with --user (-I skips the user site): "
+             'python -m pip install numpy pillow')
 
 RED = (220, 38, 38)
 INK = (16, 19, 26)

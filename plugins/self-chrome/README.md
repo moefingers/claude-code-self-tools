@@ -25,7 +25,7 @@ What the flag buys, reasoned and not measured: the banner takes height from the 
 How it behaves:
 
 - **The skill is text Claude reads.** Nothing in it starts, stops or changes Chrome, and it clicks nothing by itself.
-- **`aim.py` needs Python 3 with numpy and Pillow** (`python -m pip install numpy pillow`). Without either, it says which is missing and stops before any other work. It reads the capture it is given and writes one picture, beside the capture or at `--out`. It touches nothing on the page.
+- **`aim.py` needs Python 3 with numpy and Pillow**, in that Python's own environment or a venv (`python -m pip install numpy pillow`; not `--user`, which `-I` skips). Without either, it says which is missing and stops before any other work. It reads the capture it is given and writes one picture, beside the capture or at `--out`. It touches nothing on the page.
 - **`range.html` sends nothing anywhere.** A session serves it on 127.0.0.1 to measure clicking.
 - **Tests.** [`aim.test.mjs`](skills/claude-in-chrome-features/aim.test.mjs) checks `aim.py`'s arithmetic on captures it makes, and its clear failure, with no browser. `node scripts/test-all.mjs` runs it. Without Python 3, numpy or Pillow, it skips, saying what is missing.
 

@@ -267,7 +267,7 @@ test('aim.py without numpy or Pillow says which is missing and how to install th
         const said = hidden(join(dir, stubs), args)
         assert.notEqual(said.status, 0)
         // The capture named isn't there and argparse never ran: the message is the only thing it did.
-        assert.equal(said.stderr.trim(), `aim: missing ${missing}. aim.py needs Python 3 with numpy and Pillow; install them with: ${INSTALL}`)
+        assert.equal(said.stderr.trim(), `aim: missing ${missing}. aim.py needs Python 3 with numpy and Pillow; install them into this Python's own environment, not with --user (-I skips the user site): ${INSTALL}`)
         assert.equal(said.stdout, '')
         assert.ok(!existsSync(out), 'it wrote no view')
       })

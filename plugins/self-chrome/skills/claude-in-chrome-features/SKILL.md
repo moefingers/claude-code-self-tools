@@ -32,7 +32,7 @@ A canvas, an iframe, a streamed screen, or a target too small to hit by eye. Aim
 
 - Click coordinates are in the frame of the last screenshot the tool DELIVERED. Each screenshot or zoom result names it, for example "coordinate frame: 1482x812". They are never a scaled image's own pixels.
 - The frame is the page's CSS size shrunk to fit an image budget (1482x812 for a 1794x983 page), or the CSS size itself when that is small enough (1196x655 at 150% zoom).
-- A zoom or a resize after that screenshot makes every later coordinate wrong, until the next screenshot.
+- A change of zoom level or a window resize after that screenshot makes every later coordinate wrong, until the next screenshot. (The `zoom` capture in step 2 changes neither.)
 - Coordinates may be fractional, and the fraction matters.
 
 **The four steps: look, capture, aim, commit.** The capture and the commit each run behind the guard.
@@ -59,11 +59,11 @@ python -I "${CLAUDE_SKILL_DIR}/aim.py" <capture.png> --region x0,y0,x1,y1 --fram
 ```
 
 - `aim.py` and `range.html` are in this skill's folder, `${CLAUDE_SKILL_DIR}`. Where `python` isn't Python 3, run `python3`.
-- **It needs Python 3 with numpy and Pillow:** `python -m pip install numpy pillow`. Without either, it says which is missing, gives that line, and stops before any other work.
+- **It needs Python 3 with numpy and Pillow, in that Python's own environment or a venv:** `python -m pip install numpy pillow`. Not with `--user`: `-I` skips the user site, so modules installed there stay hidden. Without either, it says which is missing, gives that line, and stops before any other work.
 - `--region` is the zoom's region, in the frame's units. `--frame` is the frame the screenshot named, `--view` the view string.
 - `--mark x,y` is where you mean to click, in the frame (default: the middle of the capture). `--pick '#rrggbb'`, `dark`, `light` or `odd` lets the pixels choose the mark, within `--near x,y,r`. `--shift=dx,dy` moves the mark by the view's columns and rows. `--out` names the view's file (default: beside the capture).
-- **Write `--shift` with `=`.** Reasoned from Python's argparse rules: after a space, a value such as `-4,3` reads as an option, and the run stops with an error.
-- Without `--view` (a page where scripts can't run), start the region at the frame's left and top edge (`x0 = 0`, `y0 = 0`). The capture then calibrates itself, assuming devicePixelRatio 1.
+- **Write `--shift` with `=`.** After a space, a value such as `-4,3` reads as an option, and the run stops with an error (argparse's rules; the review ran both forms). `aim.py`'s header and the footer of its view show a space: use `=` anyway.
+- Without `--view` (a page where scripts can't run), start the region at the frame's left and top edge (`x0 = 0`, `y0 = 0`). The capture then calibrates itself, assuming devicePixelRatio 1. It prints no `GUARD` then, so take a new screenshot just before the commit and check that the frame it names is unchanged.
 - **A known limit**, shown by its tests (a todo test in `aim.test.mjs` that fails as it predicts) and reasoned from its code: at a fractional devicePixelRatio such as 1.1 (110% zoom), `--mark` alone can box the CSS pixel before the one it lands on. The box and `SEND` agree, so the view shows it: `--shift` as in step 3.
 - It touches nothing on the page. The top of `aim.py` is its manual.
 
@@ -75,7 +75,7 @@ python -I "${CLAUDE_SKILL_DIR}/aim.py" <capture.png> --region x0,y0,x1,y1 --fram
 python -m http.server 8000 --bind 127.0.0.1 --directory "${CLAUDE_SKILL_DIR}"
 ```
 
-and open `http://127.0.0.1:8000/range.html?mode=pixel`. Stop the server when you are done.
+started in the background (in the foreground it holds the shell until its timeout), and open `http://127.0.0.1:8000/range.html?mode=pixel`. Stop the server when you are done.
 
 - `?mode=pixel` (the default): one magenta pixel at a random place each trial, inside a blue ring. A click counts only on that exact pixel. `?n=` sets the trials (10 by default). Pass: every trial hit on its first click.
 - `?mode=targets`: twelve numbered 24 px circles, to see how well plain screenshot reading does. `?mode=probe`: coordinates to send, and a fit of where they land.
