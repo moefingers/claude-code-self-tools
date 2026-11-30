@@ -22,6 +22,15 @@ const FOLDER = `${PROFILE}\\.claude\\session-env\\${ID}`
 const MARK = 'vvvvvvvvvv'
 const HOUR = 60 * 60 * 1000
 
+/**
+ * The path the plugin asked for, from the path a fake file hook is given. On Linux a Windows path (C:\...) is a relative
+ * one, so the test kit resolves it against the plugin's folder before any hook sees it, as `<that folder>/C:\...`: that
+ * prefix is taken off, and the drive and what follows it are what the plugin asked for. On Windows, and for a POSIX
+ * path, the path is as given. Nothing is resolved with Node's path. (self-chrome's and self-switch's tests read it the
+ * same way, #93 and #91.)
+ */
+const asked = (path: string): string => /^\/.*\/([A-Za-z]:\\[^/]*)$/.exec(path)?.[1] ?? path
+
 const ENV_HINT = [
   "A Bash that runs nothing (no output, or `unexpected EOF` from a short command) is most often this session's env grown too long: Claude Code puts the session's env hook files (`~/.claude/session-env/<session>/*-hook-<n>.sh`) into every Bash call, and Git Bash drops everything past the call's 8,186th character, the command first (anthropics/claude-code#103861).",
   "The repair: dedupe those files, keeping each variable's last assignment, which leaves the same environment (self-check does it at each session start and in a check that finds the env at risk, while its envDedupe setting is on; the Bash env line says what it did), then have Claude Code read them again: in the main session, move the PowerShell tool's directory and back in two calls (`Set-Location ..`, then `Set-Location` to the folder it was in), and try Bash `echo ok`.",
@@ -154,16 +163,19 @@ function engine(on: On, world: World = {}) {
   }
   on('tool.call', { tool: 'Bash' }, (_, e) => echo('Bash', String(e.command), world.bash === 'empty'))
   on('tool.call', { tool: 'PowerShell' }, (_, e) => echo('PowerShell', String(e.command), false))
+  // Each file hook reads the path the plugin asked for (asked): on Linux the kit hands it a C:\... path prefixed with the plugin's folder.
   on('fs.exists', (_, e) => {
-    fsCalls.push(`exists ${e.path}`)
-    if (!isInside(e.path)) return refuse(e.path)
-    const under = `${e.path}\\`
-    return { value: disk.has(e.path) || specials.has(e.path) || [...disk.keys(), ...specials.keys()].some(key => key.startsWith(under)) }
+    const path = asked(e.path)
+    fsCalls.push(`exists ${path}`)
+    if (!isInside(path)) return refuse(path)
+    const under = `${path}\\`
+    return { value: disk.has(path) || specials.has(path) || [...disk.keys(), ...specials.keys()].some(key => key.startsWith(under)) }
   })
   on('fs.list', (_, e) => {
-    fsCalls.push(`list ${e.path}`)
-    if (!isInside(e.path)) return refuse(e.path)
-    const under = `${e.path}\\`
+    const path = asked(e.path)
+    fsCalls.push(`list ${path}`)
+    if (!isInside(path)) return refuse(path)
+    const under = `${path}\\`
     const direct = (key: string) => key.startsWith(under) && !key.slice(under.length).includes('\\')
     const files = [...disk.entries()].filter(([key]) => direct(key)).map(([key, text]) => ({ name: key.slice(under.length), kind: 'file' as const, size: bytes(text), mtimeMs: 0, isLink: false }))
     const others = [...specials.entries()]
@@ -172,44 +184,47 @@ function engine(on: On, world: World = {}) {
     return { value: [...files, ...others] }
   })
   on('fs.stat', (_, e) => {
-    fsCalls.push(`stat ${e.path}`)
-    if (!isInside(e.path)) return refuse(e.path)
-    const special = specials.get(e.path)
+    const path = asked(e.path)
+    fsCalls.push(`stat ${path}`)
+    if (!isInside(path)) return refuse(path)
+    const special = specials.get(path)
     if (special === 'dir') return { value: { kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false } }
     if (special !== undefined) return { value: { kind: 'other' as const, size: 0, mtimeMs: 0, isLink: true } }
-    const text = disk.get(e.path)
-    return text === undefined ? { deny: `ENOENT: no such file, ${e.path}` } : { value: { kind: 'file' as const, size: bytes(text), mtimeMs: 0, isLink: false } }
+    const text = disk.get(path)
+    return text === undefined ? { deny: `ENOENT: no such file, ${path}` } : { value: { kind: 'file' as const, size: bytes(text), mtimeMs: 0, isLink: false } }
   })
   on('fs.read', async (_, e) => {
+    const path = asked(e.path)
     // The update check reads the plugin's own installed manifest at the session's start: it is not
     // under test here, so it is answered with no file, read from nowhere, and not counted.
-    if (/[\\/]\.claude-plugin[\\/]plugin\.json$/.test(e.path)) return { deny: 'the update check is not under test here' }
-    fsCalls.push(`read ${e.path}`)
-    if (!isInside(e.path)) return refuse(e.path)
-    if (specials.has(e.path)) return { deny: `EISDIR: not a file, ${e.path}` }
-    const n = (reads.get(e.path) ?? 0) + 1
-    reads.set(e.path, n)
-    if (world.slowRead !== undefined && e.path === `${base}\\${world.slowRead.name}` && n === world.slowRead.nth) await clock.sleep(world.slowRead.ms)
-    if (world.deniedRead !== undefined && e.path === `${base}\\${world.deniedRead.name}` && n === world.deniedRead.nth) return { deny: world.deniedRead.text }
-    const text = disk.get(e.path)
-    return text === undefined ? { deny: `ENOENT: no such file, ${e.path}` } : { value: text }
+    if (/[\\/]\.claude-plugin[\\/]plugin\.json$/.test(path)) return { deny: 'the update check is not under test here' }
+    fsCalls.push(`read ${path}`)
+    if (!isInside(path)) return refuse(path)
+    if (specials.has(path)) return { deny: `EISDIR: not a file, ${path}` }
+    const n = (reads.get(path) ?? 0) + 1
+    reads.set(path, n)
+    if (world.slowRead !== undefined && path === `${base}\\${world.slowRead.name}` && n === world.slowRead.nth) await clock.sleep(world.slowRead.ms)
+    if (world.deniedRead !== undefined && path === `${base}\\${world.deniedRead.name}` && n === world.deniedRead.nth) return { deny: world.deniedRead.text }
+    const text = disk.get(path)
+    return text === undefined ? { deny: `ENOENT: no such file, ${path}` } : { value: text }
   })
   on('fs.write', (_, e) => {
-    fsCalls.push(`write ${e.path}`)
-    if (!isInside(e.path)) return refuse(e.path)
-    if (e.path.startsWith(`${base}\\`)) writes.push(e.path.slice(base.length + 1))
-    const name = e.path.slice(base.length + 1)
-    const n = (rewrites.get(e.path) ?? 0) + 1
-    rewrites.set(e.path, n)
+    const path = asked(e.path)
+    fsCalls.push(`write ${path}`)
+    if (!isInside(path)) return refuse(path)
+    if (path.startsWith(`${base}\\`)) writes.push(path.slice(base.length + 1))
+    const name = path.slice(base.length + 1)
+    const n = (rewrites.get(path) ?? 0) + 1
+    rewrites.set(path, n)
     if (world.failedWrite !== undefined && name === world.failedWrite.name && n <= (world.failedWrite.times ?? 1)) {
-      disk.set(e.path, e.text.slice(0, world.failedWrite.keep))
+      disk.set(path, e.text.slice(0, world.failedWrite.keep))
       return { deny: 'ENOSPC: no space left on device, write' }
     }
     const tail = name === world.garbledWrite && n === 1 ? 'E="1\n' : name === world.appendAfterWrite && n === 1 ? 'export FAKE_LATE=1\n' : ''
-    disk.set(e.path, `${e.text}${tail}`)
+    disk.set(path, `${e.text}${tail}`)
     if (world.appendBetween !== undefined && name === `${world.appendBetween}.bak`) {
-      const path = `${base}\\${world.appendBetween}`
-      disk.set(path, `${disk.get(path) ?? ''}export FAKE_LATE=1\n`)
+      const other = `${base}\\${world.appendBetween}`
+      disk.set(other, `${disk.get(other) ?? ''}export FAKE_LATE=1\n`)
     }
     return { value: undefined }
   })

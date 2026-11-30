@@ -14,6 +14,15 @@ const LOCAL = 'C:\\Users\\u\\AppData\\Local'
 const STATE = `${LOCAL}\\claude-self-tools`
 const FILE = JSON.stringify({ v: 1, layout: [], launch: { prefer: ['slot', 'tab', 'window'], tab: { window: 'claude-4', maxTabs: 2 }, window: { name: 'claude-overflow', pos: [1920, 0], size: [140, 60] } }, restart: { prefer: ['slot', 'tab', 'window'], tab: { window: 'same' } } })
 
+/**
+ * The path the plugin asked for, from the path a fake file hook is given. On Linux a Windows path (C:\...) is a relative
+ * one, so the test kit resolves it against the plugin's folder before any hook sees it, as `<that folder>/C:\...`: that
+ * prefix is taken off, and the drive and what follows it are what the plugin asked for. On Windows, and for a POSIX
+ * path, the path is as given. Nothing is resolved with Node's path. (self-chrome's and self-switch's tests read it the
+ * same way, #93 and #91.)
+ */
+const asked = (path: string): string => /^\/.*\/([A-Za-z]:\\[^/]*)$/.exec(path)?.[1] ?? path
+
 /** A probe's answer: claude.exe 100 in a pane, the probe under it. */
 const PROBE = `${JSON.stringify({
   v: 1,
@@ -45,8 +54,6 @@ function engine(on: On, { env = {}, placement, refuses = () => undefined, wake, 
   const logs: string[] = []
   const registered: string[] = []
   const files = new Map<string, string>(placement === undefined ? [] : [[placementPath(STATE), placement]])
-  /** Each answer this file's fs.exists hook gave a look for placement.json, in order. */
-  const placementAsks: boolean[] = []
   const marker = wakePath(STATE, ID)
   const held = new Map<string, unknown>()
   const clock = mock.clock(on, { now: 1_000_000 })
@@ -56,15 +63,17 @@ function engine(on: On, { env = {}, placement, refuses = () => undefined, wake, 
   on('tool.call', { tool: 'CronList' }, () => ({ result: { jobs: [] }, text: '0 scheduled jobs.' }) as never)
   on('tool.list', () => ({ value: wake === undefined ? [] : [{ name: 'mcp__self-wake__wake_after', description: 'Wakes this session later.', mcp: true }] }))
   // This conversation's transcript, under the repo's project folder: the start folder holds it.
+  // Each file hook reads the path the plugin asked for (asked): on Linux the kit hands it a C:\... path prefixed with the plugin's folder.
   on('fs.exists', (_, e) => {
-    const value = files.has(e.path) || (e.path === marker && typeof wake === 'string') || TRANSCRIPT.test(e.path)
-    // The plugin's own looks for placement.json, as this hook answers them: loadPlacement's first read.
-    if (/placement\.json$/.test(e.path)) placementAsks.push(value)
-    return { value }
+    const path = asked(e.path)
+    return { value: files.has(path) || (path === marker && typeof wake === 'string') || TRANSCRIPT.test(path) }
   })
-  on('fs.read', (_, e) => (files.has(e.path) ? { value: files.get(e.path) as string } : e.path === marker && typeof wake === 'string' ? { value: wake } : { deny: `ENOENT: ${e.path}` }))
+  on('fs.read', (_, e) => {
+    const path = asked(e.path)
+    return files.has(path) ? { value: files.get(path) as string } : path === marker && typeof wake === 'string' ? { value: wake } : { deny: `ENOENT: ${path}` }
+  })
   on('fs.write', (_, e) => {
-    files.set(e.path, e.text)
+    files.set(asked(e.path), e.text)
     return { value: undefined }
   })
   on('store.get', (_, e) => ({ value: held.get(e.key) }))
@@ -127,7 +136,7 @@ function engine(on: On, { env = {}, placement, refuses = () => undefined, wake, 
     if (exit === 'exits') await clock.sleep(3_600_000)
     return {}
   })
-  return { scripts, commands, toasts, logs, registered, files, clock, session, held, probes: () => probeCount, released: () => releaseCount, queuedGo, placementAsks }
+  return { scripts, commands, toasts, logs, registered, files, clock, session, held, probes: () => probeCount, released: () => releaseCount, queuedGo }
 }
 
 const start = { cwd: 'C:\\work\\repo', surface: 'terminal', isInteractive: true } as const
@@ -168,34 +177,23 @@ test('a hand-started tab has no stamp: past the tab, to the placement\'s window'
   expect(commands).toEqual([{ command: 'exit' }])
 })
 
-test("the plain window's place (#5, a restart window with no name): one launch of the plain window, which places itself; the caller's lines move nothing. Where the restart's own look for placement.json finds none (loadPlacement's first read, its $.fs.exists, as this file's hook answered it: off Windows, where this file's other placement tests fail for the same miss), it ends there, the engine's tests having no skip", async ($, on) => {
+test("the plain window's place (#5, a restart window with no name): one launch of the plain window, which places itself; the caller's lines move nothing", async ($, on) => {
   const placed = JSON.stringify({ v: 1, layout: [], restart: { prefer: ['window'], window: { rect: [-1600, 120, 1200, 800], maximized: true } } })
-  const { scripts, commands, clock, placementAsks } = engine(on, { placement: placed })
+  const { scripts, commands, clock } = engine(on, { placement: placed })
   await $.session.start(start)
   await restart($, clock)
-  // The restart reads placement.json by loadPlacement, whose first read, and its one "not read" with no error, is
-  // `if (!(await $.fs.exists(placementPath(state)))) return { placement: null }`. Its answer, as this file's hook gave
-  // it, decides: asked and answered "not there" every time, nothing here can be shown. Never asked (the restart no
-  // longer reads it), or found, it runs on, and fails where the restart goes wrong. The engine's tests print nothing
-  // on a pass, so each assertion's message names the branch it is in.
-  const missed = 'branch: every look for placement.json answered "not there", so its checks are not run'
-  if (placementAsks.length > 0 && placementAsks.every(found => !found)) {
-    expect(placementAsks.length, missed).toBeGreaterThan(0)
-    return
-  }
-  const ran = `branch: placement.json was found (${placementAsks.length} looks: ${JSON.stringify(placementAsks)}) or never looked for, so its checks run`
-  expect(scripts, ran).toHaveLength(1)
+  expect(scripts).toHaveLength(1)
   const script = scripts[0] ?? ''
-  expect(script, ran).toContain('$window = Start-Process -FilePath')
-  expect(script, ran).not.toContain('Start-Process $wtExe')
-  expect(script, ran).toContain("$transport = 'window'")
+  expect(script).toContain('$window = Start-Process -FilePath')
+  expect(script).not.toContain('Start-Process $wtExe')
+  expect(script).toContain("$transport = 'window'")
   // In the window's own script alone, as checked literals.
   const inner = script.indexOf("$inner = '")
   const call = script.indexOf('$placeSaid = [ClaudeSelfToolsPlace]::Place([int]-1600, [int]120, [int]1200, [int]800, $true, $true)')
-  expect(inner, ran).toBeGreaterThan(0)
-  expect(call, ran).toBeGreaterThan(inner)
-  expect(script.indexOf('$windowPath = '), ran).toBeGreaterThan(call)
-  expect(commands, ran).toEqual([{ command: 'exit' }])
+  expect(inner).toBeGreaterThan(0)
+  expect(call).toBeGreaterThan(inner)
+  expect(script.indexOf('$windowPath = ')).toBeGreaterThan(call)
+  expect(commands).toEqual([{ command: 'exit' }])
 })
 
 test('a stamp that is not of its shape counts as none', async ($, on) => {
@@ -298,34 +296,79 @@ test("the trampoline: GO_VIA ships as 'direct', its command registered all the s
   expect(commands).toEqual([])
 })
 
-// The plugin's hooks load apart from a test's modules, so a test can't flip the `go` they use: these run
-// once GO_VIA itself is flipped. The S2 round ran them so, against a copy of the plugin with the constant changed:
-// the stand-down passes; the /exit does not yet, as the kit refuses a command from a command.run hook (M17b).
-// On a flip, 'through it: dequeued' fails until the design's Trampoline C: the flip's checklist names it.
-const afterFlip: typeof test = GO_VIA === 'trampoline' ? test : (...args) => test(`skipped until GO_VIA flips: ${args[0]}`, () => undefined)
+// The plugin's hooks load apart from a test's modules, so a test can't flip the `go` they use: each case below
+// asserts the GO_VIA that ships. With 'direct' (today) it checks the plain /exit, its first half; once GO_VIA itself
+// is flipped to 'trampoline', the same case checks the dequeue instead, its second half. The S2 round ran the second
+// halves against a copy of the plugin with the constant changed: the stand-down passes; the /exit does not yet, as the
+// kit refuses a command from a command.run hook (M17b). On a flip, 'through it: dequeued' fails until the design's
+// Trampoline C. The README's trampoline passage lists these cases with the flag.
+type Case = readonly [name: string, body: Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>]
+/** One case, by the GO_VIA that ships: `direct` today, `flipped` once it is 'trampoline'. Each half asserts; neither passes unchecked. */
+function byVia(direct: Case, flipped: Case): void {
+  const [name, body] = GO_VIA === 'trampoline' ? flipped : direct
+  test(name, body)
+}
 /** What the engine does with the queued command: runs it, through the plugin's own hook. */
 async function dequeue($: TestDollar, clock: { advance: (ms: number) => Promise<void> }, args: string): Promise<void> {
   await $.command.run({ command: 'self-restart-go', args, origin: { kind: 'plugin', name: 'self-restart' }, presentation: { isFullscreen: false, columns: 120 } })
   await clock.advance(1)
 }
 
-afterFlip('through it: dequeued with nothing changed, /exit runs, after a look at the process tree', async ($, on) => {
-  const { probes, commands, clock, queuedGo } = engine(on)
-  await $.session.start(start)
-  await restart($, clock)
-  expect(commands).toEqual([])
-  await dequeue($, clock, queuedGo.args)
-  expect(probes()).toBe(3)
-  expect(commands).toEqual([{ command: 'exit' }])
-})
+byVia(
+  [
+    "GO_VIA 'direct': /exit is queued as the turn ends, after the two looks at the process tree (the call's and the arm's); nothing goes through self-restart-go, and its command dequeued with no nonce runs nothing",
+    async ($, on) => {
+      const { probes, commands, clock, queuedGo } = engine(on)
+      await $.session.start(start)
+      await restart($, clock)
+      expect(probes()).toBe(2)
+      expect(commands).toEqual([{ command: 'exit' }])
+      expect(queuedGo.args).toBe('')
+      expect((await $.command.run({ command: 'self-restart-go', args: queuedGo.args, origin: { kind: 'plugin', name: 'self-restart' }, presentation: { isFullscreen: false, columns: 120 } })).text).toBe(GO_NOTHING)
+      await clock.advance(1)
+      expect(probes()).toBe(2)
+      expect(commands).toEqual([{ command: 'exit' }])
+    },
+  ],
+  [
+    'through it: dequeued with nothing changed, /exit runs, after a look at the process tree',
+    async ($, on) => {
+      const { probes, commands, clock, queuedGo } = engine(on)
+      await $.session.start(start)
+      await restart($, clock)
+      expect(commands).toEqual([])
+      await dequeue($, clock, queuedGo.args)
+      expect(probes()).toBe(3)
+      expect(commands).toEqual([{ command: 'exit' }])
+    },
+  ],
+)
 
-afterFlip('through it: a job under this session at dequeue stands it down: no /exit, the claim released, the restart gone from the store, and said', async ($, on) => {
-  const { commands, toasts, released, held, clock, queuedGo } = engine(on, { busyFrom: 3 })
-  await $.session.start(start)
-  await restart($, clock)
-  await dequeue($, clock, queuedGo.args)
-  expect(commands).toEqual([])
-  expect(released()).toBeGreaterThan(0)
-  expect(held.get('restarts')).toEqual({})
-  expect(toasts.join(' ')).toContain('Restart stood down')
-})
+byVia(
+  [
+    "GO_VIA 'direct': a job that starts under the session after the arm's look is never looked for: /exit runs on two looks, and the claim and the restart's record stay for the resumed session (the gap the trampoline closes)",
+    async ($, on) => {
+      const { probes, commands, toasts, released, held, clock } = engine(on, { busyFrom: 3 })
+      await $.session.start(start)
+      await restart($, clock)
+      expect(probes()).toBe(2)
+      expect(commands).toEqual([{ command: 'exit' }])
+      expect(released()).toBe(0)
+      expect(Object.keys((held.get('restarts') ?? {}) as Record<string, unknown>)).toEqual([ID])
+      expect(toasts.join(' ')).not.toContain('Restart stood down')
+    },
+  ],
+  [
+    'through it: a job under this session at dequeue stands it down: no /exit, the claim released, the restart gone from the store, and said',
+    async ($, on) => {
+      const { commands, toasts, released, held, clock, queuedGo } = engine(on, { busyFrom: 3 })
+      await $.session.start(start)
+      await restart($, clock)
+      await dequeue($, clock, queuedGo.args)
+      expect(commands).toEqual([])
+      expect(released()).toBeGreaterThan(0)
+      expect(held.get('restarts')).toEqual({})
+      expect(toasts.join(' ')).toContain('Restart stood down')
+    },
+  ],
+)

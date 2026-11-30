@@ -24,6 +24,15 @@ const WINDOWS = { OS: 'Windows_NT', SystemRoot: 'C:\\Windows', LOCALAPPDATA: 'C:
 const FOLDER = 'self-restart/folder'
 
 /**
+ * The path the plugin asked for, from the path a fake file hook is given. On Linux a Windows path (C:\...) is a relative
+ * one, so the test kit resolves it against the plugin's folder before any hook sees it, as `<that folder>/C:\...`: that
+ * prefix is taken off, and the drive and what follows it are what the plugin asked for. On Windows, and for a POSIX
+ * path, the path is as given. Nothing is resolved with Node's path. (self-chrome's and self-switch's tests read it the
+ * same way, #93 and #91.)
+ */
+const asked = (path: string): string => /^\/.*\/([A-Za-z]:\\[^/]*)$/.exec(path)?.[1] ?? path
+
+/**
  * Claude Code's name for a folder's project folder, written out here as the engine has it, apart from the
  * plugin's: every character but a letter or a digit made `-`; past 200, the first 200, a `-`, and the
  * folder's 31-multiplier string hash, its absolute value in base 36.
@@ -100,12 +109,17 @@ function engine(on: On, { root = REPO, cwd = REPO, disk = [TRANSCRIPT], projects
   })
   on('store.keys', () => ({ value: [...held.keys()] }))
   on('fs.write', () => ({ value: undefined }))
+  // Each file hook reads the path the plugin asked for (asked): on Linux the kit hands it a C:\... path prefixed with the plugin's folder.
   on('fs.exists', (_, e) => {
-    exists.push(e.path)
+    const path = asked(e.path)
+    exists.push(path)
     if (existsFails) return { deny: 'EACCES: permission denied' }
-    return { value: files.has(e.path) }
+    return { value: files.has(path) }
   })
-  on('fs.list', (_, e) => (e.path === PROJECTS ? { value: projects.map(name => ({ name, kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false })) } : { deny: `ENOENT: ${e.path}` }))
+  on('fs.list', (_, e) => {
+    const path = asked(e.path)
+    return path === PROJECTS ? { value: projects.map(name => ({ name, kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false })) } : { deny: `ENOENT: ${path}` }
+  })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: world.id }))
   on('session.root', () => (root === null ? { deny: 'no root' } : { value: root }))

@@ -35,6 +35,15 @@ const CLAIM_FILE = `${LOCAL}\\claude-self-tools\\resumed\\${SESSION}.${T1}.json`
 const CHROME_TOOL = { name: 'mcp__claude-in-chrome__navigate', description: 'Opens a page.', mcp: true }
 const COORDINATOR_TOOL = { name: 'mcp__coordinator__ask_owner', description: 'Posts a question.', mcp: true }
 
+/**
+ * The path the plugin asked for, from the path a fake file hook is given. On Linux a Windows path (C:\...) is a relative
+ * one, so the test kit resolves it against the plugin's folder before any hook sees it, as `<that folder>/C:\...`: that
+ * prefix is taken off, and the drive and what follows it are what the plugin asked for. On Windows, and for a POSIX
+ * path, the path is as given. Nothing is resolved with Node's path. (self-chrome's and self-switch's tests read it the
+ * same way, #93 and #91.)
+ */
+const asked = (path: string): string => /^\/.*\/([A-Za-z]:\\[^/]*)$/.exec(path)?.[1] ?? path
+
 type Options = {
   /** What the remote-control command's description reads at the start; null: no such command. */
   description?: string | null
@@ -243,18 +252,21 @@ function machine(on: On, { description = CONNECTED, remoteControl = 'false', sto
     }
     return out(`held|${by}|${Math.round(age)}`)
   })
+  // Each file hook reads the path the plugin asked for (asked): on Linux the kit hands it a C:\... path prefixed with the plugin's folder.
   on('fs.stat', (_, e) => {
-    if (e.path === LOGIN) return { value: { kind: 'file' as const, size: disk.size, mtimeMs: disk.mtimeMs, isLink: false } }
-    if (e.path === CLAIM) return { value: { kind: 'file' as const, size: 2000, mtimeMs: disk.claimMtimeMs, isLink: false } }
-    const file = files.get(e.path)
+    const path = asked(e.path)
+    if (path === LOGIN) return { value: { kind: 'file' as const, size: disk.size, mtimeMs: disk.mtimeMs, isLink: false } }
+    if (path === CLAIM) return { value: { kind: 'file' as const, size: 2000, mtimeMs: disk.claimMtimeMs, isLink: false } }
+    const file = files.get(path)
     if (file !== undefined) return { value: { kind: 'file' as const, size: file.text.length, mtimeMs: file.mtimeMs, isLink: false } }
-    return { deny: `ENOENT: ${e.path}` }
+    return { deny: `ENOENT: ${path}` }
   })
   on('fs.read', (_, e) => {
-    reads.push(e.path)
-    const file = files.get(e.path)
+    const path = asked(e.path)
+    reads.push(path)
+    const file = files.get(path)
     if (file !== undefined) return { value: file.text }
-    if (e.path !== CLAIM) return { deny: `not readable here: ${e.path}` }
+    if (path !== CLAIM) return { deny: `not readable here: ${path}` }
     const held = disk.account === null ? {} : { oauthAccount: record ?? { accountUuid: disk.account, organizationUuid: 'org-1', emailAddress: 'someone@example.invalid' } }
     return { value: JSON.stringify({ numStartups: 7, ...held }) }
   })
