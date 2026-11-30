@@ -14,6 +14,15 @@ const LOCAL = 'C:\\Users\\u\\AppData\\Local'
 const STATE = `${LOCAL}\\claude-self-tools`
 const FILE = JSON.stringify({ v: 1, layout: [], launch: { prefer: ['slot', 'tab', 'window'], tab: { window: 'claude-4', maxTabs: 2 }, window: { name: 'claude-overflow', pos: [1920, 0], size: [140, 60] } }, restart: { prefer: ['slot', 'tab', 'window'], tab: { window: 'same' } } })
 
+/**
+ * The path the plugin asked for, from the path a fake file hook is given. On Linux a Windows path (C:\...) is a relative
+ * one, so the test kit resolves it against the plugin's folder before any hook sees it, as `<that folder>/C:\...`: that
+ * prefix is taken off, and the drive and what follows it are what the plugin asked for. On Windows, and for a POSIX
+ * path, the path is as given. Nothing is resolved with Node's path. (self-chrome's and self-switch's tests read it the
+ * same way, #93 and #91.)
+ */
+const asked = (path: string): string => /^\/.*\/([A-Za-z]:\\[^/]*)$/.exec(path)?.[1] ?? path
+
 /** A probe's answer: claude.exe 100 in a pane, the probe under it. */
 const PROBE = `${JSON.stringify({
   v: 1,
@@ -56,15 +65,20 @@ function engine(on: On, { env = {}, placement, refuses = () => undefined, wake, 
   on('tool.call', { tool: 'CronList' }, () => ({ result: { jobs: [] }, text: '0 scheduled jobs.' }) as never)
   on('tool.list', () => ({ value: wake === undefined ? [] : [{ name: 'mcp__self-wake__wake_after', description: 'Wakes this session later.', mcp: true }] }))
   // This conversation's transcript, under the repo's project folder: the start folder holds it.
+  // Each file hook reads the path the plugin asked for (asked): on Linux the kit hands it a C:\... path prefixed with the plugin's folder.
   on('fs.exists', (_, e) => {
-    const value = files.has(e.path) || (e.path === marker && typeof wake === 'string') || TRANSCRIPT.test(e.path)
+    const path = asked(e.path)
+    const value = files.has(path) || (path === marker && typeof wake === 'string') || TRANSCRIPT.test(path)
     // The plugin's own looks for placement.json, as this hook answers them: loadPlacement's first read.
-    if (/placement\.json$/.test(e.path)) placementAsks.push(value)
+    if (/placement\.json$/.test(path)) placementAsks.push(value)
     return { value }
   })
-  on('fs.read', (_, e) => (files.has(e.path) ? { value: files.get(e.path) as string } : e.path === marker && typeof wake === 'string' ? { value: wake } : { deny: `ENOENT: ${e.path}` }))
+  on('fs.read', (_, e) => {
+    const path = asked(e.path)
+    return files.has(path) ? { value: files.get(path) as string } : path === marker && typeof wake === 'string' ? { value: wake } : { deny: `ENOENT: ${path}` }
+  })
   on('fs.write', (_, e) => {
-    files.set(e.path, e.text)
+    files.set(asked(e.path), e.text)
     return { value: undefined }
   })
   on('store.get', (_, e) => ({ value: held.get(e.key) }))

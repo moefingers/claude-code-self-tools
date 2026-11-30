@@ -19,6 +19,15 @@ const SLOT = '20-134062345678901240'
 /** The claim a launch takes: a fresh one each time, read back from its script. */
 const claimOf = (script: string): string => /^\$by = '(launch:[0-9a-f-]{36})'$/m.exec(script)?.[1] ?? 'none'
 
+/**
+ * The path the plugin asked for, from the path a fake file hook is given. On Linux a Windows path (C:\...) is a relative
+ * one, so the test kit resolves it against the plugin's folder before any hook sees it, as `<that folder>/C:\...`: that
+ * prefix is taken off, and the drive and what follows it are what the plugin asked for. On Windows, and for a POSIX
+ * path, the path is as given. Nothing is resolved with Node's path. (self-chrome's and self-switch's tests read it the
+ * same way, #93 and #91.)
+ */
+const asked = (path: string): string => /^\/.*\/([A-Za-z]:\\[^/]*)$/.exec(path)?.[1] ?? path
+
 /** self-restart's launch for this session, as the shared launcher builds it ('auto': this pane's slot, else a window). */
 const restartInput = (claim: string): LaunchInput => ({
   powershell: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
@@ -115,8 +124,9 @@ function engine(
   on('tool.call', { tool: 'CronList' }, (_, e) =>
     ('input' in e ? { isError: true, result: 'InputValidationError', text: 'InputValidationError' } : { result: { jobs: world.crons }, text: `${world.crons.length} scheduled jobs.` }) as never,
   )
+  // The file hook reads the path the plugin asked for (asked): on Linux the kit hands it a C:\... path prefixed with the plugin's folder.
   on('fs.write', (_, e) => {
-    writes.push({ path: e.path, text: e.text })
+    writes.push({ path: asked(e.path), text: e.text })
     return { value: undefined }
   })
   on('store.get', (_, e) => ({ value: held.get(e.key) }))

@@ -24,6 +24,15 @@ const PANE = JSON.stringify({ v: 2, pid: 20, started: SHELL_STARTED })
 /** The time the restart runs at: the clock's start, and the half second after the turn's end. */
 const AT = 1_000_500
 
+/**
+ * The path the plugin asked for, from the path a fake file hook is given. On Linux a Windows path (C:\...) is a relative
+ * one, so the test kit resolves it against the plugin's folder before any hook sees it, as `<that folder>/C:\...`: that
+ * prefix is taken off, and the drive and what follows it are what the plugin asked for. On Windows, and for a POSIX
+ * path, the path is as given. Nothing is resolved with Node's path. (self-chrome's and self-switch's tests read it the
+ * same way, #93 and #91.)
+ */
+const asked = (path: string): string => /^\/.*\/([A-Za-z]:\\[^/]*)$/.exec(path)?.[1] ?? path
+
 /** A probe's answer: claude.exe 100 under PowerShell 20 in a tab, the probe under it, and `under`, what else runs under the session. */
 const probeOf = (under: Record<string, unknown>[] = []) =>
   `${JSON.stringify({
@@ -116,10 +125,15 @@ function engine(on: On, { token = TOKEN, pane = PANE, probe = probeOf(), paneScr
   on('tool.call', { tool: 'CronList' }, (_, e) =>
     ('input' in e ? { isError: true, result: 'InputValidationError', text: 'InputValidationError' } : { result: { jobs: crons }, text: `${crons.length} scheduled jobs.` }) as never,
   )
-  on('fs.read', (_, e) => (files.has(e.path) ? { value: files.get(e.path) as string } : e.path === panePath(STATE, TOKEN) && pane !== null ? { value: pane } : { deny: `ENOENT: ${e.path}` }))
+  // Each file hook reads the path the plugin asked for (asked): on Linux the kit hands it a C:\... path prefixed with the plugin's folder.
+  on('fs.read', (_, e) => {
+    const path = asked(e.path)
+    return files.has(path) ? { value: files.get(path) as string } : path === panePath(STATE, TOKEN) && pane !== null ? { value: pane } : { deny: `ENOENT: ${path}` }
+  })
   on('fs.write', (_, e) => {
-    writes.push({ path: e.path, text: e.text })
-    files.set(e.path, e.text)
+    const path = asked(e.path)
+    writes.push({ path, text: e.text })
+    files.set(path, e.text)
     return { value: undefined }
   })
   on('store.get', (_, e) => ({ value: held.get(e.key) }))
@@ -131,7 +145,7 @@ function engine(on: On, { token = TOKEN, pane = PANE, probe = probeOf(), paneScr
   on('session.id', () => ({ value: ID }))
   on('tool.list', () => ({ value: [] }))
   // This conversation's transcript, under the repo's project folder: the start folder holds it.
-  on('fs.exists', (_, e) => ({ value: files.has(e.path) || TRANSCRIPT.test(e.path) }))
+  on('fs.exists', (_, e) => ({ value: files.has(asked(e.path)) || TRANSCRIPT.test(e.path) }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('session.cwd', () => ({ value: REPO }))
   on('tool.register', (_, e) => {
