@@ -17,6 +17,15 @@ const RESTART_HINT =
   "A fresh process usually repairs a dead tool: restart_after_turn (self-restart; it needs a safe point). Where the coordinator runs, the merger can restart this lane (`next: 'restart'`)."
 const MCP_HINT = 'An MCP server that failed may need only a reconnect: reconnect_mcp_after_turn (self-mcp).'
 
+/**
+ * The path the plugin asked for, from the path a fake file hook is given. On Linux a Windows path (C:\...) is a relative
+ * one, so the test kit resolves it against the plugin's folder before any hook sees it, as `<that folder>/C:\...`: that
+ * prefix is taken off, and the drive and what follows it are what the plugin asked for. On Windows, and for a POSIX
+ * path, the path is as given. Nothing is resolved with Node's path. (self-chrome's and self-switch's tests read it the
+ * same way, #93 and #91.)
+ */
+const asked = (path: string): string => /^\/.*\/([A-Za-z]:\\[^/]*)$/.exec(path)?.[1] ?? path
+
 /** How a shell tool answers: with the echo, with nothing, with something else, never, with an error, or refused by a hook. */
 type Shell = 'echoes' | 'empty' | 'wrong' | 'hangs' | 'errors' | 'refused'
 /** How an MCP probe answers. */
@@ -110,8 +119,9 @@ function engine(on: On, { bash = 'echoes', powershell = 'echoes', verdicts = {},
     if (how === 'hangs') await clock.sleep(HOUR)
     return { value: how === 'error' ? { content: [{ type: 'text' as const, text: text ?? 'unauthorized' }], isError: true } : { content: [{ type: 'text' as const, text: 'me' }], isError: false } }
   })
+  // The file hook reads the path the plugin asked for (asked): on Linux the kit hands it a C:\... path prefixed with the plugin's folder.
   on('fs.write', (_, e) => {
-    writes.push({ path: e.path, text: e.text })
+    writes.push({ path: asked(e.path), text: e.text })
     return { value: undefined }
   })
   on('prompt.submit', (_, e) => {
