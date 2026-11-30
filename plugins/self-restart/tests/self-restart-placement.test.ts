@@ -296,34 +296,79 @@ test("the trampoline: GO_VIA ships as 'direct', its command registered all the s
   expect(commands).toEqual([])
 })
 
-// The plugin's hooks load apart from a test's modules, so a test can't flip the `go` they use: these run
-// once GO_VIA itself is flipped. The S2 round ran them so, against a copy of the plugin with the constant changed:
-// the stand-down passes; the /exit does not yet, as the kit refuses a command from a command.run hook (M17b).
-// On a flip, 'through it: dequeued' fails until the design's Trampoline C: the flip's checklist names it.
-const afterFlip: typeof test = GO_VIA === 'trampoline' ? test : (...args) => test(`skipped until GO_VIA flips: ${args[0]}`, () => undefined)
+// The plugin's hooks load apart from a test's modules, so a test can't flip the `go` they use: each case below
+// asserts the GO_VIA that ships. With 'direct' (today) it checks the plain /exit, its first half; once GO_VIA itself
+// is flipped to 'trampoline', the same case checks the dequeue instead, its second half. The S2 round ran the second
+// halves against a copy of the plugin with the constant changed: the stand-down passes; the /exit does not yet, as the
+// kit refuses a command from a command.run hook (M17b). On a flip, 'through it: dequeued' fails until the design's
+// Trampoline C. The README's trampoline passage lists these cases with the flag.
+type Case = readonly [name: string, body: Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>]
+/** One case, by the GO_VIA that ships: `direct` today, `flipped` once it is 'trampoline'. Each half asserts; neither passes unchecked. */
+function byVia(direct: Case, flipped: Case): void {
+  const [name, body] = GO_VIA === 'trampoline' ? flipped : direct
+  test(name, body)
+}
 /** What the engine does with the queued command: runs it, through the plugin's own hook. */
 async function dequeue($: TestDollar, clock: { advance: (ms: number) => Promise<void> }, args: string): Promise<void> {
   await $.command.run({ command: 'self-restart-go', args, origin: { kind: 'plugin', name: 'self-restart' }, presentation: { isFullscreen: false, columns: 120 } })
   await clock.advance(1)
 }
 
-afterFlip('through it: dequeued with nothing changed, /exit runs, after a look at the process tree', async ($, on) => {
-  const { probes, commands, clock, queuedGo } = engine(on)
-  await $.session.start(start)
-  await restart($, clock)
-  expect(commands).toEqual([])
-  await dequeue($, clock, queuedGo.args)
-  expect(probes()).toBe(3)
-  expect(commands).toEqual([{ command: 'exit' }])
-})
+byVia(
+  [
+    "GO_VIA 'direct': /exit is queued as the turn ends, after the two looks at the process tree (the call's and the arm's); nothing goes through self-restart-go, and its command dequeued with no nonce runs nothing",
+    async ($, on) => {
+      const { probes, commands, clock, queuedGo } = engine(on)
+      await $.session.start(start)
+      await restart($, clock)
+      expect(probes()).toBe(2)
+      expect(commands).toEqual([{ command: 'exit' }])
+      expect(queuedGo.args).toBe('')
+      expect((await $.command.run({ command: 'self-restart-go', args: queuedGo.args, origin: { kind: 'plugin', name: 'self-restart' }, presentation: { isFullscreen: false, columns: 120 } })).text).toBe(GO_NOTHING)
+      await clock.advance(1)
+      expect(probes()).toBe(2)
+      expect(commands).toEqual([{ command: 'exit' }])
+    },
+  ],
+  [
+    'through it: dequeued with nothing changed, /exit runs, after a look at the process tree',
+    async ($, on) => {
+      const { probes, commands, clock, queuedGo } = engine(on)
+      await $.session.start(start)
+      await restart($, clock)
+      expect(commands).toEqual([])
+      await dequeue($, clock, queuedGo.args)
+      expect(probes()).toBe(3)
+      expect(commands).toEqual([{ command: 'exit' }])
+    },
+  ],
+)
 
-afterFlip('through it: a job under this session at dequeue stands it down: no /exit, the claim released, the restart gone from the store, and said', async ($, on) => {
-  const { commands, toasts, released, held, clock, queuedGo } = engine(on, { busyFrom: 3 })
-  await $.session.start(start)
-  await restart($, clock)
-  await dequeue($, clock, queuedGo.args)
-  expect(commands).toEqual([])
-  expect(released()).toBeGreaterThan(0)
-  expect(held.get('restarts')).toEqual({})
-  expect(toasts.join(' ')).toContain('Restart stood down')
-})
+byVia(
+  [
+    "GO_VIA 'direct': a job that starts under the session after the arm's look is never looked for: /exit runs on two looks, and the claim and the restart's record stay for the resumed session (the gap the trampoline closes)",
+    async ($, on) => {
+      const { probes, commands, toasts, released, held, clock } = engine(on, { busyFrom: 3 })
+      await $.session.start(start)
+      await restart($, clock)
+      expect(probes()).toBe(2)
+      expect(commands).toEqual([{ command: 'exit' }])
+      expect(released()).toBe(0)
+      expect(Object.keys((held.get('restarts') ?? {}) as Record<string, unknown>)).toEqual([ID])
+      expect(toasts.join(' ')).not.toContain('Restart stood down')
+    },
+  ],
+  [
+    'through it: a job under this session at dequeue stands it down: no /exit, the claim released, the restart gone from the store, and said',
+    async ($, on) => {
+      const { commands, toasts, released, held, clock, queuedGo } = engine(on, { busyFrom: 3 })
+      await $.session.start(start)
+      await restart($, clock)
+      await dequeue($, clock, queuedGo.args)
+      expect(commands).toEqual([])
+      expect(released()).toBeGreaterThan(0)
+      expect(held.get('restarts')).toEqual({})
+      expect(toasts.join(' ')).toContain('Restart stood down')
+    },
+  ],
+)
