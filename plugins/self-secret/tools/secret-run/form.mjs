@@ -80,6 +80,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { statSync } from "node:fs";
 import { createServer } from "node:http";
 import { platform } from "node:os";
+import { valueVarsOf, withoutValues } from "./env.mjs";
 import { system32 } from "./where.mjs";
 
 const MAX_BODY = 64 * 1024;
@@ -331,6 +332,11 @@ const page = (title, inner) =>
 // The address, nonce and all, is an argument of the browser it starts, as it was of cmd's start before
 // (and is of open or xdg-open): a process of the same user can read it there, and on Linux another
 // user's can too, through /proc. Its nonce is spent once the window has opened it.
+//
+// The browser, and the reg.exe that reads the default, get the caller's environment less the value
+// variables (env.mjs): a browser that wasn't running keeps the environment it started with for as
+// long as it runs, often days, so it must not start with a secret another run put there. The rest of
+// the environment stays: a browser needs DISPLAY, WAYLAND_DISPLAY, DBUS_SESSION_BUS_ADDRESS and kin.
 
 /** The key whose ProgId values name the person's default browser for http, on Windows. */
 export const HTTP_DEFAULT_KEY =
@@ -426,12 +432,13 @@ export function openCommand({ platform, env, url, progId, exists }) {
     : { program: "cmd", args: ["/c", "start", "", url], hide: true };
 }
 
-/** The default browser's ProgId for http, by REG_QUERY, or null when it can't be read or its values disagree. */
-function readProgId() {
+/** The default browser's ProgId for http, by REG_QUERY with env, or null when it can't be read or its values disagree. */
+function readProgId(env) {
   const r = spawnSync(system32("reg.exe"), REG_QUERY, {
     encoding: "utf8",
     windowsHide: true,
     timeout: 5_000,
+    env,
   });
   return r.status === 0 ? agreedProgId(r.stdout) : null;
 }
@@ -447,15 +454,21 @@ function isFile(path) {
 }
 
 /**
- * Opens the URL as openCommand says, detached and unwaited for. Says
- * whether it tried.
+ * Opens the URL as openCommand says, detached and unwaited for, with the
+ * caller's environment (callerEnv: this process's as it started) less
+ * valueVars, the run's value variables (env.mjs, valueVarsOf; without it,
+ * those this environment alone names). Says whether it tried.
  */
-export function openBrowser(url) {
+export function openBrowser(
+  url,
+  { valueVars = valueVarsOf(process.env), callerEnv = process.env } = {},
+) {
+  const env = withoutValues(callerEnv, valueVars);
   const command = openCommand({
     platform: platform(),
     env: process.env,
     url,
-    progId: readProgId,
+    progId: () => readProgId(env),
     exists: isFile,
   });
   if (!command) return false;
@@ -465,6 +478,7 @@ export function openBrowser(url) {
     );
   try {
     const child = spawn(command.program, command.args, {
+      env,
       stdio: "ignore",
       detached: true,
       windowsHide: command.hide,
@@ -654,6 +668,11 @@ ${note ? `<p class=note>${htmlEscape(note)}</p>` : ""}
         res.writeHead(403, HEADERS).end();
         return;
       }
+      // A target that is no address is nothing the form has.
+      if (!URL.canParse(req.url, `http://${here}`)) {
+        res.writeHead(404, HEADERS).end();
+        return;
+      }
       const url = new URL(req.url, `http://${here}`);
       const json = wantsJson(req.headers);
       if (finished) {
@@ -708,6 +727,8 @@ ${note ? `<p class=note>${htmlEscape(note)}</p>` : ""}
       const chunks = [];
       let size = 0;
       req.on("data", (c) => {
+        // Answered already: what was still on its way is let go.
+        if (size > MAX_BODY) return;
         size += c.length;
         if (size > MAX_BODY) {
           res.writeHead(413, HEADERS).end();

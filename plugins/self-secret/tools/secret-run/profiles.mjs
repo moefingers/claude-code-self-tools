@@ -14,6 +14,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { assertCheckable } from "./check.mjs";
+import { FILLED, isLookup, isPlace, isRestored, windowsName } from "./env.mjs";
 import { assertShape, resolvePattern } from "./patterns.mjs";
 import { redactor } from "./redact.mjs";
 import { PROFILES_NAME, assertOwn, nativePath, stateFolder } from "./where.mjs";
@@ -22,6 +23,9 @@ export { nativePath };
 
 /** A mistake in how the tool was called: said, and exit 64. */
 export class UsageError extends Error {}
+
+/** No profile of that name in the profiles file: the one refusal --use-hold passes over (secret-run.mjs). */
+export class NoSuchProfile extends UsageError {}
 
 /** The built-in profile whose prompt and check are the command line's. */
 export const GENERIC = "generic";
@@ -146,7 +150,7 @@ function assertUrl(url) {
 export function resolveProfile(name, flags = {}, file) {
   const all = loadProfiles(file);
   if (!PROFILE_NAME.test(name) || !Object.hasOwn(all, name))
-    throw new UsageError(
+    throw new NoSuchProfile(
       `there is no profile named ${name}; there are: ${Object.keys(all).join(", ")}. Add yours to ${profilesPath(file)} (the self-secret README, Profiles).`,
     );
   const p = all[name];
@@ -230,6 +234,23 @@ export function resolveProfile(name, flags = {}, file) {
   )
     throw new UsageError(
       `the ${name} profile's variable name ${profile.envVar} is not one`,
+    );
+  // On every platform, so that a profile works the same everywhere; names compared as Windows does.
+  if (isRestored(profile.envVar))
+    throw new UsageError(
+      `the ${name} profile's variable ${profile.envVar} can't hold a secret: ${/^NODE_/i.test(profile.envVar) ? "" : "on Windows, "}every program secret-run starts is given that variable back, so its value couldn't be kept out of them. Name another variable.`,
+    );
+  if (isLookup(profile.envVar))
+    throw new UsageError(
+      `the ${name} profile's variable ${profile.envVar} can't hold a secret: Windows finds the program to run by that variable, so it has to stay as it is. Name another variable.`,
+    );
+  if (isPlace(profile.envVar))
+    throw new UsageError(
+      `the ${name} profile's variable ${profile.envVar} can't hold a secret: the folder secret-run keeps its files in is found by that variable, so a secret-run inside the command would take the value for a folder's name. Name another variable.`,
+    );
+  if (windowsName(profile.envVar) === FILLED)
+    throw new UsageError(
+      `the ${name} profile's variable ${profile.envVar} can't hold a secret: it is secret-run's own, naming the variables it filled for a command. Name another variable.`,
     );
   if (typeof profile.prompt !== "string" || !profile.prompt)
     throw new UsageError(`the ${name} profile has no prompt`);
