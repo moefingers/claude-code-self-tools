@@ -2585,12 +2585,18 @@ describe('a run the switch gave up on can leave nothing behind (the coordinator\
 
 describe('the trampoline: a final command that checks again when it is dequeued', () => {
   const THERE = { [`alive:${T}`]: { at: NOW - HOUR, folder: ELSEWHERE, project: 'C--work-other' } }
-  /** Through the trampoline, for one test: what ships is 'direct'. */
-  // The plugin's hooks load apart from a test's modules, so a test can't flip the `go` they use: these run
-  // once GO_VIA itself is flipped. The S2 round ran them so, against a copy of the plugin with the constant changed:
-  // the stand-down passes; the /exit does not yet, as the kit refuses a command from a command.run hook (M17b).
-  // On a flip, 'through it' fails until the design's Trampoline C: the flip's checklist names it.
-  const afterFlip: typeof test = GO_VIA === 'trampoline' ? test : (...args) => test(`skipped until GO_VIA flips: ${args[0]}`, () => undefined)
+  // The plugin's hooks load apart from a test's modules, so a test can't flip the `go` they use: each case below
+  // asserts the GO_VIA that ships. With 'direct' (today) it checks the plain /exit, its first half; once GO_VIA
+  // itself is flipped to 'trampoline', the same case checks the dequeue instead, its second half. The S2 round ran
+  // the second halves against a copy of the plugin with the constant changed: the stand-down passes; the /exit does
+  // not yet, as the kit refuses a command from a command.run hook (M17b). On a flip, 'through it' fails until the
+  // design's Trampoline C. The README's trampoline passage lists these cases with the flag.
+  type Case = readonly [name: string, body: Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>]
+  /** One case, by the GO_VIA that ships: `direct` today, `flipped` once it is 'trampoline'. Each half asserts; neither passes unchecked. */
+  const byVia = (direct: Case, flipped: Case): void => {
+    const [name, body] = GO_VIA === 'trampoline' ? flipped : direct
+    test(name, body)
+  }
   /** What the engine does with the queued command: runs it, through the plugin's own hook. */
   const dequeue = async ($: TestDollar, clock: { advance: (ms: number) => Promise<void> }, args: string): Promise<void> => {
     await $.command.run({ command: 'self-switch-go', args, origin: { kind: 'plugin', name: 'self-switch' }, presentation: { isFullscreen: false, columns: 120 } })
@@ -2621,31 +2627,74 @@ describe('the trampoline: a final command that checks again when it is dequeued'
       if (busy && script.includes('$configDirs = @()')) p.procs.push({ pid: 500, ppid: 100, created: ft(1100), name: 'bash.exe', cls: 'shell' })
     })
 
-  afterFlip('through it: at dequeue it reads the process tree; the exit record is written then, and /exit runs', async ($, on) => {
-    const { commands, lefts, runs, clock, queuedGo } = engine(on, { probe: atDequeue(false) as never, store: THERE, exit: 'stays' })
-    await $.session.start(start)
-    await switchNow($, clock)
-    expect(commands).toEqual([])
-    await dequeue($, clock, queuedGo.args)
-    expect(runs.filter(r => r.kind === 'probe').length).toBe(2)
-    expect(lefts()).toHaveLength(1)
-    expect(commands).toEqual([{ command: 'exit' }])
-  })
+  byVia(
+    [
+      "GO_VIA 'direct': on the switch's one look at the machine, the slot's record, then the exit record, then /exit; nothing goes through self-switch-go, and its command dequeued with no nonce runs nothing",
+      async ($, on) => {
+        const { commands, kinds, lefts, runs, clock, queuedGo } = engine(on, { probe: atDequeue(false) as never, store: THERE, exit: 'stays' })
+        await $.session.start(start)
+        await switchNow($, clock)
+        expect(kinds()).toEqual(['probe', 'slot'])
+        expect(lefts()).toHaveLength(1)
+        expect(runs.findIndex(r => r.kind === 'left')).toBeGreaterThan(runs.findIndex(r => r.kind === 'slot'))
+        expect(commands).toEqual([{ command: 'exit' }])
+        expect(queuedGo.args).toBe('')
+        expect((await $.command.run({ command: 'self-switch-go', args: queuedGo.args, origin: { kind: 'plugin', name: 'self-switch' }, presentation: { isFullscreen: false, columns: 120 } })).text).toBe(GO_NOTHING)
+        await clock.advance(1)
+        expect(runs.filter(r => r.kind === 'probe')).toHaveLength(1)
+        expect(commands).toEqual([{ command: 'exit' }])
+      },
+    ],
+    [
+      'through it: at dequeue it reads the process tree; the exit record is written then, and /exit runs',
+      async ($, on) => {
+        const { commands, lefts, runs, clock, queuedGo } = engine(on, { probe: atDequeue(false) as never, store: THERE, exit: 'stays' })
+        await $.session.start(start)
+        await switchNow($, clock)
+        expect(commands).toEqual([])
+        await dequeue($, clock, queuedGo.args)
+        expect(runs.filter(r => r.kind === 'probe').length).toBe(2)
+        expect(lefts()).toHaveLength(1)
+        expect(commands).toEqual([{ command: 'exit' }])
+      },
+    ],
+  )
 
-  afterFlip('a job under this session at dequeue stands it down: no /exit, no exit record, its record withdrawn, the claim released, the ticket gone, and said', async ($, on) => {
-    const { commands, files, kinds, lefts, tickets, toasts, session, clock, queuedGo } = engine(on, { probe: atDequeue(true) as never, store: THERE, exit: 'stays' })
-    await $.session.start(start)
-    await switchNow($, clock)
-    await dequeue($, clock, queuedGo.args)
-    expect(commands).toEqual([])
-    expect(lefts()).toHaveLength(0)
-    const record = [...files.entries()].find(([path]) => path.endsWith('.next.json'))
-    expect(JSON.parse(record?.[1] ?? '{}')).toEqual({ v: 1, cancelled: true })
-    expect(kinds()).toContain('release')
-    expect(tickets()[T]).toBeUndefined()
-    expect(toasts.join(' ')).toContain('S6: bash.exe 500')
-    expect(rows(session)).toContain("didn't happen after all")
-  })
+  byVia(
+    [
+      "GO_VIA 'direct': a job under this session that only the dequeue's look would see is never looked for: /exit runs, its exit record written, and the slot's record, the ticket and the claim stand for the resumed session (the gap the trampoline closes)",
+      async ($, on) => {
+        const { commands, files, kinds, lefts, runs, tickets, toasts, clock } = engine(on, { probe: atDequeue(true) as never, store: THERE, exit: 'stays' })
+        await $.session.start(start)
+        await switchNow($, clock)
+        // The dequeue's look is the process tree alone, with no config folders: direct never takes it.
+        expect(runs.filter(r => r.kind === 'probe' && (r.script ?? '').includes('$configDirs = @()'))).toEqual([])
+        expect(commands).toEqual([{ command: 'exit' }])
+        expect(lefts()).toHaveLength(1)
+        expect(JSON.parse(files.get(slotRecordPath(STATE, `20-${ft(1)}`)) ?? '{}')).toMatchObject({ v: 1, resume: T })
+        expect(kinds()).not.toContain('release')
+        expect(tickets()[T]).toMatchObject({ transport: 'slot' })
+        expect(toasts.join(' ')).not.toContain('S6: bash.exe 500')
+      },
+    ],
+    [
+      'a job under this session at dequeue stands it down: no /exit, no exit record, its record withdrawn, the claim released, the ticket gone, and said',
+      async ($, on) => {
+        const { commands, files, kinds, lefts, tickets, toasts, session, clock, queuedGo } = engine(on, { probe: atDequeue(true) as never, store: THERE, exit: 'stays' })
+        await $.session.start(start)
+        await switchNow($, clock)
+        await dequeue($, clock, queuedGo.args)
+        expect(commands).toEqual([])
+        expect(lefts()).toHaveLength(0)
+        const record = [...files.entries()].find(([path]) => path.endsWith('.next.json'))
+        expect(JSON.parse(record?.[1] ?? '{}')).toEqual({ v: 1, cancelled: true })
+        expect(kinds()).toContain('release')
+        expect(tickets()[T]).toBeUndefined()
+        expect(toasts.join(' ')).toContain('S6: bash.exe 500')
+        expect(rows(session)).toContain("didn't happen after all")
+      },
+    ],
+  )
 })
 
 describe('placement.json: where the new window goes', () => {
