@@ -302,13 +302,18 @@ test("the registry is read by one reg.exe call of fixed words, which changes not
   );
   assert.equal(source.match(/spawnSync\(/g)?.length, 1, "one spawnSync");
   assert.match(source, /spawnSync\(system32\("reg\.exe"\), REG_QUERY, \{/);
+  // It gets the browser's environment: the caller's less the value variables (env.mjs).
+  assert.match(source, /spawnSync\(system32\("reg\.exe"\), REG_QUERY, \{[^}]*\r?\n {4}env,\r?\n {2}\}\);/);
+  assert.match(source, /progId: \(\) => readProgId\(env\),/);
 });
 
 test("the open is detached, unwaited for, its output ignored, and hides a console program's window alone", () => {
   // LOAD-BEARING: held as text, since no test here may start a browser.
   const source = openBrowser.toString();
   assert.equal(source.match(/spawn\(/g)?.length, 1, "one spawn");
-  assert.match(source, /spawn\(command\.program, command\.args, \{/);
+  assert.match(source, /spawn\(command\.program, command\.args, \{\r?\n\s+env,\r?\n/);
+  // The caller's environment less the run's value variables: never a secret another run put there.
+  assert.match(source, /const env = withoutValues\(callerEnv, valueVars\);/);
   assert.match(source, /stdio: "ignore",/);
   assert.match(source, /detached: true,/);
   assert.match(source, /windowsHide: command\.hide,/);

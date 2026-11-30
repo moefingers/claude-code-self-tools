@@ -1,7 +1,7 @@
 // A caller sends a hold nothing but a nonce until the broker has proved it
 // holds the hold's token, and a broker does nothing for a caller that has
-// not proved the same. A record whose broker is gone, or whose port another
-// process now holds, is cleared, not used.
+// not proved the same. A record whose broker is gone, or whose port something
+// else now answers at, is cleared, not used.
 //
 //   node --test plugins/self-secret/tools/secret-run/handshake.test.mjs
 
@@ -38,7 +38,11 @@ before(async () => {
   home = join(state, "secret-run");
 });
 
+/** The peers of this file's tests, which end with it. */
+const squatters = new Set();
+
 after(async () => {
+  for (const peer of squatters) await peer.close();
   const path = holdFile(home, "stand-in");
   if (existsSync(path))
     try {
@@ -74,9 +78,12 @@ function framesIn(bytes) {
  */
 async function squatter(mode) {
   const got = [];
+  const socks = new Set();
   let connections = 0;
   const server = createServer((sock) => {
     connections++;
+    socks.add(sock);
+    sock.on("close", () => socks.delete(sock));
     sock.on("data", (c) => got.push(c));
     sock.on("error", () => {
       // the caller hung up
@@ -86,15 +93,19 @@ async function squatter(mode) {
       sock.write(frame("P", { proof: "x".repeat(43), nonce: "y".repeat(43) }));
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  return {
+  const peer = {
     port: server.address().port,
     bytes: () => Buffer.concat(got),
     connections: () => connections,
-    close: () => {
-      server.closeAllConnections?.();
-      return new Promise((r) => server.close(r));
-    },
+    close: () =>
+      new Promise((r) => {
+        squatters.delete(peer);
+        server.close(() => r());
+        for (const sock of socks) sock.destroy();
+      }),
   };
+  squatters.add(peer);
+  return peer;
 }
 
 /** A record for stand-in pointing at a port, naming a pid. */
@@ -134,7 +145,7 @@ function assertOnlyChallenges(bytes, count = 1) {
 }
 
 for (const mode of ["hangup", "bogus"]) {
-  test(`a peer on a stale record's port that ${mode === "hangup" ? "hangs up" : "cannot prove the token"} gets a nonce and nothing else, and the record is cleared`, async () => {
+  test(`a peer on a stale record's port that ${mode === "hangup" ? "hangs up" : "cannot prove the token"} gets a nonce and nothing else, and the record ${mode === "hangup" ? "stays while its pid lives" : "is cleared"}`, async () => {
     const peer = await squatter(mode);
     plantRecord(peer.port, process.pid); // a live pid: only the proof tells
     const { code, stderr } = await run([
@@ -147,32 +158,36 @@ for (const mode of ["hangup", "bogus"]) {
     ]).done;
     await peer.close();
     assert.equal(code, 1);
-    assert.match(stderr, /no active hold for stand-in/);
+    assert.match(stderr, mode === "hangup" ? /the hold for stand-in did not answer, and nothing was sent/ : /no active hold for stand-in/);
     assertOnlyChallenges(peer.bytes());
-    assert.equal(existsSync(holdFile(home, "stand-in")), false, "cleared");
+    assert.equal(existsSync(holdFile(home, "stand-in")), mode === "hangup");
+    rmSync(holdFile(home, "stand-in"), { force: true });
   });
 }
 
 test("a record whose broker's pid is gone is cleared without connecting", async () => {
   const peer = await squatter("hangup");
-  const dead = spawn(process.execPath, ["-e", ""]);
-  await new Promise((r) => dead.on("exit", r));
-  plantRecord(peer.port, dead.pid);
-  const status = await run(["--hold-status"]).done;
-  assert.match(status.stdout, /No active holds/);
-  plantRecord(peer.port, dead.pid);
-  const used = await run([
-    "stand-in",
-    "--use-hold",
-    "--",
-    process.execPath,
-    "-e",
-    "",
-  ]).done;
-  await peer.close();
-  assert.equal(used.code, 1);
-  assert.equal(peer.connections(), 0, "nothing connected to that port");
-  assert.equal(existsSync(holdFile(home, "stand-in")), false);
+  try {
+    const dead = spawn(process.execPath, ["-e", ""]);
+    await new Promise((r) => dead.on("exit", r));
+    plantRecord(peer.port, dead.pid);
+    const status = await run(["--hold-status"]).done;
+    assert.match(status.stdout, /No active holds/);
+    plantRecord(peer.port, dead.pid);
+    const used = await run([
+      "stand-in",
+      "--use-hold",
+      "--",
+      process.execPath,
+      "-e",
+      "",
+    ]).done;
+    assert.equal(used.code, 1);
+    assert.equal(peer.connections(), 0, "nothing connected to that port");
+    assert.equal(existsSync(holdFile(home, "stand-in")), false);
+  } finally {
+    await peer.close();
+  }
 });
 
 test("a peer that says nothing does not hang the caller", async () => {
