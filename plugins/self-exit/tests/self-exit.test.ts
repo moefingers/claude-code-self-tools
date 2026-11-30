@@ -13,6 +13,15 @@ const WINDOWS = { OS: 'Windows_NT', SystemRoot: 'C:\\Windows', LOCALAPPDATA: LOC
 /** Off Windows, but with a folder for the marker: no probe runs. */
 const ELSEWHERE = { LOCALAPPDATA: LOCAL }
 
+/**
+ * The path the plugin asked for, from the path a fake file hook is given. On Linux a Windows path (C:\...) is a relative
+ * one, so the test kit resolves it against the plugin's folder before any hook sees it, as `<that folder>/C:\...`: that
+ * prefix is taken off, and the drive and what follows it are what the plugin asked for. On Windows, and for a POSIX
+ * path, the path is as given. Nothing is resolved with Node's path. (self-chrome's and self-switch's tests read it the
+ * same way, #93 and #91.)
+ */
+const asked = (path: string): string => /^\/.*\/([A-Za-z]:\\[^/]*)$/.exec(path)?.[1] ?? path
+
 /** A FILETIME some seconds after a fixed start, as the probe prints it. */
 const ft = (seconds: number): string => String(BigInt('134062345668901240') + BigInt(seconds) * BigInt(10_000_000))
 
@@ -143,8 +152,9 @@ function engine(on: On, { exit = 'exits', agents = [], env = {}, id = ID, crons 
     if (world.probe === 'fails') return { value: { exitCode: 1, stdout: '', stderr: 'Get-CimInstance : Access denied', isStdoutTruncated: false, isStderrTruncated: false } }
     return { value: { exitCode: 0, stdout: world.probe, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
+  // The file hook reads the path the plugin asked for (asked): on Linux the kit hands it a C:\... path prefixed with the plugin's folder.
   on('fs.write', (_, e) => {
-    writes.push({ path: e.path, text: e.text })
+    writes.push({ path: asked(e.path), text: e.text })
     return { value: undefined }
   })
   on('prompt.submit', (_, e) => {
