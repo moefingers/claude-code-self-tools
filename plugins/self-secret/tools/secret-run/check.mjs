@@ -7,9 +7,15 @@
 // profile: a template of dotted paths into its JSON), of which at most
 // MAX_BODY is read. A command check that runs out of time is ended with
 // every process it started.
+//
+// A command check's process, and the taskkill that ends one, get the
+// caller's environment less the value variables (env.mjs): in a run without
+// a hold, secret-run's own environment less them; in a hold, the broker's
+// short list (hold.mjs, BROKER_ENV), which holds none of them.
 
 import { spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
+import { valueVarsOf, withoutValues } from "./env.mjs";
 
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const MAX_BODY = 1024 * 1024;
@@ -99,8 +105,8 @@ async function readCapped(res) {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-/** Ends a process and every process it started. */
-function killTree(child) {
+/** Ends a process and every process it started; env is what a Windows taskkill gets. */
+function killTree(child, env) {
   if (process.platform === "win32") {
     const taskkill = join(
       process.env.SystemRoot ?? "C:\\Windows",
@@ -110,6 +116,7 @@ function killTree(child) {
     spawnSync(taskkill, ["/pid", String(child.pid), "/T", "/F"], {
       stdio: "ignore",
       windowsHide: true,
+      env,
     });
     return;
   }
@@ -172,10 +179,11 @@ async function httpCheck(check, value) {
   };
 }
 
-function commandCheck(check, value) {
+function commandCheck(check, value, env) {
   return new Promise((resolve) => {
     const seconds = check.timeoutSeconds ?? 30;
     const options = {
+      env,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       // Elsewhere a group of its own, so that the group can be ended whole.
@@ -187,11 +195,10 @@ function commandCheck(check, value) {
     let out = "";
     let err = "";
     let late = false;
-    child.stdout.on("data", (c) => (out += c));
-    child.stderr.on("data", (c) => (err += c));
+    let lost = null;
     const timer = setTimeout(() => {
       late = true;
-      if (child.pid) killTree(child);
+      if (child.pid) killTree(child, env);
     }, seconds * 1000);
     child.on("error", (e) => {
       clearTimeout(timer);
@@ -200,6 +207,20 @@ function commandCheck(check, value) {
         reason: `the check command couldn't start (${e.code ?? e.message})`,
       });
     });
+    // Of a check that never started, a stream's error adds nothing: its own, above, is its answer.
+    // One that did start has lost its output: it is ended as one out of time is, and has failed.
+    const lose = (e) => {
+      if (child.pid === undefined) return;
+      lost ??= e.code ?? e.message;
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      if (child.exitCode === null && child.signalCode === null)
+        killTree(child, env);
+    };
+    child.stdout?.on("error", lose);
+    child.stderr?.on("error", lose);
+    child.stdout?.on("data", (c) => (out += c));
+    child.stderr?.on("data", (c) => (err += c));
     child.on("close", (code) => {
       clearTimeout(timer);
       const said = (s) =>
@@ -207,33 +228,46 @@ function commandCheck(check, value) {
           .split(/\r?\n/)
           .map((l) => l.trim())
           .filter(Boolean);
-      if (code === 0 && !late)
+      if (code === 0 && !late && lost === null)
         return resolve({ ok: true, reached: said(out)[0] ?? null });
       const last = said(err).at(-1);
       resolve({
         ok: false,
         reason: late
           ? `the check command did not finish within ${seconds} s`
-          : `the check command exited ${code}${last ? `: ${last}` : ""}`,
+          : lost !== null
+            ? `the check command's output couldn't be read (${lost})`
+            : `the check command exited ${code}${last ? `: ${last}` : ""}`,
       });
     });
     // A check that exits without reading its input closes the pipe early;
     // its exit code is the answer.
-    child.stdin.on("error", () => {});
-    child.stdin.end(value);
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(value);
   });
 }
 
 /**
  * Tries the value. Resolves { ok: true, reached } or { ok: false, reason },
- * never rejects; what it says is scrubbed.
+ * never rejects; what it says is scrubbed. valueVars is the run's value
+ * variables (env.mjs, valueVarsOf), which a command check's process doesn't
+ * get; without it, those this process's environment alone names.
  */
-export async function runCheck(check, value, scrub) {
+export async function runCheck(
+  check,
+  value,
+  scrub,
+  { valueVars = valueVarsOf(process.env) } = {},
+) {
   if (!check) return { ok: true, reached: null };
   const result =
     check.type === "http"
       ? await httpCheck(check, value)
-      : await commandCheck(check, value);
+      : await commandCheck(
+          check,
+          value,
+          withoutValues(process.env, valueVars),
+        );
   return {
     ok: result.ok,
     reason: result.reason ? short(scrub(result.reason)) : undefined,

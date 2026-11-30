@@ -85,7 +85,7 @@ async function placeShim($: EngineInterface, at: Where): Promise<string | undefi
 /** What each mode does, after the lines. */
 function whatHappens(asked: Asked): string {
   const after =
-    'Exit 1: nothing ran (cancelled, timed out, or no hold). Exit 64: a usage mistake, said on stderr; nothing ran. Otherwise the exit code is the command\'s own.'
+    'Exit 1: nothing ran (cancelled, timed out, or no hold), unless stderr says that a hold took the command or stopped answering: then it may be running. Exit 64: a usage mistake, said on stderr; nothing ran. Otherwise the exit code is the command\'s own.'
   switch (asked.mode) {
     case 'once':
     case 'hold': {
