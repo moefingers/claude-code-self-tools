@@ -16,6 +16,7 @@ import { createServer } from "node:http";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { after } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -193,8 +194,16 @@ export function launch(script, args, { env = {}, home } = {}) {
   );
 }
 
+/** The children a test file started and that haven't ended: one a failed test leaves (its form open, say) ends with the file. */
+const running = new Set();
+after(() => {
+  for (const child of running) child.kill();
+});
+
 /** Collects what a child prints; waitFor and formUrl read it as it comes. */
 export function watch(child) {
+  running.add(child);
+  child.once("close", () => running.delete(child));
   let stdout = "";
   let stderr = "";
   const watchers = new Set();

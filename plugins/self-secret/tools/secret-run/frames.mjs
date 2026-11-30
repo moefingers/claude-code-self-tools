@@ -76,3 +76,11 @@ export function jsonOrNull(body) {
     return null;
   }
 }
+
+/** A frame's JSON payload, or null when it is not JSON, or not an object: every JSON frame's payload is one. */
+export function jsonObject(body) {
+  const value = jsonOrNull(body);
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value
+    : null;
+}

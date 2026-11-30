@@ -21,6 +21,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, posix, win32 } from "node:path";
+import { valueVarsOf, withoutValues } from "./env.mjs";
 
 /** The profiles file's name, in the state folder. */
 export const PROFILES_NAME = "secret-profiles.json";
@@ -132,14 +133,35 @@ foreach ($p in ($env:SECRET_RUN_TRUST_PATHS -split [char]10)) {
 }`;
 
 /**
+ * The environment Windows PowerShell gets for ACL_SCRIPT: the caller's (env)
+ * less the value variables (env.mjs), less PSModulePath, and with the paths,
+ * one a line, in SECRET_RUN_TRUST_PATHS, in no other spelling. valueVars is
+ * the run's, once its profiles file has been read; before that (PowerShell's
+ * first run is what lets the file be read), those env alone names: SECRET and
+ * the names the marker records. Pure.
+ */
+export function aclEnv(
+  env,
+  paths,
+  platform = process.platform,
+  valueVars = valueVarsOf(env, [], platform),
+) {
+  const kept = Object.entries(
+    withoutValues(env, valueVars, platform),
+  ).filter(([k]) => !/^(psmodulepath|secret_run_trust_paths)$/i.test(k));
+  return {
+    ...Object.fromEntries(kept),
+    SECRET_RUN_TRUST_PATHS: paths.join("\n"),
+  };
+}
+
+/**
  * Each path's owner and writers on Windows, by ACL_SCRIPT: { me, facts },
  * facts in the paths' order, each { owner, writers }, { missing: true } or
- * { error }. Throws when Windows PowerShell gives no answer.
+ * { error }. valueVars, when the run has them, are left out of PowerShell's
+ * environment (aclEnv). Throws when Windows PowerShell gives no answer.
  */
-export function windowsAcl(paths) {
-  const env = Object.fromEntries(
-    Object.entries(process.env).filter(([k]) => !/^psmodulepath$/i.test(k)),
-  );
+export function windowsAcl(paths, valueVars) {
   const r = spawnSync(
     system32(join("WindowsPowerShell", "v1.0", "powershell.exe")),
     [
@@ -152,7 +174,7 @@ export function windowsAcl(paths) {
       encoding: "utf8",
       windowsHide: true,
       timeout: 60_000,
-      env: { ...env, SECRET_RUN_TRUST_PATHS: paths.join("\n") },
+      env: aclEnv(process.env, paths, process.platform, valueVars),
     },
   );
   const lines = (r.stdout ?? "").split(/\r?\n/).filter(Boolean);
@@ -229,13 +251,19 @@ export function trustRefusal(
 /** The paths found the person's own in this process: each is looked at once. */
 const trusted = new Set();
 
-/** Throws, saying why, unless each entry that exists is the person's own to change (trustRefusal). */
-export function assertOwn(entries) {
+/**
+ * Throws, saying why, unless each entry that exists is the person's own to
+ * change (trustRefusal). valueVars, once the run's profiles file has been
+ * read, are what Windows PowerShell's environment leaves out (windowsAcl).
+ */
+export function assertOwn(entries, { valueVars } = {}) {
   const left = entries.filter((e) => !trusted.has(e.path));
   if (!left.length) return;
   // Nothing there holds nothing yet, and costs Windows no PowerShell.
   if (!left.some((e) => existsSync(e.path))) return;
-  const why = trustRefusal(left);
+  const why = trustRefusal(left, {
+    acl: (paths) => windowsAcl(paths, valueVars),
+  });
   if (why) throw new Error(why);
   for (const e of left) trusted.add(e.path);
 }

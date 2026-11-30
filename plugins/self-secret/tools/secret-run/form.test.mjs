@@ -314,6 +314,126 @@ test("a request without the nonce, or with another, is not found", async () => {
   assert.equal(existsSync(ran), true);
 });
 
+/** One request with this target, as it is (no client's tidying), and these headers: its answer's status, or null when there was none. */
+function asked(port, method, target, headers = {}) {
+  return new Promise((resolve) => {
+    const sock = connect({ host: "127.0.0.1", port });
+    let text = "";
+    sock.on("data", (d) => (text += d));
+    sock.on("error", () => {
+      // no answer: the status says so
+    });
+    sock.on("close", () => resolve(Number(/^HTTP\/1\.1 (\d+) /.exec(text)?.[1] ?? NaN) || null));
+    const lines = Object.entries({ Host: `127.0.0.1:${port}`, Connection: "close", ...headers });
+    sock.write(`${method} ${target} HTTP/1.1\r\n${lines.map(([k, v]) => `${k}: ${v}\r\n`).join("")}\r\n`);
+  });
+}
+
+test("a request for a target that is no address is not found", async () => {
+  const ran = join(tmp.dir, "ran-target");
+  const cli = launch(SECRET_RUN, [...generic("--timeout", "60"), "--", process.execPath, marker, ran]);
+  const url = new URL(await cli.formUrl());
+  // Each is one a client may send and URL can't read; held to that here, or this would show nothing.
+  const targets = ["http://", "http://[", "//[::1", "//a:99999", "///", "/\\", "//", "//?n=x", "//[", "//a:b", "//%", "http://a:99999/", "https://"];
+  assert.deepEqual(
+    targets.filter((t) => URL.canParse(t, url.origin)),
+    [],
+  );
+  const everyKind = async (headers, when) => {
+    for (const target of targets)
+      for (const [method, more] of [
+        ["GET", {}],
+        ["GET", { Accept: "application/json" }],
+        ["POST", { "Content-Length": "0" }],
+        ["POST", { "Content-Length": "0", Accept: "application/json" }],
+        ["HEAD", {}],
+        ["PUT", { "Content-Length": "0" }],
+      ])
+        assert.equal(
+          await asked(url.port, method, target, { ...headers, ...more }),
+          404,
+          `${method} ${target} ${when}`,
+        );
+  };
+  await everyKind({}, "before the form is opened");
+  assert.equal(await asked(url.port, "GET", "http://", { Host: "evil.example" }), 403, "another Host is refused first, as for any target");
+  assert.equal(
+    await asked(url.port, "POST", "http://", { "Content-Length": "0", Origin: "http://evil.example" }),
+    403,
+    "and so is another page's POST",
+  );
+  const opened = await raw(url.href);
+  assert.equal(opened.status, 303, "the printed address still opens the form");
+  const cookie = opened.headers["set-cookie"][0].split(";")[0];
+  await everyKind({ Cookie: cookie }, "with the form's cookie");
+  const accepted = await raw(`${url.origin}/`, { method: "POST", headers: { Cookie: cookie }, fields: { v: FAKE } });
+  assert.equal(accepted.status, 200);
+  assert.match(accepted.body, /Received\./);
+  assert.equal((await cli.done).code, 0, "and the form took the value");
+  assert.equal(existsSync(ran), true);
+});
+
+test("requests without the form's cookie", async () => {
+  const cli = launch(SECRET_RUN, [...generic("--timeout", "60"), "--", process.execPath, "-e", ""]);
+  const url = new URL(await cli.formUrl());
+  for (const [method, target, headers, status] of [
+    ["GET", "*", {}, 404],
+    ["OPTIONS", "*", {}, 404],
+    ["GET", "/%", {}, 404],
+    ["GET", "/%00", {}, 404],
+    ["GET", "/?%", {}, 404],
+    ["GET", "/?n", {}, 404],
+    ["GET", "/?n=%", {}, 404],
+    ["GET", `/?n=${"x".repeat(8000)}`, {}, 404],
+    ["GET", "/?n=x&n=y", {}, 404],
+    ["GET", "http://other.example/", {}, 404],
+    ["GET", ["http://u", ":p", "@other.example:1/"].join(""), {}, 404],
+    ...["=", ";;;=;", `secret-run-${url.port}=`, `secret-run-${url.port}=\u00ff`].map((sent) => ["GET", "/", { Cookie: sent }, 404]),
+    ["GET", "/", { Accept: "" }, 404],
+    ["GET", "/", { Origin: "\u00ff", "Sec-Fetch-Site": "\u00ff" }, 404],
+    ["POST", "/", { "Content-Length": "0", Origin: "\u00ff" }, 403],
+    ["DELETE", "/", {}, 404],
+    ["GET", "/", { Upgrade: "websocket", Connection: "Upgrade, close" }, 404],
+  ])
+    assert.equal(await asked(url.port, method, target, headers), status, `${method} ${target.slice(0, 40)} ${JSON.stringify(headers)}`);
+  // Not HTTP at all, a request cut off, a body longer than it said, a tunnel.
+  for (const bytes of ["\u0000\u0001\u0002", "GET", "GET / HTTP/1.1\r\n", `POST / HTTP/1.1\r\nHost: ${url.host}\r\nContent-Length: 5\r\n\r\nab`, `CONNECT other.example:443 HTTP/1.1\r\nHost: ${url.host}\r\n\r\n`, `GET / HTTP/1.1\r\nHost: ${url.host}\r\nExpect: something\r\n\r\n`]) {
+    const sock = connect({ host: "127.0.0.1", port: url.port });
+    sock.on("error", () => {
+      // hung up on
+    });
+    sock.resume();
+    const closed = new Promise((r) => sock.on("close", r));
+    sock.end(bytes, "latin1");
+    await closed;
+  }
+  assert.equal((await post(url.href, { v: FAKE })).status, 200, "the form still takes the value");
+  assert.equal((await cli.done).code, 0);
+});
+
+test("a body past the limit, and the form after it", async () => {
+  const cli = launch(SECRET_RUN, [...generic("--timeout", "60"), "--", process.execPath, "-e", ""]);
+  const url = new URL(await cli.formUrl());
+  const cookie = (await raw(url.href)).headers["set-cookie"][0].split(";")[0];
+  const piece = "x".repeat(40 * 1024);
+  for (const chunks of [[piece, piece, piece, piece], [piece + piece], Array(200).fill("x".repeat(1024))]) {
+    const body = chunks.map((c) => `${c.length.toString(16)}\r\n${c}\r\n`).join("");
+    // All in one write, so that what follows the limit is there already when it is passed.
+    await new Promise((resolve) => {
+      const sock = connect({ host: "127.0.0.1", port: url.port });
+      sock.on("error", () => {
+        // answered and hung up on, with bytes still on their way
+      });
+      sock.on("close", resolve);
+      sock.resume();
+      sock.end(`POST / HTTP/1.1\r\nHost: ${url.host}\r\nCookie: ${cookie}\r\nTransfer-Encoding: chunked\r\n\r\n${body}0\r\n\r\n`);
+    });
+  }
+  const accepted = await raw(`${url.origin}/`, { method: "POST", headers: { Cookie: cookie }, fields: { v: FAKE } });
+  assert.equal(accepted.status, 200, "the form still takes the value");
+  assert.equal((await cli.done).code, 0);
+});
+
 test("the printed address opens the form once: its nonce is traded for the form's cookie, and a copy of it is dead after", async () => {
   const ran = join(tmp.dir, "ran-once");
   const cli = launch(SECRET_RUN, [
@@ -637,16 +757,19 @@ test("a check's answer is read only so far: an endless body does not hold the fo
     "-e",
     "",
   ]);
-  const started = Date.now();
-  const accepted = await post(await cli.formUrl(), { v: FAKE });
-  assert.equal(accepted.status, 200);
-  assert.ok(
-    Date.now() - started < 8000,
-    "the check did not read on to its timeout",
-  );
-  assert.equal((await cli.done).code, 0);
-  endless.closeAllConnections();
-  await new Promise((r) => endless.close(r));
+  try {
+    const started = Date.now();
+    const accepted = await post(await cli.formUrl(), { v: FAKE });
+    assert.equal(accepted.status, 200);
+    assert.ok(
+      Date.now() - started < 8000,
+      "the check did not read on to its timeout",
+    );
+    assert.equal((await cli.done).code, 0);
+  } finally {
+    endless.closeAllConnections();
+    await new Promise((r) => endless.close(r));
+  }
 });
 
 test("a command check that runs out of time is ended with everything it started", async () => {

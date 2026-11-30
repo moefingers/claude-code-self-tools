@@ -11,9 +11,10 @@
 // holds the token before the other acts (frames.mjs): the caller sends
 // nothing but a nonce until the broker has proved itself, so a record whose
 // port another process now holds gets nothing else. A record whose broker is
-// gone (its pid ended, nothing listening, or what listens cannot prove the
-// token) is cleared the next time anything looks for it; a broker that does
-// not answer within the time is reported, and its record kept.
+// gone (its pid ended, or what answers cannot prove the token) is cleared the
+// next time anything looks for it; a broker that does not answer within the
+// time, or not in words that can be read, is reported, and its record kept.
+// So is one that hangs up, while its pid lives.
 
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
@@ -32,12 +33,18 @@ import { homedir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  closeCurrentFolder,
+  comparedAs,
+  losesProxy,
+  valueVarsOf,
+  withoutValues,
+} from "./env.mjs";
+import {
   FIRST_FRAME_MAX,
   MAX_FRAME,
   frame,
   frameReader,
-  json,
-  jsonOrNull,
+  jsonObject,
 } from "./frames.mjs";
 import { PROFILE_NAME, UsageError } from "./profiles.mjs";
 import { assertOwn, stateFolder, system32 } from "./where.mjs";
@@ -48,15 +55,114 @@ export const MAX_HOLD_MINUTES = 120;
 
 const BROKER = join(dirname(fileURLToPath(import.meta.url)), "broker.mjs");
 
-/** Where holds are kept: secret-run in the state folder, which must be the person's own to change (where.mjs). */
-export function holdHome() {
+/**
+ * The broker's environment: these of its caller's variables, no other of them, and on Windows
+ * NoDefaultCurrentDirectoryInExePath, set whatever the caller has (env.mjs, NO_CURRENT_FOLDER), so that
+ * a held command, or a check, named without a folder is never the current folder's. A hold started inside
+ * another secret's run (`secret-run a --use-hold -- secret-run b --hold 60 -- ...`) has a's value
+ * in its caller's environment. A broker that took all of it would keep a's value for the whole of
+ * b's hold, after a's own hold had ended. Each name is here because the broker, the Node it runs
+ * on, or a profile's check reads it. A run may still put a value in one of them (a proxy's address
+ * with its password, in HTTPS_PROXY), so brokerEnv leaves out every value variable (env.mjs): SECRET,
+ * every name the caller's marker (SECRET_RUN_FILLED) records, and every name a profile of the
+ * profiles file takes, listed or not. A listed variable keeps whatever its caller put in it: a list
+ * of names can't see values. The commands run through a hold take none of this: each runs with its
+ * own caller's environment, which its request carries (broker.mjs).
+ *
+ * Windows reads a variable's name without case. There a name matches in any case of its ASCII
+ * letters ("Path" is PATH), and the variable keeps its own spelling. Elsewhere a name matches as
+ * written, so the proxy names, read there in both cases, are listed in both. On Windows, libuv puts
+ * HOMEDRIVE, HOMEPATH, LOGONSERVER, PATH, SYSTEMDRIVE, SYSTEMROOT, TEMP, USERDOMAIN, USERNAME,
+ * USERPROFILE and WINDIR into a child's environment from its parent's when the one it is given lacks
+ * them (env.mjs, RESTORED). So they reach the broker whatever this list says; they are listed so
+ * that it says what the broker has, and no profile may put its value in one (profiles.mjs). Node would
+ * put NODE_V8_COVERAGE back too; startHold names it as undefined, which keeps it out.
+ *
+ * Never NODE_OPTIONS: options its caller's Node was given (an --inspect, a --require) don't reach
+ * it. Never NODE_TLS_REJECT_UNAUTHORIZED: a hold's URL check always checks the certificate.
+ */
+export const BROKER_ENV = Object.freeze([
+  // To find and start a program: a command check's (check.mjs), and Windows' own tools by their
+  // folder (where.mjs, system32: whoami.exe and icacls.exe as the hold's record is written,
+  // taskkill.exe for a check that runs out of time).
+  "PATH", // where a program named without a folder is found
+  "PATHEXT", // Windows: the endings cmd.exe tries on such a name
+  "COMSPEC", // Windows: the shell a check's `shell` runs in (Node's choice; cmd.exe without it)
+  "SYSTEMROOT", // Windows: the folder System32 is in (system32); Winsock won't start without it (libuv's note)
+  "WINDIR", // Windows: the same folder, by its older name (libuv's)
+  "SYSTEMDRIVE", // Windows: the drive Windows is on (libuv's)
+  // The folders a check's program keeps its files in.
+  "TEMP", // Windows: the temporary folder (os.tmpdir)
+  "TMP", // Windows: the same, by its other name
+  "TMPDIR", // elsewhere: the temporary folder (os.tmpdir)
+  "HOME", // elsewhere: the home folder (os.homedir), where gpg keeps its keys, say
+  "USERPROFILE", // Windows: the home folder (os.homedir)
+  "HOMEDRIVE", // Windows: the home folder's drive (libuv's)
+  "HOMEPATH", // Windows: the home folder on that drive (libuv's)
+  "APPDATA", // Windows: a program's settings, gpg's keys among them (%APPDATA%\gnupg)
+  "LOCALAPPDATA", // Windows: a program's settings for this machine alone
+  // Who is signed in, as Windows sets it for every process: nothing here reads them (libuv's).
+  "USERNAME",
+  "USERDOMAIN",
+  "LOGONSERVER",
+  // How time and text read.
+  "TZ", // the time zone: the form's "Held until" is on the caller's clock
+  "LANG", // elsewhere: the language, and how a check's program reads the value's characters
+  "LC_ALL", // elsewhere: the same, over LANG
+  "LC_CTYPE", // elsewhere: how characters are read, over LANG
+  // The URL check's request (check.mjs, fetch), through the caller's proxy, trusting the
+  // certificates the caller trusts. A command check's program (curl, say) reads the same names.
+  "NODE_USE_ENV_PROXY", // Node: fetch through the proxy the next six name
+  "HTTPS_PROXY",
+  "https_proxy",
+  "HTTP_PROXY",
+  "http_proxy",
+  "NO_PROXY",
+  "no_proxy",
+  "NODE_EXTRA_CA_CERTS", // Node: more certificates to trust, read as it starts
+  "NODE_USE_SYSTEM_CA", // Node: the system's certificates, trusted as well
+  "SSL_CERT_FILE", // OpenSSL: the certificates a check's program trusts
+  "SSL_CERT_DIR", // OpenSSL: the folder of them
+]);
+
+/**
+ * The broker's environment, from its caller's (env): the variables the list names (BROKER_ENV;
+ * a test gives its own), less the value variables (env.mjs, valueVarsOf): those valueVars names
+ * (the run's), and SECRET and the names env's marker records in any case, never a reserved one. Names
+ * compare as the platform compares them: without case on Windows, where a variable keeps its own
+ * spelling; as written elsewhere. The marker isn't on the list, so it never reaches a broker. On Windows, NO_CURRENT_FOLDER is set. Pure.
+ */
+export function brokerEnv(
+  env,
+  { valueVars = [], platform = process.platform, list = BROKER_ENV } = {},
+) {
+  const same = comparedAs(platform);
+  const listed = new Set(list.map(same));
+  return closeCurrentFolder(
+    withoutValues(
+      Object.fromEntries(
+        Object.entries(env).filter(([name]) => listed.has(same(name))),
+      ),
+      valueVarsOf(env, valueVars, platform),
+      platform,
+    ),
+    platform,
+  );
+}
+
+/**
+ * Where holds are kept: secret-run in the state folder, which must be the person's own to change
+ * (where.mjs). valueVars, the run's once its profiles file has been read, are what Windows
+ * PowerShell's environment leaves out if it looks at the folder now (assertOwn).
+ */
+export function holdHome({ valueVars } = {}) {
   const state = stateFolder();
   if (state === null)
     throw new UsageError(
       "%LOCALAPPDATA% is not set, so there is no state folder to keep holds in",
     );
   try {
-    assertOwn([{ path: state, what: "the state folder" }]);
+    assertOwn([{ path: state, what: "the state folder" }], { valueVars });
   } catch (err) {
     throw new UsageError(err.message);
   }
@@ -131,9 +237,10 @@ export const proof = (token, role, nonce) =>
     .update(`secret-run ${role}\0${nonce}`)
     .digest("base64url");
 
-/** The strings are equal, compared in constant time. */
+/** Whether given is the string wanted, compared in constant time. */
 export function sameSecret(given, want) {
-  const a = Buffer.from(String(given ?? ""));
+  if (typeof given !== "string") return false;
+  const a = Buffer.from(given);
   const b = Buffer.from(String(want));
   return a.length === b.length && timingSafeEqual(a, b);
 }
@@ -155,13 +262,16 @@ export function pidAlive(pid) {
  * sends a nonce and nothing else. onFrame sees the frames a run streams
  * (U, O, R); stdin, if given, is forwarded once the broker has begun the
  * command. Gives up when no answer (J, M, or a run's U) comes within
- * timeoutMs. Resolves { reply, error, message, exit, connectError,
- * notBroker, timedOut }.
+ * timeoutMs. Resolves { reply, error, message, exit, notBroker, hungUp,
+ * proven, timedOut }, whatever answers: what answers before the proof can't
+ * be read or can't prove it (notBroker), or neither (hungUp); after the proof
+ * (proven), what can't be read ends the exchange where it stands. A test
+ * gives its own dial (as net.connect).
  */
 export function exchange(
   record,
   request,
-  { onFrame = () => {}, stdin = null, timeoutMs = 5_000 } = {},
+  { onFrame = () => {}, stdin = null, timeoutMs = 5_000, dial = connect } = {},
 ) {
   return new Promise((resolve) => {
     const result = {
@@ -169,14 +279,21 @@ export function exchange(
       error: null,
       message: null,
       exit: null,
-      connectError: null,
       notBroker: false,
+      hungUp: false,
+      proven: false,
       timedOut: false,
     };
     const nonce = randomBytes(32).toString("base64url");
-    let proven = false;
     let forwarding = false;
-    const sock = connect({ host: "127.0.0.1", port: record.port });
+    let sock;
+    try {
+      sock = dial({ host: "127.0.0.1", port: record.port });
+    } catch {
+      // A record whose port isn't one: nothing answers there.
+      resolve({ ...result, notBroker: true });
+      return;
+    }
     const timer = setTimeout(() => {
       result.timedOut = true;
       sock.destroy();
@@ -191,77 +308,112 @@ export function exchange(
       stdin.on("data", (d) => sock.write(frame("I", d)));
       stdin.on("end", () => sock.write(frame("E", "")));
     };
+    const unreadable = () => (result.proven ? sock.destroy() : notBroker());
+    /** Whether it is how a command ended: why it never started, its code, or the signal that ended it. */
+    const isEnd = ({ error, code = null, signal }) =>
+      error === undefined
+        ? Number.isInteger(code) ||
+          (code === null && typeof signal === "string" && signal !== "")
+        : typeof error === "string" && error !== "";
+    const onAnswer = (type, body) => {
+      if (!result.proven) {
+        const p = type === "P" ? jsonObject(body) : null;
+        if (
+          typeof p?.nonce !== "string" ||
+          !sameSecret(p.proof, proof(record.token, "broker", nonce))
+        )
+          return notBroker();
+        result.proven = true;
+        read.limit(MAX_FRAME);
+        sock.write(
+          frame("A", { proof: proof(record.token, "caller", p.nonce) }),
+        );
+        sock.write(frame("H", request));
+        return;
+      }
+      if (type === "J") {
+        clearTimeout(timer);
+        result.reply = jsonObject(body);
+        if (!result.reply) unreadable();
+      } else if (type === "M") {
+        clearTimeout(timer);
+        const { error, message } = jsonObject(body) ?? {};
+        if (typeof error !== "string") return unreadable();
+        result.error = error;
+        result.message = typeof message === "string" ? message : null;
+      } else if (type === "X") {
+        const exit = jsonObject(body);
+        if (!exit || !isEnd(exit)) return unreadable();
+        result.exit = exit;
+      } else {
+        if (type === "U") {
+          clearTimeout(timer);
+          forward();
+        }
+        onFrame(type, body);
+      }
+    };
     const read = frameReader(
       (type, body) => {
-        if (!proven) {
-          const p = type === "P" ? jsonOrNull(body) : null;
-          if (
-            typeof p?.nonce !== "string" ||
-            !sameSecret(p.proof, proof(record.token, "broker", nonce))
-          )
-            return notBroker();
-          proven = true;
-          read.limit(MAX_FRAME);
-          sock.write(
-            frame("A", { proof: proof(record.token, "caller", p.nonce) }),
-          );
-          sock.write(frame("H", request));
-          return;
-        }
-        if (type === "J") {
-          clearTimeout(timer);
-          result.reply = json(body);
-        } else if (type === "M") {
-          clearTimeout(timer);
-          const { error, message } = json(body);
-          Object.assign(result, { error, message });
-        } else if (type === "X") result.exit = json(body);
-        else {
-          if (type === "U") {
-            clearTimeout(timer);
-            forward();
-          }
-          onFrame(type, body);
+        // Hung up: what came with the frame it was hung up for is not read.
+        if (sock.destroyed) return;
+        try {
+          onAnswer(type, body);
+        } catch {
+          unreadable();
         }
       },
-      () => (proven ? sock.destroy() : notBroker()),
+      unreadable,
       { max: FIRST_FRAME_MAX },
     );
     sock.on("connect", () => sock.write(frame("C", { nonce })));
     sock.on("data", read);
-    // Failing before anything was read means nothing listens there;
-    // failing later is a run cut short, which the missing X says.
-    sock.on("error", (err) => {
-      if (sock.bytesRead === 0 && !result.timedOut)
-        result.connectError ??= err.code ?? err.message;
-    });
+    // Failing is a hang-up, or a run cut short, which the missing X says.
+    sock.on("error", () => {});
     sock.on("close", () => {
       clearTimeout(timer);
-      // Hung up on before proving anything: not a broker of this hold.
-      if (!proven && !result.timedOut && !result.connectError)
-        result.notBroker = true;
+      if (!result.proven && !result.notBroker && !result.timedOut)
+        result.hungUp = true;
       if (forwarding) stdin.pause();
       resolve(result);
     });
   });
 }
 
+/** Whether a broker's answer is its hold's status: when it ends, its uses, those running, and the latest of them. */
+const isStatus = ({ expiresAt, uses, running, recent }) =>
+  typeof expiresAt === "string" &&
+  !Number.isNaN(Date.parse(expiresAt)) &&
+  Number.isInteger(uses) &&
+  Number.isInteger(running) &&
+  Array.isArray(recent) &&
+  recent.every(
+    (u) =>
+      Number.isInteger(u?.use) &&
+      typeof u.at === "string" &&
+      typeof u.command === "string",
+  );
+
 /**
  * The hold for a profile: { record, status } when its broker answers,
- * { record, status: null } when it does not answer in time, or null when
- * there is none. A record whose broker is gone is cleared: its pid ended,
- * nothing listens on its port, or what listens cannot prove its token.
+ * { record, status: null } when it does not answer in time, or with what is
+ * no status, or hangs up (hungUp then), or null when there is none. A record
+ * whose broker is gone is cleared: its pid ended, or what answers on its port
+ * cannot prove its token. What only hangs up leaves the record while its pid
+ * lives. io is exchange's, for a test.
  */
-export async function liveHold(home, profile) {
+export async function liveHold(home, profile, io = {}) {
   const record = readHold(home, profile);
   if (!record) return null;
   if (!pidAlive(record.pid)) {
     clearHold(home, record);
     return null;
   }
-  const { reply, timedOut } = await exchange(record, { op: "status" });
-  if (reply) return { record, status: reply };
-  if (timedOut) return { record, status: null };
+  const said = await exchange(record, { op: "status" }, io);
+  if (said.reply && isStatus(said.reply)) return { record, status: said.reply };
+  if (said.hungUp) return { record, status: null, hungUp: true };
+  if (said.timedOut || (said.proven && said.error !== "ended"))
+    return { record, status: null };
   clearHold(home, record);
   return null;
 }
@@ -280,9 +432,11 @@ export async function liveHolds(home) {
 
 /**
  * Starts a broker that serves the form for this profile and, once a value
- * passes, holds it. Resolves { status: "ok", reached, expiresAt } once the
- * hold is live, or the form's own ending (cancelled, timeout, bind-error),
- * or broker-error.
+ * passes, holds it. valueVars is the run's value variables (env.mjs,
+ * valueVarsOf): the broker takes none of them from this process's
+ * environment (brokerEnv). Resolves { status: "ok", reached,
+ * expiresAt } once the hold is live, or the form's own ending (cancelled,
+ * timeout, bind-error), or broker-error.
  */
 export function startHold({
   profile,
@@ -290,6 +444,7 @@ export function startHold({
   timeoutSec,
   home,
   note,
+  valueVars = valueVarsOf(process.env),
   onUrl,
   onRejected,
 }) {
@@ -299,10 +454,13 @@ export function startHold({
     const flags = process.allowedNodeEnvironmentFlags.has("--disable-sigusr1")
       ? ["--disable-sigusr1"]
       : [];
-    // Nor may options the caller's Node was given (an --inspect, a
-    // --require) reach it.
-    const env = { ...process.env };
-    delete env.NODE_OPTIONS;
+    // Nor may options the caller's Node was given reach it (NODE_OPTIONS),
+    // nor a value another run put in this environment: only what the broker
+    // needs (BROKER_ENV). Node would put NODE_V8_COVERAGE back unless it is named here.
+    const env = {
+      ...brokerEnv(process.env, { valueVars }),
+      NODE_V8_COVERAGE: undefined,
+    };
     const broker = spawn(process.execPath, [...flags, BROKER], {
       detached: true,
       stdio: ["ignore", "ignore", "ignore", "ipc"],
@@ -336,6 +494,15 @@ export function startHold({
         message: `the broker exited (${code}) before the hold began`,
       }),
     );
-    broker.send({ type: "start", profile, minutes, timeoutSec, home, note });
+    broker.send?.({
+      type: "start",
+      profile,
+      minutes,
+      timeoutSec,
+      home,
+      note,
+      // The broker can't tell: the names it goes by aren't in its environment.
+      direct: losesProxy(process.env, valueVars),
+    });
   });
 }

@@ -6,7 +6,8 @@
 // is written down: the record in <home>/holds/ has its port, pid and
 // token. Each connection begins with the handshake (frames.mjs): the
 // broker proves it holds the token, then the caller must, before the
-// broker reads a request. It ends at expiry, on --end-hold, when its record
+// broker reads a request. A frame it can't read ends that connection. It
+// ends at expiry, on --end-hold, when its record
 // is removed or names another broker, and with the session (Windows ends
 // every process of a session when its user signs out). A command still
 // running when it ends finishes; no new one starts.
@@ -17,13 +18,14 @@ import { createServer } from "node:net";
 import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runCheck } from "./check.mjs";
+import { commandEnv } from "./env.mjs";
 import { captureSecret } from "./form.mjs";
 import {
   FIRST_FRAME_MAX,
   MAX_FRAME,
   frame,
   frameReader,
-  jsonOrNull,
+  jsonObject,
 } from "./frames.mjs";
 import {
   MAX_HOLD_MINUTES,
@@ -34,7 +36,7 @@ import {
   writeHold,
 } from "./hold.mjs";
 import { redactor } from "./redact.mjs";
-import { spawnScrubbed } from "./run.mjs";
+import { exitCodeOf, failureOf, spawnScrubbed } from "./run.mjs";
 
 const clock = (ms) => new Date(ms).toTimeString().slice(0, 5);
 
@@ -66,12 +68,25 @@ function end() {
   if (ended) return;
   ended = true;
   value = null;
-  clearHold(home, record);
+  try {
+    clearHold(home, record);
+  } catch {
+    // Its record can't be removed now: the hold is over all the same, and whatever looks for it next finds its pid gone.
+  }
   server.close(() => process.exit(0));
 }
 
+const strings = (a) => Array.isArray(a) && a.every((s) => typeof s === "string");
+
+/** Whether it is an environment: an object of strings, by name. */
+const isEnv = (env) =>
+  env !== null &&
+  typeof env === "object" &&
+  !Array.isArray(env) &&
+  Object.values(env).every((v) => typeof v === "string");
+
 function serve(sock) {
-  // challenge → caller's proof → request → running; closed once refused.
+  // challenge → caller's proof → request → running; closed once refused or dropped.
   let stage = "challenge";
   let child = null;
   const nonce = randomBytes(32).toString("base64url");
@@ -83,7 +98,12 @@ function serve(sock) {
     send("M", { error, message });
     sock.end();
   };
-  const idle = setTimeout(() => sock.destroy(), 10_000);
+  /** Hangs up, and reads no more of what came: what is already here goes unread too. */
+  const drop = () => {
+    stage = "closed";
+    sock.destroy();
+  };
+  const idle = setTimeout(drop, 10_000);
   // A caller that goes away mid-run takes its command with it, as Ctrl-C would.
   sock.on("close", () => {
     clearTimeout(idle);
@@ -95,40 +115,48 @@ function serve(sock) {
   });
   const read = frameReader(
     (type, body) => {
-      if (stage === "challenge") {
-        const c = type === "C" ? jsonOrNull(body) : null;
-        if (typeof c?.nonce !== "string" || c.nonce.length > 256)
-          return sock.destroy();
-        stage = "proof";
-        return send("P", {
-          proof: proof(record.token, "broker", c.nonce),
-          nonce,
-        });
-      }
-      if (stage === "proof") {
-        const a = type === "A" ? jsonOrNull(body) : null;
-        if (!sameSecret(a?.proof, proof(record.token, "caller", nonce)))
-          return refuse("refused", "not this hold's token");
-        stage = "request";
-        read.limit(MAX_FRAME);
-        return;
-      }
-      if (stage === "request") {
-        clearTimeout(idle);
-        const h = type === "H" ? jsonOrNull(body) : null;
-        if (!h) return refuse("refused", "no request");
-        stage = "running";
-        return handle(h);
-      }
-      if (stage === "running") {
-        if (type === "I") child?.stdin?.write(body);
-        else if (type === "E") child?.stdin?.end();
+      // What can't be handled ends its own connection.
+      try {
+        onFrame(type, body);
+      } catch {
+        drop();
       }
     },
-    () => sock.destroy(),
+    drop,
     { max: FIRST_FRAME_MAX },
   );
   sock.on("data", read);
+
+  function onFrame(type, body) {
+    if (stage === "challenge") {
+      const c = type === "C" ? jsonObject(body) : null;
+      if (typeof c?.nonce !== "string" || c.nonce.length > 256) return drop();
+      stage = "proof";
+      return send("P", {
+        proof: proof(record.token, "broker", c.nonce),
+        nonce,
+      });
+    }
+    if (stage === "proof") {
+      const a = type === "A" ? jsonObject(body) : null;
+      if (!sameSecret(a?.proof, proof(record.token, "caller", nonce)))
+        return refuse("refused", "not this hold's token");
+      stage = "request";
+      read.limit(MAX_FRAME);
+      return;
+    }
+    if (stage === "request") {
+      clearTimeout(idle);
+      const h = type === "H" ? jsonObject(body) : null;
+      if (!h) return refuse("refused", "no request");
+      stage = "running";
+      return handle(h);
+    }
+    if (stage === "running") {
+      if (type === "I") child?.stdin?.write(body);
+      else if (type === "E") child?.stdin?.end();
+    }
+  }
 
   function handle(h) {
     if (over()) {
@@ -154,26 +182,32 @@ function serve(sock) {
     }
     if (h.op !== "run")
       return refuse("refused", "not a request this broker knows");
-    const strings = (a) =>
-      Array.isArray(a) && a.every((s) => typeof s === "string");
     if (!strings(h.argv) || !h.argv.length)
       return refuse("refused", "no command");
+    if (typeof h.cwd !== "string")
+      return refuse("refused", "no folder to run the command in");
+    if (h.redact !== undefined && !strings(h.redact))
+      return refuse("refused", "redaction patterns are strings");
+    // An object of strings, or it is no environment: a command runs with its caller's, or not at all.
+    if (!isEnv(h.env))
+      return refuse("refused", "the request's environment can't be read");
     // The caller's --redact, added to the profile's for this run.
     let scrubber = red;
     if (h.redact?.length) {
-      if (!strings(h.redact))
-        return refuse("refused", "redaction patterns are strings");
       try {
         scrubber = redactor(value, [...patterns, ...h.redact]);
       } catch (err) {
         return refuse("refused", err.message);
       }
     }
+    // The caller's own environment, from its request, never the broker's (hold.mjs, BROKER_ENV),
+    // with the value, and the marker naming the variables filled for it (env.mjs).
+    const env = commandEnv(h.env, record.envVar, value);
     start(
       h.argv,
       scrubber.scrub(basename(h.argv[0])),
       {
-        env: { ...(h.env ?? {}), [record.envVar]: value },
+        env,
         cwd: h.cwd,
         stdin: "pipe",
       },
@@ -199,15 +233,11 @@ function serve(sock) {
     });
     run.done.then((result) => {
       running--;
+      const failure = failureOf(argv[0], result);
       send(
         "X",
-        result.error
-          ? {
-              code: 127,
-              error: scrubber.scrub(
-                `couldn't start ${argv[0]} (${result.error})`,
-              ),
-            }
+        failure
+          ? { code: exitCodeOf(result), error: scrubber.scrub(failure) }
           : { code: result.code, signal: result.signal },
       );
       sock.end();
@@ -218,8 +248,8 @@ function serve(sock) {
 /**
  * Whether the hold is over, by the clock rather than a timer alone: a
  * machine that slept past its expiry wakes with the timer still pending.
- * Over too when its record is gone, names another broker, or names an
- * earlier expiry (a record can shorten a hold, never lengthen it).
+ * Over too when its record is gone, names another broker or no expiry, or
+ * names an earlier one (a record can shorten a hold, never lengthen it).
  */
 function over() {
   if (ended) return true;
@@ -233,7 +263,9 @@ function over() {
     // being rewritten, is looked at again on the next round.
     return err.code === "ENOENT";
   }
-  return onDisk.pid !== process.pid || now >= Date.parse(onDisk.expiresAt);
+  if (onDisk?.pid !== process.pid || typeof onDisk.expiresAt !== "string")
+    return true;
+  return now >= Date.parse(onDisk.expiresAt);
 }
 
 function watch() {
@@ -301,6 +333,26 @@ export function beginHold({ profile, minutes: asked, value: passed, home: at }) 
   });
 }
 
+/** What a held check of a command adds to its failure: why one that works without a hold may fail in it. */
+export const HELD_CHECK = "a held check has only the broker's list of variables";
+
+/** What a held URL check adds to its failure when its caller's proxy was left out with NO_PROXY (env.mjs, losesProxy). */
+export const HELD_DIRECT = "it went without your proxy, since NO_PROXY is a variable a secret is put in";
+
+/**
+ * A held profile's check, run here, in the broker: with the broker's environment, its short list
+ * (hold.mjs, BROKER_ENV). A command check that fails says so too, since one that needs another
+ * variable passes without --hold and fails with it. So does a URL check that went without its
+ * caller's proxy (direct).
+ */
+async function heldCheck(check, value, scrub, direct) {
+  const result = await runCheck(check, value, scrub);
+  const why =
+    check?.type === "command" ? HELD_CHECK : direct ? HELD_DIRECT : null;
+  if (result.ok || why === null) return result;
+  return { ...result, reason: `${result.reason}; ${why}` };
+}
+
 /** The broker's life: what its first IPC message asks, the form, then the hold. */
 export function serveBroker() {
   // The caller gone before the hold began: there is nothing to hold for.
@@ -313,7 +365,7 @@ export function serveBroker() {
   });
 
   process.once("message", async (m) => {
-    const { profile, minutes, timeoutSec, note } = m;
+    const { profile, minutes, timeoutSec, note, direct } = m;
     const result = await captureSecret({
       title: profile.title,
       prompt: profile.prompt,
@@ -321,7 +373,7 @@ export function serveBroker() {
       note,
       timeoutSec,
       check: (v) =>
-        runCheck(profile.check, v, redactor(v, profile.redact).scrub),
+        heldCheck(profile.check, v, redactor(v, profile.redact).scrub, direct),
       shape: profile.shape,
       spacesInside: profile.spacesInside,
       onListening: (url) => tell({ type: "url", url }),

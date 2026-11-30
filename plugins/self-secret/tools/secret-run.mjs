@@ -24,19 +24,28 @@
  * passes, and later commands run through it with --use-hold.
  *
  * Exit codes: the command's own; 1 nothing was run (cancelled, timed out, no
- * hold) or a hold ended mid-run; 4 the form could not listen; 64 a usage
- * mistake; 127 the command could not start.
+ * hold), or, as its words then say, a hold took the command or stopped
+ * answering and it may be running; 4 the form could not listen; 64 a usage
+ * mistake; 127 the command could not start; 128 a signal ended it, or its
+ * output could not be read.
  */
 
 import { existsSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { runCheck } from "./secret-run/check.mjs";
+import {
+  closeCurrentFolder,
+  commandEnv,
+  heedsNoCurrentFolder,
+  valueVarsOf,
+} from "./secret-run/env.mjs";
 import { captureSecret, openBrowser } from "./secret-run/form.mjs";
 import { json } from "./secret-run/frames.mjs";
 import {
   MAX_HOLD_MINUTES,
   clearHold,
   exchange,
+  holdFile,
   holdHome,
   liveHold,
   liveHolds,
@@ -45,7 +54,9 @@ import {
   startHold,
 } from "./secret-run/hold.mjs";
 import {
+  GENERIC,
   GENERIC_ONLY,
+  NoSuchProfile,
   PROFILE_NAME,
   UsageError,
   loadProfiles,
@@ -54,7 +65,7 @@ import {
   resolveProfile,
 } from "./secret-run/profiles.mjs";
 import { redactor } from "./secret-run/redact.mjs";
-import { exitCodeOf, spawnScrubbed } from "./secret-run/run.mjs";
+import { exitCodeOf, failureOf, spawnScrubbed } from "./secret-run/run.mjs";
 
 const OPTIONS = {
   hold: { type: "string" },
@@ -88,6 +99,14 @@ secret-run generic --prompt <text> (--check-url <url> [--check-header "Name: {va
 --profiles <file> reads another profiles file than your own.
 The whole account: the self-secret README`;
 
+/**
+ * The environment secret-run was started with: what the command and the browser get. secret-run's own
+ * then keeps a program named without a folder (the command, a check's, cmd) out of the current folder,
+ * whatever it was started with; a check's command gets that too, so its shell does the same.
+ */
+const CALLER_ENV = { ...process.env };
+closeCurrentFolder();
+
 const say = (line) => process.stderr.write(`secret-run: ${line}\n`);
 const clock = (at, seconds = false) =>
   new Date(at).toTimeString().slice(0, seconds ? 8 : 5);
@@ -109,9 +128,10 @@ async function exit(code) {
   process.exit(code);
 }
 
-function formOpened(name) {
+/** Opens the form in the browser, which gets none of the run's value variables (valueVars, env.mjs), and says where it is. */
+function formOpened(name, valueVars) {
   return (url) => {
-    const opened = openBrowser(url);
+    const opened = openBrowser(url, { valueVars, callerEnv: CALLER_ENV });
     say(
       `the form for ${name} is at ${url}${opened ? " (opening it in your browser)" : "; open it in a browser"}.`,
     );
@@ -142,6 +162,10 @@ function heldForAnother(name, record, fingerprint) {
   return true;
 }
 
+/** Said of a hold that doesn't answer: the pid its record names, and what ends it. */
+const unanswered = (home, name, record) =>
+  `its record names pid ${record.pid}. The hold ends at its time, or when its record is removed: ${holdFile(home, name)}`;
+
 /**
  * Runs the command through the profile's live hold. The request carries the
  * caller's environment, as a command run here would have it, and the
@@ -169,7 +193,7 @@ async function runThroughHold(home, name, command, { redact = [], fingerprint } 
       op: "run",
       argv: command,
       cwd: process.cwd(),
-      env: process.env,
+      env: CALLER_ENV,
       redact,
     },
     {
@@ -185,11 +209,19 @@ async function runThroughHold(home, name, command, { redact = [], fingerprint } 
       },
     },
   );
-  if (result.timedOut) {
-    say(`the hold for ${name} did not answer; nothing was sent.`);
+  if (result.hungUp || (result.timedOut && !result.proven)) {
+    say(
+      `the hold for ${name} did not answer, and nothing was sent; its record names pid ${record.pid}.`,
+    );
     return 1;
   }
-  if (result.connectError || result.notBroker) {
+  if (result.timedOut) {
+    say(
+      `the hold for ${name} took the command and did not answer (its record names pid ${record.pid}): it may be running.`,
+    );
+    return 1;
+  }
+  if (result.notBroker) {
     clearHold(home, record);
     return none();
   }
@@ -201,14 +233,39 @@ async function runThroughHold(home, name, command, { redact = [], fingerprint } 
     return 1;
   }
   if (!result.exit) {
-    say("the hold ended before the command finished.");
+    say(
+      `the hold for ${name} stopped answering before the command finished (its record names pid ${record.pid}): it may be running.`,
+    );
     return 1;
   }
   if (result.exit.error) {
     say(result.exit.error);
-    return 127;
+    // It never started, unless the code is that of one that did.
+    return result.exit.code === 128 ? 128 : 127;
   }
   return exitCodeOf(result.exit);
+}
+
+/**
+ * The run's value variables (env.mjs), once its profiles file has been read: SECRET, the names this
+ * environment's marker records, and where each profile of the file puts its value, never a reserved
+ * name (env.mjs, isReserved). No process the run starts but the command gets one: not the broker, a
+ * check's command, the browser, nor a later Windows PowerShell.
+ */
+const runValueVars = (profilesFile) =>
+  valueVarsOf(
+    process.env,
+    Object.values(loadProfiles(profilesFile)).map((p) => p?.envVar),
+  );
+
+/** --hold-status: a live hold's line, then one for each of its latest uses. */
+function statusLines(record, { expiresAt, uses, running, recent }) {
+  const lines = [
+    `${record.profile}  ${left(expiresAt)} left  ${uses} ${uses === 1 ? "use" : "uses"}${running ? `  ${running} running` : ""}\n`,
+  ];
+  for (const u of recent)
+    lines.push(`    use ${u.use}  ${clock(u.at, true)}  ${u.command}\n`);
+  return lines.join("");
 }
 
 /** --list: each profile's name, variable and title, then the file they came from. */
@@ -249,45 +306,59 @@ async function main(argv) {
   if (flags["hold-status"]) {
     const holds = await liveHolds(holdHome());
     if (!holds.length) process.stdout.write("No active holds.\n");
-    for (const { record, status } of holds) {
+    for (const { record, status } of holds)
       process.stdout.write(
         status
-          ? `${record.profile}  ${left(status.expiresAt)} left  ${status.uses} ${status.uses === 1 ? "use" : "uses"}${status.running ? `  ${status.running} running` : ""}\n`
-          : `${record.profile}  not answering (broker pid ${record.pid})\n`,
+          ? statusLines(record, status)
+          : `${record.profile}  not answering (its record names pid ${record.pid})\n`,
       );
-      for (const u of status?.recent ?? [])
-        process.stdout.write(
-          `    use ${u.use}  ${clock(u.at, true)}  ${u.command}\n`,
-        );
-    }
+    if (holds.some(({ status }) => !status))
+      process.stdout.write(
+        "One that isn't answering ends at its time, or when its record is removed, which --end-hold names.\n",
+      );
     return 0;
   }
   if (flags["end-hold"] !== undefined) {
     const name = flags["end-hold"];
     if (!PROFILE_NAME.test(name))
       throw new UsageError(`${name} is not a profile's name`);
-    const live = await liveHold(holdHome(), name);
+    const home = holdHome();
+    const live = await liveHold(home, name);
     if (!live) {
       process.stdout.write(`No active hold for ${name}.\n`);
       return 0;
     }
     const silent = () => {
       process.stdout.write(
-        `The hold for ${name} did not answer; its broker is pid ${live.record.pid}.\n`,
+        `The hold for ${name} did not answer; ${unanswered(home, name, live.record)}\n`,
       );
       return 1;
     };
     if (!live.status) return silent();
-    const { reply, timedOut } = await exchange(live.record, { op: "end" });
-    if (timedOut) return silent();
-    const still = reply?.running
-      ? ` ${reply.running} command still running keeps its copy until it exits.`
-      : "";
+    const { reply, error } = await exchange(live.record, { op: "end" });
+    // Over between the two: by its time, or with its broker.
+    if (error === "ended" || (!reply && !pidAlive(live.record.pid))) {
+      process.stdout.write(`No active hold for ${name}.\n`);
+      return 0;
+    }
+    // Only its broker's own word ends it.
+    if (reply?.ended !== true) return silent();
+    const still =
+      Number.isInteger(reply.running) && reply.running > 0
+        ? ` ${reply.running} command still running keeps its copy until it exits.`
+        : "";
     process.stdout.write(`Ended the hold for ${name}.${still}\n`);
     return 0;
   }
   const profilesFile = flags.profiles ? nativePath(flags.profiles) : undefined;
   if (flags.list) return list(profilesFile);
+
+  // Every run from here on starts a program with the value, or a form that will. An earlier libuv looks
+  // for one named without a folder in the current folder first, whatever this process has set.
+  if (!heedsNoCurrentFolder(process.versions.uv, process.platform))
+    throw new UsageError(
+      `on Windows secret-run needs Node.js 22 or later, and this is ${process.version}: an earlier one could run a program planted in the current folder in place of the one you name. Nothing was run.`,
+    );
 
   if (positionals.length !== 1)
     throw new UsageError("name one profile (secret-run --list shows them)");
@@ -298,6 +369,11 @@ async function main(argv) {
   if (flags["use-hold"]) {
     if (flags.hold !== undefined)
       throw new UsageError("--hold or --use-hold, not both");
+    // Before anything that asks for generic's own flags, which --use-hold refuses.
+    if (name === GENERIC)
+      throw new UsageError(
+        `a hold is for a named profile, never ${GENERIC}: ${GENERIC} runs once, so there is no hold of it to use`,
+      );
     if (!PROFILE_NAME.test(name))
       throw new UsageError(`${name} is not a profile's name`);
     // A flag the hold would ignore is refused rather than ignored.
@@ -315,16 +391,20 @@ async function main(argv) {
     let fingerprint;
     try {
       fingerprint = resolveProfile(name, {}, profilesFile).fingerprint;
-    } catch {
-      // Not a profile in this file: the hold's own profile is the one used.
+    } catch (err) {
+      // Not a profile in this file: the hold's own profile is the one used. Any other refusal (a
+      // file that isn't the person's own, a profile whose variable can't hold a secret) stands.
+      if (!(err instanceof NoSuchProfile)) throw err;
     }
-    return runThroughHold(holdHome(), name, command, {
+    const home = holdHome({ valueVars: runValueVars(profilesFile) });
+    return runThroughHold(home, name, command, {
       redact: flags.redact,
       fingerprint,
     });
   }
 
   const profile = resolveProfile(name, flags, profilesFile);
+  const valueVars = runValueVars(profilesFile);
   const timeoutSec = flags.timeout === undefined ? 300 : Number(flags.timeout);
   if (!(timeoutSec > 0))
     throw new UsageError(`--timeout takes seconds, not ${flags.timeout}`);
@@ -341,13 +421,16 @@ async function main(argv) {
       throw new UsageError(
         `a hold is for a named profile; ${name} runs once. Add a profile to ${profilesPath(profilesFile)} (the self-secret README, Profiles) to hold it.`,
       );
-    const home = holdHome();
+    const home = holdHome({ valueVars });
     const live = await liveHold(home, name);
-    if (live && !live.status) {
-      say(`the hold for ${name} did not answer; nothing was run.`);
+    // What only hangs up doesn't stop a new hold: its record takes the other's place, and that one ends once it looks.
+    if (live && !live.status && !live.hungUp) {
+      say(
+        `the hold for ${name} did not answer, and nothing was run; ${unanswered(home, name, live.record)}`,
+      );
       return 1;
     }
-    if (live) {
+    if (live?.status) {
       if (heldForAnother(name, live.record, profile.fingerprint)) return 1;
       say(
         `${name} is already held (${left(live.status.expiresAt)} left); using that hold.`,
@@ -357,13 +440,18 @@ async function main(argv) {
         fingerprint: profile.fingerprint,
       });
     }
+    if (live?.hungUp)
+      say(
+        `the hold already there for ${name} didn't answer; this one takes its place.`,
+      );
     const started = await startHold({
       profile,
       minutes,
       timeoutSec,
       home,
       note: `Once it passes, it is held in memory for ${duration(minutes)}, so later commands can use it without asking again. It is never written down. End it sooner with secret-run --end-hold ${name}.`,
-      onUrl: formOpened(name),
+      valueVars,
+      onUrl: formOpened(name, valueVars),
       onRejected: rejected,
     });
     if (started.status !== "ok") return endedWithout(started, timeoutSec);
@@ -384,10 +472,13 @@ async function main(argv) {
     url: profile.url,
     note: "Used once, in memory, by the command that asked for it, and never written down. This page stops answering once a key passes.",
     timeoutSec,
-    check: (v) => runCheck(profile.check, v, redactor(v, profile.redact).scrub),
+    check: (v) =>
+      runCheck(profile.check, v, redactor(v, profile.redact).scrub, {
+        valueVars,
+      }),
     shape: profile.shape,
     spacesInside: profile.spacesInside,
-    onListening: formOpened(name),
+    onListening: formOpened(name, valueVars),
     onRejected: rejected,
   });
   if (result.status !== "ok") return endedWithout(result, timeoutSec);
@@ -397,7 +488,8 @@ async function main(argv) {
   const red = redactor(result.value, profile.redact);
   const run = spawnScrubbed(
     command,
-    { env: { ...process.env, [profile.envVar]: result.value } },
+    // The caller's environment, with the value, and the marker naming the variables filled for it (env.mjs).
+    { env: commandEnv(CALLER_ENV, profile.envVar, result.value) },
     red,
     {
       out: (b) => process.stdout.write(b),
@@ -405,10 +497,8 @@ async function main(argv) {
     },
   );
   const ended = await run.done;
-  if (ended.error) {
-    say(red.scrub(`couldn't start ${command[0]} (${ended.error})`));
-    return 127;
-  }
+  const failure = failureOf(command[0], ended);
+  if (failure) say(red.scrub(failure));
   return exitCodeOf(ended);
 }
 
