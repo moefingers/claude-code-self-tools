@@ -8,6 +8,15 @@ const CANCEL = 'mcp__self-wake__cancel_wake'
 const MINUTE = 60 * 1000
 
 /**
+ * The path the plugin asked for, from the path a fake file hook is given. On Linux a Windows path (C:\...) is a relative
+ * one, so the test kit resolves it against the plugin's folder before any hook sees it, as `<that folder>/C:\...`: that
+ * prefix is taken off, and the drive and what follows it are what the plugin asked for. On Windows, and for a POSIX
+ * path, the path is as given. Nothing is resolved with Node's path. (self-chrome's and self-switch's tests read it the
+ * same way, #93 and #91.)
+ */
+const asked = (path: string): string => /^\/.*\/([A-Za-z]:\\[^/]*)$/.exec(path)?.[1] ?? path
+
+/**
  * The engine beneath the plugin. With `reloadedAfter`, the timer the plugin starts for a wait of
  * that length never fires, as the timer of a module a reload replaced never does; its $.state stays.
  */
@@ -229,13 +238,15 @@ describe("the wake marker (S10w's read): wake\\<conversation>.json, { v: 1, arme
       logs.push(String(e.text))
       return { value: undefined }
     })
+    // The file hook reads the path the plugin asked for (asked): on Linux the kit hands it a C:\... path prefixed with the plugin's folder.
     on('fs.write', (_, e) => {
+      const path = asked(e.path)
       if (world.failArmed > 0 && readWakeMarker(e.text)?.armed === true) {
         world.failArmed -= 1
-        failed.push(e.path)
+        failed.push(path)
         return { deny: 'EBUSY: resource busy or locked' }
       }
-      writes.push({ path: e.path, text: e.text })
+      writes.push({ path, text: e.text })
       return { value: undefined }
     })
     on('process.run', async (_, e) => {

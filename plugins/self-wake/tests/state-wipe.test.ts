@@ -23,6 +23,15 @@ const LOCAL = 'C:\\Users\\u\\AppData\\Local'
 const STATE = `${LOCAL}\\claude-self-tools`
 const ARMED = 'self-wake/armed'
 
+/**
+ * The path the plugin asked for, from the path a fake file hook is given. On Linux a Windows path (C:\...) is a relative
+ * one, so the test kit resolves it against the plugin's folder before any hook sees it, as `<that folder>/C:\...`: that
+ * prefix is taken off, and the drive and what follows it are what the plugin asked for. On Windows, and for a POSIX
+ * path, the path is as given. Nothing is resolved with Node's path. (self-chrome's and self-switch's tests read it the
+ * same way, #93 and #91.)
+ */
+const asked = (path: string): string => /^\/.*\/([A-Za-z]:\\[^/]*)$/.exec(path)?.[1] ?? path
+
 type Options = {
   /** How many compare-and-sets on the armed wake-up lose (another write landed first): the first ones, then they land. */
   conflicts?: number
@@ -53,8 +62,9 @@ function engine(on: On, { conflicts = 0 }: Options = {}) {
     state.set(key, { value: JSON.parse(JSON.stringify(e.value ?? null)), version })
     return { value: { isSet: true, version } }
   })
+  // The file hook reads the path the plugin asked for (asked): on Linux the kit hands it a C:\... path prefixed with the plugin's folder.
   on('fs.write', (_, e) => {
-    writes.push({ path: e.path, text: e.text })
+    writes.push({ path: asked(e.path), text: e.text })
     return { value: undefined }
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
