@@ -18,6 +18,15 @@ const WINDOWS = { OS: 'Windows_NT', SystemRoot: 'C:\\Windows', LOCALAPPDATA: 'C:
 const FOLDER = 'self-switch/folder'
 const NOW = Date.UTC(2026, 10, 9, 12, 0, 0)
 
+/**
+ * The path the plugin asked for, from the path a fake file hook is given. On Linux a Windows path (C:\...) is a relative
+ * one, so the test kit resolves it against the plugin's folder before any hook sees it, as `<that folder>/C:\...`: that
+ * prefix is taken off, and the drive and what follows it are what the plugin asked for. On Windows, and for a POSIX
+ * path, the path is as given. Nothing is resolved with Node's path. (self-chrome's tests and self-switch's own
+ * self-switch.test.ts read it the same way, #93 and #91.)
+ */
+const asked = (path: string): string => /^\/.*\/([A-Za-z]:\\[^/]*)$/.exec(path)?.[1] ?? path
+
 type Options = {
   /** How many prompts the conversation has had: none at a first start, nor after a /clear. */
   turns?: number
@@ -54,9 +63,10 @@ function engine(on: On, { turns = 3, onDisk = true, existsFails = false, store =
     return { value: undefined }
   })
   on('store.keys', () => ({ value: [...held.keys()] }))
-  on('fs.exists', (_, e) => (existsFails ? { deny: 'EACCES: permission denied' } : { value: disk.has(e.path) }))
-  on('fs.list', (_, e) => (e.path === PROJECTS ? { value: ['C--work-other', 'C--work-repo'].map(name => ({ name, kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false })) } : { deny: `ENOENT: ${e.path}` }))
-  on('fs.read', (_, e) => ({ deny: `ENOENT: ${e.path}` }))
+  // Each file hook reads the path the plugin asked for (asked): on Linux the kit hands it a C:\... path prefixed with the plugin's folder.
+  on('fs.exists', (_, e) => (existsFails ? { deny: 'EACCES: permission denied' } : { value: disk.has(asked(e.path)) }))
+  on('fs.list', (_, e) => (asked(e.path) === PROJECTS ? { value: ['C--work-other', 'C--work-repo'].map(name => ({ name, kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false })) } : { deny: `ENOENT: ${asked(e.path)}` }))
+  on('fs.read', (_, e) => ({ deny: `ENOENT: ${asked(e.path)}` }))
   on('fs.write', () => ({ value: undefined }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: ID }))
