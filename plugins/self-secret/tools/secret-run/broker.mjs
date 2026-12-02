@@ -343,13 +343,13 @@ export const HELD_DIRECT = "it went without your proxy, since NO_PROXY is a vari
  * A held profile's check, run here, in the broker: with the broker's environment, its short list
  * (hold.mjs, BROKER_ENV). A command check that fails says so too, since one that needs another
  * variable passes without --hold and fails with it. So does a URL check that went without its
- * caller's proxy (direct).
+ * caller's proxy (direct). A request that couldn't be built (unmade) keeps its own words alone.
  */
 async function heldCheck(check, value, scrub, direct) {
   const result = await runCheck(check, value, scrub);
   const why =
     check?.type === "command" ? HELD_CHECK : direct ? HELD_DIRECT : null;
-  if (result.ok || why === null) return result;
+  if (result.ok || why === null || result.unmade) return result;
   return { ...result, reason: `${result.reason}; ${why}` };
 }
 

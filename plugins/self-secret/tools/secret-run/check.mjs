@@ -27,6 +27,12 @@ const short = (text) => {
   return one.length > 160 ? `${one.slice(0, 157)}...` : one;
 };
 
+/** An error's code, its own or else its cause's, when it is capitals, digits and underscores alone; else "fetch failed". */
+const codeOf = (err) =>
+  [err?.code, err?.cause?.code].find(
+    (code) => typeof code === "string" && /^[A-Z0-9_]{1,40}$/.test(code),
+  ) ?? "fetch failed";
+
 /**
  * Throws when a check is malformed, or would send the value in the clear
  * to another machine: an HTTP check is https, or addresses this one, and
@@ -57,6 +63,25 @@ export function assertCheckable(check) {
       );
     if (check.expectStatus && !check.expectStatus.every(Number.isInteger))
       throw new Error("a check's expectStatus is a list of status codes");
+    // Its request is built once with a stand-in for the value, so a method, header or timeout a
+    // request can't take is the profile's to fix.
+    try {
+      new Request(String(check.url).replaceAll("{value}", MARK), {
+        method: check.method ?? "GET",
+        headers: Object.fromEntries(
+          Object.entries(check.headers ?? {}).map(([k, v]) => [
+            k,
+            String(v).replaceAll("{value}", MARK),
+          ]),
+        ),
+        redirect: "manual",
+      });
+      AbortSignal.timeout((check.timeoutSeconds ?? 15) * 1000);
+    } catch {
+      throw new Error(
+        "a check's method, header names and values, and timeoutSeconds must be ones a request can take",
+      );
+    }
     return;
   }
   if (check?.type === "command") {
@@ -139,21 +164,33 @@ async function httpCheck(check, value) {
   const seconds = check.timeoutSeconds ?? 15;
   let res;
   try {
-    res = await fetch(url, {
-      method: check.method ?? "GET",
-      headers,
-      redirect: "manual",
-      signal: AbortSignal.timeout(seconds * 1000),
-    });
+    // The request is built, then sent. One that can't be built has words of its own (unmade).
+    let request;
+    let signal;
+    try {
+      request = new Request(url, {
+        method: check.method ?? "GET",
+        headers,
+        redirect: "manual",
+      });
+      signal = AbortSignal.timeout(seconds * 1000);
+    } catch {
+      return {
+        ok: false,
+        unmade: true,
+        reason: `this key couldn't be checked with ${host}; check that it was copied whole, then paste it again`,
+      };
+    }
+    res = await fetch(request, { signal });
   } catch (err) {
     if (err.name === "TimeoutError")
       return {
         ok: false,
-        reason: `${host} did not answer within ${seconds} s`,
+        reason: `no answer from ${host} within ${seconds} s; check the connection and the key, then paste it again`,
       };
     return {
       ok: false,
-      reason: `couldn't reach ${host} (${err.cause?.code ?? err.message})`,
+      reason: `couldn't reach ${host} (${codeOf(err)})`,
     };
   }
   let body = null;
@@ -249,7 +286,8 @@ function commandCheck(check, value, env) {
 
 /**
  * Tries the value. Resolves { ok: true, reached } or { ok: false, reason },
- * never rejects; what it says is scrubbed. valueVars is the run's value
+ * with unmade: true too when its request couldn't be built, and never
+ * rejects; what it says is scrubbed. valueVars is the run's value
  * variables (env.mjs, valueVarsOf), which a command check's process doesn't
  * get; without it, those this process's environment alone names.
  */
@@ -272,5 +310,6 @@ export async function runCheck(
     ok: result.ok,
     reason: result.reason ? short(scrub(result.reason)) : undefined,
     reached: result.reached ? short(scrub(result.reached)) : null,
+    ...(result.unmade ? { unmade: true } : {}),
   };
 }
