@@ -2,6 +2,26 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-02: self-secret 0.2.2: a check sends the key exactly as pasted and says why it failed in fixed words; masking finds a key's forms by a direct search, and a run stops when its output can't be masked
+
+- **After updating,** end any hold started before the update (`--end-hold <profile>`): a hold is served by the version
+  that started it until it ends, at most 120 minutes.
+- **A URL check** puts the pasted value into its URL and headers exactly as given, and nothing it reports about the key
+  contains the key.
+- **A check whose request fails says why in fixed words.** A request that can't be made: "this key couldn't be checked
+  with <host>; check that it was copied whole, then paste it again", and nothing is sent. One that gets no answer in
+  time: "no answer from <host> within <n> s; check the connection and the key, then paste it again". One that can't
+  reach its host: "couldn't reach <host>", with a code only when the error carries one in that form.
+- **A profile whose check method, headers or timeout no request can take** is refused as it loads (exit 64), before
+  anything runs.
+- **Masking** finds each form of a value it covers by a direct search.
+- **When output can't be masked,** or secret-run's own output can't be written, nothing more is shown, the command is
+  told to stop, and the run exits 128 with the words "output can't be shown safely, so nothing more is shown and this
+  run has failed; if its command was still running, it was told to stop, so check that it has". A hold ends on a
+  masking failure.
+- **What stays out of reach** is in the README.
+- **Tests:** `check-header.test.mjs`, `check-reason.test.mjs`, `masking.test.mjs` and `masking-failure.test.mjs`.
+
 ## 2026-11-30: self-secret 0.2.1: what secret-run starts gets less of its caller's environment, and on Windows a program named by its name alone is found on `PATH` alone (Node.js 22 or later there)
 
 - **After updating,** end the holds that were live before it (`--end-hold <profile>`): a hold is served until it ends, at most 120 minutes, by the version that started it, so what follows is so of 0.2.1 or later, its holds included.
