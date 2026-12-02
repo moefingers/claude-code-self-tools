@@ -84,7 +84,8 @@ const BROKER = join(dirname(fileURLToPath(import.meta.url)), "broker.mjs");
 export const BROKER_ENV = Object.freeze([
   // To find and start a program: a command check's (check.mjs), and Windows' own tools by their
   // folder (where.mjs, system32: whoami.exe and icacls.exe as the hold's record is written,
-  // taskkill.exe for a check that runs out of time).
+  // taskkill.exe for a check that runs out of time, or a command whose masking fails). Elsewhere,
+  // ps for such a command (run.mjs).
   "PATH", // where a program named without a folder is found
   "PATHEXT", // Windows: the endings cmd.exe tries on such a name
   "COMSPEC", // Windows: the shell a check's `shell` runs in (Node's choice; cmd.exe without it)

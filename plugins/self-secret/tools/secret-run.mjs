@@ -26,11 +26,13 @@
  * Exit codes: the command's own; 1 nothing was run (cancelled, timed out, no
  * hold), or, as its words then say, a hold took the command or stopped
  * answering and it may be running; 4 the form could not listen; 64 a usage
- * mistake; 127 the command could not start; 128 a signal ended it, or its
- * output could not be read.
+ * mistake; 127 the command could not start; 128 a signal ended it, its
+ * output could not be read, or its output could not be shown safely (a hold
+ * where that happens, or where masking can't be set up for a command, ends).
  */
 
 import { existsSync } from "node:fs";
+import { connect } from "node:net";
 import { parseArgs } from "node:util";
 import { runCheck } from "./secret-run/check.mjs";
 import {
@@ -64,8 +66,17 @@ import {
   profilesPath,
   resolveProfile,
 } from "./secret-run/profiles.mjs";
-import { redactor } from "./secret-run/redact.mjs";
-import { exitCodeOf, failureOf, spawnScrubbed } from "./secret-run/run.mjs";
+import {
+  MASKING_FAILED,
+  MASKING_UNREADY,
+  maskingFor,
+  redactor,
+} from "./secret-run/redact.mjs";
+import {
+  exitCodeOf,
+  maskedFailureOf,
+  spawnScrubbed,
+} from "./secret-run/run.mjs";
 
 const OPTIONS = {
   hold: { type: "string" },
@@ -107,7 +118,25 @@ The whole account: the self-secret README`;
 const CALLER_ENV = { ...process.env };
 closeCurrentFolder();
 
-const say = (line) => process.stderr.write(`secret-run: ${line}\n`);
+/**
+ * secret-run's own stdout and stderr. A write to one whose reader has gone fails with an error event;
+ * that stream is then broken and written to no more, and onBroken ends what it was passing output on
+ * for, as output that can't be shown safely is ended. The error itself is never said.
+ */
+const broken = { stdout: false, stderr: false };
+let onBroken = () => {};
+for (const name of ["stdout", "stderr"])
+  process[name].on("error", () => {
+    broken[name] = true;
+    onBroken();
+  });
+const isBroken = () => broken.stdout || broken.stderr;
+/** Writes to secret-run's own stdout or stderr, unless it is broken. */
+const write = (name, text) => {
+  if (!broken[name]) process[name].write(text);
+};
+
+const say = (line) => write("stderr", `secret-run: ${line}\n`);
 const clock = (at, seconds = false) =>
   new Date(at).toTimeString().slice(0, seconds ? 8 : 5);
 const duration = (minutes) => {
@@ -121,10 +150,10 @@ const left = (until) => {
     : `${Math.ceil(ms / 60_000)} min`;
 };
 
-/** Exits once everything written has reached the caller. */
+/** Exits once everything written has reached the caller; a broken stream has nothing more to reach it. */
 async function exit(code) {
-  await new Promise((r) => process.stdout.write("", r));
-  await new Promise((r) => process.stderr.write("", r));
+  for (const name of ["stdout", "stderr"])
+    if (!broken[name]) await new Promise((r) => process[name].write("", r));
   process.exit(code);
 }
 
@@ -187,6 +216,13 @@ async function runThroughHold(home, name, command, { redact = [], fingerprint } 
     return none();
   }
   if (heldForAnother(name, record, fingerprint)) return 1;
+  if (isBroken()) {
+    say(MASKING_FAILED);
+    return 128;
+  }
+  // Output that can't be passed on hangs up on the hold, which ends the command (broker.mjs).
+  let sock = null;
+  onBroken = () => sock?.destroy();
   const result = await exchange(
     record,
     {
@@ -198,17 +234,23 @@ async function runThroughHold(home, name, command, { redact = [], fingerprint } 
     },
     {
       stdin: process.stdin,
+      dial: (options) => (sock = connect(options)),
       onFrame(type, body) {
         if (type === "U") {
           const use = json(body);
           say(
             `hold ${use.profile}, use ${use.use}, ${clock(use.at, true)}, ${use.command}`,
           );
-        } else if (type === "O") process.stdout.write(body);
-        else if (type === "R") process.stderr.write(body);
+        } else if (type === "O") write("stdout", body);
+        else if (type === "R") write("stderr", body);
       },
     },
   );
+  onBroken = () => {};
+  if (isBroken()) {
+    say(MASKING_FAILED);
+    return 128;
+  }
   if (result.hungUp || (result.timedOut && !result.proven)) {
     say(
       `the hold for ${name} did not answer, and nothing was sent; its record names pid ${record.pid}.`,
@@ -466,40 +508,52 @@ async function main(argv) {
     });
   }
 
+  // Set up before each value is checked, for that value: the run uses it only for the value that passed.
+  let masking = null;
   const result = await captureSecret({
     title: profile.title,
     prompt: profile.prompt,
     url: profile.url,
     note: "Used once, in memory, by the command that asked for it, and never written down. This page stops answering once a key passes.",
     timeoutSec,
-    check: (v) =>
-      runCheck(profile.check, v, redactor(v, profile.redact).scrub, {
-        valueVars,
-      }),
+    check: (v) => {
+      masking = null;
+      masking = { value: v, red: redactor(v, profile.redact) };
+      return runCheck(profile.check, v, masking.red.scrub, { valueVars });
+    },
     shape: profile.shape,
     spacesInside: profile.spacesInside,
     onListening: formOpened(name, valueVars),
     onRejected: rejected,
   });
   if (result.status !== "ok") return endedWithout(result, timeoutSec);
+  const red = maskingFor(masking, result.value);
+  masking = null;
+  if (red === null) {
+    say(`${MASKING_UNREADY}; nothing was run.`);
+    return 1;
+  }
   say(
     `the key works${result.reached ? `; it reached ${result.reached}` : ""}.`,
   );
-  const red = redactor(result.value, profile.redact);
   const run = spawnScrubbed(
     command,
     // The caller's environment, with the value, and the marker naming the variables filled for it (env.mjs).
-    { env: commandEnv(CALLER_ENV, profile.envVar, result.value) },
+    { env: commandEnv(CALLER_ENV, profile.envVar, result.value), valueVars },
     red,
     {
-      out: (b) => process.stdout.write(b),
-      err: (b) => process.stderr.write(b),
+      out: (b) => write("stdout", b),
+      err: (b) => write("stderr", b),
     },
   );
+  // Output that can't be passed on ends the command, as output that can't be shown safely does.
+  onBroken = run.unsafe;
+  if (isBroken()) run.unsafe();
   const ended = await run.done;
-  const failure = failureOf(command[0], ended);
-  if (failure) say(red.scrub(failure));
-  return exitCodeOf(ended);
+  onBroken = () => {};
+  const failure = maskedFailureOf(command[0], ended, red);
+  if (failure) say(failure);
+  return failure === MASKING_FAILED ? 128 : exitCodeOf(ended);
 }
 
 try {
