@@ -8,9 +8,10 @@
 // broker proves it holds the token, then the caller must, before the
 // broker reads a request. A frame it can't read ends that connection. It
 // ends at expiry, on --end-hold, when its record
-// is removed or names another broker, and with the session (Windows ends
-// every process of a session when its user signs out). A command still
-// running when it ends finishes; no new one starts.
+// is removed or names another broker, when masking fails for one of its
+// commands, and with the session (Windows ends every process of a session
+// when its user signs out). A command still running when it ends finishes;
+// no new one starts.
 
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -35,8 +36,13 @@ import {
   sameSecret,
   writeHold,
 } from "./hold.mjs";
-import { redactor } from "./redact.mjs";
-import { exitCodeOf, failureOf, spawnScrubbed } from "./run.mjs";
+import {
+  MASKING_FAILED,
+  MASKING_UNREADY,
+  maskingFor,
+  redactor,
+} from "./redact.mjs";
+import { exitCodeOf, maskedFailureOf, spawnScrubbed } from "./run.mjs";
 
 const clock = (ms) => new Date(ms).toTimeString().slice(0, 5);
 
@@ -59,21 +65,30 @@ const tell = (message) =>
     process.send(message, () => resolve());
   });
 
+/** What a caller is told, after the words for the failure, when masking has ended its hold. */
+export const UNSAFE_ENDED = "the hold has ended, so a new paste is needed";
+
 /**
- * The hold ends: no new command starts and the value is let go. The broker
- * exits once every connection has closed, so a running command's last
- * output and exit code still reach its caller.
+ * The hold ends: no new command starts, and the value and its masking are
+ * let go. The broker exits once every connection has closed, so a running
+ * command's last output and exit code still reach its caller.
  */
 function end() {
   if (ended) return;
   ended = true;
   value = null;
+  red = null;
   try {
     clearHold(home, record);
   } catch {
     // Its record can't be removed now: the hold is over all the same, and whatever looks for it next finds its pid gone.
   }
   server.close(() => process.exit(0));
+}
+
+/** Masking failed in the hold: it ends now (end). Before the hold begins there is none to end. */
+function unsafe() {
+  if (record !== null) end();
 }
 
 const strings = (a) => Array.isArray(a) && a.every((s) => typeof s === "string");
@@ -103,6 +118,13 @@ function serve(sock) {
     stage = "closed";
     sock.destroy();
   };
+  /** Masking failed for this caller: the hold ends, and the caller is told in fixed words, as a command that failed (128). */
+  const unsafeEnd = (words) => {
+    unsafe();
+    stage = "closed";
+    send("X", { code: 128, error: `${words}; ${UNSAFE_ENDED}` });
+    sock.end();
+  };
   const idle = setTimeout(drop, 10_000);
   // A caller that goes away mid-run takes its command with it, as Ctrl-C would.
   sock.on("close", () => {
@@ -115,11 +137,12 @@ function serve(sock) {
   });
   const read = frameReader(
     (type, body) => {
-      // What can't be handled ends its own connection.
+      // What can't be handled ends its own connection; masking that failed ends the hold too.
       try {
         onFrame(type, body);
-      } catch {
-        drop();
+      } catch (err) {
+        if (err?.message === MASKING_FAILED) unsafeEnd(MASKING_FAILED);
+        else drop();
       }
     },
     drop,
@@ -195,8 +218,13 @@ function serve(sock) {
     let scrubber = red;
     if (h.redact?.length) {
       try {
-        scrubber = redactor(value, [...patterns, ...h.redact]);
+        scrubber = redactor(value, [...patterns, ...h.redact], {
+          onFail: unsafe,
+        });
       } catch (err) {
+        // Masking that can't be set up for the held value ends the hold; a pattern that isn't valid is the caller's to fix.
+        if (err.message === MASKING_UNREADY)
+          return unsafeEnd(MASKING_UNREADY);
         return refuse("refused", err.message);
       }
     }
@@ -233,11 +261,12 @@ function serve(sock) {
     });
     run.done.then((result) => {
       running--;
-      const failure = failureOf(argv[0], result);
+      const failure = maskedFailureOf(argv[0], result, scrubber);
+      if (failure === MASKING_FAILED) return unsafeEnd(failure);
       send(
         "X",
         failure
-          ? { code: exitCodeOf(result), error: scrubber.scrub(failure) }
+          ? { code: exitCodeOf(result), error: failure }
           : { code: result.code, signal: result.signal },
       );
       sock.end();
@@ -275,12 +304,21 @@ function watch() {
 /**
  * Holds a value that passed: listens on 127.0.0.1, writes the hold's
  * record and keeps the value for `minutes`, at most MAX_HOLD_MINUTES
- * whatever its caller asked (the caller checks it too). Resolves
- * { status: "ok", expiresAt, end, server } once the hold is live (end ends
- * it), or { status: "bind-error" | "broker-error", message } when it
- * couldn't begin.
+ * whatever its caller asked (the caller checks it too). masking, when
+ * given, is { value, red }: the redactor set up before the value was
+ * checked, which is used only if it was set up for exactly this value
+ * (maskingFor); without it, one is set up here. Masking that fails while
+ * the hold is live ends it (unsafe). Resolves { status: "ok", expiresAt,
+ * end, server } once the hold is live (end ends it), or { status:
+ * "bind-error" | "broker-error", message } when it couldn't begin.
  */
-export function beginHold({ profile, minutes: asked, value: passed, home: at }) {
+export function beginHold({
+  profile,
+  minutes: asked,
+  value: passed,
+  home: at,
+  masking = null,
+}) {
   if (!(Number(asked) > 0))
     return Promise.resolve({
       status: "broker-error",
@@ -290,7 +328,21 @@ export function beginHold({ profile, minutes: asked, value: passed, home: at }) 
   home = at;
   value = passed;
   patterns = profile.redact;
-  red = redactor(value, patterns);
+  try {
+    red =
+      masking === null
+        ? redactor(value, patterns, { onFail: unsafe })
+        : maskingFor(masking, value);
+  } catch {
+    red = null;
+  }
+  if (red === null) {
+    value = null;
+    return Promise.resolve({
+      status: "broker-error",
+      message: MASKING_UNREADY,
+    });
+  }
   return new Promise((resolve) => {
     const fail = (status, message) => {
       value = null;
@@ -366,14 +418,22 @@ export function serveBroker() {
 
   process.once("message", async (m) => {
     const { profile, minutes, timeoutSec, note, direct } = m;
+    // Set up before each value is checked, for that value: the hold uses it only for the value that passed (beginHold).
+    let masking = null;
     const result = await captureSecret({
       title: profile.title,
       prompt: profile.prompt,
       url: profile.url,
       note,
       timeoutSec,
-      check: (v) =>
-        heldCheck(profile.check, v, redactor(v, profile.redact).scrub, direct),
+      check: (v) => {
+        masking = null;
+        masking = {
+          value: v,
+          red: redactor(v, profile.redact, { onFail: unsafe }),
+        };
+        return heldCheck(profile.check, v, masking.red.scrub, direct);
+      },
       shape: profile.shape,
       spacesInside: profile.spacesInside,
       onListening: (url) => tell({ type: "url", url }),
@@ -394,7 +454,9 @@ export function serveBroker() {
       minutes,
       value: result.value,
       home: m.home,
+      masking,
     });
+    masking = null;
     if (held.status !== "ok") {
       await tell({ type: "ended", status: held.status, message: held.message });
       process.exit(held.status === "bind-error" ? 4 : 1);
