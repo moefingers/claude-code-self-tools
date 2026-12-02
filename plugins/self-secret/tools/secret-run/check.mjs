@@ -133,7 +133,7 @@ async function httpCheck(check, value) {
   const headers = Object.fromEntries(
     Object.entries(check.headers ?? {}).map(([k, v]) => [
       k,
-      String(v).replaceAll("{value}", value),
+      String(v).replaceAll("{value}", () => value),
     ]),
   );
   const seconds = check.timeoutSeconds ?? 15;
