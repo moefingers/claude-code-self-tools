@@ -139,13 +139,16 @@ function filesUnder(dir) {
 }
 
 test("a hold takes one paste, and its first command runs through the broker, scrubbed", async () => {
-  const { form, accepted, result } = await startHold("0.5", [
+  // The tests from here to --end-hold's all use this hold, so it outlasts them: on Windows each run
+  // starts Windows PowerShell to read who owns the state folder, and on a busy machine those runs
+  // together take well over half a minute.
+  const { form, accepted, result } = await startHold("10", [
     process.execPath,
     leaker,
     "STAND_IN_KEY",
     "3",
   ]);
-  assert.match(form.body, /held in memory for 30 seconds/);
+  assert.match(form.body, /held in memory for 10 minutes/);
   assert.match(accepted.body, /Held until/);
   assert.equal(result.code, 3, "the command's exit code is the caller's");
   assertNoLeak(result.stdout + result.stderr, FAKE);
@@ -238,7 +241,7 @@ test("a command through a hold has the value in its one variable alone", async (
 test("--hold-status lists the hold, its time left and its uses, and nothing else", async () => {
   const { code, stdout, stderr } = await run(["--hold-status"]).done;
   assert.equal(code, 0);
-  assert.match(stdout, /stand-in\s+\d+ s left\s+3 uses/);
+  assert.match(stdout, /stand-in\s+\d+ min left\s+3 uses/);
   assert.match(
     stdout,
     /^\s+use 1\s+\d\d:\d\d:\d\d\s+node/m,
@@ -384,7 +387,8 @@ test("--end-hold ends it at once", async () => {
 });
 
 test("a hold ends by itself when its time is up", async () => {
-  const { result } = await startHold("0.05", [process.execPath, "-e", ""]);
+  const { form, result } = await startHold("0.05", [process.execPath, "-e", ""]);
+  assert.match(form.body, /held in memory for 3 seconds/);
   assert.equal(result.code, 0);
   const { pid } = record("stand-in");
   assert.ok(await gone(pid, 8000), "the broker exited at expiry");
