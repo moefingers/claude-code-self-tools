@@ -10,17 +10,25 @@ Each entry names a plugin and its version, as `version` in `plugins/<name>/.clau
   person gave it". How long has passed can't be told then. A prompt sent while the clock reads earlier than the refusal
   gives nothing, as before.
 - **Tests:**
-  - `plugins/self-switch/tests/input-go.test.ts`: two rows in the table of calls that may use a go: the clock moved back
-    before the refusal, the go not given; and before the giving, the go given.
+  - `plugins/self-switch/tests/input-go.test.ts`: four rows in the table of calls that may use a go: the clock moved back
+    before the refusal, the go not given, and at the refusal's own moment; before the giving, the go given, and at the
+    giving's own moment.
   - `scripts/input-go-wiring.test.mjs`:
     - It finds the plugin that holds the go from the code: the one hooks module that declares the go's state key, that
       plugin's `register.ts`.
-    - It reads each `$.state.set(inputGoKey, …)` call whole, across its lines, and holds its options to `{ ifVersion }`
-      written in the call: no `lasts`, no options held in a variable, no spread.
-    - It counts the waiver's key across every plugin's hooks modules, the `machine.ts` copies (which declare its type)
-      aside: exactly one mention, so a waiver in shorthand or with a quoted key counts too.
-    - It holds `spendGo` and `takeGo` to one declaration and one call each in `register.ts`.
-    - Eight new planted faults.
+    - It reads each `$.state.set(inputGoKey, …)` call whole, across its lines, and holds its options to `ifVersion`
+      alone, written in the call (`{ ifVersion }`, or `{ ifVersion: <a read> }`): no `lasts`, no options held in a
+      variable, no spread.
+    - It counts every mention of the go's state key: declared once, read twice, written three times, and named in no
+      other hooks module, its quoted name once across them all. So a write through an alias, a helper or another
+      spelling is found.
+    - It counts the waiver's key across every plugin's hooks modules, the `machine.ts` copies aside: exactly one
+      mention, so a waiver in shorthand or with a quoted key counts too. The shared `machine.ts` names it exactly six
+      times, in the waiver's type and its check, so it builds none.
+    - It holds `spendGo`, `takeGo` and `launchStep` (where the waiver is built) to one declaration and one call each in
+      `register.ts`; `launch_sessions` makes the one launch call, with the go it spent.
+    - Fifteen new planted faults, 24 in all; a table of the options a write may take; and a control: the offer written
+      across lines, with a trailing comma and a comment, passes.
 
 ## 2026-12-03: self-check 0.2.16, self-chrome 0.3.1, self-exit 0.1.16, self-restart 0.4.15, self-switch 0.6.0, self-wake 0.4.5: a launch the input idle refused opens on the person's own go, typed at the terminal
 
