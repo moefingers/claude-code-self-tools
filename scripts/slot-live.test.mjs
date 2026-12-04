@@ -1043,7 +1043,7 @@ describe("the probe's slots mode, and the launch's own run, against a running ru
     }
   })
 
-  test('the launch reads its floor in its own run: free memory under the floor, and the cap, refuse before anything is taken; so does input not idle', async () => {
+  test('the launch reads its floor in its own run: free memory under the floor, and the cap, refuse before anything is taken; input not idle refuses when the keyboard is heard, or could not be listened to, and goes on when it is quiet', async () => {
     const dirs = lab()
     const id = randomUUID()
     const input = change => ({ powershell: WINDOWS_POWERSHELL, kind: 'start', id, name: 'lane-x', folder: dirs.folder, claim: `launch:${randomUUID()}`, configDirs: [dirs.config], stateDir: dirs.state, where: { window: true }, checks: { floor: true, input: true, fresh: true }, maxSessions: 12, heavySlotRoot: null, tool: 'coordinator', ...change })
@@ -1051,9 +1051,32 @@ describe("the probe's slots mode, and the launch's own run, against a running ru
     assert.equal(machine.parseLaunch(low.stdout).refused?.code, 'memory', low.stdout + low.stderr)
     const cap = await underStub({ stub, work, env: envOf(dirs), script: () => noWindow(machine.launchScriptText(input({}))).replace('$needBytes = [math]::Max(', '$freeKb = [long]999999999; $needBytes = [math]::Max(').replace(/\$room -ge 12\b/, '$room -ge 0') })
     assert.equal(machine.parseLaunch(cap.stdout).refused?.code, 'cap', cap.stdout + cap.stderr)
-    const typing = await underStub({ stub, work, env: envOf(dirs), script: () => noWindow(machine.launchScriptText(input({ maxSessions: 40 }))).replace('$needBytes = [math]::Max(', '$freeKb = [long]999999999; $needBytes = [math]::Max(').replace('$idleMs = [ClaudeSelfToolsInput]::IdleMs()', '$idleMs = 1000') })
-    assert.equal(machine.parseLaunch(typing.stdout).refused?.code, 'input', typing.stdout + typing.stderr)
     assert.ok(!existsSync(machine.claimPath(dirs.state, id)), 'nothing taken')
+    // Input 1 s ago, under the 5 s that goes ahead unheard, so the keyboard is listened to. The listen answers `heard`
+    // (a key count, or -1 for a listen that failed) by this test's own edit of the text it runs: no person's keyboard,
+    // and nothing the plugin ships, sets either reading. Each line it edits is in the script once, so an edit that
+    // finds nothing fails here rather than running the real listen.
+    const read = '$idleMs = [ClaudeSelfToolsInput]::IdleMs()'
+    const listen = `[ClaudeSelfToolsInput]::KeyEvents(${machine.KEY_SAMPLE_MS})`
+    const launchText = () => noWindow(machine.launchScriptText(input({ maxSessions: 40 }))).replace('$needBytes = [math]::Max(', '$freeKb = [long]999999999; $needBytes = [math]::Max(')
+    const seen = launchText()
+    for (const line of [read, listen]) assert.equal(seen.split(line).length - 1, 1, `the launch script holds ${line} once`)
+    const recent = heard => launchText().replace(read, '$idleMs = 1000').replace(listen, String(heard))
+    // A key heard while it listened refuses, in the check's own words.
+    const typing = await underStub({ stub, work, env: envOf(dirs), script: () => recent(1) })
+    assert.deepEqual(machine.parseLaunch(typing.stdout).refused, { code: 'input', why: machine.INPUT_REFUSALS.typed }, typing.stdout + typing.stderr)
+    assert.ok(!existsSync(machine.claimPath(dirs.state, id)), 'nothing taken')
+    // A keyboard it couldn't listen to is not quiet.
+    const unheard = await underStub({ stub, work, env: envOf(dirs), script: () => recent(-1) })
+    assert.deepEqual(machine.parseLaunch(unheard.stdout).refused, { code: 'input', why: machine.INPUT_REFUSALS.unheard }, unheard.stdout + unheard.stderr)
+    assert.ok(!existsSync(machine.claimPath(dirs.state, id)), 'nothing taken')
+    // Recent input with no key heard goes ahead: past the input check to the claim and the window, which this test
+    // guards from opening, and the claim is given back.
+    const quiet = await underStub({ stub, work, env: envOf(dirs), script: () => recent(0) })
+    const went = machine.parseLaunch(quiet.stdout)
+    assert.equal(went.refused?.code, 'place', quiet.stdout + quiet.stderr)
+    assert.match(went.refused?.why ?? '', /a test never opens a window/)
+    assert.ok(!existsSync(machine.claimPath(dirs.state, id)), 'its claim given back')
   })
 
   test('D3: a heavy-slot root that is no folder is not free: the probe says it could not read it, floorOk waits, and the launch refuses in its own run', async () => {

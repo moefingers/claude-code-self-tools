@@ -708,22 +708,32 @@ test('reconnect in the terminal with a phone attached runs; one no longer drawn 
 // A read that fails under the Remote Control lock refuses like any other: the lock goes back at once, never left to go
 // stale, and the person and the model are told why.
 
+/**
+ * A read the engine refuses, as it reaches the plugin: the engine words the error with the plugin's name and the call
+ * before the refusal's own words.
+ */
+const engineRefused = (call: string, said: string) => `self-remote-control: ${call}: ${said}`
+
+/** A note the model is told, as it sits whole in what the session appended: a string value, bounded by its own quotes. */
+const asAppended = (note: string) => JSON.stringify(note)
+
 test("a reconnect whose surfaces can't be read: refused at the call, and at its turn's end nothing runs, the lock goes back at once, and it says why", async ($, on) => {
   const { commands, toasts, rc, clock, session, fails } = engine(on, { description: CONNECTED, panel: 'disconnects' })
   await $.session.start(start)
-  const unread = "`reconnect` runs only where Claude Code's terminal draws the session, and where this one is drawn couldn't be read (the surfaces are not served here), so reconnect isn't run."
-  fails.surfaces = 'the surfaces are not served here'
+  const unserved = 'the surfaces are not served here'
+  const unread = `\`reconnect\` runs only where Claude Code's terminal draws the session, and where this one is drawn couldn't be read (${engineRefused('$.session.surfaces', unserved)}), so reconnect isn't run.`
+  fails.surfaces = unserved
   expect((await $.tool.call({ tool: TOOL, action: 'reconnect', name: 'lane-x' })).deny).toBe(unread)
   // Read at the call, then unread right before the command.
   fails.surfaces = undefined
   expect((await $.tool.call({ tool: TOOL, action: 'reconnect', name: 'lane-x' })).deny).toBeUndefined()
-  fails.surfaces = 'the surfaces are not served here'
+  fails.surfaces = unserved
   await $.turn.complete({ ...answered, turnId: 't1' })
   await clock.advance(2001)
   expect(commands).toEqual([])
   expect(rc.description).toBe(CONNECTED)
   expect(toasts).toContain(`Remote Control not reconnected: ${unread}`)
-  expect(JSON.stringify(session.appended())).toContain("The Remote Control reconnect you queued did not run: `reconnect` runs only where Claude Code's terminal draws the session, and where this one is drawn couldn't be read")
+  expect(JSON.stringify(session.appended())).toContain(asAppended(`The Remote Control reconnect you queued did not run: ${unread}`))
   // The lock went back at once: a connect queued next takes it, well inside the 90 s a held lock stays fresh.
   fails.surfaces = undefined
   rc.description = NOT_CONNECTED
@@ -738,14 +748,15 @@ test("a reconnect whose reading fails at its turn's end: nothing runs, the lock 
   const { commands, toasts, rc, clock, session, fails } = engine(on, { description: CONNECTED, panel: 'disconnects' })
   await $.session.start(start)
   expect((await $.tool.call({ tool: TOOL, action: 'reconnect', name: 'lane-x' })).deny).toBeUndefined()
-  fails.list = 'the command list is not served here'
+  const unserved = 'the command list is not served here'
+  fails.list = unserved
   await $.turn.complete({ ...answered, turnId: 't1' })
   await clock.advance(2001)
   expect(commands).toEqual([])
   expect(rc.description).toBe(CONNECTED)
-  const unknown = `Can't tell whether Remote Control is connected: the remote-control command reads "no reading: the command list is not served here", which this plugin doesn't recognise. Run while connected, that command opens its panel and waits for the user, so it isn't run.`
+  const unknown = `Can't tell whether Remote Control is connected: the remote-control command reads "no reading: ${engineRefused('$.command.list', unserved)}", which this plugin doesn't recognise. Run while connected, that command opens its panel and waits for the user, so it isn't run.`
   expect(toasts).toContain(`Remote Control not reconnected: ${unknown}`)
-  expect(JSON.stringify(session.appended())).toContain("The Remote Control reconnect you queued did not run. Can't tell whether Remote Control is connected")
+  expect(JSON.stringify(session.appended())).toContain(asAppended(`The Remote Control reconnect you queued did not run. ${unknown}`))
   // The lock went back at once: a connect queued next takes it.
   fails.list = undefined
   rc.description = NOT_CONNECTED

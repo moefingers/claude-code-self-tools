@@ -498,13 +498,36 @@ describe('what a look runs', () => {
     // Nothing between the reckoning and the start but the refusal to start.
     expect(UPDATE_SCRIPT.slice(left, started).split('\n').filter(line => line !== '')).toHaveLength(2)
     expect(UPDATE_SCRIPT).toContain('$ended = -not $child.WaitForExit($left)')
-    // The whole limit is never waited from the child's start, and the only other waits are the fixed ones after the end.
+    // The whole limit is never waited from the child's start. The only other waits are the tree end's, each cut to what
+    // is left of its bound, and the fixed ones after it. Each argument is read whole, to the parenthesis that closes its
+    // call, nested ones counted, so the tree end's wait, which holds parentheses of its own, is read to its end.
     expect(UPDATE_SCRIPT).not.toContain('WaitForExit($limitMs)')
-    expect([...UPDATE_SCRIPT.matchAll(/\.(?:WaitForExit|Wait)\(([^)]*)\)/g)].map(m => m[1])).toEqual(['$left', '5000', '3000', '1000'])
-    // 15 s of room under the engine's timeout: the tree's end and those last waits (9 s at the most) fit in it.
+    const argumentsOf = (text: string, call: RegExp): string[] =>
+      [...text.matchAll(call)].map(found => {
+        const from = (found.index ?? 0) + found[0].length
+        let depth = 1
+        let at = from
+        while (at < text.length && depth > 0) {
+          if (text[at] === '(') depth += 1
+          else if (text[at] === ')') depth -= 1
+          at += 1
+        }
+        return depth === 0 ? text.slice(from, at - 1) : text.slice(from)
+      })
+    const waits = argumentsOf(UPDATE_SCRIPT, /\.(?:WaitForExit|Wait)\(/g)
+    expect(waits).toEqual(['$left', '[int][math]::Max(0, [math]::Min(1000, $endBy - $clock.ElapsedMilliseconds))', '3000', '1000'])
+    // The time past STEP_MS, read off the script: the tree end's bound ($endBy, every wait on an ended process cut to it),
+    // the process table's reads (each one's own timeout, once per read), and the output's last waits. 4 s + 2 x 3 s +
+    // 3 s + 1 s = 14 s, inside the 20 s COMMAND_MS leaves above STEP_MS; the 6 s left over are for Windows PowerShell's
+    // start before the first line and the CIM module's load at the first read.
+    const bound = Number(/^ *\$endBy = \$clock\.ElapsedMilliseconds \+ (\d+)$/m.exec(UPDATE_SCRIPT)?.[1])
+    const reads = (/^ *foreach \(\$read in ([\d, ]+)\) \{$/m.exec(UPDATE_SCRIPT)?.[1] ?? '').split(',').length
+    const readTimeouts = [...UPDATE_SCRIPT.matchAll(/-OperationTimeoutSec (\d+)/g)].map(found => Number(found[1]) * 1000)
+    expect([bound, reads, readTimeouts]).toEqual([4_000, 2, [3_000]])
+    const pastStep = bound + reads * (readTimeouts[0] ?? NaN) + Number(waits[2]) + Number(waits[3])
+    expect(pastStep).toBe(14_000)
+    expect(STEP_MS + pastStep).toBeLessThan(COMMAND_MS)
     expect(STEP_LEAST_MS).toBe(5_000)
-    expect(COMMAND_MS - STEP_MS).toBeGreaterThanOrEqual(15_000)
-    expect(5_000 + 3_000 + 1_000).toBeLessThan(COMMAND_MS - STEP_MS)
   })
 
   test('the script never takes a claude the folder it runs from could supply: for a project’s or a local scope none anywhere under it, for a step run from the home folder none directly in it', () => {
