@@ -1898,8 +1898,9 @@ async function wtRead($: EngineInterface, powershell: string, script: string, fa
 
 /**
  * launch_sessions: the list checked, the person's go when the call names one, placement.json's grid, Windows Terminal,
- * the probe, the plan; then, unless `plan`, the go spent, and each launch in turn (runGridSteps), until the person's
- * Stop (`signal`, the hook's own). Launches the input idle refused get a go of their own (input-go.ts), said last.
+ * the probe, the plan; then, unless `plan`, the go spent when the plan has a launch in it (one with none leaves it),
+ * and each launch in turn (runGridSteps), until the person's Stop (`signal`, the hook's own). Launches the input idle
+ * refused get a go of their own (input-go.ts), said last.
  */
 async function launchSessions($: EngineInterface, input: { readonly sessions?: unknown; readonly plan?: unknown; readonly go?: unknown }, signal?: AbortSignal): Promise<{ readonly result: string } | { readonly deny: string }> {
   const asked = sessionsOf(input.sessions)

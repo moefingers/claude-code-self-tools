@@ -14,9 +14,10 @@ Each entry names a plugin and its version, as `version` in `plugins/<name>/.clau
     `plugins/self-switch/hooks/input-go.ts` names the origins that count.
   - **A later call with `go: "<code>"`** opens those sessions, or some of them, with the input idle waived and every
     other check made as ever. The go waits 30 minutes for the person, lasts 10 once given, and counts in its own
-    conversation. The call that uses it spends it before its first launch, whatever its launches answer; of two calls
-    at once, one opens and the other is told the go changed; a call whose plan opens nothing leaves it. The log says
-    when it is given and when it is used, and each line it opened says so.
+    conversation. The call that uses it spends it before its first launch, whatever its launches answer; a call whose
+    plan opens nothing leaves it. Of two calls on one go, one opens; the other opens nothing, and is told the go
+    changed (when both read it before either spent it) or that it was used already (when it read it after). The log
+    says when it is given and when it is used, and each line it opened says so.
   - **It waives the input check alone.** A prompt typed at the terminal is only as strong as the terminal: anything
     that can type into it as the person can give a go. Installed plugins run in the same engine and can change what
     this plugin reads, so the go is only as strong as the plugins installed. `input-go.ts`'s header lists these limits.

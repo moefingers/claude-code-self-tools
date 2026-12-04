@@ -33,9 +33,14 @@
 //   transcript link; it doesn't say which transcript links submit a prompt. The links an assistant reply's text can
 //   hold are `https:`, `http:` and `file:` links, which the surface opens rather than submits (MarkdownProps.text, and
 //   the Markdown element: "its links are the surface's own, opened as it opens links"), so the declaration gives text
-//   Claude writes no way to become such a link, and doesn't rule out a link Claude Code draws itself. Claude Code's
-//   own guess at the next prompt (`prompt.suggest`, origin `suggestion`) can also put text in the empty box; taking
-//   it is still the person's Tab and Enter. Each is the person's own act.
+//   Claude writes no way to become such a link, and doesn't rule out a link Claude Code draws itself. A click is the
+//   person's own act.
+// - A suggested prompt that is sent is stamped `composer`. Claude Code's own guess at the next prompt is a
+//   `prompt.suggest` whose proposer is `suggestion` (PromptSuggestOrigin, who proposed it): it shows dim in the empty
+//   box, and "taking it puts it in the box for editing" (PromptSuggestInput.text). Sending it is then Enter at the
+//   prompt, and PromptOrigin has no `suggestion` kind, so the prompt is `composer` (read in Claude Code 2.1.314's
+//   declaration). A suggestion whose text is exactly the phrase, taken with Tab and sent with Enter, gives the go: the
+//   person's own keys, as with a link click above.
 // - Installed plugins run inside the same engine, and a hook of theirs can change what this plugin reads: a
 //   `prompt.submit` hook can rewrite a prompt's text, and a `state.set` or `state.get` hook can rewrite or forge the
 //   go this plugin keeps. The go is only as strong as the plugins installed beside it.
