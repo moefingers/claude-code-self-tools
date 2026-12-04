@@ -48,12 +48,28 @@ export type Folder = string | null
 export type Cancels = { key: string; count: number }
 
 /**
+ * The person's go for launches the input idle refused (hooks/input-go.ts): its code, the conversation it was issued in,
+ * the sessions it opens (each as goKey names it) and their names, when it was issued, the person's prompt that gave it
+ * (its origin and when), and when a call spent it. Kept in session state alone: Claude Code holds it in memory, and
+ * empties it at a /clear or a /resume.
+ */
+export type InputGo = {
+  readonly code: string
+  readonly conversation: string
+  readonly sessions: readonly string[]
+  readonly names: readonly string[]
+  readonly issuedAt: number
+  readonly given?: { readonly origin: string; readonly at: number }
+  readonly spentAt?: number
+}
+
+/**
  * The plugin's session state. #53, shared/hooks/classic.ts: `classic`, true once a classic hook reached this process
  * (Claude Code's built-in guard isn't loaded here); `started`, the conversation whose start this process took up,
- * so a reload doesn't take it again.
+ * so a reload doesn't take it again. `inputGo`: the person's go, while one waits or lasts (hooks/input-go.ts).
  */
 declare module 'claude-code' {
   interface PluginState {
-    'self-switch': { queued: Queued | null; folder: Folder; cancels: Cancels | null; classic: boolean | null; started: string | null }
+    'self-switch': { queued: Queued | null; folder: Folder; cancels: Cancels | null; classic: boolean | null; started: string | null; inputGo: InputGo | null }
   }
 }

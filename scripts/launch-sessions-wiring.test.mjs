@@ -18,7 +18,7 @@ function wiringProblems(hook, loop) {
   const need = (ok, what) => {
     if (!ok) problems.push(what)
   }
-  need(hook.includes("on('tool.call', { tool: LAUNCH_TOOL }, async ($, e, next) => {") && hook.includes('return launchSessions($, e as { sessions?: unknown; plan?: unknown }, next.signal)'), "the hook hands its own next.signal to launchSessions")
+  need(hook.includes("on('tool.call', { tool: LAUNCH_TOOL }, async ($, e, next) => {") && hook.includes('return launchSessions($, e as { sessions?: unknown; plan?: unknown; go?: unknown }, next.signal)'), "the hook hands its own next.signal to launchSessions")
   need(hook.includes('...(signal === undefined ? {} : { signal }),'), 'launchSessions hands the signal to the run')
   need(hook.includes('pause: stop => $.clock.sleep(LAUNCH_PAUSE_MS, stop === undefined ? undefined : { signal: stop }),'), 'the pause between launches takes the signal')
   need(loop.includes('const stopped = (): boolean => run.signal?.aborted === true') && loop.includes("    if (stopped()) {\n      lines.push(...rest(n, 'interrupted'))"), 'the run reads the signal before each step')

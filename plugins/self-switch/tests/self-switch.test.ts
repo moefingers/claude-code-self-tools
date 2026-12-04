@@ -3,7 +3,7 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import { GO_IDLE, idleWords, WHY_IDLE } from '../hooks/at-idle'
 import { go } from '../hooks/go'
-import type { AgentInfo, AgentStatus, On } from 'claude-code'
+import type { AgentInfo, AgentStatus, On, PromptOrigin } from 'claude-code'
 import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, launchScriptText, placementPath, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
 import { decode, ELSEWHERE, elsewhere, entry, ft, inSlot, LAUNCH, leftExit, machine, NOW, OTHER, PERMISSION_FLAGS, PROJECT, type RawProbe, REPO, T, under, W, X } from './fixtures'
 
@@ -145,6 +145,11 @@ type Options = {
   wtexe?: string
   /** The tabs, by title, whose launch is refused (`live`), as a conversation open elsewhere refuses it. */
   tabRefusals?: readonly string[]
+  /**
+   * The machine's input timer never goes idle (software that shares a keyboard and mouse keeps it busy): a launcher
+   * script that reads the input idle refuses `input`, as the launch script does; one with the input idle waived doesn't read it.
+   */
+  inputBusy?: boolean
 }
 
 /**
@@ -201,6 +206,7 @@ function engine(
     wt = 'wt 1.24.10921.0',
     wtexe = 'wtexe yes',
     tabRefusals = [],
+    inputBusy = false,
   }: Options = {},
 ) {
   const runs: Run[] = []
@@ -417,6 +423,8 @@ function engine(
     // A tab whose title is in tabRefusals: refused before wt starts it, its conversation open elsewhere (#91).
     const tabTitle = /^\s*\$env:CLAUDE_SELF_TOOLS_WT_TAB = '([^']*)'$/m.exec(script)?.[1]
     if (kind === 'launcher' && tabTitle !== undefined && tabRefusals.includes(tabTitle)) return ok('refused live it is open elsewhere: Claude Code 900 holds it (L1)\r\n')
+    // An input timer kept busy: a script that reads the input idle refuses, as its own lines would.
+    if (kind === 'launcher' && inputBusy && script.includes("Refuse 'input'")) return ok('refused input the machine had input 0 seconds ago, under the 60 a launch waits for\r\n')
     if (kind === 'probe') {
       if (probeFails !== undefined) return ok(probeFails, 1)
       const found = typeof world.probe === 'function' ? world.probe(script) : world.probe
@@ -3221,7 +3229,92 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     ]
     for (const [sessions, want] of bad) expect(String((await launchNow($, clock, { sessions })).deny)).toMatch(want)
     expect(String((await launchNow($, clock, { sessions: SESSIONS, plan: 'yes' })).deny)).toMatch(/`plan` is true or false/)
+    // A go is a code of its own shape, and a plan takes none.
+    for (const go of ['x', 'LAUNCH', 123, '7k3pq1']) expect(String((await launchNow($, clock, { sessions: SESSIONS, go })).deny)).toBe('Nothing opened: `go` is the code a refusal for input gave: 6 lowercase letters and digits.')
+    expect(String((await launchNow($, clock, { sessions: SESSIONS, plan: true, go: '7k3pqx' })).deny)).toBe('Nothing opened: `plan: true` opens nothing, so it takes no go.')
     expect(runs.filter(r => r.kind === 'launcher' || r.kind === 'probe' || r.kind === 'wt' || r.kind === 'wtexe')).toEqual([])
+  })
+
+  /** The go the last line of a refused call offers: its code. */
+  const offered = (said: readonly string[]): string => /`launch anyway ([a-hjkmnp-z2-9]{6})`/.exec(said.at(-1) ?? '')?.[1] ?? ''
+
+  test('input refuses every launch: the answer offers the person a go; their prompt typed here gives it, and one call with it opens them with that one check waived', async ($, on) => {
+    const { files, runs, clock, logs } = engine(on, { probe: stamped, inputBusy: true })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    const first = String((await launchNow($, clock, { sessions: SESSIONS })).result).split('\n')
+    expect(first.slice(1, 4)).toEqual(['alpha', 'beta', 'delta'].map(name => `${name}: not opened (input): the launcher refused: the machine had input 0 seconds ago, under the 60 a launch waits for.`))
+    expect(first).toHaveLength(5)
+    const code = offered(first)
+    expect(first[4]).toBe(
+      `Not opened for input on this machine in the last 60 seconds: alpha, beta, delta. To open them anyway, the person sends \`launch anyway ${code}\` as a prompt of its own, with nothing else in it, typed at this terminal, within 30 minutes; then call launch_sessions again with these sessions and go: "${code}". Every other check still holds, and the go opens them once.`,
+    )
+    // Before the person gives it, it opens nothing.
+    expect(String((await launchNow($, clock, { sessions: SESSIONS, go: code })).deny)).toBe(`Nothing opened: the go ${code} isn't given yet: the person sends \`launch anyway ${code}\` as a prompt of its own, with nothing else in it, typed at this terminal.`)
+    const before = runs.filter(r => r.kind === 'launcher').length
+    // The person types it at this terminal.
+    await $.prompt.submit({ text: `launch anyway ${code}`, wait: false, origin: { kind: 'composer' } })
+    expect(logs).toContain(`self-switch: the person's go ${code} was given, in a prompt typed at this terminal, for alpha, beta, delta; it opens them once, within 10 minutes.`)
+    const second = String((await launchNow($, clock, { sessions: SESSIONS, go: code })).result).split('\n')
+    expect(second).toHaveLength(4)
+    expect(second[0]).toBe('Ran 3 launches of the 3 sessions asked for, one at a time, in this order:')
+    const waived = new RegExp(`, after its own last look \\(the input idle waived by the person's go ${code}, given in a prompt typed at this terminal at \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2} UTC\\)\\.$`)
+    for (const line of second.slice(1)) expect(line).toMatch(waived)
+    expect(logs.filter(line => line.startsWith(`self-switch: launch_sessions opens alpha, beta, delta with the input idle waived by the person's go ${code}`))).toHaveLength(1)
+    // Each script of that call reads no input idle, and makes every other check.
+    const scripts = runs.filter(r => r.kind === 'launcher').slice(before).map(r => r.script ?? '')
+    expect(scripts).toHaveLength(3)
+    for (const s of scripts) {
+      expect(s).not.toContain("Refuse 'input'")
+      expect(s).not.toContain('GetLastInputInfo')
+      for (const refusal of ["Refuse 'memory'", "Refuse 'cap'"]) expect(s).toContain(refusal)
+    }
+    expect(scripts[0]).toContain("Refuse 'live'")
+    expect(scripts[1]).toContain("Refuse 'fresh'")
+    expect(scripts[2]).toContain("Refuse 'fresh'")
+    // Once: the same go opens nothing again.
+    expect(String((await launchNow($, clock, { sessions: SESSIONS, go: code })).deny)).toBe(`Nothing opened: the go ${code} was used already: a go opens its sessions once.`)
+    expect(runs.filter(r => r.kind === 'launcher').slice(before)).toHaveLength(3)
+  })
+
+  test("a prompt that isn't typed at this terminal, or that holds more than the phrase, gives no go", async ($, on) => {
+    const { files, runs, clock, logs } = engine(on, { probe: stamped, inputBusy: true })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    const first = String((await launchNow($, clock, { sessions: SESSIONS })).result).split('\n')
+    const code = offered(first)
+    expect(code).toMatch(/^[a-hjkmnp-z2-9]{6}$/)
+    const phrase = `launch anyway ${code}`
+    const prompts: [string, PromptOrigin][] = [
+      [phrase, { kind: 'bridge' }],
+      [phrase, { kind: 'plugin', name: 'other', asUser: true }],
+      [phrase, { kind: 'peer' }],
+      [phrase, { kind: 'unclassified' }],
+      [`what does this mean? ${first.at(-1) ?? ''}`, { kind: 'composer' }],
+      [`please ${phrase}`, { kind: 'composer' }],
+      [`${phrase} now`, { kind: 'composer' }],
+    ]
+    for (const [text, origin] of prompts) await $.prompt.submit({ text, wait: false, origin })
+    expect(logs.filter(line => line.includes(`go ${code} was given`))).toEqual([])
+    const before = runs.filter(r => r.kind === 'launcher').length
+    expect(String((await launchNow($, clock, { sessions: SESSIONS, go: code })).deny)).toMatch(new RegExp(`^Nothing opened: the go ${code} isn't given yet: `))
+    expect(runs.filter(r => r.kind === 'launcher')).toHaveLength(before)
+  })
+
+  test('a go opens only the sessions it was given for, and a refused call leaves it to use', async ($, on) => {
+    const { files, runs, clock } = engine(on, { probe: stamped, inputBusy: true })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    const code = offered(String((await launchNow($, clock, { sessions: SESSIONS })).result).split('\n'))
+    await $.prompt.submit({ text: ` Launch Anyway ${code.toUpperCase()} `, wait: false, origin: { kind: 'composer' } })
+    const before = runs.filter(r => r.kind === 'launcher').length
+    const gamma = { name: 'gamma', folder: REPO }
+    expect(String((await launchNow($, clock, { sessions: [SESSIONS[0], gamma], go: code })).deny)).toBe(`Nothing opened: the go ${code} wasn't given for gamma: it opens alpha, beta, delta alone, by name, id and folder.`)
+    expect(runs.filter(r => r.kind === 'launcher')).toHaveLength(before)
+    // A part of its sessions opens with it.
+    const said = String((await launchNow($, clock, { sessions: [SESSIONS[0]], go: code })).result).split('\n')
+    expect(said[1]).toMatch(new RegExp(`^alpha: .*\\(the input idle waived by the person's go ${code}, `))
+    expect(runs.filter(r => r.kind === 'launcher').slice(before).map(r => r.script ?? '').every(s => !s.includes("Refuse 'input'"))).toBe(true)
   })
 
   test('its description says it opens windows and tabs on the screen, and that plan: true opens nothing', async ($, on) => {
@@ -3230,5 +3323,6 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     const text = described.find(d => d.startsWith('Opens Windows Terminal windows')) ?? ''
     expect(text).toContain("on the person's screen")
     expect(text).toContain('`plan: true` opens nothing')
+    expect(text).toContain('Launches the input refused give the person a one-time go')
   })
 })
