@@ -133,6 +133,13 @@ test("the window's own command line, every argument Start-Process gives it: the 
 
 test('a launch runs for LAUNCH_RUN_MS, the machine code\'s, 10 s past LAUNCH_DEADLINE_MS: no plugin keeps a number of its own (N10)', () => {
   assert.equal(machine.LAUNCH_RUN_MS - machine.LAUNCH_DEADLINE_MS, 10_000)
+  // A launch that makes the input check gets its listen and its compile on top of both, the same on each; a waived
+  // check, or none, gets nothing.
+  assert.equal(machine.INPUT_CHECK_MS, machine.KEY_SAMPLE_MS + 2_000)
+  assert.deepEqual([{ input: true }, { input: { waivedBy: 'prompt:composer:7k3pqx' } }, {}, undefined].map(machine.inputCheckMs), [machine.INPUT_CHECK_MS, 0, 0, 0])
+  const switchText = readFileSync(join(ROOT, 'plugins', 'self-switch', 'hooks', 'register.ts'), 'utf8')
+  assert.ok(switchText.includes('timeoutMs: LAUNCH_RUN_MS + inputCheckMs(input.checks)'), "launch_sessions' run gets the input check's time")
+  assert.ok(switchText.includes('deadline: (await $.clock.now()) + LAUNCH_DEADLINE_MS + inputCheckMs(checks),'), "launch_sessions' deadline gets the input check's time")
   for (const plugin of ['self-switch', 'self-restart']) {
     const text = readFileSync(join(ROOT, 'plugins', plugin, 'hooks', 'register.ts'), 'utf8')
     assert.ok(/timeoutMs: LAUNCH_RUN_MS\b/.test(text), `${plugin} runs the launch for LAUNCH_RUN_MS`)

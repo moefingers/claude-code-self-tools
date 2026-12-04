@@ -53,6 +53,8 @@ test("the lock's two scripts are self-remote-control's, byte for byte, pinned by
 
 test("how a script runs is the shared machine code's: the bootstrap, the call, Windows PowerShell's path, the state folder, the folder check", () => {
   assert.equal(scripts.STDIN_BOOTSTRAP, machine.STDIN_BOOTSTRAP)
+  assert.equal(scripts.PSMODULEPATH_RESET, machine.PSMODULEPATH_RESET)
+  assert.equal(scripts.UPDATE_SCRIPT.split('\n').find(line => line !== '' && !line.startsWith('#')), machine.PSMODULEPATH_RESET, "the module path's reset is the script's first line")
   assert.equal(scripts.STDIN_BOOTSTRAP, rcLock.STDIN_BOOTSTRAP)
   const ps = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
   assert.deepEqual(scripts.powershellCall(ps, scripts.UPDATE_SCRIPT), machine.powershellCall(ps, scripts.UPDATE_SCRIPT))
@@ -127,11 +129,11 @@ function place() {
   const [bin, home, repo] = [join(dir, 'bin'), join(dir, 'home'), join(dir, 'repo')]
   const npm = join(home, 'AppData', 'Roaming', 'npm')
   for (const d of [bin, npm, join(dir, 'empty'), join(repo, 'tools')]) mkdirSync(d, { recursive: true })
-  // The stand-in: says its arguments and its folder; told to, it starts a child that writes a mark 11 s on, runs a bare `node`, or fails.
+  // The stand-in: says its arguments and its folder; told to, it starts a child that writes a mark 15 s on, runs a bare `node`, or fails.
   const standIn = ['@echo off', 'echo stand-in args: %*', 'echo stand-in cwd: %CD%', 'if "%STAND_IN_LATE%"=="1" ( cmd /c ""%~dp0late.cmd"" )', 'if "%STAND_IN_NODE%"=="1" ( node --version )', 'if "%STAND_IN_FAIL%"=="1" (', '  echo progress before it failed', '  echo Error: the stand-in failed 1>&2', '  exit /b 7', ')', 'echo stand-in done', 'exit /b 0', ''].join('\r\n')
   writeFileSync(join(bin, 'claude.cmd'), standIn)
   writeFileSync(join(npm, 'claude.cmd'), standIn)
-  writeFileSync(join(bin, 'late.cmd'), ['@echo off', 'ping -n 12 127.0.0.1 >nul', 'echo late> "%STAND_IN_MARK%"', ''].join('\r\n'))
+  writeFileSync(join(bin, 'late.cmd'), ['@echo off', 'ping -n 16 127.0.0.1 >nul', 'echo late> "%STAND_IN_MARK%"', ''].join('\r\n'))
   // The repository's own: none of them may ever run.
   writeFileSync(join(repo, 'node.cmd'), '@echo off\r\necho REPO NODE RAN\r\n')
   writeFileSync(join(repo, 'claude.cmd'), '@echo off\r\necho REPO CLAUDE RAN\r\n')
@@ -262,14 +264,20 @@ test('a command whose time runs out is ended with every process it started, and 
   const { run, market, dir } = place()
   const wait = ms => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
   const withLimit = ms => scripts.UPDATE_SCRIPT.split(`$limitMs = ${scripts.STEP_MS}`).join(`$limitMs = ${ms}`)
-  assert.notEqual(withLimit(7_000), scripts.UPDATE_SCRIPT)
-  // In time: the command's child writes its mark 11 s on, and the command ends by itself.
+  // The limit for a command that is started and then runs out: 5 s more than the least a start needs, so a slow
+  // PowerShell start on a busy machine still starts it; the stand-in's child (15 s) outlasts it by 5 s.
+  const OVER_MS = scripts.STEP_LEAST_MS + 5_000
+  assert.notEqual(withLimit(OVER_MS), scripts.UPDATE_SCRIPT)
+  // In time: the command's child writes its mark 15 s on, and the command ends by itself.
   const marks = [1, 2, 3].map(n => join(dir, `mark-${n}.txt`))
   const inTime = run(market, { env: { STAND_IN_LATE: '1', STAND_IN_MARK: marks[0] } })
   assert.deepEqual([inTime.reply, existsSync(marks[0])], [{ code: 0, line: 'stand-in done' }, true])
-  // The same script with 7 s in all (the figure is the only change): started, and ended with its child, 7 s from the script's own start.
+  // The same script with OVER_MS in all (the figure is the only change): started, and ended with its child, OVER_MS from
+  // the script's own start. The command is ended first, so it never runs its next line (`echo stand-in done`) after
+  // its child ends.
   const started = Date.now()
-  const over = run(market, { script: withLimit(7_000), env: { STAND_IN_LATE: '1', STAND_IN_MARK: marks[1] } })
+  const over = run(market, { script: withLimit(OVER_MS), env: { STAND_IN_LATE: '1', STAND_IN_MARK: marks[1] } })
+  const overEnded = Date.now()
   assert.deepEqual([over.reply, over.code], ['ended', 95])
   assert.ok(over.out.includes('stand-in args: plugin marketplace update zz-stand-in'))
   assert.ok(!over.out.includes('stand-in done'))
@@ -280,7 +288,28 @@ test('a command whose time runs out is ended with every process it started, and 
   const never = run(market, { script: withLimit(3_000), env: { STAND_IN_LATE: '1', STAND_IN_MARK: marks[2] } })
   assert.deepEqual([never.reply, never.code, never.out.includes('stand-in')], ['ended', 95, false])
   assert.ok(Date.now() - begun < 30_000)
-  // Past the moment either child would have written its mark: neither did.
-  wait(9_000)
+  // The proof that the command was started and then ended before it finished is above: its arguments' line, and no
+  // `stand-in done`. The marks add that its child was ended too: a child still running started before the over run
+  // ended, so it would write its mark within 15 s of that; past that moment (with 1 s to spare), neither child did.
+  wait(Math.max(0, 16_000 - (Date.now() - overEnded)))
   assert.deepEqual(marks.slice(1).map(mark => existsSync(mark)), [false, false])
+})
+
+test("run from a terminal that puts PowerShell 7's modules first, a command out of time is still ended with its child: the script resets the module path first, so the tree's read works", { skip: SKIP }, () => {
+  const { run, market, dir } = place()
+  const wait = ms => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files'
+  const systemRoot = process.env.SystemRoot ?? 'C:\\Windows'
+  const sevenFirst = [join(programFiles, 'PowerShell', 'Modules'), join(programFiles, 'PowerShell', '7', 'Modules'), join(systemRoot, 'system32', 'WindowsPowerShell', 'v1.0', 'Modules')].join(';')
+  const limit = scripts.STEP_LEAST_MS + 5_000
+  const script = scripts.UPDATE_SCRIPT.split(`$limitMs = ${scripts.STEP_MS}`).join(`$limitMs = ${limit}`)
+  const mark = join(dir, 'mark-seven.txt')
+  const over = run(market, { script, env: { STAND_IN_LATE: '1', STAND_IN_MARK: mark, PSModulePath: sevenFirst } })
+  const overEnded = Date.now()
+  assert.deepEqual([over.reply, over.code], ['ended', 95], `${over.out}${over.err}`)
+  assert.ok(over.out.includes('stand-in args: plugin marketplace update zz-stand-in'))
+  assert.ok(!over.out.includes('stand-in done'))
+  // Its child was found in the process table and ended: past the moment it would have written its mark, it didn't.
+  wait(Math.max(0, 16_000 - (Date.now() - overEnded)))
+  assert.equal(existsSync(mark), false)
 })

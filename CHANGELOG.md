@@ -2,6 +2,203 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-04: self-check 0.2.17, self-chrome 0.3.2, self-exit 0.1.17, self-hierarchy 0.1.6, self-remote-control 0.4.8, self-restart 0.4.16, self-switch 0.6.2, self-wake 0.4.6, self-update 0.1.1: a launch waits for typing, not for the mouse; one go opens a refused call's sessions over several calls; launch_sessions is served at tool.run too; self-update ends a command from the top down; Remote Control connects under the session's own name from the first connect, and reconnects under it
+
+- **The input check (the shared launcher, all six plugins that carry it).** A launch of another process waited for 60 s
+  with no input of any kind, so a person using the mouse kept every launch refused. Its purpose is narrower: no new
+  window opens under someone typing, so keystrokes never land in it. The check now, in the launch's own run
+  (`inputVerdict`, `INPUT_LINES`):
+  - With the machine's input idle at least 5 s (`INPUT_QUIET_MS`), the launch goes ahead.
+  - Under 5 s, the launch listens to the keyboard for 3 s (`KEY_SAMPLE_MS`), and a key event in that time refuses it.
+    The mouse, the wheel and clicks never refuse: the mouse isn't listened to at all.
+  - The listener is a Raw Input one (`INPUT_CS`'s `KeyEvents`): a message-only window registered for the keyboard
+    alone (usage page 1, usage 6) with `RIDEV_INPUTSINK`, so it hears keys whichever window has the focus. It counts
+    events and records nothing typed: it reads each event's header alone (`GetRawInputData` with `RID_HEADER`: its
+    kind), never the key or a character. It counts every key event, one a program sends too (a software KVM, a
+    remote-control tool or an on-screen keyboard), so a person typing through one is heard. It sets no hook, so it
+    can't block or delay a key. On every path it removes its registration, and answers a failed listen when that
+    removal fails, and destroys its window; its loop reads the clock between events too, so a stream of keys can't
+    hold it past its 3 s.
+  - One class, one compile (`INPUT_CS`, `INPUT_CS_LINES`): the idle read and the listener share one Add-Type, so a
+    launch runs one csc compile for the check, and the probe the same class.
+  - The check runs last of a launch's checks, right before its deadline's check and its claim (after the slot, NOT
+    LIVE, the new id and a first prompt's checks), so the keyboard is heard as close as it can be to the window's
+    opening.
+  - Its time is its own: a launch that makes the check gets `INPUT_CHECK_MS` (the 3 s listen and an estimated 2 s for
+    the compile) on top of both its deadline and its caller's run (`inputCheckMs`), which stay 10 s apart.
+    `launch_sessions` passes it on; a launch the person's go waived gets none.
+  - A reading of the idle, or a listen, that fails refuses. A last input stamped later than the tick count reads as
+    idle 0 (`idleMsOf`), never as a wrap to about 49.7 days, and the launch then listens. Typing in a window run as
+    administrator may not reach the listener.
+  - The refusals' words are `INPUT_REFUSALS`, one place for the script and the verdict: "the person typed on this
+    machine in the last 3 seconds; a launch waits until the keyboard rests, so keystrokes don't land in its new window";
+    "the keyboard could not be listened to, and that is not quiet"; "the machine's input idle could not be read, and
+    that is not idle".
+  - The probe reads the idle as before. `pickLaunchTransport` waits for input (`wait: 'input'`) only when the idle
+    can't be read (`inputReadable`, in place of `inputIdle`); a short idle is the launch's own run to check.
+    `INPUT_IDLE_MS` is gone.
+  - The person's go (`checks.input: { waivedBy }`) waives the whole check, the listen included, and nothing else.
+  - The other five plugins carry the new copy and change nothing else.
+- **One go per refused call, each session once (self-switch).** A call whose launches the input check refused offers
+  one go for all of them, as before. Once given, any number of calls may start with it within its 10 minutes (a call
+  that starts in time runs to its end): each names some or all of its sessions, and each session opens with it once
+  at most. A call spends the sessions its plan launches, before its first launch, whatever those launches answer and
+  even when Esc stops one before it runs; a session the grid had no place for stays the go's. A call that names a
+  session the go opened already opens nothing, and says which (`opened <names> already: it opens each of its sessions
+  once`). `InputGo.spentAt` is now `used`, the sessions spent (`usedFor`); a go 0.6.1 kept and spent, under the same
+  state key, reads as every session opened (`usedOf`). The refusal's line (its fallback too), the log and the tool's
+  description say so; a launch opened with the go says "the input check waived".
+- **launch_sessions is served at tool.run too (self-switch).** A call of a tool a plugin registered that no hook of
+  the plugin answers reaches Claude Code's tool server for that plugin, which answers "<plugin> registered the tool
+  <name> but no hook answered this call: add on("tool.run", …) to the plugin". The tool is still served at `tool.call`,
+  ahead of the permission check, and now at `tool.run` too (`serveLaunch`): a call answered at `tool.call` never runs,
+  so never reaches `tool.run`, and a call that does reach it is served there. The README says what the message means
+  when it still appears: the plugin's hooks were not running in that session at that moment (Claude Code passes a
+  plugin's hooks over while they are unloaded, reloading or not admitted), and `/reload-plugins` loads them again.
+- **self-update ends a command out of time from the top down (self-update 0.1.1).** It ended the command's tree with
+  `taskkill /T /F`, which could end a child before its parent: a command then ran its next step after its child had
+  ended, before it was ended itself. The script now reads the tree from the process table by parent id and start time
+  (a process counts as a child only when it started no earlier than its parent), ends the command first, then each
+  process before the ones it started, each waited for (up to 1 s each, 4 s in all), and reads the table a second time
+  for one started meanwhile. Each is checked and ended through a handle opened before its check and held until both
+  reads are done, so no ended process's id can pass to another before the second read, and only when its start time
+  is within 1 ms of the table's. Every start time is held in UTC ticks, for the tree and the checks alike (the table
+  gives it to the microsecond, Process to 100 ns, and a change of summer time moves neither). In the second read, a
+  process the first read found brings its children into the tree only when the script confirmed it (the command, or a
+  start time that matched), so a process under a reused id is never taken for one; a process the second read finds
+  brings in its own, from the same table, so a child and its own child that both started after the first read are
+  ended. One ended, or found not to be it, is never looked at again. Left running: a process whose parent had ended
+  before the read that would have found it, one under a process the first read couldn't confirm, and one started after
+  the second read. It ends them itself (`Process.Kill`) and runs no other program.
+  Its first line now resets PSModulePath to Windows PowerShell 5.1's own folders (`PSMODULEPATH_RESET`, the shared
+  machine code's, word for word), so the tree's read works from a terminal that puts PowerShell 7's modules first.
+  Ending a tree takes about 15 s at the most (the reads, the first loading the CIM module, the ends and the output's
+  last reads), inside the plugin's own 20 s of room over the command's 55 s.
+- **Remote Control under the session's own name, from the first connect (the shared launcher, self-restart,
+  self-switch, self-remote-control 0.4.8).** Every launch and every resume that turns Remote Control on passes
+  `--remote-control <name>`, so the session connects under its canonical name and needs no reconnect:
+  - `launch()`'s `remoteControl` goes to every place, always under a name: the window hands `claude-launch.ps1
+    -RemoteControl <name>` (never bare); a slot's record carries `rc` and a tab's line `-RemoteControl <name>`, which the
+    slot runner hands on; the claude wrapper's ticket carries `rc`, which the wrapper passes as `--remote-control <name>`
+    beside its `--resume`. `true` is a start's own name; a resume names one (`true` throws). A first prompt's file stays
+    a plain window's alone.
+  - Never `--name` beside `--resume`: Claude Code 2.1.336's `claude --help` gives `-n, --name` and `-r, --resume` each
+    alone, and nothing says the two may go together. A resume's name goes to Remote Control alone; the launcher, the
+    wrapper and `checkLaunch` say so where the resume's arguments are built.
+  - self-restart and self-switch carry the session's kept custom title (self-remote-control's `title`, read, never
+    written) through a restart or a switch out of the process, when it is a session name and the session reads
+    connected or the setting for all sessions is on (`readRemoteControl`, `remoteTitle`, `remoteAtMove`). An in-place
+    switch keeps the process, and its Remote Control. With no such title, nothing changes. A read of that title the
+    engine refuses is said in the log, in its own words, and the move goes on passing Remote Control no name: a
+    process it places connects only if the setting for all sessions connects it, under a title Claude Code gives.
+  - launch_sessions reads the setting for all sessions once per call: when it is on, each tab carries
+    `-RemoteControl` under its session's own name (a resume's passed, a start's its own), so Claude Code, which
+    connects every session then, connects each under its name from the first connect.
+  - The claude wrapper writes pane file version 4 (`PANE_VERSION`) and passes a ticket's `rc`; a tab of an older wrapper
+    is passed over for such a move (`paneRemote`, in `pickTransport` and `pickLaunchTransport`), and the launch reads the
+    pane file itself and refuses `pane` for one. Version 3 still takes every other move (`PANE_LOOKS_VERSION`).
+  - Pins moved: `claude-wrapper.ps1` (`WRAPPER_SCRIPT_SHA256` 245e33a4fe3f6abbdedd63b28bbd3faa55b6d0e204dc411856ed58229382e303),
+    `claude-launch.ps1` version 8 (its `$WrapperSha256` and comments; `LAUNCH_SCRIPT_SHA256`
+    b0d2c5c350150854fb626a4aa0fcec75201a3e84fb06e890e3c16727858b87ef), `claude-slot.ps1` runner version 3
+    (`SLOT_SCRIPT_SHA256` 752d2b07f53b1a361f4d4c9892abc4a916f0db714d5015369ef4a23e5c7b0744) and `claude-layout.ps1`, which
+    pins the runner (`LAYOUT_SCRIPT_SHA256` 99d0f931327123ae685d31de59b7e8a630c1471105c0f071c1aae9b38aa146c3). Copy the
+    slot runner again and restart the slot panes; copy the wrapper again into a profile that dot-sources it.
+  - self-remote-control's `remote_control` gains `reconnect`, for a session connected under the wrong title: once the
+    turn ends, under the Remote Control lock, it runs `/remote-control` while connected, which opens the Remote Control
+    panel for the person to choose Disconnect this session (the only disconnect Claude Code offers), then connects again
+    titled `name` once the session reads not connected, within 60 seconds; else nothing more runs, and it says so. That
+    panel is Claude Code's terminal's: in VS Code and the Desktop app the command disconnects at once, with no choice
+    (VS Code's takes no name), so `reconnect` refuses in a session the terminal doesn't draw (`$.session.surfaces()`), at
+    the call and again right before the command; surfaces that can't be read refuse too. It refuses no `name`, a name
+    not of the session-name shape, a session not connected (use `connect`), an unknown reading (a reading that fails is
+    one), no command, and a subagent. Refused at its turn's end, it gives the lock back at once and says why. `rename`
+    then `reconnect` in one turn renames to the reconnect's name, then reconnects; a `rename` after a `reconnect` in the
+    same turn is refused, as it would change the name the reconnect was given and checked. `connect` still never runs
+    the command while connected. self-hierarchy 0.1.6's reference says so.
+- **Tests:**
+  - `scripts/placement-rules.test.mjs`, `inputCheck` (in place of `inputIdle`): the decision table, every row in one
+    run (an idle of 5 s, of an hour, under 5 s with no key, with one key and with keys held, a failed listen, no
+    listen, an unread idle with and without keys); the idle's clamp (5 s ago, now, 1 ms ahead, ahead across the wrap);
+    the probe's reading and the pick's wait; the script's lines in order, in the same words as `INPUT_REFUSALS`, the
+    listen and its refusals inside the block that runs under 5 s, one Add-Type for it all; the listener's
+    registration, its header-only read, its count of every key event, its clock in the inner loop, its removal
+    checked; and no hook, key, character or mouse read anywhere. `floorScript`: the check after the slot, NOT LIVE
+    and a tab's first prompt, right before the deadline and the claim. `inputWaiver` now also holds that a waiver
+    leaves the listen out. Sixteen planted faults, in place of the three for the old rule.
+  - `scripts/input-check-live.test.mjs` (Windows only): `INPUT_CS` compiled by one Add-Type in Windows PowerShell
+    5.1, one class; its idle read answering a reading; its listen, for 300 ms, answering a count with no error; and
+    the launch's own lines (`INPUT_LINES`) answering go or one of `INPUT_REFUSALS`' words, never a failed read or
+    listen. It sends no key: a test that did would type into the window that has the focus. Each of its scripts resets
+    the module path first, as the launch's do.
+  - `scripts/command-lines.test.mjs`: `INPUT_CHECK_MS` and `inputCheckMs`, and `launch_sessions` passing them to its
+    deadline and its run.
+  - `plugins/self-switch/tests/input-go.test.ts`: the use table gains the rest opened by a later call (in time, at
+    the last moment, past it), a session opened already beside the rest, every session opened, and a go 0.6.1 kept,
+    spent and not; `usedFor` spends the sessions named, each once, and spends nothing for a call that launches
+    nothing; `usedOf` reads a go 0.6.1 spent as every session opened.
+  - `plugins/self-switch/tests/self-switch.test.ts`: one go for the whole refused call, a part opened with it, the
+    rest by a later call, and a session opened already refused; a go past its 10 minutes refusing the rest; every call
+    of `launch_sessions` answered by the plugin's own hook under the name it registered, at `tool.call` and at
+    `tool.run`, with a test hook beneath each that must hear none of them.
+  - `scripts/launch-sessions-wiring.test.mjs`: both serving hooks hand their own `next.signal` to the one serving;
+    two new planted faults. `scripts/input-go-wiring.test.mjs`: the spend takes the sessions the plan launches; one
+    new planted fault.
+  - `plugins/self-switch/tests/launch.test.ts`: `ANOTHER` is typed `LaunchChecks`, so `input` is `true` and not a
+    `boolean`; `claude plugin validate --strict` refused the file's six uses of it.
+  - `plugins/self-update/tests/update-logic.test.ts`: the module path's reset first; the tree ended from the top down,
+    in order, each through a handle held until both reads are done and closed after them, by its start time to 1 ms,
+    each once over both reads, waited for; each member keeping the read that found it, and in the second read one the
+    first read found bringing in its children only when confirmed; every start time taken in UTC ticks where it is read
+    (three conversions, no other read of a start time), for the tree and the checks alike; no program run by `&`, no
+    `taskkill`, no match by the second or in local time; and a model of the rule, read by read (an id another process
+    took, within 1 ms, gone already, a member that ended on its own whose id went to another process that started a
+    child under it, left alone, a confirmed member's late child, ended, a child and its child both first in the second
+    read, both ended, the same with the child gone by its check, its own child still ended, and an ended id still its
+    own in the second read, not ended twice), which refuses a world that gives a held id to another process.
+    `scripts/self-update.test.mjs`: the reset equal to the machine code's and first; the command that runs out gets 5 s
+    more than the least a start needs (10 s), its child 15 s, so a slow start on a busy machine still starts it; it
+    still must not run its next line after its child ends (the proof), and neither child writes its mark within 15 s of
+    the run's end; and the same run from a terminal that puts PowerShell 7's modules first.
+  - Remote Control's name: `plugins/self-switch/tests/launch.test.ts`, every place a launch goes carrying it (the
+    ticket's `rc`, a slot's record's `rc` for a resume and a start, a tab's and a named window's `-RemoteControl <name>`,
+    the named window's plain fallback and the window's `-RemoteControl $rcName`, `'auto'` both ways), never a bare
+    `-RemoteControl`; `true` on a resume throwing, and `name` on one; a prompt's file still a plain window's alone; the
+    launch's own read of pane file version 4 before the claim; `pickLaunchTransport` passing over a version 3 tab for
+    it. `plugins/self-switch/tests/machine.test.ts`: pane file version 4, `paneRemote`, `pickTransport`'s `remote`, the
+    ticket's `rc` read in the wrapper's order and words, and `paneTicket` writing it. `scripts/claude-wrapper.test.mjs`:
+    a ticket's `rc` resumed as `--resume <id> --remote-control <name>`, two tickets refused for it, and two planted
+    faults (the name dropped, the check removed). `scripts/slot-runner.test.mjs`: the runner's `-RemoteControl` and a
+    record's `rc` checked and handed to the launcher, never an argument of its own; five planted faults.
+    `scripts/slot-live.test.mjs`: a record's `rc` and a tab's `-RemoteControl` reaching claude beside `--resume`, and a
+    name of another shape refused. `scripts/launch-live.test.mjs`: a tab of pane file version 3 refused for a ticket
+    with `rc`, version 4 taking it. `scripts/claude-launch.test.mjs`: pane file version 4, and the wrapper's `rc` rule.
+  - The carried title: `plugins/self-restart/tests/self-restart-pane.test.ts`, a restart with Remote Control connected
+    (or on for all sessions) and the session titled with a session name: the ticket's `rc` for a version 4 tab, the
+    window's and the slot's record's for a version 3 one (the log and the row saying why), and no name when Remote
+    Control is off, the title is no session name, or there is none. `plugins/self-switch/tests/self-switch.test.ts`, the
+    same through a switch: the window, the slot's record, a version 4 tab, a version 3 tab passed over, on for all
+    sessions, in place (nothing launched), and no name when there is none to give. In both, the test engine's
+    `state.get` hook asked exactly once for `{ plugin: 'self-remote-control', key: 'title' }`, and a refused read said
+    in the log, with the move passing Remote Control no name. The switch's engine lists no Remote Control and the
+    setting off by default, so no test reads the machine's settings.
+  - launch_sessions: `plugins/self-switch/tests/self-switch.test.ts`, the setting on (each tab's line ending
+    `-RemoteControl <its name>`, a resume's and a start's, no `-Name` on the resume) and off (none), read once per call,
+    and not at all for `plan: true`. `scripts/input-go-wiring.test.mjs`: launchStep's one call, with the setting.
+  - The reconnect: `plugins/self-remote-control/tests/self-remote-control.test.ts`, its two steps (the panel opened
+    while connected, then once the person disconnects, `/remote-control <name>`), no one choosing Disconnect within 60
+    seconds (nothing more runs, the lock goes back, the resume says so), its refusals, rename then reconnect in one
+    turn, the panel's command refused, an interrupted turn, and `connect` still never running the command while
+    connected; refused where the terminal doesn't draw the session (VS Code, the Desktop app, none), run with a phone
+    attached, and refused at its turn's end once the terminal is gone; a rename after a reconnect refused, the
+    reconnect keeping its name; surfaces that can't be read refused at the call, and at the turn's end, with the lock
+    given back at once (a connect queued next takes it); and a reading that fails at the turn's end, the same.
+- **Not yet seen live:** no run on Windows has listened to a keyboard through this check, or ended a command's tree
+  from the top down outside the test's stand-in. Nor has a resumed session been seen to connect under the name
+  `--remote-control <name>` gives it beside `--resume` (Claude Code's docs put that name first for a session's title),
+  or `reconnect`'s panel been driven in a real terminal, or its refusal read from a VS Code or Desktop session's
+  surfaces. Nor has a restart or a switch read self-remote-control's kept title through Claude Code's own `state.get`:
+  the tests serve it from the test engine's hook (a refusal there is said in the log, and the move passes no name).
+
 ## 2026-12-03: self-switch 0.6.1: a go counts as lapsed while the clock reads earlier than its offer or its giving; the go's wiring test reads each write whole and every plugin's hooks
 
 - **A clock that moved back.** A go waits 30 minutes for the person, then lasts 10 once given. While the clock reads

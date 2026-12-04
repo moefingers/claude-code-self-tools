@@ -7,7 +7,7 @@
 // plugin already installed from it, in every scope it is installed in, with Claude Code's own `claude plugin` commands.
 // The commands' words are fixed (scripts.ts, UPDATE_SCRIPT); the only parts that vary are a marketplace's name, a
 // plugin's name and a scope, each checked to a strict shape here and again in the script. A command whose time runs out
-// is ended by the script, with every process it started (Windows' own taskkill, the one other program this runs), and
+// is ended by the script, with every process it started, from the top down (scripts.ts, UPDATE_SCRIPT), and
 // looks that can't reach a named marketplace, in a row, stretch the wait to the next (lookEveryMs); a plugin's own update
 // failing never does.
 //

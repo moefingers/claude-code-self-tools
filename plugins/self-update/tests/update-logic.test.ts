@@ -6,7 +6,7 @@
 // one), what a failing command's line keeps of a secret, and what update_status says. The script that runs a command is
 // held to its text here; scripts/self-update.test.mjs runs it by a real Windows PowerShell where there is one.
 import { describe, expect, test } from 'claude-code/testing'
-import { COMMAND_MS, ENDED, INSIDE, LOCK_STALE_MS, NAME_SHAPE, NO_CLAUDE, REFUSED, RENEW_AFTER_MS, RUN_GRACE_MS, STEP_LEAST_MS, STEP_MS, TAKE_SCRIPT, UPDATE_SCRIPT } from '../hooks/scripts'
+import { COMMAND_MS, ENDED, INSIDE, LOCK_STALE_MS, NAME_SHAPE, NO_CLAUDE, PSMODULEPATH_RESET, REFUSED, RENEW_AFTER_MS, RUN_GRACE_MS, STEP_LEAST_MS, STEP_MS, TAKE_SCRIPT, UPDATE_SCRIPT } from '../hooks/scripts'
 import {
   agoSaid,
   autoUpdateOf,
@@ -315,7 +315,7 @@ describe('what a look runs', () => {
     expect(UPDATE_SCRIPT.split('$words = ').length - 1).toBe(3)
     const refusal = UPDATE_SCRIPT.indexOf(`if ($null -eq $words) { '${REFUSED}'; exit 96 }`)
     expect(refusal).toBeGreaterThan(UPDATE_SCRIPT.indexOf('-ccontains $scope'))
-    for (const later of ['Get-Command', 'Test-Path', '.Start()', 'taskkill']) expect(UPDATE_SCRIPT.indexOf(later), later).toBeGreaterThan(refusal)
+    for (const later of ['Get-Command', 'Test-Path', '.Start()', '.Kill()']) expect(UPDATE_SCRIPT.indexOf(later), later).toBeGreaterThan(refusal)
   })
 
   test('the script starts the command once, as a child it can end, and ends its whole tree when its time runs out; nothing else is started', () => {
@@ -324,17 +324,168 @@ describe('what a look runs', () => {
     expect(UPDATE_SCRIPT).toContain('$start.UseShellExecute = $false')
     expect(UPDATE_SCRIPT).toContain("$start.EnvironmentVariables['NoDefaultCurrentDirectoryInExePath'] = '1'")
     expect(UPDATE_SCRIPT).toContain('$child.StandardInput.Close()')
-    expect(UPDATE_SCRIPT).toContain("& (Join-Path ([Environment]::SystemDirectory) 'taskkill.exe') /T /F /PID $child.Id")
     expect(UPDATE_SCRIPT).toContain(`[Console]::Out.WriteLine('${ENDED}')`)
-    // One start of a process, one program called by `&` (taskkill, to end a tree), and no other way to run one.
+    // One start of a process, no program called by `&`, and no other way to run one: the tree is ended by the script's
+    // own hand (Process.Kill), never by taskkill /T, whose order let a command run its next line once a child had ended.
     expect(UPDATE_SCRIPT.split('.Start()').length - 1).toBe(1)
-    expect(UPDATE_SCRIPT.split('\n').filter(line => !line.startsWith('#') && /(?:^|[\s{(;|])&\s/.test(line))).toEqual([expect.stringContaining('taskkill.exe')])
+    expect(UPDATE_SCRIPT.split('\n').filter(line => !line.trimStart().startsWith('#') && /(?:^|[\s{(;|])&\s/.test(line))).toEqual([])
+    expect(UPDATE_SCRIPT).not.toContain('taskkill')
+  })
+
+  test('a command out of time is ended from the top down: the command first, each process before the ones it started, each waited for; the tree read twice', () => {
+    const lines = UPDATE_SCRIPT.split('\n').map(line => line.trim())
+    const at = (text: string): number => lines.findIndex(line => line.includes(text))
+    // The tree: the command, then each process whose parent is in it and that started no earlier than its parent (an id
+    // Windows gave to a later process is never taken for one of them), read twice; each member keeps the read that found it.
+    expect(lines).toContain('$tree = @(@{ Id = [int]$child.Id; Root = $true; Born = [datetime]::MinValue.Ticks; Held = $false; Read = 1 })')
+    expect(lines).toContain('foreach ($read in 1, 2) {')
+    expect(lines).toContain('try { $table = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, CreationDate -OperationTimeoutSec 3) } catch { }')
+    // Ended in the tree's order (the command first, a parent before its children), each once: one ended or found not to
+    // be it in the first read is never looked at in the second. In the second, a member the first read found brings in
+    // its children only when it was confirmed; one the second read finds brings in its own.
+    const order = [
+      '$handles = @()',
+      'foreach ($read in 1, 2) {',
+      '$parent = $tree[$i]',
+      'if ($parent.Read -lt $read -and -not $parent.Held) { continue }',
+      '$parentBorn = $parent.Born',
+      'if ($parent.Root) { try { $parentBorn = $child.StartTime.ToUniversalTime().Ticks } catch { } }',
+      'if ($inTree.ContainsKey($id) -or [int]$p.ParentProcessId -ne $parent.Id -or $p.CreationDate -isnot [datetime]) { continue }',
+      '$born = $p.CreationDate.ToUniversalTime().Ticks',
+      'if ($born -ge $parentBorn) { $tree += @{ Id = $id; Root = $false; Born = $born; Held = $false; Read = $read }; $inTree[$id] = $true }',
+      'foreach ($member in $tree) {',
+      'if ($done.ContainsKey($member.Id)) { continue }',
+      '$done[$member.Id] = $true',
+      // The command through the handle its start gave; every other through a handle opened here and kept in $handles
+      // until both reads are done, so no ended member's id can pass to another process before the second read.
+      'if ($member.Root) { $proc = $child } else { $proc = [Diagnostics.Process]::GetProcessById($member.Id); [void]$proc.Handle; $handles += $proc }',
+      // Its start time within 10000 ticks (1 ms) of the table's, in UTC ticks, whole numbers.
+      'if ($member.Root -or [math]::Abs($proc.StartTime.ToUniversalTime().Ticks - $member.Born) -le 10000) {',
+      '$member.Held = $true',
+      '$proc.Kill()',
+      '[void]$proc.WaitForExit([int][math]::Max(0, [math]::Min(1000, $endBy - $clock.ElapsedMilliseconds)))',
+      // Every handle closed only after both reads.
+      'foreach ($held in $handles) { try { $held.Dispose() } catch { } }',
+    ]
+    const places = order.map(at)
+    expect(order.filter((_, i) => (places[i] ?? -1) < 0)).toEqual([])
+    expect(places).toEqual([...places].sort((a, b) => a - b))
+    // The handles close after the reads' loop ends: the line just before it closes that loop.
+    const closing = places.at(-1) ?? -1
+    expect(lines[closing - 1]).toBe('}')
+    // All inside the out-of-time branch, before the output is passed on and ENDED said.
+    expect(at('if ($ended) {')).toBeLessThan(places[0] ?? -1)
+    expect(closing).toBeLessThan(at('try { if ($out.Wait(3000))'))
+    expect(UPDATE_SCRIPT.split('.Kill()').length - 1).toBe(1)
+    expect(UPDATE_SCRIPT.split('.Dispose()').length - 1).toBe(1)
+    // No looser match: no start time compared by the second or in local time, and no id looked at twice. Every start
+    // time is taken in UTC ticks where it is read (the command's, each table row's, each process's at its check), and
+    // only ticks are compared, for the tree and the checks alike.
+    expect(UPDATE_SCRIPT).not.toContain('TotalSeconds')
+    expect(UPDATE_SCRIPT).not.toContain('TotalMilliseconds')
+    expect(UPDATE_SCRIPT).not.toContain('foreach ($one in')
+    expect(UPDATE_SCRIPT.split('ToUniversalTime()').length - 1).toBe(3)
+    expect(UPDATE_SCRIPT.split('ToUniversalTime().Ticks').length - 1).toBe(3)
+    expect(UPDATE_SCRIPT.split('.StartTime').length - 1).toBe(2)
+    expect(UPDATE_SCRIPT.split('.CreationDate').length - 1).toBe(2)
+  })
+
+  test('the tree end, as a model of its rules: which processes it ends, read by read, as ids end and are given again', () => {
+    // The script's rule, as a pure function here, in moments: each read takes the process table as it stands then; a
+    // member is confirmed when it is the command or the process now under its id started within 1 ms of the table's
+    // start, and is ended then; its handle is held until both reads are done, so its id is given to no other process
+    // before the second read. Each member keeps the read that found it: in the second read, one the first read found
+    // brings in its children only when it was confirmed, and one the second read finds brings in its own; each id is
+    // looked at once. A world that hands on an id the script holds after the first read can't be, and is answered
+    // with why: under that id, the second read and the checks after it see the process the handle holds, or none.
+    type Proc = { id: number; parent: number; born: number }
+    type World = { reads: [Proc[], Proc[]]; now: [Record<number, number>, Record<number, number>] }
+    const ends = (world: World): number[] | string => {
+      const tree: { id: number; root: boolean; born: number; held: boolean; read: number }[] = [{ id: 10, root: true, born: -Infinity, held: false, read: 0 }]
+      const done = new Set<number>()
+      const out: number[] = []
+      /** The ids whose handles the script holds once the first read is done, each with the start of the process it holds. */
+      const handles = new Map<number, number>()
+      for (const read of [0, 1] as const) {
+        if (read === 1) {
+          for (const [id, born] of handles) {
+            const now = world.now[1][id]
+            const listed = world.reads[1].find(p => p.id === id)
+            if ((now !== undefined && now !== born) || (listed !== undefined && listed.born !== born)) return `id ${id} is held, so no other process can have it`
+          }
+        }
+        for (let i = 0; i < tree.length; i++) {
+          const parent = tree[i]!
+          if (parent.read < read && !parent.held) continue
+          for (const p of world.reads[read]) {
+            if (!tree.some(m => m.id === p.id) && p.parent === parent.id && p.born >= parent.born) tree.push({ id: p.id, root: false, born: p.born, held: false, read })
+          }
+        }
+        for (const m of tree) {
+          if (done.has(m.id)) continue
+          done.add(m.id)
+          const now = world.now[read][m.id]
+          if (now === undefined && !m.root) continue
+          if (read === 0 && now !== undefined) handles.set(m.id, now)
+          if (m.root || Math.abs((now ?? 0) - m.born) <= 1) {
+            m.held = true
+            out.push(m.id)
+          }
+        }
+      }
+      return out
+    }
+    const COMMAND = { id: 10, parent: 1, born: 0 }
+    const rows: [string, World, number[]][] = [
+      ['the command and its child, as read', { reads: [[COMMAND, { id: 11, parent: 10, born: 5000 }], []], now: [{ 10: 0, 11: 5000 }, {}] }, [10, 11]],
+      ['a child whose id another process took before its check (started 2 ms later): left alone', { reads: [[COMMAND, { id: 11, parent: 10, born: 5000 }], []], now: [{ 10: 0, 11: 5002 }, {}] }, [10]],
+      ['within 1 ms: ended', { reads: [[COMMAND, { id: 11, parent: 10, born: 5000 }], []], now: [{ 10: 0, 11: 5001 }, {}] }, [10, 11]],
+      ['one gone already: nothing to end', { reads: [[COMMAND, { id: 11, parent: 10, born: 5000 }], []], now: [{ 10: 0 }, {}] }, [10]],
+      // M (500) ended on its own before its check, its id given to U, and U's child C named 500 its parent: C is no
+      // child of the tree's, and is left alone, since M was never confirmed.
+      [
+        'M ends, its id goes to U, U starts C under 500: C is left alone',
+        { reads: [[COMMAND, { id: 500, parent: 10, born: 100 }], [{ id: 500, parent: 7, born: 900 }, { id: 600, parent: 500, born: 950 }]], now: [{ 10: 0, 500: 900 }, { 600: 950 }] },
+        [10],
+      ],
+      // M confirmed and ended in the first read, its handle held: its id goes to no one, so the 500 the second read
+      // finds as a parent is M's own; its child, started before M ended, is ended too.
+      [
+        'M confirmed and ended, its handle held: a child of M the first read missed is ended in the second',
+        { reads: [[COMMAND, { id: 500, parent: 10, born: 100 }], [{ id: 600, parent: 500, born: 150 }]], now: [{ 10: 0, 500: 100 }, { 600: 150 }] },
+        [10, 500, 600],
+      ],
+      // M confirmed and ended in the first read, its handle held; between the first read and M's end, M started C and C
+      // started G. The second read finds both: C under M's id, which no other process can have, and G under C's, which
+      // that same table shows from C's start. Both are ended, C first.
+      [
+        "C and G both first in the second read: M's child C brings in its own child G, and both are ended",
+        { reads: [[COMMAND, { id: 500, parent: 10, born: 100 }], [{ id: 600, parent: 500, born: 150 }, { id: 700, parent: 600, born: 160 }]], now: [{ 10: 0, 500: 100 }, { 600: 150, 700: 160 }] },
+        [10, 500, 600, 700],
+      ],
+      // The same, with C gone by its check and its id given to another process: C's check fails, and G, C's child in the
+      // table, is ended on its own check.
+      [
+        "C gone by its check, its id given on: C is left alone, and G, C's child in the table, is ended",
+        { reads: [[COMMAND, { id: 500, parent: 10, born: 100 }], [{ id: 600, parent: 500, born: 150 }, { id: 700, parent: 600, born: 160 }]], now: [{ 10: 0, 500: 100 }, { 600: 9000, 700: 160 }] },
+        [10, 500, 700],
+      ],
+      // 11 ended in the first read, its handle held: its id is still its own in the second, and it is not ended twice.
+      ['the second read: an id ended in the first is never looked at again', { reads: [[COMMAND, { id: 11, parent: 10, born: 5000 }], [{ id: 12, parent: 10, born: 6000 }]], now: [{ 10: 0, 11: 5000 }, { 11: 5000, 12: 6000 }] }, [10, 11, 12]],
+    ]
+    const wrong = rows.map(([name, world, want]) => [name, want, ends(world)] as const).filter(([, want, got]) => JSON.stringify(want) !== JSON.stringify(got))
+    expect(wrong.map(([name, want, got]) => `${name}: ${JSON.stringify(got)}, not ${JSON.stringify(want)}`)).toEqual([])
+    // A world that gives a held id to another process can't be, and the model says so: at a check, or in the table.
+    expect(ends({ reads: [[COMMAND, { id: 11, parent: 10, born: 5000 }], [{ id: 12, parent: 10, born: 6000 }]], now: [{ 10: 0, 11: 5000 }, { 11: 9999, 12: 6000 }] })).toBe('id 11 is held, so no other process can have it')
+    expect(ends({ reads: [[COMMAND, { id: 11, parent: 10, born: 5000 }], [{ id: 11, parent: 3, born: 9999 }]], now: [{ 10: 0, 11: 5000 }, {}] })).toBe('id 11 is held, so no other process can have it')
   })
 
   test('the script’s time counts from its own first line, so the engine’s timeout can never come before the tree is ended', () => {
-    // The stopwatch is the first thing the script does, before a variable is read or a claude looked for.
+    // The module path's reset is the first thing the script does (so its Get-CimInstance runs under a terminal that puts
+    // PowerShell 7's modules first), the stopwatch the second, before a variable is read or a claude looked for.
     const lines = UPDATE_SCRIPT.split('\n').filter(line => line !== '' && !line.startsWith('#'))
-    expect(lines[0]).toBe('$clock = [Diagnostics.Stopwatch]::StartNew()')
+    expect(lines[0]).toBe(PSMODULEPATH_RESET)
+    expect(lines[1]).toBe('$clock = [Diagnostics.Stopwatch]::StartNew()')
     expect(UPDATE_SCRIPT).toContain(`$limitMs = ${STEP_MS}`)
     expect(UPDATE_SCRIPT).toContain(`$leastMs = ${STEP_LEAST_MS}`)
     // What the command gets is what is left of the limit; with less than the least left it is never started, and the script says ENDED.
@@ -347,13 +498,36 @@ describe('what a look runs', () => {
     // Nothing between the reckoning and the start but the refusal to start.
     expect(UPDATE_SCRIPT.slice(left, started).split('\n').filter(line => line !== '')).toHaveLength(2)
     expect(UPDATE_SCRIPT).toContain('$ended = -not $child.WaitForExit($left)')
-    // The whole limit is never waited from the child's start, and the only other waits are the fixed ones after the end.
+    // The whole limit is never waited from the child's start. The only other waits are the tree end's, each cut to what
+    // is left of its bound, and the fixed ones after it. Each argument is read whole, to the parenthesis that closes its
+    // call, nested ones counted, so the tree end's wait, which holds parentheses of its own, is read to its end.
     expect(UPDATE_SCRIPT).not.toContain('WaitForExit($limitMs)')
-    expect([...UPDATE_SCRIPT.matchAll(/\.(?:WaitForExit|Wait)\(([^)]*)\)/g)].map(m => m[1])).toEqual(['$left', '5000', '3000', '1000'])
-    // 15 s of room under the engine's timeout: the tree's end and those last waits (9 s at the most) fit in it.
+    const argumentsOf = (text: string, call: RegExp): string[] =>
+      [...text.matchAll(call)].map(found => {
+        const from = (found.index ?? 0) + found[0].length
+        let depth = 1
+        let at = from
+        while (at < text.length && depth > 0) {
+          if (text[at] === '(') depth += 1
+          else if (text[at] === ')') depth -= 1
+          at += 1
+        }
+        return depth === 0 ? text.slice(from, at - 1) : text.slice(from)
+      })
+    const waits = argumentsOf(UPDATE_SCRIPT, /\.(?:WaitForExit|Wait)\(/g)
+    expect(waits).toEqual(['$left', '[int][math]::Max(0, [math]::Min(1000, $endBy - $clock.ElapsedMilliseconds))', '3000', '1000'])
+    // The time past STEP_MS, read off the script: the tree end's bound ($endBy, every wait on an ended process cut to it),
+    // the process table's reads (each one's own timeout, once per read), and the output's last waits. 4 s + 2 x 3 s +
+    // 3 s + 1 s = 14 s, inside the 20 s COMMAND_MS leaves above STEP_MS; the 6 s left over are for Windows PowerShell's
+    // start before the first line and the CIM module's load at the first read.
+    const bound = Number(/^ *\$endBy = \$clock\.ElapsedMilliseconds \+ (\d+)$/m.exec(UPDATE_SCRIPT)?.[1])
+    const reads = (/^ *foreach \(\$read in ([\d, ]+)\) \{$/m.exec(UPDATE_SCRIPT)?.[1] ?? '').split(',').length
+    const readTimeouts = [...UPDATE_SCRIPT.matchAll(/-OperationTimeoutSec (\d+)/g)].map(found => Number(found[1]) * 1000)
+    expect([bound, reads, readTimeouts]).toEqual([4_000, 2, [3_000]])
+    const pastStep = bound + reads * (readTimeouts[0] ?? NaN) + Number(waits[2]) + Number(waits[3])
+    expect(pastStep).toBe(14_000)
+    expect(STEP_MS + pastStep).toBeLessThan(COMMAND_MS)
     expect(STEP_LEAST_MS).toBe(5_000)
-    expect(COMMAND_MS - STEP_MS).toBeGreaterThanOrEqual(15_000)
-    expect(5_000 + 3_000 + 1_000).toBeLessThan(COMMAND_MS - STEP_MS)
   })
 
   test('the script never takes a claude the folder it runs from could supply: for a project’s or a local scope none anywhere under it, for a step run from the home folder none directly in it', () => {

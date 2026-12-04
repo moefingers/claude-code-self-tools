@@ -78,7 +78,16 @@ type Options = {
   launcher?: 'window' | 'slot' | 'slot-late' | 'no-wt'
   /** A subagent starts while the pane script or the launcher runs: the restart stops right before its exit. */
   agentDuring?: boolean
+  /** The session's kept custom title, self-remote-control's `title` (which the restart reads, never writes); left out, never read here. */
+  title?: string | null
+  /** The read of that title refused, with this reason (as the engine refuses a read it can't serve). */
+  titleFails?: string
+  /** This session's Remote Control, by the remote-control command's description, and the setting for all sessions; left out, neither is listed here. */
+  rc?: { readonly state: 'connected' | 'not connected'; readonly forAll?: boolean }
 }
+
+/** The engine's own row owner, as the /config list names it. */
+const ENGINE = { plugin: 'engine', tier: 'core' } as const
 
 /** The slot runner a `slot` launcher found: its id, and the claim it took. */
 const SLOT = '20-134062345678901240'
@@ -104,7 +113,7 @@ const listed = (a: { description: string; status: AgentStatus }, i: number): Age
 })
 
 /** The engine beneath the plugin; and what it was asked to run and say. */
-function engine(on: On, { token = TOKEN, pane = PANE, probe = probeOf(), paneScript: answer = 'writes', crons = [], exit = 'exits', launcher = 'window', agentDuring = false }: Options = {}) {
+function engine(on: On, { token = TOKEN, pane = PANE, probe = probeOf(), paneScript: answer = 'writes', crons = [], exit = 'exits', launcher = 'window', agentDuring = false, title, titleFails, rc }: Options = {}) {
   const prompts: string[] = []
   const agents: AgentInfo[] = []
   const scripts: string[] = []
@@ -163,6 +172,25 @@ function engine(on: On, { token = TOKEN, pane = PANE, probe = probeOf(), paneScr
   })
   on('agent.list', () => ({ value: agents }))
   on('classic.SessionStart', () => ({}))
+  // self-remote-control's kept title, as its owner keeps it, each read of another plugin's value recorded as the engine
+  // got it; and this session's Remote Control, as the engine lists it.
+  const foreignReads: { plugin: string; key: string; id?: string }[] = []
+  if (title !== undefined || titleFails !== undefined) {
+    on('state.get', (_, e, next) => {
+      if (e.plugin === 'self-restart') return next(e)
+      foreignReads.push({ plugin: e.plugin, key: e.key, ...(e.id === undefined ? {} : { id: String(e.id) }) })
+      if (e.plugin !== 'self-remote-control' || e.key !== 'title') return next(e)
+      return titleFails !== undefined ? { deny: titleFails } : { value: { value: title ?? null, version: 1 } }
+    })
+  }
+  if (rc !== undefined) {
+    on('command.list', () => ({
+      value: [{ name: 'remote-control', description: rc.state === 'connected' ? 'Disconnect Remote Control' : 'Control this session from your phone or claude.ai/code', source: 'builtin' as const }],
+    }))
+    on('config.list', () => ({
+      value: [{ key: 'remoteControl', label: 'Remote Control for all sessions', kind: 'choice', value: rc.forAll === true ? 'true' : 'false', options: ['true', 'false', 'default'], provider: ENGINE, isLocked: false }],
+    }))
+  }
   on('prompt.submit', (_, e) => {
     prompts.push(e.text)
     return { text: e.text }
@@ -209,7 +237,7 @@ function engine(on: On, { token = TOKEN, pane = PANE, probe = probeOf(), paneScr
   })
   /** The rows the model reads, as text. */
   const rows = () => session.appended().flatMap(row => ((row as { message?: { content?: { text?: unknown }[] } }).message?.content ?? []).map(block => String(block.text)))
-  return { scripts, kinds, described, commands, toasts, logs, writes, files, held, world, clock, session, rows, prompts }
+  return { scripts, kinds, described, commands, toasts, logs, writes, files, held, world, clock, session, rows, prompts, foreignReads }
 }
 
 const start = { cwd: REPO, surface: 'terminal', isInteractive: true } as const
@@ -341,13 +369,101 @@ test("the resumed session releases the tab's claim, once", async ($, on) => {
   expect(scripts[1]).toContain(`$lock.by -cne '${claimOf(scripts[0])}'`)
 })
 
+// The session's kept custom title, carried through the restart: Remote Control comes up under it in the process the
+// restart places, from its first connect, when it is on (connected now, or on for all sessions) and the title is a
+// session name. Never --name beside --resume: the name rides on Remote Control alone.
+
+/** A pane file of the current wrapper (version 4), which passes a ticket's Remote Control name beside its resume. */
+const PANE_4 = JSON.stringify({ v: 4, pid: 20, started: SHELL_STARTED })
+/** A pane file of the wrapper before it (version 3), which passes none. */
+const PANE_3 = JSON.stringify({ v: 3, pid: 20, started: SHELL_STARTED })
+
+test("Remote Control connected, the session titled lane-x: the tab's ticket carries the name, for a wrapper of pane file version 4", async ($, on) => {
+  const { scripts, kinds, commands, logs, clock, foreignReads } = engine(on, { pane: PANE_4, title: 'lane-x', rc: { state: 'connected' } })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(kinds).toEqual(['pane'])
+  // The one read of another plugin's value, as the engine gets it: exactly self-remote-control's title, once, no family id.
+  expect(foreignReads).toEqual([{ plugin: 'self-remote-control', key: 'title' }])
+  const by = claimOf(scripts[0])
+  expect(scripts).toEqual([launchScriptText({ ...launchFor(by, { pane: { token: TOKEN } }), remoteControl: 'lane-x' })])
+  const written = /^\s*\$text = '(\{.+\})'$/m.exec(scripts[0] ?? '')?.[1] ?? ''
+  expect(JSON.parse(written)).toEqual({ v: 1, token: TOKEN, resume: ID, by, dir: REPO, at: AT, configDirs: ['C:\\Users\\u\\.claude'], rc: 'lane-x' })
+  // The launch itself reads the pane file for it, before the claim, whatever the restart judged.
+  expect(scripts[0]).toContain('s claude wrapper is not of pane file version 4, which passes the Remote Control name beside its resume')
+  // No --name rides with the resume: the ticket has no field for one.
+  expect(written).not.toMatch(/"name"/)
+  expect(commands).toEqual(['exit'])
+  expect(logs.some(l => l.includes("claude wrapper isn't used"))).toBe(false)
+})
+
+test("Remote Control connected, a wrapper of pane file version 3, which passes no name: the tab is passed over, and the window carries -RemoteControl lane-x; the log and the row say why", async ($, on) => {
+  const { scripts, kinds, logs, rows, clock } = engine(on, { pane: PANE_3, title: 'lane-x', rc: { state: 'connected' } })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(kinds).toEqual(['launcher'])
+  // 'auto': this pane's slot's record carries rc, the window claude-launch.ps1 -RemoteControl $rcName.
+  expect(scripts).toEqual([launchScriptText({ ...launchFor(claimOf(scripts[0]), 'auto'), remoteControl: 'lane-x' })])
+  expect(scripts[0]).toContain("rc = 'lane-x'; configDirs = [object[]]$configDirs;")
+  const why = "this tab's claude wrapper is an older one (its pane file is version 3), which passes no Remote Control name on its resume, and this move turns Remote Control on under the session's name: copy the current claude-wrapper.ps1 into place"
+  expect(logs).toContain(`this tab's claude wrapper isn't used: ${why}. A new window resumes the session.`)
+  expect(rows().at(-1)).toContain(`It restarted in a new window, not in its tab through the claude wrapper: ${quoted(why)}.`)
+})
+
+test('Remote Control on for all sessions, though not connected now: the name goes all the same', async ($, on) => {
+  const { scripts, kinds, clock } = engine(on, { pane: PANE_4, title: 'lane-x', rc: { state: 'not connected', forAll: true } })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(kinds).toEqual(['pane'])
+  expect(scripts).toEqual([launchScriptText({ ...launchFor(claimOf(scripts[0]), { pane: { token: TOKEN } }), remoteControl: 'lane-x' })])
+})
+
+test("a read of self-remote-control's kept title the engine refuses: said in the log, in its own words, and the restart goes on with no name", async ($, on) => {
+  const { scripts, kinds, logs, clock, foreignReads } = engine(on, { pane: PANE_3, titleFails: 'another plugin\'s value is not served here', rc: { state: 'connected' } })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(foreignReads).toEqual([{ plugin: 'self-remote-control', key: 'title' }])
+  const said = logs.filter(l => l.startsWith("self-remote-control's kept title for this session couldn't be read ("))
+  expect(said).toHaveLength(1)
+  expect(said[0]).toMatch(/another plugin's value is not served here[\s\S]*\), so the restart passes Remote Control no name: the process it places connects only if the setting for all sessions connects it, under a title Claude Code gives\.$/)
+  // No name, so a wrapper of pane file version 3 keeps its tab, and nothing of Remote Control rides on the ticket.
+  expect(kinds).toEqual(['pane'])
+  expect(scripts).toEqual([launchScriptText(launchFor(claimOf(scripts[0]), { pane: { token: TOKEN } }))])
+})
+
+for (const [name, options] of [
+  ['Remote Control off in the session and for all sessions', { pane: PANE_3, title: 'lane-x', rc: { state: 'not connected', forAll: false } }],
+  ['a kept title that is no session name', { pane: PANE_3, title: 'Auth refactor', rc: { state: 'connected' } }],
+  ['no kept title', { pane: PANE_3, title: null, rc: { state: 'connected' } }],
+] as const) {
+  test(`${name}: no Remote Control name anywhere, and a wrapper of pane file version 3 keeps its tab, as before`, async ($, on) => {
+    const { scripts, kinds, logs, clock } = engine(on, options)
+    await $.session.start(start)
+    await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+    await $.turn.complete(answered)
+    await clock.advance(1000)
+    expect(kinds).toEqual(['pane'])
+    expect(scripts).toEqual([launchScriptText(launchFor(claimOf(scripts[0]), { pane: { token: TOKEN } }))])
+    expect(scripts[0]).not.toMatch(/RemoteControl|"rc"/)
+    expect(logs.some(l => l.startsWith('the restart turns no Remote Control on under a name: '))).toBe(true)
+  })
+}
+
 const SHELL_21 = JSON.stringify({ v: 2, pid: 21, started: SHELL_STARTED })
 for (const [name, options, why] of [
   ['no CLAUDE_PANE_TOKEN (not started through the wrapper)', { token: '' }, undefined],
   ['a pane file naming another PowerShell than claude.exe\'s parent', { pane: SHELL_21 }, "the tab's claude wrapper (PowerShell 21) is not the parent of claude.exe 100; pwsh.exe 20 is"],
   ['a pane file whose process started at another time', { pane: JSON.stringify({ v: 2, pid: 20, started: '134062345698901240' }) }, "the tab's pane file names process 20, but that process started at another time (another process took its id)"],
   ['no pane file', { pane: null }, `this tab's pane file (${STATE}\\panes\\${TOKEN}.json) can't be read`],
-  ['a pane file of another shape', { pane: '{"v":2}' }, "this tab's pane file is not { v: 3, pid, started }"],
+  ['a pane file of another shape', { pane: '{"v":2}' }, "this tab's pane file is not { v: 4, pid, started }"],
   [
     'a version 1 pane file (an older wrapper, without the claim check and the last look), though its PowerShell is the parent',
     { pane: JSON.stringify({ v: 1, pid: 20, started: SHELL_STARTED }) },

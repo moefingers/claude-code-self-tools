@@ -198,6 +198,34 @@ describe('the launch script, run under a stub claude.exe', { skip: !isWindows &&
     }
   })
 
+  test("a ticket carrying Remote Control's name: a tab of pane file version 3 is refused before the claim; version 4 takes it, the name in its ticket", async () => {
+    for (const [v, code] of [
+      [3, 'pane'],
+      [4, undefined],
+    ]) {
+      const dirs = lab()
+      const id = randomUUID()
+      const token = randomUUID()
+      mkdirSync(join(dirs.state, 'panes'), { recursive: true })
+      writeFileSync(machine.panePath(dirs.state, token), JSON.stringify({ v, pid: 1, started: '1' }))
+      const ran = await underStub({
+        stub,
+        work,
+        env: envOf(dirs),
+        script: self => machine.launchScriptText(launchInput(dirs, { id, configDirs: [dirs.config], where: { pane: { token } }, waitForExit: { pid: self.pid, created: self.created }, now: Date.now(), deadline: Date.now() + 60_000, remoteControl: 'lane-x' })),
+      })
+      const answer = machine.parseLaunch(ran.stdout)
+      if (code === undefined) {
+        assert.equal(answer.launched?.transport, 'pane', ran.stdout + ran.stderr)
+        assert.equal(JSON.parse(readFileSync(machine.paneTicketPath(dirs.state, token), 'utf8')).rc, 'lane-x')
+      } else {
+        assert.equal(answer.refused?.code, code, ran.stdout + ran.stderr)
+        assert.match(answer.refused?.why ?? '', /pane file version 4, which passes the Remote Control name beside its resume/)
+        assert.ok(!existsSync(machine.claimPath(dirs.state, id)), 'refused before the claim')
+      }
+    }
+  })
+
   test("'auto' with no slot: the launcher put in place at its hash's own name, and the copy for use by hand, before the deadline refuses it (F2)", async () => {
     const dirs = lab()
     const id = randomUUID()
@@ -716,14 +744,14 @@ describe("a window's launch, end to end: the interpreter it chose, the wrapper's
     const { opened } = r
     assert.equal(opened.runs.length, 2, opened.out)
     const [first, second] = opened.runs
-    // (a) claude.exe right under the window's PowerShell, a fresh token, the pane file (version 3, hosted) naming that process.
+    // (a) claude.exe right under the window's PowerShell, a fresh token, the pane file (version 4, hosted) naming that process.
     assert.deepEqual(first.args, ['--resume', r.id])
     assert.equal(first.cwd, r.dirs.folder)
     assert.equal(first.parent?.pid, opened.pid, 'claude.exe runs right under the window')
     assert.equal(first.parent?.path?.toLowerCase(), shell.toLowerCase())
     assert.ok(first.token !== null && first.token !== '00000000-0000-4000-a000-0000000000ff', `a fresh CLAUDE_PANE_TOKEN (${first.token})`)
     const pane = machine.parsePane(first.pane ?? '')
-    assert.ok(!('why' in pane) && pane.v === 3 && pane.pid === opened.pid && pane.hosted === true, `the pane file names the window, hosted (${first.pane})`)
+    assert.ok(!('why' in pane) && pane.v === 4 && pane.pid === opened.pid && pane.hosted === true, `the pane file names the window, hosted (${first.pane})`)
     assert.ok(nearTicks(pane.started, first.parent.created), 'by its start too')
     // (d) The launch environment, NO_COLOR and the rest cleared; the token the wrapper's own.
     for (const name of [...machine.LAUNCH_ENV_CLEAR, 'PSExecutionPolicyPreference']) assert.ok(!first.env.includes(name), `${name} is cleared`)
@@ -845,7 +873,7 @@ describe("a window's launch, end to end: the interpreter it chose, the wrapper's
   test("#63: a window's launch whose prompt file is not there: refused 'prompt' before the claim, and no window", async () => {
     const dirs = lab()
     const id = randomUUID()
-    const launched = await launchWindow(dirs, id, {}, undefined, { remoteControl: true, promptFile: join(dirs.root, 'gone.txt') })
+    const launched = await launchWindow(dirs, id, {}, undefined, { remoteControl: 'lane-n', promptFile: join(dirs.root, 'gone.txt') })
     assert.equal(launched.answer.refused?.code, 'prompt', launched.ran.stdout + launched.ran.stderr)
     assert.match(launched.answer.refused?.why ?? '', /the first prompt .+gone\.txt is not a file that is there$/)
     assert.equal(launched.answer.claim, undefined, 'no claim was taken')
@@ -884,7 +912,7 @@ describe("a window's launch, end to end: the interpreter it chose, the wrapper's
       more: dirs => {
         file = join(dirs.root, 'brief.txt')
         writeFileSync(file, 'a good brief of several words')
-        return { remoteControl: true, promptFile: file }
+        return { remoteControl: 'lane-n', promptFile: file }
       },
       beforeOpen: () => writeFileSync(file, '/logout'),
       plan: () => ({}),

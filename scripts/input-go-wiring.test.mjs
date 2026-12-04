@@ -5,9 +5,9 @@
 // - the go's state key is named only where it is declared (once), read (twice) or written (three times), and in no other
 //   hooks module;
 // - the spend and the take write only while the go stands as read (`ifVersion`), and each is declared once and called once;
-// - the spend comes before the first launch and only when the plan has one (the test kit can't abort a tool call it
-//   raises, so a call stopped before its first step is shown here), and launchStep, where the waiver is built, is called
-//   once, by launch_sessions, with the go it spent;
+// - the spend takes the sessions the plan launches, comes before the first launch and only when the plan has one (the
+//   test kit can't abort a tool call it raises, so a call stopped before its first step is shown here), and launchStep,
+//   where the waiver is built, is called once, by launch_sessions, with the go it spent;
 // - the one waiver across every plugin's hooks names the go, and the machine.ts copies name the waiver's key only in its
 //   type and its check;
 // - the prompt hook gives the go only from a prompt that entered, its isMeta passed on.
@@ -60,13 +60,13 @@ const register = holder?.text ?? ''
 /** Every other hooks module, where neither the go's key nor a waiver is named. */
 const others = MODULES.filter(m => m !== holder).map(m => m.text)
 
-const SPEND = 'await $.state.set(inputGoKey, spentGo(held.go, await $.clock.now()), { ifVersion: held.version })'
+const SPEND = 'await $.state.set(inputGoKey, usedFor(held.go, opening), { ifVersion: held.version })'
 const TAKE = 'await $.state.set(inputGoKey, given, { ifVersion: kept.version })'
 const OFFER = 'await $.state.set(inputGoKey, go)'
 const WAIVER = 'input: go === undefined ? true : { waivedBy: waiverLabel(go) }'
 const HOOK = 'if (done.drop === undefined && GO_ORIGINS.has(e.origin.kind)) await takeGo($, { origin: e.origin.kind, isMeta: e.isMeta === true, text: e.text })'
-const SPEND_CALL = 'const go = held === undefined || plan.steps.length === 0 ? undefined : await spendGo($, held, asked.sessions.map(s => s.name))'
-const LAUNCH_CALL = 'await launchStep($, at, dirs.configDirs, heavySlotRoot, maxSessions, run, go)'
+const SPEND_CALL = 'const go = held === undefined || plan.steps.length === 0 ? undefined : await spendGo($, held, plan.steps.map(s => s.session))'
+const LAUNCH_CALL = 'await launchStep($, at, dirs.configDirs, heavySlotRoot, maxSessions, run, go, rcForAll)'
 
 /** How many times `pattern` (global) matches `text`. */
 const count = (text, pattern) => (text.match(pattern) ?? []).length
@@ -168,7 +168,7 @@ function wiringProblems(hooks, modules, machine = MACHINE) {
   const plan = launch.indexOf('if (input.plan === true)')
   const spend = launch.indexOf(SPEND_CALL)
   const run = launch.indexOf('await runGridSteps(')
-  need(spend >= 0, 'the go is spent only when the plan has a launch in it')
+  need(spend >= 0, 'the go spends the sessions the plan launches, spent only when the plan has a launch in it')
   need(plan >= 0 && spend > plan && run > spend, 'the go is spent after the plan, before the first launch, whatever the launches answer')
   need(count(hooks, /\blaunchStep\(/g) === 2 && launch.includes(LAUNCH_CALL), 'launchStep, where the waiver is built, is declared once and called once, by launch_sessions with the go it spent')
   need(hooks.includes(HOOK), 'the prompt hook gives the go only from a prompt that entered, isMeta passed on')
@@ -213,14 +213,15 @@ for (const [name, from, to, expect] of [
   ['a write whose options are spread into it', TAKE, 'await $.state.set(inputGoKey, given, { ...options, ifVersion: kept.version })', /no write of the go names `lasts`/],
   ['a fourth write of the go', OFFER, `${OFFER}\n  await $.state.set(inputGoKey, null)`, /three writes of the go/],
   ['a write through an alias of the key', OFFER, "const key = inputGoKey\n  await $.state.set(key, go, { lasts: 'transcript' })", /the go's key is named only where/],
-  ['a spend that writes whatever stands', SPEND, 'await $.state.set(inputGoKey, spentGo(held.go, await $.clock.now()))', /the spend writes only while/],
+  ['a spend that writes whatever stands', SPEND, 'await $.state.set(inputGoKey, usedFor(held.go, opening))', /the spend writes only while/],
+  ['a spend of every session asked for, not the ones the plan launches', SPEND_CALL, SPEND_CALL.replace('plan.steps.map(s => s.session)', 'asked.sessions'), /spends the sessions the plan launches/],
   ['a take that writes whatever stands', TAKE, 'await $.state.set(inputGoKey, given)', /the take writes only while/],
   ['a second call that spends the go', SPEND_CALL, `${SPEND_CALL}\n  await spendGo($, held, [])`, /spendGo is declared once and called once/],
   ['a second call that takes the go', HOOK, `${HOOK}\n    await takeGo($, { origin: 'composer', isMeta: false, text: '' })`, /takeGo is declared once and called once/],
   ['a second launch with the go unspent', LAUNCH_CALL, `${LAUNCH_CALL}\n      if (outcome.refused === 'input' && held !== undefined) await launchStep($, at, dirs.configDirs, heavySlotRoot, maxSessions, run, held.go)`, /launchStep, where the waiver is built, is declared once and called once/],
   ['a second waiver', WAIVER, `${WAIVER}, also: { waivedBy: 'x' }`, /one waiver across every plugin/],
   ['a waiver with no go', WAIVER, "input: { waivedBy: 'prompt:composer:aaaaaa' }", /one waiver across every plugin/],
-  ['the go spent with no launch in the plan', SPEND_CALL, 'const go = held === undefined ? undefined : await spendGo($, held, asked.sessions.map(s => s.name))', /spent only when the plan has a launch/],
+  ['the go spent with no launch in the plan', SPEND_CALL, 'const go = held === undefined ? undefined : await spendGo($, held, plan.steps.map(s => s.session))', /spent only when the plan has a launch/],
   ['a prompt that was dropped giving the go', HOOK, 'if (GO_ORIGINS.has(e.origin.kind)) await takeGo($, { origin: e.origin.kind, isMeta: e.isMeta === true, text: e.text })', /the prompt hook gives the go only/],
   ['isMeta dropped at the hook', HOOK, HOOK.replace('isMeta: e.isMeta === true', 'isMeta: false'), /the prompt hook gives the go only/],
 ]) {

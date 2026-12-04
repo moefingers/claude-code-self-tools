@@ -4,7 +4,7 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import { GO_IDLE, idleWords, WHY_IDLE } from '../hooks/at-idle'
 import { go } from '../hooks/go'
 import type { AgentInfo, AgentStatus, On, PromptOrigin } from 'claude-code'
-import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, launchScriptText, placementPath, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
+import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, launchScriptText, placementPath, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
 import { decode, ELSEWHERE, elsewhere, entry, ft, inSlot, LAUNCH, leftExit, machine, NOW, OTHER, PERMISSION_FLAGS, PROJECT, type RawProbe, REPO, T, under, W, X } from './fixtures'
 
 const TOOL = 'mcp__self-switch__switch_after_turn'
@@ -146,10 +146,16 @@ type Options = {
   /** The tabs, by title, whose launch is refused (`live`), as a conversation open elsewhere refuses it. */
   tabRefusals?: readonly string[]
   /**
-   * The machine's input timer never goes idle (software that shares a keyboard and mouse keeps it busy): a launcher
-   * script that reads the input idle refuses `input`, as the launch script does; one with the input idle waived doesn't read it.
+   * The person types on and off: a launcher script that makes the input check refuses `input` for a key heard, as the
+   * launch script does; one with the input check waived doesn't make it.
    */
   inputBusy?: boolean
+  /** The session's kept custom title, self-remote-control's `title` (which a switch reads, never writes); left out, never read here. */
+  title?: string | null
+  /** The read of that title refused, with this reason (as the engine refuses a read it can't serve). */
+  titleFails?: string
+  /** This session's Remote Control, by the remote-control command's description, and the setting for all sessions; left out, neither is listed here. */
+  rc?: { readonly state: 'connected' | 'not connected'; readonly forAll?: boolean }
 }
 
 /**
@@ -207,6 +213,9 @@ function engine(
     wtexe = 'wtexe yes',
     tabRefusals = [],
     inputBusy = false,
+    title,
+    titleFails,
+    rc,
   }: Options = {},
 ) {
   const runs: Run[] = []
@@ -219,6 +228,8 @@ function engine(
   const screen: string[] = []
   const writes: { path: string; text: string }[] = []
   const described: string[] = []
+  /** The tools the plugin registered, by the full name the engine gives each. */
+  const tools: string[] = []
   const world = {
     id,
     agents,
@@ -305,6 +316,29 @@ function engine(
       return { value: { isSet: true, version } }
     })
   }
+  // self-remote-control's kept title, as its owner keeps it, each read of another plugin's value recorded as the engine
+  // got it; and this session's Remote Control, as the engine lists it: by default not listed, and the setting for all
+  // sessions off, so no test reads the settings of the machine it runs on.
+  const foreignReads: { plugin: string; key: string; id?: string }[] = []
+  if ((title !== undefined || titleFails !== undefined) && !perConversation) {
+    on('state.get', (_, e, next) => {
+      if (e.plugin === 'self-switch') return next(e)
+      foreignReads.push({ plugin: e.plugin, key: e.key, ...(e.id === undefined ? {} : { id: String(e.id) }) })
+      if (e.plugin !== 'self-remote-control' || e.key !== 'title') return next(e)
+      return titleFails !== undefined ? answer({ deny: titleFails }) : answer({ value: { value: title ?? null, version: 1 } })
+    })
+  }
+  /** Each read of the setting for all sessions (`/config` listed). */
+  const settingReads: number[] = []
+  on('command.list', () => ({
+    value: rc === undefined ? [] : [{ name: 'remote-control', description: rc.state === 'connected' ? 'Disconnect Remote Control' : 'Control this session from your phone or claude.ai/code', source: 'builtin' as const }],
+  }))
+  on('config.list', () => {
+    settingReads.push(settingReads.length + 1)
+    return {
+      value: [{ key: 'remoteControl', label: 'Remote Control for all sessions', kind: 'choice', value: rc?.forAll === true ? 'true' : 'false', options: ['true', 'false', 'default'], provider: { plugin: 'engine', tier: 'core' } as const, isLocked: false }],
+    }
+  })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
   on('session.id', () => answer({ value: world.id }))
@@ -315,9 +349,11 @@ function engine(
     return answer({ value: { command: e.name } })
   })
   on('session.cwd', () => answer({ value: world.cwd }))
+  // The engine names a registered tool mcp__<plugin>__<name> (ToolSpec), as it answers here.
   on('tool.register', (_, e) => {
     described.push(String(e.description))
-    return answer({ value: { tool: TOOL } })
+    tools.push(`mcp__self-switch__${e.name}`)
+    return answer({ value: { tool: `mcp__self-switch__${e.name}` } })
   })
   on('ui.status', () => answer({ value: undefined }))
   on('ui.toast', (_, e) => {
@@ -439,8 +475,8 @@ function engine(
     // A tab whose title is in tabRefusals: refused before wt starts it, its conversation open elsewhere (#91).
     const tabTitle = /^\s*\$env:CLAUDE_SELF_TOOLS_WT_TAB = '([^']*)'$/m.exec(script)?.[1]
     if (kind === 'launcher' && tabTitle !== undefined && world.tabRefusals.includes(tabTitle)) return ok('refused live it is open elsewhere: Claude Code 900 holds it (L1)\r\n')
-    // An input timer kept busy: a script that reads the input idle refuses, as its own lines would.
-    if (kind === 'launcher' && inputBusy && script.includes("Refuse 'input'")) return ok('refused input the machine had input 0 seconds ago, under the 60 a launch waits for\r\n')
+    // The person typing: a script that makes the input check refuses as its own lines would, for a key heard.
+    if (kind === 'launcher' && inputBusy && script.includes("Refuse 'input'")) return ok(`refused input ${INPUT_REFUSALS.typed}\r\n`)
     if (kind === 'probe') {
       if (probeFails !== undefined) return ok(probeFails, 1)
       const found = typeof world.probe === 'function' ? world.probe(script) : world.probe
@@ -515,7 +551,7 @@ function engine(
   // The left record's runs are their own: lefts() (and the tests of the left record) read them.
   const kinds = () => runs.map(r => r.kind).filter(k => k !== 'git' && k !== 'left')
   const lefts = () => runs.filter(r => r.kind === 'left')
-  return { runs, commands, prompts, toasts, logs, screen, writes, files, described, clock, session, world, held, tickets, kinds, lefts, registered, queuedGo }
+  return { runs, commands, prompts, toasts, logs, screen, writes, files, described, tools, clock, session, world, held, tickets, kinds, lefts, registered, queuedGo, foreignReads, settingReads }
 }
 
 /** A session id's shape, for the fake's own parsing. */
@@ -777,6 +813,99 @@ describe('transports', () => {
     expect(tickets()).toEqual({})
     expect(rows(session)).toMatch(/didn't happen after all: no window opened \(the launcher exited 4: self-switch: no claude on PATH/)
   })
+})
+
+describe("Remote Control through a switch: the session's kept title carried to the conversation switched to", () => {
+  const WRAPPED = { ...WINDOWS, CLAUDE_PANE_TOKEN: TOKEN }
+  const THERE = { [`alive:${T}`]: { at: NOW - HOUR, folder: ELSEWHERE, project: 'C--work-other' } }
+  const ON = { title: 'lane-x', rc: { state: 'connected' } } as const
+  const PANE_4 = JSON.stringify({ v: 4, pid: 20, started: ft(1) })
+  const PANE_3 = JSON.stringify({ v: 3, pid: 20, started: ft(1) })
+
+  test("a new window: claude-launch.ps1 -RemoteControl with the session's own name, never --name beside --resume", async ($, on) => {
+    const { runs, commands, clock, foreignReads } = engine(on, { probe: machine(elsewhere), store: THERE, ...ON })
+    await $.session.start(start)
+    await switchNow($, clock)
+    const launch = runs.find(r => r.kind === 'launcher')
+    expect(launch?.script).toBe(launchScriptText(launchOf({ window: true }, ELSEWHERE, LAUNCH, { remoteControl: 'lane-x' })))
+    expect(launch?.script).toContain("$rcName = ''lane-x''")
+    expect(commands).toEqual([{ command: 'exit' }])
+    // The one read of another plugin's value, as the engine gets it: exactly self-remote-control's title, once, no family id.
+    expect(foreignReads).toEqual([{ plugin: 'self-remote-control', key: 'title' }])
+  })
+
+  test("a read of self-remote-control's kept title the engine refuses: said in the log, in its own words; the switch goes on with no name", async ($, on) => {
+    const { runs, logs, clock, foreignReads } = engine(on, { probe: machine(elsewhere), store: THERE, titleFails: "another plugin's value is not served here", rc: { state: 'connected' } })
+    await $.session.start(start)
+    await switchNow($, clock)
+    expect(foreignReads).toEqual([{ plugin: 'self-remote-control', key: 'title' }])
+    const said = logs.filter(l => l.startsWith("self-remote-control's kept title for this session couldn't be read ("))
+    expect(said).toHaveLength(1)
+    expect(said[0]).toMatch(/another plugin's value is not served here[\s\S]*\), so the switch passes Remote Control no name: a process it places connects only if the setting for all sessions connects it, under a title Claude Code gives\.$/)
+    expect(runs.find(r => r.kind === 'launcher')?.script).toBe(launchScriptText(launchOf({ window: true }, ELSEWHERE)))
+  })
+
+  test("this pane's slot: its record carries rc, which the slot runner hands claude-launch.ps1", async ($, on) => {
+    const { runs, clock } = engine(on, { probe: machine(p => (elsewhere(p), inSlot(p))), store: THERE, ...ON })
+    await $.session.start(start)
+    await switchNow($, clock)
+    const slot = `20-${ft(1)}`
+    const written = runs.find(r => r.kind === 'slot')?.script
+    expect(written).toBe(launchScriptText(launchOf({ slot }, ELSEWHERE, `slot:${slot}`, { remoteControl: 'lane-x' })))
+    expect(written).toContain("rc = 'lane-x'; configDirs = [object[]]$configDirs;")
+  })
+
+  test('this tab, a wrapper of pane file version 4: its ticket carries rc', async ($, on) => {
+    const { runs, kinds, clock } = engine(on, { env: WRAPPED, pane: PANE_4, probe: machine(elsewhere), store: THERE, ...ON })
+    await $.session.start(start)
+    await switchNow($, clock)
+    expect(kinds()).toEqual(['probe', 'pane'])
+    const written = runs.find(r => r.kind === 'pane')?.script
+    expect(written).toBe(launchScriptText(launchOf({ pane: { token: TOKEN } }, ELSEWHERE, LAUNCH, { now: NOW + 500, remoteControl: 'lane-x' })))
+    expect(written).toContain('"rc":"lane-x"')
+  })
+
+  test('this tab, a wrapper of pane file version 3, which passes no name: a new window carries it, and the log says why the tab was passed over', async ($, on) => {
+    const { runs, kinds, logs, clock } = engine(on, { env: WRAPPED, pane: PANE_3, probe: machine(elsewhere), store: THERE, ...ON })
+    await $.session.start(start)
+    await switchNow($, clock)
+    expect(kinds()).toEqual(['probe', 'launcher'])
+    expect(runs.find(r => r.kind === 'launcher')?.script).toBe(launchScriptText(launchOf({ window: true }, ELSEWHERE, LAUNCH, { remoteControl: 'lane-x' })))
+    expect(logs).toContain(
+      `this tab's claude wrapper isn't used: this tab's claude wrapper is an older one (its pane file is version 3), which passes no Remote Control name on its resume, and this move turns Remote Control on under the session's name: copy the current claude-wrapper.ps1 into place. A new window resumes ${T}.`,
+    )
+  })
+
+  test('on for all sessions, not connected now: the name goes all the same', async ($, on) => {
+    const { runs, clock } = engine(on, { probe: machine(elsewhere), store: THERE, title: 'lane-x', rc: { state: 'not connected', forAll: true } })
+    await $.session.start(start)
+    await switchNow($, clock)
+    expect(runs.find(r => r.kind === 'launcher')?.script).toBe(launchScriptText(launchOf({ window: true }, ELSEWHERE, LAUNCH, { remoteControl: 'lane-x' })))
+  })
+
+  test('in place: this process, and its Remote Control, carry on; nothing is launched', async ($, on) => {
+    const { commands, kinds, clock } = engine(on, ON)
+    await $.session.start(start)
+    await switchNow($, clock)
+    expect(commands).toEqual([{ command: 'resume', args: T }])
+    expect(kinds()).toEqual(['probe', 'check'])
+  })
+
+  for (const [name, options] of [
+    ['Remote Control off', { title: 'lane-x', rc: { state: 'not connected', forAll: false } }],
+    ['a title that is no session name', { title: 'Auth refactor', rc: { state: 'connected' } }],
+    ['no kept title', { title: null, rc: { state: 'connected' } }],
+  ] as const) {
+    test(`${name}: no Remote Control name, and a wrapper of pane file version 3 keeps its tab, as before`, async ($, on) => {
+      const { runs, kinds, clock } = engine(on, { env: WRAPPED, pane: PANE_3, probe: machine(elsewhere), store: THERE, ...options })
+      await $.session.start(start)
+      await switchNow($, clock)
+      expect(kinds()).toEqual(['probe', 'pane'])
+      const written = runs.find(r => r.kind === 'pane')?.script
+      expect(written).toBe(launchScriptText(launchOf({ pane: { token: TOKEN } }, ELSEWHERE, LAUNCH, { now: NOW + 500 })))
+      expect(written).not.toMatch(/RemoteControl|"rc"/)
+    })
+  }
 })
 
 describe("the claude wrapper's tab", () => {
@@ -3174,6 +3303,34 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     for (const s of scripts) for (const flag of PERMISSION_FLAGS) expect(s).not.toContain(flag)
   })
 
+  test("Remote Control for all sessions on: each tab carries -RemoteControl under its session's own name, a resume's passed and a start's its own; the setting read once for the call", async ($, on) => {
+    const { files, runs, clock, settingReads } = engine(on, { probe: stamped, rc: { state: 'not connected', forAll: true } })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    const answer = await launchNow($, clock, { sessions: SESSIONS })
+    expect(answer.deny).toBeUndefined()
+    const [first, second, third] = lines(runs)
+    expect(first).toMatch(new RegExp(`^-w grid-1 nt --title alpha .* -Resume ${T} .* -Place r-7,0,974,527 -RemoteControl alpha$`))
+    expect(second).toMatch(/^-w grid-1 nt --title beta .* -Start [0-9a-f-]{36} -Name beta .* -Prompt -RemoteControl beta$/)
+    expect(third).toMatch(/^-w grid-3 -M nt --title delta .* -Start [0-9a-f-]{36} -Name delta .* -RemoteControl delta$/)
+    // Never --name beside --resume: the resume's name goes to Remote Control alone.
+    expect(first).not.toContain(' -Name ')
+    expect(settingReads).toHaveLength(1)
+  })
+
+  test('Remote Control for all sessions off: no tab carries -RemoteControl, the setting read once all the same; plan: true reads none', async ($, on) => {
+    const { files, runs, clock, settingReads } = engine(on, { probe: stamped })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    await launchNow($, clock, { sessions: SESSIONS, plan: true })
+    expect(settingReads).toHaveLength(0)
+    await launchNow($, clock, { sessions: SESSIONS })
+    const launched = lines(runs)
+    expect(launched).toHaveLength(3)
+    for (const line of launched) expect(line).not.toContain('-RemoteControl')
+    expect(settingReads).toHaveLength(1)
+  })
+
   test('a launch refused never stops the rest: each says why', async ($, on) => {
     const { files, runs, clock } = engine(on, { probe: stamped, launcher: 'no-wt' })
     files.set(placementPath(STATE), PLACED)
@@ -3259,37 +3416,38 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     files.set(placementPath(STATE), PLACED)
     await $.session.start(start)
     const first = String((await launchNow($, clock, { sessions: SESSIONS })).result).split('\n')
-    expect(first.slice(1, 4)).toEqual(['alpha', 'beta', 'delta'].map(name => `${name}: not opened (input): the launcher refused: the machine had input 0 seconds ago, under the 60 a launch waits for.`))
+    expect(first.slice(1, 4)).toEqual(['alpha', 'beta', 'delta'].map(name => `${name}: not opened (input): the launcher refused: ${INPUT_REFUSALS.typed}.`))
     expect(first).toHaveLength(5)
     const code = offered(first)
     expect(first[4]).toBe(
-      `Not opened for input on this machine in the last 60 seconds: alpha, beta, delta. To open them anyway, the person sends \`launch anyway ${code}\` as a prompt of its own, with nothing else in it, typed at this terminal, within 30 minutes; then call launch_sessions again with these sessions and go: "${code}". Every other check still holds, and the go opens them once.`,
+      `Not opened while the person was typing on this machine (or while the keyboard couldn't be checked): alpha, beta, delta. To open them anyway, the person sends \`launch anyway ${code}\` as a prompt of its own, with nothing else in it, typed at this terminal, within 30 minutes; then call launch_sessions again with these sessions, or some of them, and go: "${code}", in one call or several within 10 minutes of the person's go. Every other check still holds, and the go opens each of them once.`,
     )
     // Before the person gives it, it opens nothing.
     expect(String((await launchNow($, clock, { sessions: SESSIONS, go: code })).deny)).toBe(`Nothing opened: the go ${code} isn't given yet: the person sends \`launch anyway ${code}\` as a prompt of its own, with nothing else in it, typed at this terminal.`)
     const before = runs.filter(r => r.kind === 'launcher').length
     // The person types it at this terminal.
     await $.prompt.submit({ text: `launch anyway ${code}`, wait: false, origin: { kind: 'composer' } })
-    expect(logs).toContain(`self-switch: the person's go ${code} was given, in a prompt typed at this terminal, for alpha, beta, delta; it opens them once, within 10 minutes.`)
+    expect(logs).toContain(`self-switch: the person's go ${code} was given, in a prompt typed at this terminal, for alpha, beta, delta; it opens each of them once, within 10 minutes.`)
     const second = String((await launchNow($, clock, { sessions: SESSIONS, go: code })).result).split('\n')
     expect(second).toHaveLength(4)
     expect(second[0]).toBe('Ran 3 launches of the 3 sessions asked for, one at a time, in this order:')
-    const waived = new RegExp(`, after its own last look \\(the input idle waived by the person's go ${code}, given in a prompt typed at this terminal at \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2} UTC\\)\\.$`)
+    const waived = new RegExp(`, after its own last look \\(the input check waived by the person's go ${code}, given in a prompt typed at this terminal at \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2} UTC\\)\\.$`)
     for (const line of second.slice(1)) expect(line).toMatch(waived)
-    expect(logs.filter(line => line.startsWith(`self-switch: launch_sessions opens alpha, beta, delta with the input idle waived by the person's go ${code}`))).toHaveLength(1)
-    // Each script of that call reads no input idle, and makes every other check.
+    expect(logs.filter(line => line.startsWith(`self-switch: launch_sessions opens alpha, beta, delta with the input check waived by the person's go ${code}`))).toHaveLength(1)
+    // Each script of that call makes no input check (no idle read, no keyboard listen), and makes every other check.
     const scripts = runs.filter(r => r.kind === 'launcher').slice(before).map(r => r.script ?? '')
     expect(scripts).toHaveLength(3)
     for (const s of scripts) {
       expect(s).not.toContain("Refuse 'input'")
       expect(s).not.toContain('GetLastInputInfo')
+      expect(s).not.toContain('KeyEvents(')
       for (const refusal of ["Refuse 'memory'", "Refuse 'cap'"]) expect(s).toContain(refusal)
     }
     expect(scripts[0]).toContain("Refuse 'live'")
     expect(scripts[1]).toContain("Refuse 'fresh'")
     expect(scripts[2]).toContain("Refuse 'fresh'")
-    // Once: the same go opens nothing again.
-    expect(String((await launchNow($, clock, { sessions: SESSIONS, go: code })).deny)).toBe(`Nothing opened: the go ${code} was used already: a go opens its sessions once.`)
+    // Once per session: the same go opens none of them again.
+    expect(String((await launchNow($, clock, { sessions: SESSIONS, go: code })).deny)).toBe(`Nothing opened: the go ${code} opened alpha, beta, delta already: it opens each of its sessions once.`)
     expect(runs.filter(r => r.kind === 'launcher').slice(before)).toHaveLength(3)
   })
 
@@ -3317,7 +3475,7 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     expect(runs.filter(r => r.kind === 'launcher')).toHaveLength(before)
   })
 
-  test('a go opens only the sessions it was given for, and a refused call leaves it to use', async ($, on) => {
+  test('one go for the whole refused call: a part opens with it, a later call the rest, each session once; a session it was not given for opens nothing', async ($, on) => {
     const { files, runs, clock } = engine(on, { probe: stamped, inputBusy: true })
     files.set(placementPath(STATE), PLACED)
     await $.session.start(start)
@@ -3329,8 +3487,30 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     expect(runs.filter(r => r.kind === 'launcher')).toHaveLength(before)
     // A part of its sessions opens with it.
     const said = String((await launchNow($, clock, { sessions: [SESSIONS[0]], go: code })).result).split('\n')
-    expect(said[1]).toMatch(new RegExp(`^alpha: .*\\(the input idle waived by the person's go ${code}, `))
-    expect(runs.filter(r => r.kind === 'launcher').slice(before).map(r => r.script ?? '').every(s => !s.includes("Refuse 'input'"))).toBe(true)
+    expect(said[1]).toMatch(new RegExp(`^alpha: .*\\(the input check waived by the person's go ${code}, `))
+    // A later call, within its 10 minutes, opens the rest with the same go.
+    await clock.advance(60_000)
+    const rest = String((await launchNow($, clock, { sessions: SESSIONS.slice(1), go: code })).result).split('\n')
+    expect(rest[0]).toBe('Ran 2 launches of the 2 sessions asked for, one at a time, in this order:')
+    for (const line of rest.slice(1, 3)) expect(line).toMatch(new RegExp(`^(beta|delta): .*\\(the input check waived by the person's go ${code}, `))
+    const opened = runs.filter(r => r.kind === 'launcher').slice(before).map(r => r.script ?? '')
+    expect(opened).toHaveLength(3)
+    expect(opened.every(s => !s.includes("Refuse 'input'"))).toBe(true)
+    // Each session once: alpha again opens nothing.
+    expect(String((await launchNow($, clock, { sessions: [SESSIONS[0]], go: code })).deny)).toBe(`Nothing opened: the go ${code} opened alpha already: it opens each of its sessions once.`)
+    expect(runs.filter(r => r.kind === 'launcher').slice(before)).toHaveLength(3)
+  })
+
+  test('a go given more than 10 minutes ago opens nothing, the rest of its sessions included', async ($, on) => {
+    const { files, runs, clock } = engine(on, { probe: stamped, inputBusy: true })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    const code = await goGiven($, clock)
+    expect(String((await launchNow($, clock, { sessions: [SESSIONS[0]], go: code })).result)).toContain('the input check waived')
+    const before = runs.filter(r => r.kind === 'launcher').length
+    await clock.advance(10 * MINUTE)
+    expect(String((await launchNow($, clock, { sessions: SESSIONS.slice(1), go: code })).deny)).toBe(`Nothing opened: the go ${code} lapsed: the person gave it more than 10 minutes ago.`)
+    expect(runs.filter(r => r.kind === 'launcher')).toHaveLength(before)
   })
 
   /** A call refused for input, then the person's go typed here: its code. */
@@ -3354,7 +3534,7 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     const opened = answers.filter(a => a.deny === undefined)
     const changed = answers.filter(a => a.deny === 'Nothing opened: the go changed while this call read it: another call used it, or a newer refusal replaced it.')
     expect([opened.length, changed.length]).toEqual([1, 1])
-    expect(String(opened[0]?.result).split('\n').slice(1).every(line => line.includes(`the input idle waived by the person's go ${code}`))).toBe(true)
+    expect(String(opened[0]?.result).split('\n').slice(1).every(line => line.includes(`the input check waived by the person's go ${code}`))).toBe(true)
     expect(runs.filter(r => r.kind === 'launcher').slice(before)).toHaveLength(3)
   })
 
@@ -3369,7 +3549,7 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     expect(said.slice(1)).toEqual(['alpha', 'beta', 'delta'].map(name => `${name}: not opened (live): the launcher refused: it is open elsewhere: Claude Code 900 holds it (L1).`))
     world.tabRefusals = []
     const before = runs.filter(r => r.kind === 'launcher').length
-    expect(String((await launchNow($, clock, { sessions: SESSIONS, go: code })).deny)).toBe(`Nothing opened: the go ${code} was used already: a go opens its sessions once.`)
+    expect(String((await launchNow($, clock, { sessions: SESSIONS, go: code })).deny)).toBe(`Nothing opened: the go ${code} opened alpha, beta, delta already: it opens each of its sessions once.`)
     expect(runs.filter(r => r.kind === 'launcher')).toHaveLength(before)
   })
 
@@ -3393,7 +3573,7 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     // The go is still there to use.
     world.probe = none
     const said = String((await launchNow($, clock, { sessions: delta, go: code })).result).split('\n')
-    expect(said[1]).toMatch(new RegExp(`^delta: .*\\(the input idle waived by the person's go ${code}, `))
+    expect(said[1]).toMatch(new RegExp(`^delta: .*\\(the input check waived by the person's go ${code}, `))
   })
 
   test('the phrase typed here gives nothing when a hook beneath drops the prompt, or when the person does not see it as typed (isMeta)', async ($, on) => {
@@ -3409,12 +3589,61 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     expect(String((await launchNow($, clock, { sessions: SESSIONS, go: code })).deny)).toMatch(new RegExp(`^Nothing opened: the go ${code} isn't given yet: `))
   })
 
+  // The engine serves a registered tool's call with its own error ("<plugin> registered the tool <name> but no hook answered
+  // this call") when no hook of the plugin answers it. The plugin's own hook must answer every call of launch_sessions,
+  // under the name the plugin registered: a test hook beneath it, standing where that error is made, must hear none.
+  test("every call is answered by the plugin's own hook, under the name it registered: none reaches beneath it", async ($, on) => {
+    const { files, clock, tools } = engine(on, { probe: stamped, inputBusy: true })
+    const reached: string[] = []
+    on('tool.call', { tool: /^mcp__self-switch__launch_sessions$/ }, (_, e) => {
+      reached.push(`tool.call ${JSON.stringify(e)}`)
+      return { deny: 'self-switch registered the tool launch_sessions but no hook answered this call' }
+    })
+    on('tool.run', { tool: /^mcp__self-switch__launch_sessions$/ }, (_, e) => {
+      reached.push(`tool.run ${JSON.stringify(e)}`)
+      return { deny: 'self-switch registered the tool launch_sessions but no hook answered this call' }
+    })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    // The name it registered is the one its hook answers.
+    expect(tools).toEqual([TOOL, LAUNCH_TOOL])
+    const answered: string[] = []
+    const call = async (input: Record<string, unknown>): Promise<void> => {
+      const done = await launchNow($, clock, input)
+      answered.push(String(done.deny ?? done.result).split('\n')[0] ?? '')
+    }
+    // A refusal of its input, a plan, a subagent, a run refused for input, a go not given, the go given, a go used.
+    await call({ sessions: [] })
+    await call({ sessions: SESSIONS, plan: true })
+    await call({ sessions: SESSIONS, agentId: 'a1' })
+    const first = String((await launchNow($, clock, { sessions: SESSIONS })).result).split('\n')
+    const code = offered(first)
+    await call({ sessions: SESSIONS, go: code })
+    await $.prompt.submit({ text: `launch anyway ${code}`, wait: false, origin: { kind: 'composer' } })
+    await call({ sessions: SESSIONS, go: code })
+    await call({ sessions: SESSIONS, go: code })
+    expect(answered).toHaveLength(6)
+    expect(answered.filter(line => line.includes('no hook answered'))).toEqual([])
+    // A call that reaches tool.run (once allowed) is served there by the plugin too, the same way.
+    const atRun = async (input: Record<string, unknown>): Promise<string> => {
+      const pending = $.tool.run({ tool: LAUNCH_TOOL, tool_use_id: `t${answered.length}`, ...input })
+      for (let i = 0; i < 8; i++) await clock.advance(2500)
+      const done = await pending
+      return String(done.deny ?? done.result).split('\n')[0] ?? ''
+    }
+    expect(await atRun({ sessions: SESSIONS, plan: true })).toBe('Plan only: nothing was opened. In this order, 3 of the 3 sessions would open:')
+    expect(await atRun({ sessions: SESSIONS, agentId: 'a1' })).toMatch(/^A subagent can't open sessions/)
+    expect(await atRun({ sessions: [] })).toMatch(/^Nothing opened: `sessions` is a list of 1 to 16 sessions/)
+    expect(reached).toEqual([])
+  })
+
   test('its description says it opens windows and tabs on the screen, and that plan: true opens nothing', async ($, on) => {
     const { described } = engine(on)
     await $.session.start(start)
     const text = described.find(d => d.startsWith('Opens Windows Terminal windows')) ?? ''
     expect(text).toContain("on the person's screen")
     expect(text).toContain('`plan: true` opens nothing')
-    expect(text).toContain('Launches the input refused give the person a one-time go')
+    expect(text).toContain('Launches the input check refused give the person one go for all of them')
+    expect(text).toContain('a key pressed refuses it; the mouse never does')
   })
 })

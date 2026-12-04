@@ -48,11 +48,13 @@ import {
   safePoint,
   checkPaneTicket,
   PANE_TICKET_MS,
+  PANE_VERSION,
   PANE_WHY,
   PANE_WRITTEN,
   paneFallback,
   panePath,
   paneReads,
+  paneRemote,
   paneScript,
   paneTicket,
   paneTicketPath,
@@ -704,17 +706,35 @@ describe("the claude wrapper's tab", () => {
     }
   })
 
-  test('a pane file is { v: 3, pid, started } (or version 2\'s), the start an exact FILETIME string; version 1 is an older wrapper, and gets nothing', () => {
+  test('a pane file is { v: 4, pid, started } (or version 3\'s or 2\'s), the start an exact FILETIME string; version 1 is an older wrapper, and gets nothing', () => {
+    expect(PANE_VERSION).toBe(4)
+    expect(parsePane(JSON.stringify({ v: 4, pid: 20, started: ft(1) }))).toEqual({ pid: 20, started: ft(1), v: 4 })
     expect(parsePane(JSON.stringify({ v: 3, pid: 20, started: ft(1) }))).toEqual({ pid: 20, started: ft(1), v: 3 })
     expect(parsePane(JSON.stringify({ v: 2, pid: 20, started: ft(1) }))).toEqual({ pid: 20, started: ft(1), v: 2 })
     expect(parsePane(JSON.stringify({ v: 1, pid: 20, started: ft(1) }))).toEqual({
       why: "this tab's claude wrapper is an older one (its pane file is version 1), which checks neither the claim nor whether the conversation is open: copy the current claude-wrapper.ps1 into place",
     })
-    expect(parsePane(`\uFEFF${JSON.stringify({ v: 3, pid: 20, started: ft(1) })}`)).toEqual({ pid: 20, started: ft(1), v: 3 })
-    for (const bad of ['{"v":4,"pid":20,"started":"1"}', '{"v":"3","pid":20,"started":"1"}', '{"v":3,"pid":"20","started":"1"}', `{"v":3,"pid":20,"started":${ft(1)}}`, '{"v":3,"pid":20}', '[]']) {
-      expect(parsePane(bad)).toEqual({ why: "this tab's pane file is not { v: 3, pid, started }" })
+    expect(parsePane(`\uFEFF${JSON.stringify({ v: 4, pid: 20, started: ft(1) })}`)).toEqual({ pid: 20, started: ft(1), v: 4 })
+    for (const bad of ['{"v":5,"pid":20,"started":"1"}', `{"v":5,"pid":20,"started":"${ft(1)}"}`, '{"v":"4","pid":20,"started":"1"}', '{"v":4,"pid":"20","started":"1"}', `{"v":4,"pid":20,"started":${ft(1)}}`, '{"v":4,"pid":20}', '[]']) {
+      expect(parsePane(bad)).toEqual({ why: "this tab's pane file is not { v: 4, pid, started }" })
     }
     expect(parsePane('not json')).toEqual({ why: "this tab's pane file is not JSON" })
+  })
+
+  test('a move that turns Remote Control on under a name: the tab of a wrapper of pane file version 4 alone, which passes it beside its resume; an older one, the window', () => {
+    const current = tab({ pid: 20, started: ft(1), v: 4 })
+    expect(paneRemote(current.pane)).toBeUndefined()
+    for (const v of [3, 2] as const) {
+      expect(paneRemote({ pid: 20, started: ft(1), v })).toBe(`this tab's claude wrapper is an older one (its pane file is version ${v}), which passes no Remote Control name on its resume, and this move turns Remote Control on under the session's name: copy the current claude-wrapper.ps1 into place`)
+    }
+    expect(pickTransport(probeOf(elsewhere), W, T, ELSEWHERE, current, 1, true)).toEqual({ transport: 'pane', token: TOKEN, folder: ELSEWHERE })
+    expect(pickTransport(probeOf(elsewhere), W, T, ELSEWHERE, tab(), 1, true)).toEqual({ transport: 'window', folder: ELSEWHERE })
+    // Without Remote Control, a version 3 wrapper keeps its tab, as before.
+    expect(pickTransport(probeOf(elsewhere), W, T, ELSEWHERE, tab(), 1, false)).toEqual({ transport: 'pane', token: TOKEN, folder: ELSEWHERE })
+    // A slot comes before the tab whatever the wrapper: its runner passes the name.
+    expect(pickTransport(probeOf(p => (elsewhere(p), inSlot(p))), W, T, ELSEWHERE, tab(), 1, true)).toEqual({ transport: 'slot', slot: `20-${ft(1)}`, folder: ELSEWHERE })
+    // In place keeps this process, and its Remote Control with it.
+    expect(pickTransport(probeOf(), W, T, undefined, tab(), 1, true)).toEqual({ transport: 'in-place' })
   })
 
   test("used only when its PowerShell is this claude.exe's own parent, started when the pane file says", () => {
@@ -788,9 +808,14 @@ describe("the claude wrapper's tab", () => {
     for (const configDirs of [[], 'C:\\x', ['relative'], ["C:\\o'brien"], ['C:\\a\nb'], [5], Array.from({ length: 9 }, (_, i) => `C:\\c${i}`), [`C:\\${'x'.repeat(240)}`]]) {
       expect(read({ ...good, configDirs })).toEqual({ why: PANE_WHY.configs })
     }
+    // Remote Control's name, when there: a session name; null or left out, no name (--resume alone).
+    expect(read({ ...good, rc: 'lane-x' })).toEqual({ ticket: { ...good, rc: 'lane-x' } })
+    expect(read({ ...good, rc: null })).toEqual({ ticket: good })
+    for (const rc of ['', 'Lane X', 'lane_x', '-lane', 'a'.repeat(41), 'x;y', 5, true, ['lane-x']]) expect([rc, read({ ...good, rc })]).toEqual([rc, { why: PANE_WHY.rc }])
     // The first rule broken is the one said.
     expect(read({ ...good, v: 2, token: X, at: 0 })).toEqual({ why: PANE_WHY.version })
     expect(read({ ...good, dir: 'relative', configDirs: [] })).toEqual({ why: PANE_WHY.dir })
+    expect(read({ ...good, left: { size: 1 }, rc: 'Lane X' })).toEqual({ why: PANE_WHY.left })
   })
 
   test('paneTicket builds only a ticket the wrapper takes, of an absolute folder without quotes', () => {
@@ -812,6 +837,9 @@ describe("the claude wrapper's tab", () => {
     expect(read({ exitAt: NOW })).toEqual({ ticket: { v: 1, token: TOKEN, resume: T, by: LAUNCH, dir: ELSEWHERE, at: NOW, left: { exitAt: NOW } } })
     for (const bad of [{ size: 1 }, { size: 1, mtime: 2, exitAt: 3 }, { exitAt: -1 }, { exitAt: 1.5 }, { size: '1', mtime: 2 }, 'exitAt', [1, 2]]) expect(read(bad)).toEqual({ why: PANE_WHY.left })
     expect(() => paneTicket({ ...ticket, left: { exitAt: -1 } })).toThrow(/left record's stat/)
+    // Remote Control's name: a session name, last.
+    expect(paneTicket({ ...ticket, configDirs: ['C:\\Users\\u\\.claude'], rc: 'lane-x' })).toBe(JSON.stringify({ v: 1, token: TOKEN, resume: T, by: LAUNCH, dir: ELSEWHERE, at: NOW, configDirs: ['C:\\Users\\u\\.claude'], rc: 'lane-x' }))
+    expect(() => paneTicket({ ...ticket, rc: 'Lane X' })).toThrow(/Remote Control name is not a session name/)
   })
 
   test('the pane script: the ticket written whole under another name, then moved into place; the claim only when asked, for the ticket\'s own claimant, before it', () => {

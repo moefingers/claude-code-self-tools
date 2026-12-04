@@ -1,4 +1,4 @@
-// The slot runner v2, plugins/self-switch/slot/claude-slot.ps1, read as text: what it checks before it
+// The slot runner v3, plugins/self-switch/slot/claude-slot.ps1, read as text: what it checks before it
 // starts or resumes a conversation, and that the hash the plugins compare it with is its own. A fault
 // planted in a copy of the text must show up in runnerProblems, the same checks; scripts/slot-live.test.mjs
 // runs the script against the stub. Run with `node --test "scripts/*.test.mjs"`.
@@ -40,7 +40,15 @@ function runnerProblems(text) {
   const has = line => text.includes(line)
   const code = text.split('\n').filter(line => !line.trimStart().startsWith('#')).join('\n')
 
-  need(has('param([switch]$Idle, [string]$Start, [string]$Name, [string]$Resume, [string]$WaitFor, [string]$ConfigDirs, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [string]$Launcher, [string]$Claim, [string]$Place, [switch]$Prompt)'), 'its parameters')
+  need(has('param([switch]$Idle, [string]$Start, [string]$Name, [string]$Resume, [string]$WaitFor, [string]$ConfigDirs, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [string]$Launcher, [string]$Claim, [string]$Place, [switch]$Prompt, [string]$RemoteControl)'), 'its parameters')
+
+  // Remote Control's name: a tab's -RemoteControl and a record's `rc`, each a session name, checked, and handed to
+  // claude-launch.ps1 alone, as -RemoteControl with the name: never --name, never a claude of its own.
+  need(has("  if ($null -eq $why -and $RemoteControl -and $RemoteControl -cnotmatch $AreaName) { $why = '-RemoteControl takes a session name: lowercase letters, digits and hyphens' }"), "a tab's Remote Control name checked as a session name")
+  need(has("  if ($null -eq $why -and $null -ne $record.rc -and ($record.rc -isnot [string] -or $record.rc -cnotmatch $AreaName)) { $why = 'its Remote Control name is not a session name' }"), "a record's Remote Control name checked as a session name")
+  need(has('  if ($RemoteControl) { $run.RemoteControl = $true; $run.RemoteControlName = $RemoteControl }') && has('  if ($null -ne $record.rc) { $run.RemoteControl = $true; $run.RemoteControlName = $record.rc }'), "Remote Control's name handed to the launcher")
+  need(text.indexOf("{ $why = 'its Remote Control name is not a session name' }") < text.indexOf('$run = @{ Launcher = $record.launcher;'), "a record's name checked before anything runs")
+  need(!/--remote-control|--name/.test(code), 'no argument for claude of its own: the launcher builds them')
 
   // #91: -Place, its own window's place. The C# is PLACE_CS byte for byte (so its reviewed list of calls holds here too),
   // compiled and called once, with four checked whole numbers and a rect alone; then one of its launch's two events, by its claim.
@@ -54,7 +62,7 @@ function runnerProblems(text) {
   // Info 14: the place and the word to the launch are two functions; the place returns what it said.
   need(has('  return $said\n}\n') && !text.slice(text.indexOf('function Set-OwnPlace {'), text.indexOf('function Send-PlaceWord(')).includes('EventWaitHandle'), 'the place sends no word itself')
   const placeAt = text.indexOf('    if ($Place) { Send-PlaceWord (Set-OwnPlace) }\n')
-  need(placeAt > 0 && placeAt < text.indexOf("Write-Beacon 'running'\n    $asked = Get-Asked") && text.indexOf('if ($Start -or $Resume -or $Name -or $WaitFor -or $Launcher -or $Claim -or $Place -or $Prompt) {') < placeAt, 'its own window placed first, before anything waits')
+  need(placeAt > 0 && placeAt < text.indexOf("Write-Beacon 'running'\n    $asked = Get-Asked") && text.indexOf('if ($Start -or $Resume -or $Name -or $WaitFor -or $Launcher -or $Claim -or $Place -or $Prompt -or $RemoteControl) {') < placeAt, 'its own window placed first, before anything waits')
   // -Prompt: the file by its own claim, handed to the launcher, deleted once claude has ended, and on each refusal of its own.
   need(has("  if ($Prompt -and $Claim -cmatch $LaunchClaim) { $promptPath = Join-Path $state ('prompts\\' + $Claim.Substring(7) + '.txt') }") && has('  if ($null -ne $promptPath) { $run.PromptFile = $promptPath }') && !/PromptFile\s*=\s*\$Prompt\b/.test(code), "a first prompt's file built from -Claim, never off the command line")
   const promptGone = text.indexOf("\n  if ($run.ContainsKey('PromptFile')) { Remove-Prompt $run.PromptFile }\n")
@@ -266,6 +274,11 @@ for (const [name, from, to, expect] of [
   ['#91 round 2: the prompt file left behind a launcher of another hash', "{ Remove-Prompt $run.PromptFile }; return\n", 'return\n', /another hash/],
   ['#91 round 2: the place sending its own word again', '  return $said\n}\n', "  try { [void][Threading.EventWaitHandle]::OpenExisting($PlacedSignal).Set() } catch { }\n  return $said\n}\n", /sends no word itself/],
   ['the execution policy not put back',"finally { [Environment]::SetEnvironmentVariable('PSExecutionPolicyPreference', $policy, [EnvironmentVariableTarget]::Process) }", 'finally { }', /execution policy put back/],
+  ["a tab's Remote Control name taken unchecked", ' -and $RemoteControl -and $RemoteControl -cnotmatch $AreaName) {', ' -and $false) {', /a tab's Remote Control name checked/],
+  ["a record's Remote Control name taken unchecked", " -or $record.rc -cnotmatch $AreaName)) { $why = 'its Remote Control name", ")) { $why = 'its Remote Control name", /a record's Remote Control name checked/],
+  ["a tab's Remote Control name dropped on the way to the launcher", '  if ($RemoteControl) { $run.RemoteControl = $true; $run.RemoteControlName = $RemoteControl }\n', '', /handed to the launcher/],
+  ["a record's Remote Control name dropped on the way to the launcher", '  if ($null -ne $record.rc) { $run.RemoteControl = $true; $run.RemoteControlName = $record.rc }\n', '', /handed to the launcher/],
+  ['--name passed beside a resume by the runner itself', "$run.Resume = $id; foreach", "$run.Resume = $id; $run.Name = '--name'; foreach", /no argument for claude of its own/],
 ]) {
   test(`planted: ${name}`, () => {
     const faulty = script.split(from).join(to)

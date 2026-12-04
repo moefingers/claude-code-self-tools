@@ -48,10 +48,10 @@ export type Folder = string | null
 export type Cancels = { key: string; count: number }
 
 /**
- * The person's go for launches the input idle refused (hooks/input-go.ts): its code, the conversation it was issued in,
+ * The person's go for launches the input check refused (hooks/input-go.ts): its code, the conversation it was issued in,
  * the sessions it opens (each as goKey names it) and their names, when it was issued, the person's prompt that gave it
- * (its origin and when), and when a call spent it. Kept in session state alone: Claude Code holds it in memory, and
- * empties it at a /clear or a /resume.
+ * (its origin and when), and the sessions calls have launched with it (each as goKey names it, each once). Kept in
+ * session state alone: Claude Code holds it in memory, and empties it at a /clear or a /resume.
  */
 export type InputGo = {
   readonly code: string
@@ -60,16 +60,21 @@ export type InputGo = {
   readonly names: readonly string[]
   readonly issuedAt: number
   readonly given?: { readonly origin: string; readonly at: number }
-  readonly spentAt?: number
+  readonly used?: readonly string[]
 }
 
 /**
  * The plugin's session state. #53, shared/hooks/classic.ts: `classic`, true once a classic hook reached this process
  * (Claude Code's built-in guard isn't loaded here); `started`, the conversation whose start this process took up,
  * so a reload doesn't take it again. `inputGo`: the person's go, while one waits or lasts (hooks/input-go.ts).
+ *
+ * And the one value of another plugin's this plugin reads, never writes: self-remote-control's `title`, the
+ * session's custom title as the last SessionStart or UserPromptSubmit carried it (null: none), which a switch
+ * turns Remote Control on under. Its owner's contract (plugins/self-remote-control/types) declares the same shape.
  */
 declare module 'claude-code' {
   interface PluginState {
     'self-switch': { queued: Queued | null; folder: Folder; cancels: Cancels | null; classic: boolean | null; started: string | null; inputGo: InputGo | null }
+    'self-remote-control': { title: string | null }
   }
 }

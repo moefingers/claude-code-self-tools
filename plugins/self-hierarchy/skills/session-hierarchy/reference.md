@@ -104,8 +104,9 @@ Claude sees each tool as `mcp__<plugin>__<tool>`.
 
 ### `remote_control` (self-remote-control)
 
-- Inputs: `action` (`status`, `connect` or `rename`), `name` (the title; required for `rename`), `resume` (optional).
-- `status` reports. `connect` connects the session under a title, once the turn ends, only if it isn't connected. `rename` sets the session's title. It never disconnects: that is the owner's.
+- Inputs: `action` (`status`, `connect`, `reconnect` or `rename`), `name` (the title; required for `rename`, and for `reconnect` as a session name: lowercase letters, digits and hyphens), `resume` (optional).
+- `status` reports. `connect` connects the session under a title, once the turn ends, only if it isn't connected. `rename` sets the session's title. `reconnect`, for a session connected under the wrong title, opens the Remote Control panel once the turn ends, for the owner at the terminal to choose Disconnect this session, then connects again under `name`; with no one there, nothing more runs. Nothing disconnects without the owner's own choice in that panel. That panel is the terminal's, so `reconnect` refuses in a session Claude Code's terminal doesn't draw: in VS Code and the Desktop app the command disconnects at once. A `rename` after a `reconnect` in the same turn is refused; rename first, then reconnect.
+- Restarts and switches carry the session's own name: a session started with `--name` and Remote Control on comes back connected under that name, with no reconnect needed.
 - In a hierarchy: rename each session for its role, so the owner finds it in the app's session list.
 - After an account change that cut a turn off, it resumes that turn with an idle step first: a short turn that ends at once, with no tool call, so what was queued for the idle moment runs before the work goes on. The plugin keeps the timer itself: 100 seconds after that short turn ended, it sends the message to resume, once, at the next idle moment with the prompt box empty. A notification, a peer's message or a wake-up in the pause doesn't stop it. The person's own message, a new stop (any turn in the pause that ends on an error, left to what resumes stops), an interrupted turn (read as the person's Stop) and the session's end do, and so do a few rarer ends its README lists. A restart during the pause loses it.
 
