@@ -3588,8 +3588,9 @@ export function pickTransport(
 // A plain window (`{ window: true }`, or placed: `{ window: { rect?, maximized? } }`) alone takes Remote Control and a first prompt (`remoteControl`,
 // `promptFile`), handed to claude-launch.ps1 as -RemoteControl and -PromptFile: the prompt by its file's
 // path, never its text, which no command line of the launch's carries (Windows Terminal's splits at `;`).
-// A launch of another process (no waitForExit) must ask for the floor and input idle, and each is read
-// in this same run, right before the claim and the record: never a probe a moment before.
+// A launch of another process (no waitForExit) must ask for the floor, and for the input idle or name the
+// person's go that waives it (InputWaiver); each check asked for is read in this same run, right before the
+// claim and the record: never a probe a moment before.
 // It answers `launched <transport> <label> [<pid>]`, or `refused <code> <why>` (a lock it took given
 // back first), and `claim <by>` once the lock is taken. Nothing is written after a failed check.
 //

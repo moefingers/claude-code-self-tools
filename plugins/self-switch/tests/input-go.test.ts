@@ -35,9 +35,9 @@ const PHRASE = `launch anyway ${CODE}`
 /** Every origin Claude Code stamps a prompt with (PromptOrigin's kinds). */
 const ORIGIN_KINDS = ['composer', 'bridge', 'sdk', 'task-notification', 'scheduled-trigger', 'peer', 'peer-send-message', 'projects-relay', 'channel', 'coordinator', 'observer', 'observer-activity', 'auto-continuation', 'unclassified', 'slack-ping', 'plugin']
 
-test('the origins whose prompt gives a go: composer alone, each with its words', () => {
+test('the origins whose prompt gives a go: composer alone, each with its words, and no words for another', () => {
   expect([...GO_ORIGINS]).toEqual(['composer'])
-  expect([...GO_ORIGINS].filter(origin => ORIGIN_WORDS[origin] === undefined)).toEqual([])
+  expect(Object.keys(ORIGIN_WORDS)).toEqual([...GO_ORIGINS])
 })
 
 test('which prompts give a go: every origin, then the text, the conversation and the time', () => {

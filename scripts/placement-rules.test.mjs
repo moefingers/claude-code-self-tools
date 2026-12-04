@@ -284,14 +284,17 @@ const CHECKS = {
   inputWaiver(m) {
     // Every place a launch of another process goes, with the input idle asked for (true) and waived by the person's go
     // (InputWaiver): what its own script reads and refuses. Every row in one run, each that differs listed. A waiver
-    // leaves out the input idle's read and refusal, and nothing else.
+    // leaves out the input idle's read and refusal, and nothing else: the floor, NOT LIVE or a new id, a slot's own
+    // checks and the claim stay.
     const WAIVER = { waivedBy: 'prompt:composer:7k3pqx' }
     const PLACES = [
       ['a slot elsewhere, a start', { kind: 'start', id: FRESH, name: 'lane-x', claim: `slot:${SLOT}`, where: { slot: SLOT } }, 'fresh'],
       ['a slot elsewhere, a resume', { claim: `slot:${SLOT}`, where: { slot: SLOT } }, 'live'],
       ['a tab, a start', { kind: 'start', id: FRESH, name: 'lane-x', claim: `launch:${FRESH}`, where: { tab: { window: 'claude-4', title: 'lane-x' } } }, 'fresh'],
       ['a tab, a resume', { claim: `launch:${FRESH}`, where: { tab: { window: 'claude-4', title: 'lane-z' } } }, 'live'],
-      ['a window, a resume', { claim: `launch:${FRESH}`, where: { window: true } }, 'live'],
+      ['a named window, a resume', { claim: `launch:${FRESH}`, where: { window: { name: 'claude-overflow', pos: [1920, 0], size: [140, 60] } } }, 'live'],
+      ['a plain window, a resume', { claim: `launch:${FRESH}`, where: { window: true } }, 'live'],
+      ['a placed plain window, a start', { kind: 'start', id: FRESH, name: 'lane-x', claim: `launch:${FRESH}`, where: { window: { rect: [0, 0, 800, 600] } } }, 'fresh'],
     ]
     const facts = script => ({
       refusesInput: script.includes("Refuse 'input'"),
@@ -301,11 +304,13 @@ const CHECKS = {
       cap: script.includes("Refuse 'cap'"),
       live: script.includes("Refuse 'live'"),
       fresh: script.includes("Refuse 'fresh'"),
+      slot: script.includes("Refuse 'slot'"),
+      claim: script.includes("Refuse 'claim'"),
     })
     const rows = PLACES.flatMap(([name, change, look]) => [true, WAIVER].map(input => ({ name: `${name}, input ${JSON.stringify(input)}`, change, look, input })))
     const wrong = rows
       .map(({ name, change, look, input }) => {
-        const want = { refusesInput: input === true, readsInput: input === true, memory: true, heavy: true, cap: true, live: look === 'live', fresh: look === 'fresh' }
+        const want = { refusesInput: input === true, readsInput: input === true, memory: true, heavy: true, cap: true, live: look === 'live', fresh: look === 'fresh', slot: 'slot' in change.where, claim: true }
         const got = facts(m.launchScriptText(launchInput({ waitForExit: undefined, heavySlotRoot: 'O:\\heavy', ...change, checks: { floor: true, input, [look]: true } })))
         return [name, want, got]
       })

@@ -11,22 +11,34 @@
 //   2. The person gives it with a prompt of their own whose whole text is `launch anyway <code>` (givenBy, isPhrase).
 //      A prompt that only holds the phrase gives nothing, so pasting the refusal, or a message or log that quotes it,
 //      gives no go. The prompt's origin is the one Claude Code stamps where the prompt is queued, and it must be one of
-//      GO_ORIGINS. Nothing else gets that stamp: not a tool call, an argument or a file; a plugin's prompt is `plugin`
-//      even when it is sent as the person's words, another session's message is `peer` or `peer-send-message`, and a
-//      prompt of no known provenance is `unclassified`.
+//      GO_ORIGINS: `composer`, which Claude Code's declaration (PromptOrigin) gives to "Enter at the prompt, typed or
+//      queued, or a click on a transcript link". No tool call, argument or file gets that stamp: a plugin's prompt is
+//      `plugin` even when it is sent as the person's words, another session's message is `peer` or
+//      `peer-send-message`, and a prompt of no known provenance is `unclassified`.
 //   3. A call that names the code (`go`) opens those sessions with the input idle waived (machine.ts, InputWaiver) and
-//      every other check made as ever (goVerdict). That call spends the go, whatever its launches answer.
+//      every other check made as ever (goVerdict). That call spends the go before its first launch, whatever its
+//      launches answer; a call whose plan opens nothing leaves it.
 //
 // A go waits GO_GIVE_MS for the person, then lasts GO_USE_MS once given, and counts in its own conversation alone. The
 // plugin keeps it in its session state, which Claude Code holds in memory and empties at a /clear or a /resume.
 //
-// What it is for, and its limit:
+// What it is for, and its limits:
 // - It waives the input check alone, for the sessions its refusal named, once. Which origins count (GO_ORIGINS) was
 //   judged for that and nothing heavier: a later tool that reuses this go to permit something more needs a review of
 //   its own of which origins count.
-// - An origin is only as strong as what stamps it: the person's own terminal and app. Anything that can type into
-//   that terminal as the person, or send as them through an app signed in to their account, can give a go, and no
-//   check inside a session can tell it from the person.
+// - A prompt typed at the terminal is only as strong as the terminal: anything that can type into it as the person
+//   gives a go, and no check inside a session can tell it from the person. It is a sign of the person's consent, not a
+//   bound on what can reach their terminal.
+// - `composer` is wider than typing. Besides Enter on a typed or queued prompt, the declaration counts a click on a
+//   transcript link; it doesn't say which transcript links submit a prompt. The links an assistant reply's text can
+//   hold are `https:`, `http:` and `file:` links, which the surface opens rather than submits (MarkdownProps.text, and
+//   the Markdown element: "its links are the surface's own, opened as it opens links"), so the declaration gives text
+//   Claude writes no way to become such a link, and doesn't rule out a link Claude Code draws itself. Claude Code's
+//   own guess at the next prompt (`prompt.suggest`, origin `suggestion`) can also put text in the empty box; taking
+//   it is still the person's Tab and Enter. Each is the person's own act.
+// - Installed plugins run inside the same engine, and a hook of theirs can change what this plugin reads: a
+//   `prompt.submit` hook can rewrite a prompt's text, and a `state.set` or `state.get` hook can rewrite or forge the
+//   go this plugin keeps. The go is only as strong as the plugins installed beside it.
 //
 // Pure: no `$` and no I/O.
 import type { InputGo } from '../types'
@@ -36,14 +48,13 @@ export type { InputGo }
 
 /**
  * The prompt origins whose prompt gives a go: `composer`, a prompt typed at this terminal. The one place they are named:
- * another origin is one entry here, with its row in tests/input-go.test.ts.
+ * another origin is one entry here, its words in ORIGIN_WORDS, and its row in tests/input-go.test.ts.
  */
 export const GO_ORIGINS: ReadonlySet<string> = new Set(['composer'])
 
-/** How a prompt of each origin a go may come from is said, in the refusal and the log. GO_ORIGINS says which of them count. */
+/** How a prompt of each origin in GO_ORIGINS is said, in the refusal and the log. */
 export const ORIGIN_WORDS: Readonly<Record<string, string>> = {
   composer: 'typed at this terminal',
-  bridge: 'sent through Remote Control',
 }
 
 /** How long a go waits for the person, from its refusal. */

@@ -1960,8 +1960,9 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
     return { result: [`Plan only: nothing was opened. In this order, ${plan.steps.length} of the ${asked.sessions.length} sessions would open:`, ...plan.steps.map(gridPlanLine), ...refusedLines, ...notes].join('\n') }
   }
   const maxSessions = read.placement?.limits?.maxSessions ?? LIMITS_DEFAULT.maxSessions
-  // The go spent before the first launch, whatever the launches answer: one call opens with it, once.
-  const go = held === undefined ? undefined : await spendGo($, held, asked.sessions.map(s => s.name))
+  // The go spent before the first launch, whatever the launches answer: one call opens with it, once. A plan with no
+  // launch in it (every session refused by the grid) opens nothing, and leaves the go to use.
+  const go = held === undefined || plan.steps.length === 0 ? undefined : await spendGo($, held, asked.sessions.map(s => s.name))
   if (go === null) return { deny: 'Nothing opened: the go changed while this call read it: another call used it, or a newer refusal replaced it.' }
   const refusedForInput: GridSession[] = []
   const outcomes = await runGridSteps({

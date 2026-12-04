@@ -219,7 +219,23 @@ function engine(
   const screen: string[] = []
   const writes: { path: string; text: string }[] = []
   const described: string[] = []
-  const world = { id, agents, probe: probe ?? machine(), gate, worktrees: git.worktrees ?? [REPO], diffs: {} as Record<string, string>, untrackedTime: NOW - HOUR, cwd, wake, crons, turns }
+  const world = {
+    id,
+    agents,
+    probe: probe ?? machine(),
+    gate,
+    worktrees: git.worktrees ?? [REPO],
+    diffs: {} as Record<string, string>,
+    untrackedTime: NOW - HOUR,
+    cwd,
+    wake,
+    crons,
+    turns,
+    /** The tabs refused `live` (Options' tabRefusals), which a test may change as it goes. */
+    tabRefusals: [...tabRefusals] as string[],
+    /** A hook beneath the plugin drops every prompt submitted while this is set. */
+    dropPrompts: false,
+  }
   /** The files the scripts wrote (a ticket, a slot's record, a left record) and the plugin wrote over, by path: what fs.read finds. */
   const files = new Map<string, string>()
   const key = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
@@ -318,7 +334,7 @@ function engine(
   on('classic.SessionStart', () => ({}))
   on('prompt.submit', (_, e) => {
     prompts.push({ text: e.text, origin: e.origin })
-    return answer({ text: e.text })
+    return world.dropPrompts ? answer({ drop: 'a hook beneath refused it' }) : answer({ text: e.text })
   })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: 'done' }))
@@ -422,7 +438,7 @@ function engine(
     if (kind === 'wtexe') return ok(`${wtexe}\r\n`)
     // A tab whose title is in tabRefusals: refused before wt starts it, its conversation open elsewhere (#91).
     const tabTitle = /^\s*\$env:CLAUDE_SELF_TOOLS_WT_TAB = '([^']*)'$/m.exec(script)?.[1]
-    if (kind === 'launcher' && tabTitle !== undefined && tabRefusals.includes(tabTitle)) return ok('refused live it is open elsewhere: Claude Code 900 holds it (L1)\r\n')
+    if (kind === 'launcher' && tabTitle !== undefined && world.tabRefusals.includes(tabTitle)) return ok('refused live it is open elsewhere: Claude Code 900 holds it (L1)\r\n')
     // An input timer kept busy: a script that reads the input idle refuses, as its own lines would.
     if (kind === 'launcher' && inputBusy && script.includes("Refuse 'input'")) return ok('refused input the machine had input 0 seconds ago, under the 60 a launch waits for\r\n')
     if (kind === 'probe') {
@@ -3315,6 +3331,82 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     const said = String((await launchNow($, clock, { sessions: [SESSIONS[0]], go: code })).result).split('\n')
     expect(said[1]).toMatch(new RegExp(`^alpha: .*\\(the input idle waived by the person's go ${code}, `))
     expect(runs.filter(r => r.kind === 'launcher').slice(before).map(r => r.script ?? '').every(s => !s.includes("Refuse 'input'"))).toBe(true)
+  })
+
+  /** A call refused for input, then the person's go typed here: its code. */
+  async function goGiven($: TestDollar, clock: { advance: (ms: number) => Promise<void> }, sessions: readonly unknown[] = SESSIONS): Promise<string> {
+    const code = offered(String((await launchNow($, clock, { sessions })).result).split('\n'))
+    expect(code).toMatch(/^[a-hjkmnp-z2-9]{6}$/)
+    await $.prompt.submit({ text: `launch anyway ${code}`, wait: false, origin: { kind: 'composer' } })
+    return code
+  }
+
+  test('two calls on one go at once: exactly one opens with it, the other is told the go changed', async ($, on) => {
+    const { files, runs, clock } = engine(on, { probe: stamped, inputBusy: true })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    const code = await goGiven($, clock)
+    const before = runs.filter(r => r.kind === 'launcher').length
+    const input: Record<string, unknown> = { sessions: SESSIONS, go: code }
+    const both = Promise.all([0, 1].map(() => $.tool.call({ tool: LAUNCH_TOOL, ...input })))
+    for (let i = 0; i < 16; i++) await clock.advance(2500)
+    const answers = await both
+    const opened = answers.filter(a => a.deny === undefined)
+    const changed = answers.filter(a => a.deny === 'Nothing opened: the go changed while this call read it: another call used it, or a newer refusal replaced it.')
+    expect([opened.length, changed.length]).toEqual([1, 1])
+    expect(String(opened[0]?.result).split('\n').slice(1).every(line => line.includes(`the input idle waived by the person's go ${code}`))).toBe(true)
+    expect(runs.filter(r => r.kind === 'launcher').slice(before)).toHaveLength(3)
+  })
+
+  test('a call with the go whose launches all refuse spends it all the same', async ($, on) => {
+    const { files, runs, clock, world } = engine(on, { probe: stamped, inputBusy: true })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    const code = await goGiven($, clock)
+    // Each tab now refused for another reason: its conversation open elsewhere.
+    world.tabRefusals = ['alpha', 'beta', 'delta']
+    const said = String((await launchNow($, clock, { sessions: SESSIONS, go: code })).result).split('\n')
+    expect(said.slice(1)).toEqual(['alpha', 'beta', 'delta'].map(name => `${name}: not opened (live): the launcher refused: it is open elsewhere: Claude Code 900 holds it (L1).`))
+    world.tabRefusals = []
+    const before = runs.filter(r => r.kind === 'launcher').length
+    expect(String((await launchNow($, clock, { sessions: SESSIONS, go: code })).deny)).toBe(`Nothing opened: the go ${code} was used already: a go opens its sessions once.`)
+    expect(runs.filter(r => r.kind === 'launcher')).toHaveLength(before)
+  })
+
+  test('a call with the go whose plan opens nothing (the grid refuses every session) leaves the go to use', async ($, on) => {
+    const none = (): RawProbe => Object.assign(machine(), { slots: [] }) as RawProbe
+    const soloOpen = (): RawProbe =>
+      Object.assign(machine(), {
+        slots: [{ pid: 21, created: ft(1), id: `21-${ft(1)}`, sha256: SLOT_SCRIPT_SHA256, child: 200, beacon: { state: 'running', since: NOW - 60_000, configDir: CONFIG, window: 'solo', tab: 'other', sha256: SLOT_SCRIPT_SHA256 } }],
+      }) as RawProbe
+    const { files, runs, clock, world } = engine(on, { probe: none, inputBusy: true })
+    files.set(placementPath(STATE), JSON.stringify({ v: 1, layout: [], grid: { windows: [{ window: 'solo', maximized: true }] } }))
+    await $.session.start(start)
+    const delta = [{ name: 'delta', folder: REPO }]
+    const code = await goGiven($, clock, delta)
+    // Its one free cell open now, and no fixed window: the plan opens nothing.
+    world.probe = soloOpen
+    const before = runs.filter(r => r.kind === 'launcher').length
+    const nothing = String((await launchNow($, clock, { sessions: delta, go: code })).result).split('\n')
+    expect(nothing[0]).toBe('Ran 0 launches of the 1 sessions asked for, one at a time, in this order:')
+    expect(runs.filter(r => r.kind === 'launcher')).toHaveLength(before)
+    // The go is still there to use.
+    world.probe = none
+    const said = String((await launchNow($, clock, { sessions: delta, go: code })).result).split('\n')
+    expect(said[1]).toMatch(new RegExp(`^delta: .*\\(the input idle waived by the person's go ${code}, `))
+  })
+
+  test('the phrase typed here gives nothing when a hook beneath drops the prompt, or when the person does not see it as typed (isMeta)', async ($, on) => {
+    const { files, clock, logs, world } = engine(on, { probe: stamped, inputBusy: true })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    const code = offered(String((await launchNow($, clock, { sessions: SESSIONS })).result).split('\n'))
+    world.dropPrompts = true
+    await $.prompt.submit({ text: `launch anyway ${code}`, wait: false, origin: { kind: 'composer' } })
+    world.dropPrompts = false
+    await $.prompt.submit({ text: `launch anyway ${code}`, wait: false, origin: { kind: 'composer' }, isMeta: true })
+    expect(logs.filter(line => line.includes(`go ${code} was given`))).toEqual([])
+    expect(String((await launchNow($, clock, { sessions: SESSIONS, go: code })).deny)).toMatch(new RegExp(`^Nothing opened: the go ${code} isn't given yet: `))
   })
 
   test('its description says it opens windows and tabs on the screen, and that plan: true opens nothing', async ($, on) => {
