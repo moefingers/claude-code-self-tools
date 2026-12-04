@@ -46,7 +46,7 @@
 // at a main-loop turn's death on an API error while a rate-limit window of the account reads used up, the error kind
 // `rate_limit`, which a login change may resume. What the guard can't give them: a title set any other way (`--name`, a
 // hook, the app) or carried by a resumed conversation, an error kind other than a used-up window's, and a fork's start.
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, RenderSurface } from 'claude-code'
 import type { Held, Queued } from '../types'
 import { idleWords } from './at-idle'
 import { AREA_NAME, read, readNow, runRemoteControl, sessionTitle, why, type Reading } from './connection'
@@ -345,10 +345,16 @@ async function queueRename($: EngineInterface, name: string, resume: string | un
  * Why `reconnect` isn't offered in this session, or undefined when it is: it runs only where Claude Code's terminal
  * draws the session, whose /remote-control, run while connected, opens the panel for the person to choose Disconnect
  * this session. In VS Code and the Desktop app it disconnects at once, with no panel and no choice (VS Code's takes no
- * name either), so a reconnect there would disconnect unasked and report it wrong.
+ * name either), so a reconnect there would disconnect unasked and report it wrong. Never throws: surfaces that can't
+ * be read are no terminal, and refuse, so a reconnect holding the lock gives it back at once and says why.
  */
 async function outsideTerminal($: EngineInterface): Promise<string | undefined> {
-  const surfaces = await $.session.surfaces()
+  let surfaces: readonly RenderSurface[]
+  try {
+    surfaces = await $.session.surfaces()
+  } catch (err) {
+    return `\`reconnect\` runs only where Claude Code's terminal draws the session, and where this one is drawn couldn't be read (${why(err)}), so reconnect isn't run.`
+  }
   if (surfaces.includes('terminal')) return undefined
   const drawn = surfaces.length === 0 ? 'no surface' : surfaces.join(', ')
   return `\`reconnect\` runs only where Claude Code's terminal draws the session (this one: ${drawn}). Elsewhere (VS Code, the Desktop app) /remote-control while connected disconnects at once, with no panel and no choice, and VS Code's takes no name, so reconnect isn't offered there: use rename, or disconnect and connect there yourself.`
@@ -502,6 +508,8 @@ async function reconnectNow($: EngineInterface, name: string, resume: string | u
     return
   }
   const held = taken.held
+  // Neither read under the lock throws, so every refusal below gives the lock back at once: a reading that fails is
+  // unknown (readNow), and surfaces that can't be read are no terminal (outsideTerminal).
   const reading = await readNow($)
   if (reading.state === 'not connected') {
     await connectHeld($, held, name, resume, `${lead}Remote Control was not connected any more, so only the connect ran. `, arm)

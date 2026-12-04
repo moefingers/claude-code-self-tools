@@ -6704,7 +6704,7 @@ export function claimCheckScript(input: { readonly stateDir: string; readonly id
 // claim and the last look are what keep a ticket from putting a second process on a conversation.
 // The plugins write a ticket for a pane file of version 4, the wrapper that makes those checks, reads
 // the ticket's config folders and passes its Remote Control name; of version 3 (the wrapper before
-// that, which passes no Remote Control name) when the move turns Remote Control on under no name
+// that, which passes no Remote Control name) when the move passes Remote Control no name
 // (paneRemote); or of version 2 (the one before that, which reads its own config folder alone) when the
 // launch reads that one config folder alone as well (paneReads); an older or edited one gets a new
 // window. And only when the pane file's process is this claude.exe's own parent (paneFallback): a

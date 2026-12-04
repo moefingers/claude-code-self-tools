@@ -47,6 +47,8 @@ function engine(on: On, { description = NOT_CONNECTED, remoteControl = 'false', 
   const held = new Map<string, (drop: string | undefined) => void>()
   const rc: { description: string | null; title?: string } = { description }
   const local: { title?: string } = {}
+  /** Reads the engine refuses, with why, while the test sets them: the attached surfaces, the command list. */
+  const fails: { surfaces?: string; list?: string } = {}
   const clock = mock.clock(on)
   const session = mock.session(on)
   on('state.set', (_, e, next) => (seen.push(JSON.stringify(e)), next(e)))
@@ -77,7 +79,7 @@ function engine(on: On, { description = NOT_CONNECTED, remoteControl = 'false', 
   on('classic.UserPromptSubmit', () => ({}))
   on('classic.StopFailure', () => ({}))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
-  on('session.surfaces', () => ({ value: surfaces }))
+  on('session.surfaces', () => (fails.surfaces === undefined ? { value: surfaces } : { deny: fails.surfaces }))
   on('config.list', () => ({
     value: [
       {
@@ -91,12 +93,16 @@ function engine(on: On, { description = NOT_CONNECTED, remoteControl = 'false', 
       },
     ],
   }))
-  on('command.list', () => ({
-    value: [
-      { name: 'compact', description: 'Clear conversation history but keep a summary in context', source: 'builtin' },
-      ...(rc.description === null ? [] : [{ name: 'remote-control', description: rc.description, source: 'builtin' as const }]),
-    ],
-  }))
+  on('command.list', () =>
+    fails.list !== undefined
+      ? { deny: fails.list }
+      : {
+          value: [
+            { name: 'compact', description: 'Clear conversation history but keep a summary in context', source: 'builtin' as const },
+            ...(rc.description === null ? [] : [{ name: 'remote-control', description: rc.description, source: 'builtin' as const }]),
+          ],
+        },
+  )
   on('command.run', (_, e, next) => {
     seen.push(JSON.stringify(e))
     commands.push(e.args === '' ? e.command : `${e.command} ${e.args}`)
@@ -128,6 +134,7 @@ function engine(on: On, { description = NOT_CONNECTED, remoteControl = 'false', 
     described,
     rc,
     local,
+    fails,
     clock,
     session,
     seen,
@@ -696,6 +703,57 @@ test('reconnect in the terminal with a phone attached runs; one no longer drawn 
   expect(commands).toEqual(['remote-control', 'remote-control lane-x'])
   expect(rc.description).toBe(CONNECTED)
   expect(toasts.some(t => t.startsWith("Remote Control not reconnected: `reconnect` runs only where Claude Code's terminal draws the session (this one: vscode)"))).toBe(true)
+})
+
+// A read that fails under the Remote Control lock refuses like any other: the lock goes back at once, never left to go
+// stale, and the person and the model are told why.
+
+test("a reconnect whose surfaces can't be read: refused at the call, and at its turn's end nothing runs, the lock goes back at once, and it says why", async ($, on) => {
+  const { commands, toasts, rc, clock, session, fails } = engine(on, { description: CONNECTED, panel: 'disconnects' })
+  await $.session.start(start)
+  const unread = "`reconnect` runs only where Claude Code's terminal draws the session, and where this one is drawn couldn't be read (the surfaces are not served here), so reconnect isn't run."
+  fails.surfaces = 'the surfaces are not served here'
+  expect((await $.tool.call({ tool: TOOL, action: 'reconnect', name: 'lane-x' })).deny).toBe(unread)
+  // Read at the call, then unread right before the command.
+  fails.surfaces = undefined
+  expect((await $.tool.call({ tool: TOOL, action: 'reconnect', name: 'lane-x' })).deny).toBeUndefined()
+  fails.surfaces = 'the surfaces are not served here'
+  await $.turn.complete({ ...answered, turnId: 't1' })
+  await clock.advance(2001)
+  expect(commands).toEqual([])
+  expect(rc.description).toBe(CONNECTED)
+  expect(toasts).toContain(`Remote Control not reconnected: ${unread}`)
+  expect(JSON.stringify(session.appended())).toContain("The Remote Control reconnect you queued did not run: `reconnect` runs only where Claude Code's terminal draws the session, and where this one is drawn couldn't be read")
+  // The lock went back at once: a connect queued next takes it, well inside the 90 s a held lock stays fresh.
+  fails.surfaces = undefined
+  rc.description = NOT_CONNECTED
+  await $.tool.call({ tool: TOOL, action: 'connect', name: 'lane-x' })
+  await $.turn.complete({ ...answered, turnId: 't2' })
+  await clock.advance(5000)
+  expect(commands).toEqual(['remote-control lane-x'])
+  expect(rc.title).toBe('lane-x')
+})
+
+test("a reconnect whose reading fails at its turn's end: nothing runs, the lock goes back at once, and it says why", async ($, on) => {
+  const { commands, toasts, rc, clock, session, fails } = engine(on, { description: CONNECTED, panel: 'disconnects' })
+  await $.session.start(start)
+  expect((await $.tool.call({ tool: TOOL, action: 'reconnect', name: 'lane-x' })).deny).toBeUndefined()
+  fails.list = 'the command list is not served here'
+  await $.turn.complete({ ...answered, turnId: 't1' })
+  await clock.advance(2001)
+  expect(commands).toEqual([])
+  expect(rc.description).toBe(CONNECTED)
+  const unknown = `Can't tell whether Remote Control is connected: the remote-control command reads "no reading: the command list is not served here", which this plugin doesn't recognise. Run while connected, that command opens its panel and waits for the user, so it isn't run.`
+  expect(toasts).toContain(`Remote Control not reconnected: ${unknown}`)
+  expect(JSON.stringify(session.appended())).toContain("The Remote Control reconnect you queued did not run. Can't tell whether Remote Control is connected")
+  // The lock went back at once: a connect queued next takes it.
+  fails.list = undefined
+  rc.description = NOT_CONNECTED
+  await $.tool.call({ tool: TOOL, action: 'connect', name: 'lane-x' })
+  await $.turn.complete({ ...answered, turnId: 't2' })
+  await clock.advance(5000)
+  expect(commands).toEqual(['remote-control lane-x'])
+  expect(rc.title).toBe('lane-x')
 })
 
 test('a rename after a reconnect in the same turn is refused: the reconnect keeps the name it was given, and nothing is renamed', async ($, on) => {

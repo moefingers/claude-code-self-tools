@@ -295,13 +295,16 @@ export const EXIT_SAID = 'self-update: exit '
  * started, each before the processes it started, each waited for, so none runs a line of its own after a process it
  * started has ended; the tree read twice from the process table by parent id and start time, the second read finding
  * one started meanwhile; by Process.Kill, no other program run), says so on its last line (ENDED), and exits 95, so
- * nothing is left running when the look goes on, and the engine's own timeout (COMMAND_MS) can't arrive before that.
+ * the look goes on only once the tree it found is ended, and the engine's own timeout (COMMAND_MS) can't arrive before
+ * that.
  * Ending the tree takes 4 s at the most, the table's reads aside (3 s each at the most). Each process is checked and
  * ended through a handle held until both reads are done, so no ended process's id passes to another before the second
- * read, and only when its start time is within 1 ms of the table's; in the second read only the children of a process
- * it confirmed join the tree; one ended, or found not to be it, is never looked at again. One whose own parent ended
- * before the first read is not in the tree, and a child the second read adds that starts a child of its own leaves that
- * one running. The command's own output passes through.
+ * read, and only when its start time is within 1 ms of the table's (every start time held in UTC ticks). In the second
+ * read, a process the first read found brings its children into the tree only when it was confirmed (the command, or a
+ * start time that matched); one the second read finds brings in its own, from the same table, so a child and its child
+ * both started after the first read are ended. One ended, or found not to be it, is never looked at again. Left
+ * running: a process whose parent had ended before the read that would have found it, one under a process the first
+ * read couldn't confirm, and one started after the second read. The command's own output passes through.
  *
  * Its first line sets PSModulePath to Windows PowerShell 5.1's own module folders (the shared machine code's
  * PSMODULEPATH_RESET, word for word): run from a terminal whose environment puts PowerShell 7's first, 5.1 would load
@@ -391,11 +394,17 @@ export const UPDATE_SCRIPT = [
   '  # process table by parent id, each process with its start time, twice: the second read finds one started meanwhile.',
   '  # Each is checked and ended through a handle opened before its check and held until both reads are done: while it',
   '  # is held, no other process can be given its id, so a process the second read finds under an ended member\'s id is',
-  '  # that member\'s own child. A member is confirmed when it is the command, or its start time matches the table\'s; only',
-  '  # a confirmed member\'s children join the tree in the second read. One ended, or found not to be it, is never looked',
-  '  # at again.',
+  '  # that member\'s own child. A member is confirmed when it is the command, or its start time matches the table\'s. Each',
+  '  # member keeps the read that found it (Read): in the second read, one the first read found and checked brings its',
+  '  # children into the tree only when it was confirmed; one the second read itself finds brings in its own, as every',
+  '  # member does in the first read, since that same table shows it under its id from its start. One ended, or found',
+  '  # not to be it, is never looked at again.',
+  '  # Every start time is held in UTC ticks (100 ns, whole numbers, so no rounding of their own), for the tree and the',
+  '  # checks alike: the table gives the creation time to the microsecond (its DMTF text) and Process to 100 ns (the',
+  '  # FILETIME), so the same start differs by under 10 ticks; in UTC, a change of summer time between two readings',
+  '  # moves neither.',
   '  $endBy = $clock.ElapsedMilliseconds + 4000',
-  '  $tree = @(@{ Id = [int]$child.Id; Root = $true; Born = [datetime]::MinValue; Held = $false })',
+  '  $tree = @(@{ Id = [int]$child.Id; Root = $true; Born = [datetime]::MinValue.Ticks; Held = $false; Read = 1 })',
   '  $inTree = @{ ([int]$child.Id) = $true }',
   '  $done = @{}',
   '  $handles = @()',
@@ -404,12 +413,14 @@ export const UPDATE_SCRIPT = [
   '    try { $table = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, CreationDate -OperationTimeoutSec 3) } catch { }',
   '    for ($i = 0; $i -lt $tree.Count; $i++) {',
   '      $parent = $tree[$i]',
-  '      if ($read -eq 2 -and -not $parent.Held) { continue }',
+  '      if ($parent.Read -lt $read -and -not $parent.Held) { continue }',
   '      $parentBorn = $parent.Born',
-  '      if ($parent.Root) { try { $parentBorn = $child.StartTime } catch { } }',
+  '      if ($parent.Root) { try { $parentBorn = $child.StartTime.ToUniversalTime().Ticks } catch { } }',
   '      foreach ($p in $table) {',
   '        $id = [int]$p.ProcessId',
-  '        if (-not $inTree.ContainsKey($id) -and [int]$p.ParentProcessId -eq $parent.Id -and $null -ne $p.CreationDate -and $p.CreationDate -ge $parentBorn) { $tree += @{ Id = $id; Root = $false; Born = $p.CreationDate; Held = $false }; $inTree[$id] = $true }',
+  '        if ($inTree.ContainsKey($id) -or [int]$p.ParentProcessId -ne $parent.Id -or $p.CreationDate -isnot [datetime]) { continue }',
+  '        $born = $p.CreationDate.ToUniversalTime().Ticks',
+  '        if ($born -ge $parentBorn) { $tree += @{ Id = $id; Root = $false; Born = $born; Held = $false; Read = $read }; $inTree[$id] = $true }',
   '      }',
   '    }',
   '    foreach ($member in $tree) {',
@@ -417,11 +428,9 @@ export const UPDATE_SCRIPT = [
   '      $done[$member.Id] = $true',
   '      try {',
   '        if ($member.Root) { $proc = $child } else { $proc = [Diagnostics.Process]::GetProcessById($member.Id); [void]$proc.Handle; $handles += $proc }',
-  '        # The start times compared in UTC ticks (100 ns, whole numbers, so no rounding of their own): the table gives',
-  '        # the creation time to the microsecond (its DMTF text) and Process to 100 ns (the FILETIME), so the same start',
-  '        # differs by under 10 ticks; in UTC, a change of summer time between the two readings moves neither. Within',
-  '        # 10000 ticks (1 ms) counts as the same.',
-  '        if ($member.Root -or [math]::Abs($proc.StartTime.ToUniversalTime().Ticks - $member.Born.ToUniversalTime().Ticks) -le 10000) {',
+  '        # The process under its id now against the table\'s start, both in UTC ticks: within 10000 ticks (1 ms) counts as',
+  '        # the same.',
+  '        if ($member.Root -or [math]::Abs($proc.StartTime.ToUniversalTime().Ticks - $member.Born) -le 10000) {',
   '          $member.Held = $true',
   '          $proc.Kill()',
   '          [void]$proc.WaitForExit([int][math]::Max(0, [math]::Min(1000, $endBy - $clock.ElapsedMilliseconds)))',

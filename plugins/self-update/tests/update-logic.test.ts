@@ -336,18 +336,23 @@ describe('what a look runs', () => {
     const lines = UPDATE_SCRIPT.split('\n').map(line => line.trim())
     const at = (text: string): number => lines.findIndex(line => line.includes(text))
     // The tree: the command, then each process whose parent is in it and that started no earlier than its parent (an id
-    // Windows gave to a later process is never taken for one of them), read twice.
-    expect(lines).toContain('$tree = @(@{ Id = [int]$child.Id; Root = $true; Born = [datetime]::MinValue; Held = $false })')
+    // Windows gave to a later process is never taken for one of them), read twice; each member keeps the read that found it.
+    expect(lines).toContain('$tree = @(@{ Id = [int]$child.Id; Root = $true; Born = [datetime]::MinValue.Ticks; Held = $false; Read = 1 })')
     expect(lines).toContain('foreach ($read in 1, 2) {')
     expect(lines).toContain('try { $table = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, CreationDate -OperationTimeoutSec 3) } catch { }')
-    expect(lines).toContain('if (-not $inTree.ContainsKey($id) -and [int]$p.ParentProcessId -eq $parent.Id -and $null -ne $p.CreationDate -and $p.CreationDate -ge $parentBorn) { $tree += @{ Id = $id; Root = $false; Born = $p.CreationDate; Held = $false }; $inTree[$id] = $true }')
     // Ended in the tree's order (the command first, a parent before its children), each once: one ended or found not to
-    // be it in the first read is never looked at in the second; in the second, only a confirmed member's children join.
+    // be it in the first read is never looked at in the second. In the second, a member the first read found brings in
+    // its children only when it was confirmed; one the second read finds brings in its own.
     const order = [
       '$handles = @()',
       'foreach ($read in 1, 2) {',
       '$parent = $tree[$i]',
-      'if ($read -eq 2 -and -not $parent.Held) { continue }',
+      'if ($parent.Read -lt $read -and -not $parent.Held) { continue }',
+      '$parentBorn = $parent.Born',
+      'if ($parent.Root) { try { $parentBorn = $child.StartTime.ToUniversalTime().Ticks } catch { } }',
+      'if ($inTree.ContainsKey($id) -or [int]$p.ParentProcessId -ne $parent.Id -or $p.CreationDate -isnot [datetime]) { continue }',
+      '$born = $p.CreationDate.ToUniversalTime().Ticks',
+      'if ($born -ge $parentBorn) { $tree += @{ Id = $id; Root = $false; Born = $born; Held = $false; Read = $read }; $inTree[$id] = $true }',
       'foreach ($member in $tree) {',
       'if ($done.ContainsKey($member.Id)) { continue }',
       '$done[$member.Id] = $true',
@@ -355,7 +360,7 @@ describe('what a look runs', () => {
       // until both reads are done, so no ended member's id can pass to another process before the second read.
       'if ($member.Root) { $proc = $child } else { $proc = [Diagnostics.Process]::GetProcessById($member.Id); [void]$proc.Handle; $handles += $proc }',
       // Its start time within 10000 ticks (1 ms) of the table's, in UTC ticks, whole numbers.
-      'if ($member.Root -or [math]::Abs($proc.StartTime.ToUniversalTime().Ticks - $member.Born.ToUniversalTime().Ticks) -le 10000) {',
+      'if ($member.Root -or [math]::Abs($proc.StartTime.ToUniversalTime().Ticks - $member.Born) -le 10000) {',
       '$member.Held = $true',
       '$proc.Kill()',
       '[void]$proc.WaitForExit([int][math]::Max(0, [math]::Min(1000, $endBy - $clock.ElapsedMilliseconds)))',
@@ -373,30 +378,47 @@ describe('what a look runs', () => {
     expect(closing).toBeLessThan(at('try { if ($out.Wait(3000))'))
     expect(UPDATE_SCRIPT.split('.Kill()').length - 1).toBe(1)
     expect(UPDATE_SCRIPT.split('.Dispose()').length - 1).toBe(1)
-    // No looser match: no start time compared by the second or in local time, and no id looked at twice.
+    // No looser match: no start time compared by the second or in local time, and no id looked at twice. Every start
+    // time is taken in UTC ticks where it is read (the command's, each table row's, each process's at its check), and
+    // only ticks are compared, for the tree and the checks alike.
     expect(UPDATE_SCRIPT).not.toContain('TotalSeconds')
     expect(UPDATE_SCRIPT).not.toContain('TotalMilliseconds')
     expect(UPDATE_SCRIPT).not.toContain('foreach ($one in')
+    expect(UPDATE_SCRIPT.split('ToUniversalTime()').length - 1).toBe(3)
+    expect(UPDATE_SCRIPT.split('ToUniversalTime().Ticks').length - 1).toBe(3)
+    expect(UPDATE_SCRIPT.split('.StartTime').length - 1).toBe(2)
+    expect(UPDATE_SCRIPT.split('.CreationDate').length - 1).toBe(2)
   })
 
   test('the tree end, as a model of its rules: which processes it ends, read by read, as ids end and are given again', () => {
     // The script's rule, as a pure function here, in moments: each read takes the process table as it stands then; a
     // member is confirmed when it is the command or the process now under its id started within 1 ms of the table's
     // start, and is ended then; its handle is held until both reads are done, so its id is given to no other process
-    // before the second read (the world below can't hand it on while held); in the second read only a confirmed
-    // member's children join; each id is looked at once.
+    // before the second read. Each member keeps the read that found it: in the second read, one the first read found
+    // brings in its children only when it was confirmed, and one the second read finds brings in its own; each id is
+    // looked at once. A world that hands on an id the script holds after the first read can't be, and is answered
+    // with why: under that id, the second read and the checks after it see the process the handle holds, or none.
     type Proc = { id: number; parent: number; born: number }
     type World = { reads: [Proc[], Proc[]]; now: [Record<number, number>, Record<number, number>] }
-    const ends = (world: World): number[] => {
-      const tree: { id: number; root: boolean; born: number; held: boolean }[] = [{ id: 10, root: true, born: -Infinity, held: false }]
+    const ends = (world: World): number[] | string => {
+      const tree: { id: number; root: boolean; born: number; held: boolean; read: number }[] = [{ id: 10, root: true, born: -Infinity, held: false, read: 0 }]
       const done = new Set<number>()
       const out: number[] = []
+      /** The ids whose handles the script holds once the first read is done, each with the start of the process it holds. */
+      const handles = new Map<number, number>()
       for (const read of [0, 1] as const) {
+        if (read === 1) {
+          for (const [id, born] of handles) {
+            const now = world.now[1][id]
+            const listed = world.reads[1].find(p => p.id === id)
+            if ((now !== undefined && now !== born) || (listed !== undefined && listed.born !== born)) return `id ${id} is held, so no other process can have it`
+          }
+        }
         for (let i = 0; i < tree.length; i++) {
           const parent = tree[i]!
-          if (read === 1 && !parent.held) continue
+          if (parent.read < read && !parent.held) continue
           for (const p of world.reads[read]) {
-            if (!tree.some(m => m.id === p.id) && p.parent === parent.id && p.born >= parent.born) tree.push({ id: p.id, root: false, born: p.born, held: false })
+            if (!tree.some(m => m.id === p.id) && p.parent === parent.id && p.born >= parent.born) tree.push({ id: p.id, root: false, born: p.born, held: false, read })
           }
         }
         for (const m of tree) {
@@ -404,6 +426,7 @@ describe('what a look runs', () => {
           done.add(m.id)
           const now = world.now[read][m.id]
           if (now === undefined && !m.root) continue
+          if (read === 0 && now !== undefined) handles.set(m.id, now)
           if (m.root || Math.abs((now ?? 0) - m.born) <= 1) {
             m.held = true
             out.push(m.id)
@@ -432,10 +455,29 @@ describe('what a look runs', () => {
         { reads: [[COMMAND, { id: 500, parent: 10, born: 100 }], [{ id: 600, parent: 500, born: 150 }]], now: [{ 10: 0, 500: 100 }, { 600: 150 }] },
         [10, 500, 600],
       ],
-      ['the second read: an id ended in the first is never looked at again', { reads: [[COMMAND, { id: 11, parent: 10, born: 5000 }], [{ id: 12, parent: 10, born: 6000 }]], now: [{ 10: 0, 11: 5000 }, { 11: 9999, 12: 6000 }] }, [10, 11, 12]],
+      // M confirmed and ended in the first read, its handle held; between the first read and M's end, M started C and C
+      // started G. The second read finds both: C under M's id, which no other process can have, and G under C's, which
+      // that same table shows from C's start. Both are ended, C first.
+      [
+        "C and G both first in the second read: M's child C brings in its own child G, and both are ended",
+        { reads: [[COMMAND, { id: 500, parent: 10, born: 100 }], [{ id: 600, parent: 500, born: 150 }, { id: 700, parent: 600, born: 160 }]], now: [{ 10: 0, 500: 100 }, { 600: 150, 700: 160 }] },
+        [10, 500, 600, 700],
+      ],
+      // The same, with C gone by its check and its id given to another process: C's check fails, and G, C's child in the
+      // table, is ended on its own check.
+      [
+        "C gone by its check, its id given on: C is left alone, and G, C's child in the table, is ended",
+        { reads: [[COMMAND, { id: 500, parent: 10, born: 100 }], [{ id: 600, parent: 500, born: 150 }, { id: 700, parent: 600, born: 160 }]], now: [{ 10: 0, 500: 100 }, { 600: 9000, 700: 160 }] },
+        [10, 500, 700],
+      ],
+      // 11 ended in the first read, its handle held: its id is still its own in the second, and it is not ended twice.
+      ['the second read: an id ended in the first is never looked at again', { reads: [[COMMAND, { id: 11, parent: 10, born: 5000 }], [{ id: 12, parent: 10, born: 6000 }]], now: [{ 10: 0, 11: 5000 }, { 11: 5000, 12: 6000 }] }, [10, 11, 12]],
     ]
     const wrong = rows.map(([name, world, want]) => [name, want, ends(world)] as const).filter(([, want, got]) => JSON.stringify(want) !== JSON.stringify(got))
     expect(wrong.map(([name, want, got]) => `${name}: ${JSON.stringify(got)}, not ${JSON.stringify(want)}`)).toEqual([])
+    // A world that gives a held id to another process can't be, and the model says so: at a check, or in the table.
+    expect(ends({ reads: [[COMMAND, { id: 11, parent: 10, born: 5000 }], [{ id: 12, parent: 10, born: 6000 }]], now: [{ 10: 0, 11: 5000 }, { 11: 9999, 12: 6000 }] })).toBe('id 11 is held, so no other process can have it')
+    expect(ends({ reads: [[COMMAND, { id: 11, parent: 10, born: 5000 }], [{ id: 11, parent: 3, born: 9999 }]], now: [{ 10: 0, 11: 5000 }, {}] })).toBe('id 11 is held, so no other process can have it')
   })
 
   test('the script’s time counts from its own first line, so the engine’s timeout can never come before the tree is ended', () => {

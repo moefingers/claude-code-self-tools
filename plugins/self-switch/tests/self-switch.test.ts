@@ -841,7 +841,7 @@ describe("Remote Control through a switch: the session's kept title carried to t
     expect(foreignReads).toEqual([{ plugin: 'self-remote-control', key: 'title' }])
     const said = logs.filter(l => l.startsWith("self-remote-control's kept title for this session couldn't be read ("))
     expect(said).toHaveLength(1)
-    expect(said[0]).toMatch(/another plugin's value is not served here[\s\S]*\), so the switch turns Remote Control on under no name\.$/)
+    expect(said[0]).toMatch(/another plugin's value is not served here[\s\S]*\), so the switch passes Remote Control no name: a process it places connects only if the setting for all sessions connects it, under a title Claude Code gives\.$/)
     expect(runs.find(r => r.kind === 'launcher')?.script).toBe(launchScriptText(launchOf({ window: true }, ELSEWHERE)))
   })
 

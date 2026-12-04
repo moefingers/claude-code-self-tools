@@ -433,7 +433,7 @@ test("a read of self-remote-control's kept title the engine refuses: said in the
   expect(foreignReads).toEqual([{ plugin: 'self-remote-control', key: 'title' }])
   const said = logs.filter(l => l.startsWith("self-remote-control's kept title for this session couldn't be read ("))
   expect(said).toHaveLength(1)
-  expect(said[0]).toMatch(/another plugin's value is not served here[\s\S]*\), so the restart turns Remote Control on under no name\.$/)
+  expect(said[0]).toMatch(/another plugin's value is not served here[\s\S]*\), so the restart passes Remote Control no name: the process it places connects only if the setting for all sessions connects it, under a title Claude Code gives\.$/)
   // No name, so a wrapper of pane file version 3 keeps its tab, and nothing of Remote Control rides on the ticket.
   expect(kinds).toEqual(['pane'])
   expect(scripts).toEqual([launchScriptText(launchFor(claimOf(scripts[0]), { pane: { token: TOKEN } }))])

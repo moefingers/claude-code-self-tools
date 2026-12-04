@@ -1137,7 +1137,7 @@ async function remoteOf($: EngineInterface): Promise<{ readonly name: string } |
   } catch (err) {
     // Said as the other reads that fail here are (placement.json's, the wrapper's pane file): in the log, in its own words.
     const unread = `self-remote-control's kept title for this session couldn't be read (${why(err)})`
-    $.ui.log(`${unread}, so the switch turns Remote Control on under no name.`)
+    $.ui.log(`${unread}, so the switch passes Remote Control no name: a process it places connects only if the setting for all sessions connects it, under a title Claude Code gives.`)
     return { none: unread }
   }
   const named = remoteTitle(title)
