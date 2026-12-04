@@ -604,7 +604,7 @@ export const LAYOUT_SCRIPT_SHA256 = '03b0592108fd58cdc37e10abe4da1f72142e33898dc
 export const INPUT_QUIET_MS = 5_000
 
 /**
- * Under INPUT_QUIET_MS, how long the launch listens for hardware key events (KEY_SAMPLE_LINES): one key event in that
+ * Under INPUT_QUIET_MS, how long the launch listens for key events (KEY_SAMPLE_LINES): one key event in that
  * time refuses it, and nothing else does. The mouse, the wheel and clicks never refuse. A listen that fails refuses.
  */
 export const KEY_SAMPLE_MS = 3_000
@@ -1821,36 +1821,24 @@ const GET_CLASS = [
 ]
 
 /**
- * The machine's input idle, by GetLastInputInfo (Add-Type: a plugin's child reads the session's desktop):
- * `$inputIdleSec`, whole seconds, or $null when it can't be read, which no launch takes as idle. A last input
- * stamped later than the tick count reads as idle 0 (idleMsOf), never as a wrap to about 49.7 days.
+ * The input check's C#, one class compiled by one Add-Type (one csc run), for the probe's idle read and a launch's
+ * check alike (INPUT_CS_LINES):
+ * - IdleMs: the machine's input idle, by GetLastInputInfo; a last input stamped later than the tick count reads as 0
+ *   (idleMsOf), never as a wrap to about 49.7 days; -1 when it can't be read.
+ * - KeyEvents(ms): the keyboard listened to for `ms`, by a Raw Input listener: a message-only window registered for the
+ *   keyboard alone (usage page 1, usage 6) with RIDEV_INPUTSINK, so it hears keys whichever window has the focus. It
+ *   reads each event's header alone (GetRawInputData with RID_HEADER: its kind), never the key or a character, and
+ *   counts every keyboard event, a key a program injects too (a software KVM, a remote-control tool or an on-screen
+ *   keyboard sends keys with no device). The mouse isn't registered, so nothing the mouse does is heard. No hook:
+ *   nothing it does can block or delay a key. Its registration is removed and its window destroyed on every path;
+ *   -1 when it couldn't listen, or couldn't remove its registration after.
  */
-const READ_INPUT_IDLE = [
-  '$inputIdleSec = $null',
-  'try {',
-  `  Add-Type -ErrorAction Stop -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class ClaudeSelfToolsInput { [StructLayout(LayoutKind.Sequential)] struct Last { public uint cbSize; public uint dwTime; } [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref Last last); public static long IdleMs() { Last last = new Last(); last.cbSize = (uint)Marshal.SizeOf(typeof(Last)); if (!GetLastInputInfo(ref last)) return -1; uint now = unchecked((uint)Environment.TickCount); if (last.dwTime > now) return 0; return now - last.dwTime; } }'`,
-  '  $idleMs = [ClaudeSelfToolsInput]::IdleMs()',
-  '  if ($idleMs -ge 0) { $inputIdleSec = [long][math]::Floor($idleMs / 1000) }',
-  '} catch { $inputIdleSec = $null }',
-]
-
-/**
- * The idle GetLastInputInfo gives, as READ_INPUT_IDLE's C# computes it: the tick count less the last input's stamp,
- * both 32-bit milliseconds; a stamp later than the tick reads as 0, never as a wrap to about 49.7 days.
- */
-export const idleMsOf = (tick: number, lastInput: number): number => (lastInput > tick ? 0 : tick - lastInput)
-
-/**
- * The keyboard, listened to for KEY_SAMPLE_MS (Add-Type, in a launch's own run): `$keyEvents`, how many hardware key
- * events arrived, or $null when it couldn't listen. A Raw Input listener: a message-only window registered for the
- * keyboard alone (usage page 1, usage 6) with RIDEV_INPUTSINK, so it hears keys whichever window has the focus. It reads
- * each event's header alone (GetRawInputData with RID_HEADER: its type and its device), never the key or a character,
- * and counts a keyboard event whose device is a hardware one (a non-zero device; input another program injects has
- * none). No hook: nothing it does can block or delay a key. It removes its registration and its window after.
- */
-const KEY_SAMPLE_CS = [
+export const INPUT_CS = [
   'using System; using System.Diagnostics; using System.Runtime.InteropServices;',
-  'public static class ClaudeSelfToolsKeys {',
+  'public static class ClaudeSelfToolsInput {',
+  '[StructLayout(LayoutKind.Sequential)] struct Last { public uint cbSize; public uint dwTime; }',
+  '[DllImport("user32.dll")] static extern bool GetLastInputInfo(ref Last last);',
+  'public static long IdleMs() { Last last = new Last(); last.cbSize = (uint)Marshal.SizeOf(typeof(Last)); if (!GetLastInputInfo(ref last)) return -1; uint now = unchecked((uint)Environment.TickCount); if (last.dwTime > now) return 0; return now - last.dwTime; }',
   '[StructLayout(LayoutKind.Sequential)] struct Device { public ushort UsagePage; public ushort Usage; public uint Flags; public IntPtr Target; }',
   '[StructLayout(LayoutKind.Sequential)] struct Header { public uint Type; public uint Size; public IntPtr Source; public IntPtr Param; }',
   '[StructLayout(LayoutKind.Sequential)] struct Spot { public int X; public int Y; }',
@@ -1862,48 +1850,81 @@ const KEY_SAMPLE_CS = [
   '[DllImport("user32.dll")] static extern bool PeekMessageW(out Note note, IntPtr window, uint min, uint max, uint remove);',
   '[DllImport("user32.dll")] static extern IntPtr DispatchMessageW(ref Note note);',
   '[DllImport("user32.dll")] static extern uint MsgWaitForMultipleObjects(uint count, IntPtr[] handles, bool all, uint ms, uint mask);',
-  'public static int Count(int ms) {',
+  'public static int KeyEvents(int ms) {',
   '  IntPtr window = CreateWindowExW(0, "STATIC", null, 0, 0, 0, 0, 0, new IntPtr(-3), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);',
   '  if (window == IntPtr.Zero) return -1;',
   '  Device[] keyboard = new Device[1];',
   '  keyboard[0].UsagePage = 1; keyboard[0].Usage = 6; keyboard[0].Flags = 0x100; keyboard[0].Target = window;',
   '  uint deviceSize = (uint)Marshal.SizeOf(typeof(Device));',
-  '  uint headerSize = (uint)Marshal.SizeOf(typeof(Header));',
-  '  bool listening = false;',
+  '  bool listening = false; bool removed = true; int keys = -1;',
   '  try {',
   '    listening = RegisterRawInputDevices(keyboard, 1, deviceSize);',
-  '    if (!listening) return -1;',
-  '    int keys = 0;',
-  '    Stopwatch clock = Stopwatch.StartNew();',
-  '    while (true) {',
-  '      Note note;',
-  '      while (PeekMessageW(out note, IntPtr.Zero, 0, 0, 1)) {',
-  '        if (note.Message == 0x00FF) {',
-  '          Header header = new Header(); uint size = headerSize;',
-  '          if (GetRawInputData(note.LParam, 0x10000005, ref header, ref size, headerSize) != headerSize) return -1;',
-  '          if (header.Type == 1 && header.Source != IntPtr.Zero) keys++;',
-  '        }',
-  '        DispatchMessageW(ref note);',
-  '      }',
-  '      long left = ms - clock.ElapsedMilliseconds;',
-  '      if (left <= 0) return keys;',
-  '      MsgWaitForMultipleObjects(0, null, false, (uint)left, 0x04FF);',
-  '    }',
+  '    if (listening) keys = Listen(ms);',
   '  } finally {',
-  '    if (listening) { keyboard[0].Flags = 0x1; keyboard[0].Target = IntPtr.Zero; RegisterRawInputDevices(keyboard, 1, deviceSize); }',
+  '    if (listening) { keyboard[0].Flags = 0x1; keyboard[0].Target = IntPtr.Zero; removed = RegisterRawInputDevices(keyboard, 1, deviceSize); }',
   '    DestroyWindow(window);',
   '  }',
+  '  return removed ? keys : -1;',
+  '}',
+  'static int Listen(int ms) {',
+  '  uint headerSize = (uint)Marshal.SizeOf(typeof(Header));',
+  '  int keys = 0;',
+  '  Stopwatch clock = Stopwatch.StartNew();',
+  '  while (clock.ElapsedMilliseconds < ms) {',
+  '    Note note;',
+  '    while (clock.ElapsedMilliseconds < ms && PeekMessageW(out note, IntPtr.Zero, 0, 0, 1)) {',
+  '      bool read = true;',
+  '      if (note.Message == 0x00FF) {',
+  '        Header header = new Header(); uint size = headerSize;',
+  '        read = GetRawInputData(note.LParam, 0x10000005, ref header, ref size, headerSize) == headerSize;',
+  '        if (read && header.Type == 1) keys++;',
+  '      }',
+  '      DispatchMessageW(ref note);',
+  '      if (!read) return -1;',
+  '    }',
+  '    long left = ms - clock.ElapsedMilliseconds;',
+  '    if (left > 0) MsgWaitForMultipleObjects(0, null, false, (uint)left, 0x04FF);',
+  '  }',
+  '  return keys;',
   '}',
   '}',
 ].join(' ')
 
-/** The keyboard listened to for KEY_SAMPLE_MS (KEY_SAMPLE_CS): `$keyEvents`, the hardware key events counted, or $null when it couldn't listen. */
+/**
+ * The input check's one compile (INPUT_CS): `$inputCs`, true once the class is loaded. Every line that calls it runs
+ * after this one; one that finds it false reads as a failed read.
+ */
+const INPUT_CS_LINES = [
+  '$inputCs = $false',
+  `try { Add-Type -ErrorAction Stop -TypeDefinition '${psQuote(INPUT_CS)}'; $inputCs = $true } catch { $inputCs = $false }`,
+]
+
+/**
+ * The machine's input idle (INPUT_CS's IdleMs): `$inputIdleSec`, whole seconds, or $null when it can't be read, which
+ * no launch takes as idle.
+ */
+const READ_INPUT_IDLE = [
+  ...INPUT_CS_LINES,
+  '$inputIdleSec = $null',
+  'try {',
+  '  if ($inputCs) {',
+  '    $idleMs = [ClaudeSelfToolsInput]::IdleMs()',
+  '    if ($idleMs -ge 0) { $inputIdleSec = [long][math]::Floor($idleMs / 1000) }',
+  '  }',
+  '} catch { $inputIdleSec = $null }',
+]
+
+/**
+ * The idle GetLastInputInfo gives, as INPUT_CS's IdleMs computes it: the tick count less the last input's stamp,
+ * both 32-bit milliseconds; a stamp later than the tick reads as 0, never as a wrap to about 49.7 days.
+ */
+export const idleMsOf = (tick: number, lastInput: number): number => (lastInput > tick ? 0 : tick - lastInput)
+
+/** The keyboard listened to for KEY_SAMPLE_MS (INPUT_CS's KeyEvents, compiled by READ_INPUT_IDLE's one Add-Type): `$keyEvents`, the key events counted, or $null when it couldn't listen. */
 const KEY_SAMPLE_LINES = [
   '$keyEvents = $null',
   'try {',
-  `  Add-Type -ErrorAction Stop -TypeDefinition '${KEY_SAMPLE_CS}'`,
-  `  $heard = [ClaudeSelfToolsKeys]::Count(${KEY_SAMPLE_MS})`,
-  '  if ($heard -ge 0) { $keyEvents = $heard }',
+  `  if ($inputCs) { $heard = [ClaudeSelfToolsInput]::KeyEvents(${KEY_SAMPLE_MS}); if ($heard -ge 0) { $keyEvents = $heard } }`,
   '} catch { $keyEvents = $null }',
 ]
 
@@ -3803,7 +3824,7 @@ export const isPlainWindow = (where: LaunchWhere): boolean => where !== 'auto' &
  *   waiter, fewer heavy slots busy than heavy-slot's cap, and the sessions under the cap, as floorOk reads them. Required of
  *   a launch of another process;
  * - `input`: the input check (PM2, inputVerdict): the machine's input idle for at least INPUT_QUIET_MS (5 s), or else
- *   no hardware key event while the keyboard is listened to for KEY_SAMPLE_MS (3 s); a reading or a listen that
+ *   no key event while the keyboard is listened to for KEY_SAMPLE_MS (3 s); a reading or a listen that
  *   fails refuses. The mouse, the wheel and clicks never refuse once it listens. Required
  *   of a launch of another process: `true`, or a waiver (InputWaiver) that names the person's go for this
  *   launch, which its caller checked at its source. One that replaces its caller may ask (a replacing
@@ -3981,6 +4002,17 @@ export const LAUNCH_RUN_MS = 30_000
 export const LAUNCH_DEADLINE_MS = 20_000
 
 /**
+ * The input check's share of a launch's time: the keyboard's listen (KEY_SAMPLE_MS) and the one compile of its C#
+ * (INPUT_CS, an estimate of 2 s). A launch that makes the check (`checks.input: true`) gets this much more of both its
+ * deadline and its caller's run (inputCheckMs), so the check never eats into the time the rest of the launch had, and
+ * the run stays 10 s past the deadline. A launch the person's go waived makes no check, and gets none.
+ */
+export const INPUT_CHECK_MS = KEY_SAMPLE_MS + 2_000
+
+/** What a launch with these checks adds to LAUNCH_DEADLINE_MS and LAUNCH_RUN_MS: INPUT_CHECK_MS when it makes the input check, else 0. */
+export const inputCheckMs = (checks: LaunchChecks | undefined): number => (checks?.input === true ? INPUT_CHECK_MS : 0)
+
+/**
  * How long a launch watches a plain window it started, 100 ms at a time, for its start signal, which its
  * script's first line sets (windowSignalName), before it answers `launched` (reviews SW-M-2, WF-M-1, WF-M-2).
  * One rule, with no "placed anyway": a window that ended without setting it never ran its first line (an
@@ -3992,7 +4024,7 @@ export const LAUNCH_DEADLINE_MS = 20_000
  * well within 8 s of its start in either PowerShell, so the bound costs it nothing; a machine slower than that
  * gets the refusal, and trying again is reasonable.
  * The sums, for a caller's run of LAUNCH_RUN_MS (30 s) with a deadline LAUNCH_DEADLINE_MS (20 s) after its
- * clock's now: nothing is claimed past the deadline, so the window starts at about the deadline at the latest;
+ * clock's now (each INPUT_CHECK_MS more for a launch that makes the input check, so the two stay 10 s apart): nothing is claimed past the deadline, so the window starts at about the deadline at the latest;
  * the watch ends at this bound or at the deadline, whichever comes first (a window that began after the
  * deadline would be withdrawn as late in any case); ending a window that hadn't begun waits at most 2 s for
  * it to go. So such a run ends by about the deadline + 2 s = 22 s, 8 s inside LAUNCH_RUN_MS. That sum assumes
@@ -4576,7 +4608,7 @@ export const INPUT_REFUSALS = {
 
 /**
  * The input check's verdict on its two readings, the rule INPUT_LINES runs: the machine's input idle in milliseconds
- * (null: unread), then, only under INPUT_QUIET_MS, the hardware key events heard in KEY_SAMPLE_MS (null: it couldn't
+ * (null: unread), then, only under INPUT_QUIET_MS, the key events heard in KEY_SAMPLE_MS (null: it couldn't
  * listen; undefined: not listened to). `go`, or the refusal's words.
  */
 export function inputVerdict(idleMs: number | null, keyEvents?: number | null): { readonly go: true } | { readonly refuse: string } {
@@ -4588,10 +4620,10 @@ export function inputVerdict(idleMs: number | null, keyEvents?: number | null): 
 
 /**
  * The input check, in the launch script's own run (`checks.input: true`), by inputVerdict's rule: an idle of at least
- * INPUT_QUIET_MS goes ahead; under it the keyboard is listened to for KEY_SAMPLE_MS, and a hardware key event refuses.
+ * INPUT_QUIET_MS goes ahead; under it the keyboard is listened to for KEY_SAMPLE_MS, and a key event refuses.
  * A reading or a listen that fails refuses. A waiver (InputWaiver) leaves these lines out, and only these.
  */
-const INPUT_LINES = [
+export const INPUT_LINES: readonly string[] = [
   ...READ_INPUT_IDLE,
   `if ($null -eq $inputIdleSec) { Refuse 'input' '${psQuote(INPUT_REFUSALS.unread)}' }`,
   `if ($inputIdleSec -lt ${INPUT_QUIET_MS / 1000}) {`,
@@ -5540,11 +5572,9 @@ export function launchScriptText(input: LaunchInput): string {
           // The process the launch waits for is the caller's own claude.exe, by its id and its start.
           `if ([long]$session.ProcessId -ne ${v.waitFor.pid} -or [math]::Abs([long](Get-Created $session) - [long]'${v.waitFor.created}') -gt ${PROC_START_TOLERANCE}) { Refuse 'wait' ($tool + ': the process to wait for (${v.waitFor.pid}) is not the Claude Code this launch runs under') }`,
         ]),
-    // The floor, the cap and the input check, read here, in the run that writes the record or opens the
-    // tab (the same-run must-check): never a probe a moment before. The input check alone may be waived
-    // (InputWaiver): its lines are left out, and the floor's stay.
+    // The floor and the cap, read here, in the run that writes the record or opens the tab (the same-run
+    // must-check): never a probe a moment before. The input check comes last, below.
     ...(v.checks.floor === true ? [...GET_CLI, ...floorLines(v.heavyRoot, v.maxSessions)] : []),
-    ...(v.checks.input === true ? INPUT_LINES : []),
     ...(elsewhere ? [...GET_BEACON, ...slotIdleLines(v.state, where.slot), "$transport = 'slot'"] : []),
     ...((transport === 'slot' && !elsewhere) || transport === 'auto' ? slotCheck : []),
     ...(transport === 'slot' && !elsewhere
@@ -5647,6 +5677,10 @@ export function launchScriptText(input: LaunchInput): string {
           ...FIND_CLAUDE,
           "if ($null -ne $exe) { $exeWhy = Get-PromptExeFault $exe; if ($null -ne $exeWhy) { Refuse 'prompt' ($tool + ': the first prompt ' + $exeWhy) } }",
         ]),
+    // The input check, last of the checks, so the keyboard is heard right before the claim and the launch: what it
+    // read is as fresh as it can be when the window opens. It alone may be waived (InputWaiver): its lines are left
+    // out, and every other check stays.
+    ...(v.checks.input === true ? INPUT_LINES : []),
     // Past the deadline the caller has given up on this run: nothing is taken or placed.
     ...(v.deadline === undefined ? [] : [`if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -gt ${v.deadline}) { Refuse 'late' ($tool + ': the launch came past its deadline, so nothing is placed') }`]),
     // The claim, taken in this run, after every check: of two launches that race, one wins.

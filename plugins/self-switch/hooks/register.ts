@@ -120,9 +120,10 @@ import { type ClassicIo, classicRuns, classicSeen, configureClassic, keepClassic
 import { go } from './go'
 import { runGridSteps, type RunStep, type StepOutcome } from './grid-run'
 import { GO_CODE, GO_ORIGINS, givenBy, goCode, goGivenLine, goRefusalLine, goUsedWords, goVerdict, type InputGo, issueGo, usedFor, waiverLabel } from './input-go'
-import type { AgentLike, GridSession, LaunchInput, LaunchWhere, LeftStat, Pane, PlaceSaid, Placement, Probe, ProcessRef, Transport } from './machine'
+import type { AgentLike, GridSession, LaunchChecks, LaunchInput, LaunchWhere, LeftStat, Pane, PlaceSaid, Placement, Probe, ProcessRef, Transport } from './machine'
 import {
   AREA_NAME,
+  inputCheckMs,
   GRID_SESSIONS_MAX,
   gridPlanLine,
   LIMITS_DEFAULT,
@@ -1131,7 +1132,7 @@ async function placeLaunch(
     return { said: `the launch can't be made: ${why(err)}`, unclean: false, code: 'build' }
   }
   try {
-    const run = await $.process.run(call.argv, { stdin: call.stdin, cwd, timeoutMs: LAUNCH_RUN_MS })
+    const run = await $.process.run(call.argv, { stdin: call.stdin, cwd, timeoutMs: LAUNCH_RUN_MS + inputCheckMs(input.checks) })
     const answer = parseLaunch(run.stdout)
     if (run.exitCode === 0 && 'launched' in answer) return { placed: answer.launched.transport, label: answer.launched.label, ...(answer.fallback === undefined ? {} : { fallback: answer.fallback }), ...(answer.place === undefined ? {} : { place: answer.place }) }
     if (run.stderr.trim() !== '') $.ui.log(`the launcher's error output: ${oneLine(run.stderr, 2000)}`, { to: 'debug' })
@@ -1855,6 +1856,7 @@ async function launchStep($: EngineInterface, at: { readonly powershell: string;
   const claim = `launch:${crypto.randomUUID()}`
   const id = s.id ?? crypto.randomUUID()
   const place = run.place === undefined ? {} : 'rect' in run.place ? { rect: run.place.rect } : { maximized: true as const }
+  const checks: LaunchChecks = { floor: true, input: go === undefined ? true : { waivedBy: waiverLabel(go) }, ...(s.id === undefined ? { fresh: true } : { live: true }) }
   const input: LaunchInput = {
     powershell: at.powershell,
     kind: s.id === undefined ? 'start' : 'resume',
@@ -1865,11 +1867,12 @@ async function launchStep($: EngineInterface, at: { readonly powershell: string;
     configDirs,
     stateDir: at.state,
     where: { tab: { window: run.step.window, title: s.name, ...place } },
-    checks: { floor: true, input: go === undefined ? true : { waivedBy: waiverLabel(go) }, ...(s.id === undefined ? { fresh: true } : { live: true }) },
+    checks,
     maxSessions,
     heavySlotRoot,
     tool: 'self-switch',
-    deadline: (await $.clock.now()) + LAUNCH_DEADLINE_MS,
+    // The input check's listen and compile get time of their own (INPUT_CHECK_MS), past the deadline every launch has.
+    deadline: (await $.clock.now()) + LAUNCH_DEADLINE_MS + inputCheckMs(checks),
     ...(s.prompt === undefined ? {} : { prompt: s.prompt }),
   }
   const tried = await placeLaunch($, input, s.folder)
@@ -1962,8 +1965,10 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
     return { result: [`Plan only: nothing was opened. In this order, ${plan.steps.length} of the ${asked.sessions.length} sessions would open:`, ...plan.steps.map(gridPlanLine), ...refusedLines, ...notes].join('\n') }
   }
   const maxSessions = read.placement?.limits?.maxSessions ?? LIMITS_DEFAULT.maxSessions
-  // The sessions this call launches spent from the go before the first launch, whatever the launches answer: each opens
-  // with it once. A session the grid refused isn't launched, and stays the go's; a plan with no launch spends nothing.
+  // The sessions this call's plan launches, spent from the go before the first launch, whatever the launches answer,
+  // and whether or not the person's Stop (Esc) keeps one from running: each opens with it once, at most. A session the
+  // grid refused isn't launched, and stays the go's; a plan with no launch spends nothing. The go's 10 minutes bound
+  // when a call may start with it (goVerdict, read above), not how long the call runs.
   const go = held === undefined || plan.steps.length === 0 ? undefined : await spendGo($, held, plan.steps.map(s => s.session))
   if (go === null) return { deny: 'Nothing opened: the go changed while this call read it: another call used it, or a newer refusal replaced it.' }
   const refusedForInput: GridSession[] = []
@@ -2013,7 +2018,7 @@ async function spendGo($: EngineInterface, held: { readonly go: InputGo; readonl
  */
 async function offerGo($: EngineInterface, conversation: string, sessions: readonly GridSession[]): Promise<string> {
   const code = goCode(crypto.getRandomValues(new Uint8Array(32)))
-  if (code === undefined) return `Not opened while the person was typing on this machine: ${sessions.map(s => s.name).join(', ')}. No go could be made for them this time (too few random bytes); a call refused again makes one.`
+  if (code === undefined) return `Not opened while the person was typing on this machine (or while the keyboard couldn't be checked): ${sessions.map(s => s.name).join(', ')}. No go could be made for them this time (too few random bytes); a call refused again makes one.`
   const go = issueGo(code, conversation, sessions, await $.clock.now())
   await $.state.set(inputGoKey, go)
   return goRefusalLine(go)

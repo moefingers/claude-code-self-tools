@@ -14,6 +14,7 @@ import {
   issueGo,
   ORIGIN_WORDS,
   usedFor,
+  usedOf,
   waiverLabel,
 } from '../hooks/input-go'
 import { INPUT_WAIVER_LABEL } from '../hooks/machine'
@@ -94,6 +95,9 @@ test('which calls may use a go: given, in time, here, for its own sessions, each
     ['the rest, a moment past it', alphaOpened, { sessions: [SESSIONS[1]!], now: GIVEN_AT + GO_USE_MS + 1 }, 'the go 7k3pqx lapsed: the person gave it more than 10 minutes ago'],
     ['a session opened with it already, beside the rest', alphaOpened, {}, 'the go 7k3pqx opened alpha already: it opens each of its sessions once'],
     ['every session opened', usedFor(given, SESSIONS), { sessions: [SESSIONS[1]!] }, 'the go 7k3pqx opened beta already: it opens each of its sessions once'],
+    // A go 0.6.1 kept and spent (spentAt, no `used`): every session of it reads as opened.
+    ['a go 0.6.1 spent', { ...given, spentAt: GIVEN_AT + 500 } as InputGo, {}, 'the go 7k3pqx opened alpha, beta already: it opens each of its sessions once'],
+    ['a go 0.6.1 kept, not spent', { ...given }, {}, 'ok'],
     ['not given yet', waiting, { now: ISSUED + 1000 }, 'the go 7k3pqx isn\'t given yet: the person sends `launch anyway 7k3pqx` as a prompt of its own, with nothing else in it, typed at this terminal'],
     ['never given, past its wait', waiting, { now: ISSUED + GO_GIVE_MS + 1 }, "the go 7k3pqx lapsed: the person didn't give it within 30 minutes"],
     ['never given, the clock moved back before its refusal', waiting, { now: ISSUED - 1 }, 'the go 7k3pqx lapsed: the clock reads earlier than its refusal'],
@@ -149,5 +153,10 @@ test('a call that launches sessions with the go spends those alone, each once, a
   expect(usedFor(first, [SESSIONS[1]!, SESSIONS[0]!]).used).toEqual([key(SESSIONS[0]!), key(SESSIONS[1]!)])
   // A call that launches nothing spends nothing.
   expect(usedFor(given, []).used).toEqual([])
+  // A go 0.6.1 spent whole reads as every session opened, and stays so.
+  const legacy = { ...given, spentAt: GIVEN_AT + 500 } as InputGo
+  expect(usedOf(legacy)).toEqual(given.sessions)
+  expect(usedOf(given)).toEqual([])
+  expect(usedFor(legacy, [SESSIONS[0]!]).used).toEqual(given.sessions)
   expect(goVerdict(usedFor(given, []), { code: CODE, conversation: CONVERSATION, sessions: SESSIONS, now: GIVEN_AT + 1000 })).toEqual({ ok: usedFor(given, []) })
 })

@@ -6,7 +6,7 @@
 // one), what a failing command's line keeps of a secret, and what update_status says. The script that runs a command is
 // held to its text here; scripts/self-update.test.mjs runs it by a real Windows PowerShell where there is one.
 import { describe, expect, test } from 'claude-code/testing'
-import { COMMAND_MS, ENDED, INSIDE, LOCK_STALE_MS, NAME_SHAPE, NO_CLAUDE, REFUSED, RENEW_AFTER_MS, RUN_GRACE_MS, STEP_LEAST_MS, STEP_MS, TAKE_SCRIPT, UPDATE_SCRIPT } from '../hooks/scripts'
+import { COMMAND_MS, ENDED, INSIDE, LOCK_STALE_MS, NAME_SHAPE, NO_CLAUDE, PSMODULEPATH_RESET, REFUSED, RENEW_AFTER_MS, RUN_GRACE_MS, STEP_LEAST_MS, STEP_MS, TAKE_SCRIPT, UPDATE_SCRIPT } from '../hooks/scripts'
 import {
   agoSaid,
   autoUpdateOf,
@@ -337,25 +337,74 @@ describe('what a look runs', () => {
     const at = (text: string): number => lines.findIndex(line => line.includes(text))
     // The tree: the command, then each process whose parent is in it and that started no earlier than its parent (an id
     // Windows gave to a later process is never taken for one of them), read twice.
-    expect(lines).toContain('$tree = @(@{ Id = [int]$child.Id; Born = $born })')
+    expect(lines).toContain('$tree = @(@{ Id = [int]$child.Id; Root = $true; Born = [datetime]::MinValue })')
     expect(lines).toContain('foreach ($read in 1, 2) {')
     expect(lines).toContain('try { $table = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, CreationDate -OperationTimeoutSec 3) } catch { }')
-    expect(lines).toContain('if (-not $inTree.ContainsKey($id) -and [int]$p.ParentProcessId -eq $parent.Id -and $null -ne $p.CreationDate -and $p.CreationDate -ge $parent.Born) { $tree += @{ Id = $id; Born = $p.CreationDate }; $inTree[$id] = $true }')
-    // Ended in the tree's order (the command first, a parent before its children), each by its start time, each waited for.
-    const order = ['foreach ($read in 1, 2) {', '$parent = $tree[$i]', 'foreach ($one in $tree) {', '$proc = [Diagnostics.Process]::GetProcessById($one.Id)', 'if ($one.Born -eq [datetime]::MinValue -or [math]::Abs(($proc.StartTime - $one.Born).TotalSeconds) -lt 1) {', '$proc.Kill()', '[void]$proc.WaitForExit([int][math]::Max(0, [math]::Min(1000, $endBy - $clock.ElapsedMilliseconds)))']
+    expect(lines).toContain('if (-not $inTree.ContainsKey($id) -and [int]$p.ParentProcessId -eq $parent.Id -and $null -ne $p.CreationDate -and $p.CreationDate -ge $parentBorn) { $tree += @{ Id = $id; Root = $false; Born = $p.CreationDate }; $inTree[$id] = $true }')
+    // Ended in the tree's order (the command first, a parent before its children), each once: one ended or found not to
+    // be it in the first pass is never looked at in the second.
+    const order = [
+      'foreach ($read in 1, 2) {',
+      '$parent = $tree[$i]',
+      'foreach ($member in $tree) {',
+      'if ($done.ContainsKey($member.Id)) { continue }',
+      '$done[$member.Id] = $true',
+      // The command through the handle its start gave; every other through a handle opened here and held from its
+      // check to its end (Handle opens it, Dispose closes it after), so its id can't pass to another process between.
+      'if ($member.Root) { $proc = $child } else { $proc = [Diagnostics.Process]::GetProcessById($member.Id); [void]$proc.Handle }',
+      // Its start time within 1 ms of the table's (the table's is to the microsecond).
+      'if ($member.Root -or [math]::Abs(($proc.StartTime - $member.Born).TotalMilliseconds) -le 1) {',
+      '$proc.Kill()',
+      '[void]$proc.WaitForExit([int][math]::Max(0, [math]::Min(1000, $endBy - $clock.ElapsedMilliseconds)))',
+      '} catch { } finally { if ($null -ne $proc -and -not $member.Root) { $proc.Dispose() } }',
+    ]
     const places = order.map(at)
-    expect(places.filter(p => p < 0)).toEqual([])
+    expect(order.filter((_, i) => (places[i] ?? -1) < 0)).toEqual([])
     expect(places).toEqual([...places].sort((a, b) => a - b))
     // All inside the out-of-time branch, before the output is passed on and ENDED said.
     expect(at('if ($ended) {')).toBeLessThan(places[0] ?? -1)
     expect(places.at(-1) ?? Infinity).toBeLessThan(at('try { if ($out.Wait(3000))'))
     expect(UPDATE_SCRIPT.split('.Kill()').length - 1).toBe(1)
+    // No looser match: no start time compared by the second, and no id looked at twice.
+    expect(UPDATE_SCRIPT).not.toContain('TotalSeconds')
+    expect(UPDATE_SCRIPT).not.toContain('foreach ($one in')
+  })
+
+  test('the tree end, as a model of its rules: which ids it ends, given what the table read and what each id holds now', () => {
+    // The script's rule, as a pure function here: ended when it is the command, or when the process now under that
+    // id (its handle held) started within 1 ms of the start the table gave; each id once over both reads.
+    type Member = { id: number; root?: true; born: number }
+    const ends = (passes: Member[][], startNow: (id: number) => number | undefined): number[] => {
+      const done = new Set<number>()
+      const out: number[] = []
+      for (const tree of passes) {
+        for (const m of tree) {
+          if (done.has(m.id)) continue
+          done.add(m.id)
+          const now = startNow(m.id)
+          if (now === undefined) continue
+          if (m.root === true || Math.abs(now - m.born) <= 1) out.push(m.id)
+        }
+      }
+      return out
+    }
+    const rows: [string, Member[][], Record<number, number>, number[]][] = [
+      ['the command and its child, as read', [[{ id: 10, root: true, born: 0 }, { id: 11, born: 5000 }]], { 10: 1, 11: 5000 }, [10, 11]],
+      ['a child whose id another process took (started 2 ms later): left alone', [[{ id: 10, root: true, born: 0 }, { id: 11, born: 5000 }]], { 10: 1, 11: 5002 }, [10]],
+      ['within 1 ms: ended', [[{ id: 10, root: true, born: 0 }, { id: 11, born: 5000 }]], { 10: 1, 11: 5001 }, [10, 11]],
+      ['one gone already: nothing to end', [[{ id: 10, root: true, born: 0 }, { id: 11, born: 5000 }]], { 10: 1 }, [10]],
+      ['the second read: an id ended in the first is never looked at again, even when another process has it now', [[{ id: 10, root: true, born: 0 }, { id: 11, born: 5000 }], [{ id: 10, root: true, born: 0 }, { id: 11, born: 5000 }, { id: 12, born: 6000 }]], { 10: 1, 11: 5000, 12: 6000 }, [10, 11, 12]],
+    ]
+    const wrong = rows.map(([name, passes, starts, want]) => [name, want, ends(passes, id => starts[id])] as const).filter(([, want, got]) => JSON.stringify(want) !== JSON.stringify(got))
+    expect(wrong.map(([name, want, got]) => `${name}: ${JSON.stringify(got)}, not ${JSON.stringify(want)}`)).toEqual([])
   })
 
   test('the script’s time counts from its own first line, so the engine’s timeout can never come before the tree is ended', () => {
-    // The stopwatch is the first thing the script does, before a variable is read or a claude looked for.
+    // The module path's reset is the first thing the script does (so its Get-CimInstance runs under a terminal that puts
+    // PowerShell 7's modules first), the stopwatch the second, before a variable is read or a claude looked for.
     const lines = UPDATE_SCRIPT.split('\n').filter(line => line !== '' && !line.startsWith('#'))
-    expect(lines[0]).toBe('$clock = [Diagnostics.Stopwatch]::StartNew()')
+    expect(lines[0]).toBe(PSMODULEPATH_RESET)
+    expect(lines[1]).toBe('$clock = [Diagnostics.Stopwatch]::StartNew()')
     expect(UPDATE_SCRIPT).toContain(`$limitMs = ${STEP_MS}`)
     expect(UPDATE_SCRIPT).toContain(`$leastMs = ${STEP_LEAST_MS}`)
     // What the command gets is what is left of the limit; with less than the least left it is never started, and the script says ENDED.

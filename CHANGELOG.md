@@ -9,16 +9,27 @@ Each entry names a plugin and its version, as `version` in `plugins/<name>/.clau
   window opens under someone typing, so keystrokes never land in it. The check now, in the launch's own run
   (`inputVerdict`, `INPUT_LINES`):
   - With the machine's input idle at least 5 s (`INPUT_QUIET_MS`), the launch goes ahead.
-  - Under 5 s, the launch listens to the keyboard for 3 s (`KEY_SAMPLE_MS`), and a hardware key event in that time
-    refuses it. The mouse, the wheel and clicks never refuse.
-  - The listener is a Raw Input one (`KEY_SAMPLE_CS`): a message-only window registered for the keyboard alone (usage
-    page 1, usage 6) with `RIDEV_INPUTSINK`, so it hears keys whichever window has the focus. It counts events and
-    records nothing typed: it reads each event's header alone (`GetRawInputData` with `RID_HEADER`: its kind and its
-    device), never the key or a character, and counts an event whose device is a hardware one (input another program
-    injects has none). It sets no hook, so it can't block or delay a key, and it removes its registration and its
-    window when the 3 s are up.
+  - Under 5 s, the launch listens to the keyboard for 3 s (`KEY_SAMPLE_MS`), and a key event in that time refuses it.
+    The mouse, the wheel and clicks never refuse: the mouse isn't listened to at all.
+  - The listener is a Raw Input one (`INPUT_CS`'s `KeyEvents`): a message-only window registered for the keyboard
+    alone (usage page 1, usage 6) with `RIDEV_INPUTSINK`, so it hears keys whichever window has the focus. It counts
+    events and records nothing typed: it reads each event's header alone (`GetRawInputData` with `RID_HEADER`: its
+    kind), never the key or a character. It counts every key event, one a program sends too (a software KVM, a
+    remote-control tool or an on-screen keyboard), so a person typing through one is heard. It sets no hook, so it
+    can't block or delay a key. On every path it removes its registration, and answers a failed listen when that
+    removal fails, and destroys its window; its loop reads the clock between events too, so a stream of keys can't
+    hold it past its 3 s.
+  - One class, one compile (`INPUT_CS`, `INPUT_CS_LINES`): the idle read and the listener share one Add-Type, so a
+    launch runs one csc compile for the check, and the probe the same class.
+  - The check runs last of a launch's checks, right before its deadline's check and its claim (after the slot, NOT
+    LIVE, the new id and a first prompt's checks), so the keyboard is heard as close as it can be to the window's
+    opening.
+  - Its time is its own: a launch that makes the check gets `INPUT_CHECK_MS` (the 3 s listen and an estimated 2 s for
+    the compile) on top of both its deadline and its caller's run (`inputCheckMs`), which stay 10 s apart.
+    `launch_sessions` passes it on; a launch the person's go waived gets none.
   - A reading of the idle, or a listen, that fails refuses. A last input stamped later than the tick count reads as
-    idle 0 (`idleMsOf`), never as a wrap to about 49.7 days.
+    idle 0 (`idleMsOf`), never as a wrap to about 49.7 days, and the launch then listens. Typing in a window run as
+    administrator may not reach the listener.
   - The refusals' words are `INPUT_REFUSALS`, one place for the script and the verdict: "the person typed on this
     machine in the last 3 seconds; a launch waits until the keyboard rests, so keystrokes don't land in its new window";
     "the keyboard could not be listened to, and that is not quiet"; "the machine's input idle could not be read, and
@@ -29,12 +40,14 @@ Each entry names a plugin and its version, as `version` in `plugins/<name>/.clau
   - The person's go (`checks.input: { waivedBy }`) waives the whole check, the listen included, and nothing else.
   - The other five plugins carry the new copy and change nothing else.
 - **One go per refused call, each session once (self-switch).** A call whose launches the input check refused offers
-  one go for all of them, as before. Once given, it now lasts its 10 minutes for any number of calls: each call names
-  some or all of its sessions, and each session opens with it once. A call spends the sessions its plan launches,
-  before its first launch, whatever those launches answer; a session the grid had no place for stays the go's. A call
-  that names a session the go opened already opens nothing, and says which (`opened <names> already: it opens each of
-  its sessions once`). `InputGo.spentAt` is now `used`, the sessions spent (`usedFor`). The refusal's line, the log
-  and the tool's description say so; a launch opened with the go says "the input check waived".
+  one go for all of them, as before. Once given, any number of calls may start with it within its 10 minutes (a call
+  that starts in time runs to its end): each names some or all of its sessions, and each session opens with it once
+  at most. A call spends the sessions its plan launches, before its first launch, whatever those launches answer and
+  even when Esc stops one before it runs; a session the grid had no place for stays the go's. A call that names a
+  session the go opened already opens nothing, and says which (`opened <names> already: it opens each of its sessions
+  once`). `InputGo.spentAt` is now `used`, the sessions spent (`usedFor`); a go 0.6.1 kept and spent, under the same
+  state key, reads as every session opened (`usedOf`). The refusal's line (its fallback too), the log and the tool's
+  description say so; a launch opened with the go says "the input check waived".
 - **launch_sessions is served at tool.run too (self-switch).** A call of a tool a plugin registered that no hook of
   the plugin answers reaches Claude Code's tool server for that plugin, which answers "<plugin> registered the tool
   <name> but no hook answered this call: add on("tool.run", …) to the plugin". The tool is still served at `tool.call`,
@@ -46,20 +59,34 @@ Each entry names a plugin and its version, as `version` in `plugins/<name>/.clau
   `taskkill /T /F`, which could end a child before its parent: a command then ran its next step after its child had
   ended, before it was ended itself. The script now reads the tree from the process table by parent id and start time
   (a process counts as a child only when it started no earlier than its parent), ends the command first, then each
-  process before the ones it started, each waited for, and reads the table a second time for one started meanwhile.
-  It ends them itself (`Process.Kill`) and runs no other program. Ending a tree takes 10 s at the most, its two reads
-  included, inside the plugin's own 20 s of room over the command's 55 s.
+  process before the ones it started, each waited for (up to 1 s each, 4 s in all), and reads the table a second time
+  for one started meanwhile. Each is checked and ended through one handle held open from its check to its end, so its
+  id can't pass to another process in between, and only when its start time is within 1 ms of the table's; one ended,
+  or found not to be it, is never looked at again. It ends them itself (`Process.Kill`) and runs no other program.
+  Its first line now resets PSModulePath to Windows PowerShell 5.1's own folders (`PSMODULEPATH_RESET`, the shared
+  machine code's, word for word), so the tree's read works from a terminal that puts PowerShell 7's modules first.
+  Ending a tree takes about 15 s at the most (the reads, the first loading the CIM module, the ends and the output's
+  last reads), inside the plugin's own 20 s of room over the command's 55 s.
 - **Tests:**
   - `scripts/placement-rules.test.mjs`, `inputCheck` (in place of `inputIdle`): the decision table, every row in one
     run (an idle of 5 s, of an hour, under 5 s with no key, with one key and with keys held, a failed listen, no
     listen, an unread idle with and without keys); the idle's clamp (5 s ago, now, 1 ms ahead, ahead across the wrap);
     the probe's reading and the pick's wait; the script's lines in order, in the same words as `INPUT_REFUSALS`, the
-    listen and its refusals inside the block that runs under 5 s; the listener's registration, its header-only read,
-    its hardware-only count, its removal; and no hook, key or character read anywhere. `inputWaiver` now also holds
-    that a waiver leaves the listen out. Twelve planted faults, in place of the three for the old rule.
+    listen and its refusals inside the block that runs under 5 s, one Add-Type for it all; the listener's
+    registration, its header-only read, its count of every key event, its clock in the inner loop, its removal
+    checked; and no hook, key, character or mouse read anywhere. `floorScript`: the check after the slot, NOT LIVE
+    and a tab's first prompt, right before the deadline and the claim. `inputWaiver` now also holds that a waiver
+    leaves the listen out. Sixteen planted faults, in place of the three for the old rule.
+  - `scripts/input-check-live.test.mjs` (Windows only): `INPUT_CS` compiled by one Add-Type in Windows PowerShell
+    5.1, one class; its idle read answering a reading; its listen, for 300 ms, answering a count with no error; and
+    the launch's own lines (`INPUT_LINES`) answering go or one of `INPUT_REFUSALS`' words, never a failed read or
+    listen. It sends no key: a test that did would type into the window that has the focus.
+  - `scripts/command-lines.test.mjs`: `INPUT_CHECK_MS` and `inputCheckMs`, and `launch_sessions` passing them to its
+    deadline and its run.
   - `plugins/self-switch/tests/input-go.test.ts`: the use table gains the rest opened by a later call (in time, at
-    the last moment, past it), a session opened already beside the rest, and every session opened; `usedFor` spends
-    the sessions named, each once, and spends nothing for a call that launches nothing.
+    the last moment, past it), a session opened already beside the rest, every session opened, and a go 0.6.1 kept,
+    spent and not; `usedFor` spends the sessions named, each once, and spends nothing for a call that launches
+    nothing; `usedOf` reads a go 0.6.1 spent as every session opened.
   - `plugins/self-switch/tests/self-switch.test.ts`: one go for the whole refused call, a part opened with it, the
     rest by a later call, and a session opened already refused; a go past its 10 minutes refusing the rest; every call
     of `launch_sessions` answered by the plugin's own hook under the name it registered, at `tool.call` and at
@@ -69,10 +96,14 @@ Each entry names a plugin and its version, as `version` in `plugins/<name>/.clau
     new planted fault.
   - `plugins/self-switch/tests/launch.test.ts`: `ANOTHER` is typed `LaunchChecks`, so `input` is `true` and not a
     `boolean`; `claude plugin validate --strict` refused the file's six uses of it.
-  - `plugins/self-update/tests/update-logic.test.ts`: the tree ended from the top down, in order, each by its start
-    time and waited for, read twice; no program run by `&`, no `taskkill`. `scripts/self-update.test.mjs`: the command
-    that runs out gets 5 s more than the least a start needs (10 s), its child 15 s, so a slow start on a busy machine
-    still starts it; it still must not run its next line after its child ends, and neither child writes its mark.
+  - `plugins/self-update/tests/update-logic.test.ts`: the module path's reset first; the tree ended from the top down,
+    in order, each through a handle held from its check, by its start time to 1 ms, each once over both reads, waited
+    for; no program run by `&`, no `taskkill`, no match by the second; and a table of the rule as a model (an id
+    another process took, within 1 ms, gone already, the second read). `scripts/self-update.test.mjs`: the reset equal
+    to the machine code's and first; the command that runs out gets 5 s more than the least a start needs (10 s), its
+    child 15 s, so a slow start on a busy machine still starts it; it still must not run its next line after its child
+    ends (the proof), and neither child writes its mark within 15 s of the run's end; and the same run from a terminal
+    that puts PowerShell 7's modules first.
 - **Not yet seen live:** no run on Windows has listened to a keyboard through this check, or ended a command's tree
   from the top down outside the test's stand-in.
 

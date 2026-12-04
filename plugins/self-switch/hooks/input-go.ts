@@ -2,7 +2,7 @@
 //
 // A launch of another process makes the input check first (machine.ts, inputVerdict), so its new window never opens
 // under someone typing: the machine's input idle of 5 s goes ahead, and under it the launch listens to the keyboard for
-// 3 s, and a hardware key event refuses it. While the person types on and off, every launch can be refused, even one
+// 3 s, and a key event refuses it. While the person types on and off, every launch can be refused, even one
 // they asked for. The go is the way through, and only the person can give it:
 //
 //   1. A call whose launches the input check refused issues one code for all of those sessions, in this conversation
@@ -18,15 +18,17 @@
 //   3. A call that names the code (`go`) opens sessions of the go with the input check waived (machine.ts, InputWaiver)
 //      and every other check made as ever (goVerdict): all of them, or some, and a later call the rest.
 //
-// Its lifetime: a go waits GO_GIVE_MS for the person, then lasts GO_USE_MS once given, for any number of calls, in its
-// own conversation alone. A clock that reads earlier than the go's refusal, or than its giving, counts as past its time:
+// Its lifetime: a go waits GO_GIVE_MS for the person; once given, any number of calls may start with it within GO_USE_MS
+// (a call that starts in time runs to its end), in its own conversation alone. A clock that reads earlier than the go's refusal, or than its giving, counts as past its time:
 // how long has passed can't be told. The plugin keeps it in its session state, which Claude Code holds in memory and
 // empties at a /clear or a /resume.
 //
 // Once only, per session: each session of the go opens with it once. A call spends the sessions its plan launches
 // (usedFor), before its first launch, whatever those launches answer; a session the plan doesn't launch (the grid had no
-// place for it) stays the go's. A launch with the go that another check refused (open elsewhere, too little memory)
-// spends its session all the same: if the input check refuses it on a later call, that call offers a new go.
+// place for it) stays the go's. A launch with the go that another check refused (open elsewhere, too little memory),
+// or that the person's Stop (Esc) kept from running, spends its session all the same: if the input check refuses it
+// on a later call, that call offers a new go. A go kept by 0.6.1 (spent whole, `spentAt`) reads as every session
+// opened (usedOf).
 //
 // What it is for, and its limits:
 // - It waives the input check alone, for the sessions its refusal named, each once. Which origins count (GO_ORIGINS) was
@@ -173,13 +175,23 @@ export function goVerdict(go: InputGo | null | undefined, call: GoCall): GoVerdi
   if (now - go.given.at > GO_USE_MS) return { why: `the go ${code} lapsed: the person gave it more than ${minutes(GO_USE_MS)} ago` }
   const outside = call.sessions.filter(s => !go.sessions.includes(goKey(s)))
   if (outside.length > 0) return { why: `the go ${code} wasn't given for ${outside.map(s => s.name).join(', ')}: it opens ${go.names.join(', ')} alone, by name, id and folder` }
-  const opened = call.sessions.filter(s => (go.used ?? []).includes(goKey(s)))
+  const used = usedOf(go)
+  const opened = call.sessions.filter(s => used.includes(goKey(s)))
   if (opened.length > 0) return { why: `the go ${code} opened ${opened.map(s => s.name).join(', ')} already: it opens each of its sessions once` }
   return { ok: go }
 }
 
+/**
+ * The sessions a go has opened (each as goKey names it). A go kept by 0.6.1, under the same state key, has no `used`
+ * and says it was spent whole (`spentAt`): every session of it reads as opened, so an upgrade never opens one again.
+ */
+export function usedOf(go: InputGo): readonly string[] {
+  if (go.used !== undefined) return go.used
+  return typeof (go as { readonly spentAt?: unknown }).spentAt === 'number' ? go.sessions : []
+}
+
 /** The go once a call has launched these of its sessions with it: each spent, so no call opens it with the go again. */
-export const usedFor = (go: InputGo, sessions: readonly GoSession[]): InputGo => ({ ...go, used: [...new Set([...(go.used ?? []), ...sessions.map(goKey)])] })
+export const usedFor = (go: InputGo, sessions: readonly GoSession[]): InputGo => ({ ...go, used: [...new Set([...usedOf(go), ...sessions.map(goKey)])] })
 
 /** The label a launch's waiver names it by (machine.ts, INPUT_WAIVER_LABEL): `prompt:<origin>:<code>`. */
 export function waiverLabel(go: InputGo): string {

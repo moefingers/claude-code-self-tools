@@ -67,6 +67,13 @@ function encodeCommand(script: string): string {
 export const STDIN_BOOTSTRAP =
   '& ([scriptblock]::Create([IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false)).ReadToEnd()))'
 
+/**
+ * PSModulePath set to Windows PowerShell 5.1's own module folders, the shared machine code's PSMODULEPATH_RESET word
+ * for word (scripts/self-update.test.mjs holds them equal): UPDATE_SCRIPT's first line.
+ */
+export const PSMODULEPATH_RESET =
+  '$env:PSModulePath = @(([Environment]::GetFolderPath("MyDocuments") + "\\WindowsPowerShell\\Modules"), ([Environment]::GetFolderPath("ProgramFiles") + "\\WindowsPowerShell\\Modules"), ([Environment]::GetFolderPath("System") + "\\WindowsPowerShell\\v1.0\\Modules")) -join ";"'
+
 /** How `$.process.run` runs `script`: Windows PowerShell by its known path, no profile, no prompts, STDIN_BOOTSTRAP as its command, and the script on standard input. */
 export function powershellCall(powershell: string, script: string): { readonly argv: readonly string[]; readonly stdin: string } {
   return { argv: [powershell, '-NoProfile', '-NonInteractive', '-EncodedCommand', encodeCommand(STDIN_BOOTSTRAP)], stdin: script }
@@ -245,8 +252,8 @@ export const STEP_MS = 55_000
 export const STEP_LEAST_MS = 5_000
 /**
  * The plugin's own timeout on the script: 20 s above STEP_MS, room for Windows PowerShell's start before the script's
- * first line, ending a tree (10 s at the most, its two reads of the process table included) and the last waits (4 s),
- * so it is only the backstop. It is given up on
+ * first line, ending a tree (about 11 s at the most: its two reads of the process table, 3 s each, the first loading
+ * the CIM module, and 4 s of ends) and the last waits (4 s), so it is only the backstop. It is given up on
  * RUN_GRACE_MS after that (update.ts), so one step takes 80 s at the most: a lock at most RENEW_AFTER_MS old as it
  * starts is still under LOCK_STALE_MS, at which another taker may take it over, when it ends.
  */
@@ -289,9 +296,15 @@ export const EXIT_SAID = 'self-update: exit '
  * started has ended; the tree read twice from the process table by parent id and start time, the second read finding
  * one started meanwhile; by Process.Kill, no other program run), says so on its last line (ENDED), and exits 95, so
  * nothing is left running when the look goes on, and the engine's own timeout (COMMAND_MS) can't arrive before that.
- * Ending the tree takes 4 s at the most, the table's reads aside (3 s each at the most). A process started under an id
- * Windows reused in that moment, as the child of a process just ended, could be ended with it; one whose own parent
- * ended before the first read is not in the tree, and is left running. The command's own output passes through.
+ * Ending the tree takes 4 s at the most, the table's reads aside (3 s each at the most). Each process is checked and
+ * ended through one handle held from its check to its end, so its id can't pass to another process in between, and
+ * only when its start time is within 1 ms of the table's; one ended, or found not to be it, is never looked at again.
+ * One whose own parent ended before the first read is not in the tree, and is left running. The command's own output
+ * passes through.
+ *
+ * Its first line sets PSModulePath to Windows PowerShell 5.1's own module folders (the shared machine code's
+ * PSMODULEPATH_RESET, word for word): run from a terminal whose environment puts PowerShell 7's first, 5.1 would load
+ * 7's modules, and Get-CimInstance, which reads the tree, could fail.
  *
  * Which claude. Never one the folder it runs from could supply: for a project's or a local scope (run from that
  * project's folder, a repository), none anywhere under that folder, however PATH names it (a relative
@@ -314,6 +327,7 @@ export const UPDATE_SCRIPT = [
   '# <n> s" when its time ran out (it was ended with every process it started, or never started),',
   '# "... no claude" when none was found, "... claude inside its folder" when the only one found sits in',
   '# the folder it would run from, "... refused" when an input is not the shape it runs.',
+  PSMODULEPATH_RESET,
   '$clock = [Diagnostics.Stopwatch]::StartNew()',
   "$ErrorActionPreference = 'Stop'",
   "$ProgressPreference = 'SilentlyContinue'",
@@ -374,29 +388,36 @@ export const UPDATE_SCRIPT = [
   '  # Out of time: the command and every process it started, ended from the command down, a parent before its children,',
   '  # each waited for, so none runs a line of its own after a process it started has ended. The tree is read from the',
   '  # process table by parent id, each process with its start time, twice: the second read finds one started meanwhile.',
+  '  # Each is checked and ended through one handle held open from its check to its end, so its id can\'t be given to',
+  '  # another process meanwhile; it is the one read when its start time is within 1 ms of the one read (the table\'s',
+  '  # is to the microsecond); one ended, or found not to be it, is never looked at again.',
   '  $endBy = $clock.ElapsedMilliseconds + 4000',
-  '  $born = [datetime]::MinValue',
-  '  try { $born = $child.StartTime } catch { }',
-  '  $tree = @(@{ Id = [int]$child.Id; Born = $born })',
+  '  $tree = @(@{ Id = [int]$child.Id; Root = $true; Born = [datetime]::MinValue })',
   '  $inTree = @{ ([int]$child.Id) = $true }',
+  '  $done = @{}',
   '  foreach ($read in 1, 2) {',
   '    $table = @()',
   '    try { $table = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, CreationDate -OperationTimeoutSec 3) } catch { }',
   '    for ($i = 0; $i -lt $tree.Count; $i++) {',
   '      $parent = $tree[$i]',
+  '      $parentBorn = $parent.Born',
+  '      if ($parent.Root) { try { $parentBorn = $child.StartTime } catch { } }',
   '      foreach ($p in $table) {',
   '        $id = [int]$p.ProcessId',
-  '        if (-not $inTree.ContainsKey($id) -and [int]$p.ParentProcessId -eq $parent.Id -and $null -ne $p.CreationDate -and $p.CreationDate -ge $parent.Born) { $tree += @{ Id = $id; Born = $p.CreationDate }; $inTree[$id] = $true }',
+  '        if (-not $inTree.ContainsKey($id) -and [int]$p.ParentProcessId -eq $parent.Id -and $null -ne $p.CreationDate -and $p.CreationDate -ge $parentBorn) { $tree += @{ Id = $id; Root = $false; Born = $p.CreationDate }; $inTree[$id] = $true }',
   '      }',
   '    }',
-  '    foreach ($one in $tree) {',
+  '    foreach ($member in $tree) {',
+  '      if ($done.ContainsKey($member.Id)) { continue }',
+  '      $done[$member.Id] = $true',
+  '      $proc = $null',
   '      try {',
-  '        $proc = [Diagnostics.Process]::GetProcessById($one.Id)',
-  '        if ($one.Born -eq [datetime]::MinValue -or [math]::Abs(($proc.StartTime - $one.Born).TotalSeconds) -lt 1) {',
+  '        if ($member.Root) { $proc = $child } else { $proc = [Diagnostics.Process]::GetProcessById($member.Id); [void]$proc.Handle }',
+  '        if ($member.Root -or [math]::Abs(($proc.StartTime - $member.Born).TotalMilliseconds) -le 1) {',
   '          $proc.Kill()',
   '          [void]$proc.WaitForExit([int][math]::Max(0, [math]::Min(1000, $endBy - $clock.ElapsedMilliseconds)))',
   '        }',
-  '      } catch { }',
+  '      } catch { } finally { if ($null -ne $proc -and -not $member.Root) { $proc.Dispose() } }',
   '    }',
   '  }',
   '}',

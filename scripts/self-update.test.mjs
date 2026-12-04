@@ -53,6 +53,8 @@ test("the lock's two scripts are self-remote-control's, byte for byte, pinned by
 
 test("how a script runs is the shared machine code's: the bootstrap, the call, Windows PowerShell's path, the state folder, the folder check", () => {
   assert.equal(scripts.STDIN_BOOTSTRAP, machine.STDIN_BOOTSTRAP)
+  assert.equal(scripts.PSMODULEPATH_RESET, machine.PSMODULEPATH_RESET)
+  assert.equal(scripts.UPDATE_SCRIPT.split('\n').find(line => line !== '' && !line.startsWith('#')), machine.PSMODULEPATH_RESET, "the module path's reset is the script's first line")
   assert.equal(scripts.STDIN_BOOTSTRAP, rcLock.STDIN_BOOTSTRAP)
   const ps = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
   assert.deepEqual(scripts.powershellCall(ps, scripts.UPDATE_SCRIPT), machine.powershellCall(ps, scripts.UPDATE_SCRIPT))
@@ -275,6 +277,7 @@ test('a command whose time runs out is ended with every process it started, and 
   // its child ends.
   const started = Date.now()
   const over = run(market, { script: withLimit(OVER_MS), env: { STAND_IN_LATE: '1', STAND_IN_MARK: marks[1] } })
+  const overEnded = Date.now()
   assert.deepEqual([over.reply, over.code], ['ended', 95])
   assert.ok(over.out.includes('stand-in args: plugin marketplace update zz-stand-in'))
   assert.ok(!over.out.includes('stand-in done'))
@@ -285,7 +288,28 @@ test('a command whose time runs out is ended with every process it started, and 
   const never = run(market, { script: withLimit(3_000), env: { STAND_IN_LATE: '1', STAND_IN_MARK: marks[2] } })
   assert.deepEqual([never.reply, never.code, never.out.includes('stand-in')], ['ended', 95, false])
   assert.ok(Date.now() - begun < 30_000)
-  // Past the moment either child would have written its mark (15 s after its run began): neither did.
-  wait(Math.max(0, 17_000 - (Date.now() - started)))
+  // The proof that the command was started and then ended before it finished is above: its arguments' line, and no
+  // `stand-in done`. The marks add that its child was ended too: a child still running started before the over run
+  // ended, so it would write its mark within 15 s of that; past that moment (with 1 s to spare), neither child did.
+  wait(Math.max(0, 16_000 - (Date.now() - overEnded)))
   assert.deepEqual(marks.slice(1).map(mark => existsSync(mark)), [false, false])
+})
+
+test("run from a terminal that puts PowerShell 7's modules first, a command out of time is still ended with its child: the script resets the module path first, so the tree's read works", { skip: SKIP }, () => {
+  const { run, market, dir } = place()
+  const wait = ms => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files'
+  const systemRoot = process.env.SystemRoot ?? 'C:\\Windows'
+  const sevenFirst = [join(programFiles, 'PowerShell', 'Modules'), join(programFiles, 'PowerShell', '7', 'Modules'), join(systemRoot, 'system32', 'WindowsPowerShell', 'v1.0', 'Modules')].join(';')
+  const limit = scripts.STEP_LEAST_MS + 5_000
+  const script = scripts.UPDATE_SCRIPT.split(`$limitMs = ${scripts.STEP_MS}`).join(`$limitMs = ${limit}`)
+  const mark = join(dir, 'mark-seven.txt')
+  const over = run(market, { script, env: { STAND_IN_LATE: '1', STAND_IN_MARK: mark, PSModulePath: sevenFirst } })
+  const overEnded = Date.now()
+  assert.deepEqual([over.reply, over.code], ['ended', 95], `${over.out}${over.err}`)
+  assert.ok(over.out.includes('stand-in args: plugin marketplace update zz-stand-in'))
+  assert.ok(!over.out.includes('stand-in done'))
+  // Its child was found in the process table and ended: past the moment it would have written its mark, it didn't.
+  wait(Math.max(0, 16_000 - (Date.now() - overEnded)))
+  assert.equal(existsSync(mark), false)
 })

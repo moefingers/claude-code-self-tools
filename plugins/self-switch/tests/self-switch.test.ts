@@ -3287,7 +3287,7 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     for (const s of scripts) {
       expect(s).not.toContain("Refuse 'input'")
       expect(s).not.toContain('GetLastInputInfo')
-      expect(s).not.toContain('ClaudeSelfToolsKeys')
+      expect(s).not.toContain('KeyEvents(')
       for (const refusal of ["Refuse 'memory'", "Refuse 'cap'"]) expect(s).toContain(refusal)
     }
     expect(scripts[0]).toContain("Refuse 'live'")
