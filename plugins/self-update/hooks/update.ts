@@ -36,8 +36,8 @@
 // stops before its next command. self-switch writes no such marker, so a switch is not seen here.
 //
 // A command never outlives its look: the script that starts it gives it what is left of STEP_MS, counted from the
-// script's own first line, then ends it with every process it started (Windows' own taskkill, the only other program
-// this runs) and says so; the plugin's timeout (COMMAND_MS) is only the backstop above that. A command whose time ran
+// script's own first line, then ends it with every process it started, from the top down, and says so; the plugin's
+// timeout (COMMAND_MS) is only the backstop above that. A command whose time ran
 // out ends its marketplace's steps for this look.
 //
 // A reload this plugin runs and a look never overlap in one session: no /reload-plugins of this plugin's starts while

@@ -265,27 +265,81 @@ const CHECKS = {
     // #91: launch_sessions' two Windows Terminal reads, each reset first too.
     for (const [name, script] of [['wtVersionScript', m.wtVersionScript()], ['wtExeScript', m.wtExeScript(STATE)]]) assert.equal(script.split('\r\n').indexOf(m.PSMODULEPATH_RESET), 2, name)
   },
-  inputIdle(m) {
-    assert.equal(m.inputIdle(probeOf(m)), true)
-    assert.equal(m.inputIdle(probeOf(m, { inputIdleSec: 59 })), false)
-    assert.equal(m.inputIdle(probeOf(m, { inputIdleSec: null })), false, 'null is not idle')
-    assert.equal(m.inputIdle(probeOf(m, { inputIdleSec: 60 })), true)
+  inputCheck(m) {
+    // The input check's decision table: every row in one run, each that differs listed. An idle of 5 s goes ahead; under
+    // it the keyboard's 3 s decide, and only a key event refuses; an unread idle or a failed listen refuses.
+    const { unread, unheard, typed } = m.INPUT_REFUSALS
+    const rows = [
+      ['idle 5 s exactly', 5_000, undefined, 'go'],
+      ['idle 5 s, keys never listened to', 5_000, null, 'go'],
+      ['idle an hour', 3_600_000, undefined, 'go'],
+      ['idle under 5 s, no key in 3 s (the mouse moving)', 4_999, 0, 'go'],
+      ['idle 0, no key in 3 s', 0, 0, 'go'],
+      ['idle under 5 s, one key event', 4_999, 1, typed],
+      ['idle 0, keys held down', 0, 40, typed],
+      ['idle under 5 s, the listen failed', 1_000, null, unheard],
+      ['idle under 5 s, not listened to', 1_000, undefined, unheard],
+      ['the idle unread', null, 0, unread],
+      ['the idle unread, keys heard', null, 3, unread],
+    ]
+    const wrong = rows
+      .map(([name, idle, keys, want]) => {
+        const verdict = m.inputVerdict(idle, keys)
+        return [name, want, 'go' in verdict ? 'go' : verdict.refuse]
+      })
+      .filter(([, want, got]) => want !== got)
+    assert.deepEqual(wrong.map(([name, want, got]) => `${name}: ${got}, not ${want}`), [])
+    // The idle as GetLastInputInfo gives it: a last input stamped later than the tick is idle 0, never a wrap.
+    const idles = [
+      ['5 s ago', 100_000, 95_000, 5_000],
+      ['now', 100_000, 100_000, 0],
+      ['stamped 1 ms ahead of the tick', 100_000, 100_001, 0],
+      ['stamped ahead, across the tick count wrap', 5, 4_294_967_290, 0],
+    ]
+    const misread = idles.map(([name, tick, last, want]) => [name, want, m.idleMsOf(tick, last)]).filter(([, want, got]) => want !== got)
+    assert.deepEqual(misread.map(([name, want, got]) => `${name}: ${got}, not ${want}`), [])
+    // The probe: a reading lets a launch be tried, however short (the launch's own run checks); an unread one waits.
+    assert.equal(m.inputReadable(probeOf(m)), true)
+    assert.equal(m.inputReadable(probeOf(m, { inputIdleSec: 0 })), true)
+    assert.equal(m.inputReadable(probeOf(m, { inputIdleSec: null })), false, 'null is not idle')
     const slots = [idleRunner(m)]
     for (const placement of [null, placementOf(m)]) {
-      assert.equal(m.pickLaunchTransport(probeOf(m, { slots, inputIdleSec: null }), placement, PICK).wait, 'input')
-      assert.equal(m.pickLaunchTransport(probeOf(m, { slots, inputIdleSec: 5 }), placement, PICK).wait, 'input')
+      const unreadPick = m.pickLaunchTransport(probeOf(m, { slots, inputIdleSec: null }), placement, PICK)
+      assert.deepEqual([unreadPick.wait, unreadPick.why], ['input', unread])
+      assert.equal(m.pickLaunchTransport(probeOf(m, { slots, inputIdleSec: 0 }), placement, PICK).wait, undefined, 'a short idle is the launch run\'s to check')
     }
-    // In the script: a reading that fails refuses, and so does one under 60 s.
+    // The script holds the same rule, in the same words: the idle read (its dwTime clamp), the 5 s, the 3 s listen,
+    // and each refusal, in that order, inside the one block that runs under 5 s.
     const s = scriptsOf(m).slotStart
-    assert.ok(s.includes("if ($null -eq $inputIdleSec) { Refuse 'input'"))
-    assert.ok(s.includes("if ($inputIdleSec -lt 60) { Refuse 'input'"))
-    assert.ok(s.includes('GetLastInputInfo'))
+    const lines = s.split('\r\n')
+    const quoted = text => text.split("'").join("''")
+    const at = text => lines.findIndex(line => line.includes(text))
+    const order = [
+      'GetLastInputInfo',
+      `if ($null -eq $inputIdleSec) { Refuse 'input' '${quoted(unread)}' }`,
+      'if ($inputIdleSec -lt 5) {',
+      'ClaudeSelfToolsKeys',
+      '  $heard = [ClaudeSelfToolsKeys]::Count(3000)',
+      `  if ($null -eq $keyEvents) { Refuse 'input' '${quoted(unheard)}' }`,
+      `  if ($keyEvents -gt 0) { Refuse 'input' '${quoted(typed)}' }`,
+    ]
+    const places = order.map(at)
+    assert.deepEqual(order.filter((_, i) => places[i] < 0), [], 'every line of the check is in the script')
+    assert.deepEqual(places, [...places].sort((a, b) => a - b), 'in that order')
+    assert.equal(lines[places[6] + 1]?.trim(), '}', 'the listen and its refusals run only under 5 s')
+    assert.ok(s.includes('if (last.dwTime > now) return 0;'), 'a last input stamped ahead of the tick reads as idle 0')
+    // The listener: the keyboard alone, heard from any window, by each event's header alone; a hardware event counted;
+    // no hook; its registration and window removed after.
+    for (const text of ['keyboard[0].UsagePage = 1; keyboard[0].Usage = 6; keyboard[0].Flags = 0x100;', 'new IntPtr(-3)', 'GetRawInputData(note.LParam, 0x10000005, ref header, ref size, headerSize)', 'if (header.Type == 1 && header.Source != IntPtr.Zero) keys++;', 'keyboard[0].Flags = 0x1; keyboard[0].Target = IntPtr.Zero; RegisterRawInputDevices(keyboard, 1, deviceSize);', 'DestroyWindow(window);']) {
+      assert.ok(s.includes(text), text)
+    }
+    assert.ok(!/SetWindowsHookEx|0x10000003|RAWKEYBOARD|VKey|MakeCode|GetAsyncKeyState|GetKeyState|ToUnicode/.test(s), 'it reads no key, no character and sets no hook')
   },
   inputWaiver(m) {
-    // Every place a launch of another process goes, with the input idle asked for (true) and waived by the person's go
+    // Every place a launch of another process goes, with the input check asked for (true) and waived by the person's go
     // (InputWaiver): what its own script reads and refuses. Every row in one run, each that differs listed. A waiver
-    // leaves out the input idle's read and refusal, and nothing else: the floor, NOT LIVE or a new id, a slot's own
-    // checks and the claim stay.
+    // leaves out the input check (the idle's read, the keyboard's listen, their refusals), and nothing else: the floor,
+    // NOT LIVE or a new id, a slot's own checks and the claim stay.
     const WAIVER = { waivedBy: 'prompt:composer:7k3pqx' }
     const PLACES = [
       ['a slot elsewhere, a start', { kind: 'start', id: FRESH, name: 'lane-x', claim: `slot:${SLOT}`, where: { slot: SLOT } }, 'fresh'],
@@ -299,6 +353,7 @@ const CHECKS = {
     const facts = script => ({
       refusesInput: script.includes("Refuse 'input'"),
       readsInput: script.includes('GetLastInputInfo'),
+      listensKeys: script.includes('ClaudeSelfToolsKeys'),
       memory: script.includes("Refuse 'memory'"),
       heavy: script.includes("Refuse 'heavy'"),
       cap: script.includes("Refuse 'cap'"),
@@ -310,7 +365,7 @@ const CHECKS = {
     const rows = PLACES.flatMap(([name, change, look]) => [true, WAIVER].map(input => ({ name: `${name}, input ${JSON.stringify(input)}`, change, look, input })))
     const wrong = rows
       .map(({ name, change, look, input }) => {
-        const want = { refusesInput: input === true, readsInput: input === true, memory: true, heavy: true, cap: true, live: look === 'live', fresh: look === 'fresh', slot: 'slot' in change.where, claim: true }
+        const want = { refusesInput: input === true, readsInput: input === true, listensKeys: input === true, memory: true, heavy: true, cap: true, live: look === 'live', fresh: look === 'fresh', slot: 'slot' in change.where, claim: true }
         const got = facts(m.launchScriptText(launchInput({ waitForExit: undefined, heavySlotRoot: 'O:\\heavy', ...change, checks: { floor: true, input, [look]: true } })))
         return [name, want, got]
       })
@@ -383,7 +438,7 @@ const CHECKS = {
     assert.ok(m.probeScript({ ids: [T], configDirs: [CONFIG], stateDir: STATE, slots: true, heavySlotRoot: null }).includes('$result["heavyChecked"] = ($null -ne $heavyRoot)'))
     assert.equal(m.floorOk(probeOf(m, { room: null }), 12), 'cap', 'unread')
     assert.deepEqual(m.LIMITS_DEFAULT, { minFreeGb: 5, maxSessions: 12 })
-    assert.deepEqual([m.INPUT_IDLE_MS, m.SLOT_IDLE_MIN_MS, m.FLOOR_MIN_GB, m.HEAVY_FLOOR_GB], [60_000, 10_000, 6, 4])
+    assert.deepEqual([m.INPUT_QUIET_MS, m.KEY_SAMPLE_MS, m.SLOT_IDLE_MIN_MS, m.FLOOR_MIN_GB, m.HEAVY_FLOOR_GB], [5_000, 3_000, 10_000, 6, 4])
   },
   floorScript(m) {
     const s = scriptsOf(m).slotStart
@@ -490,9 +545,10 @@ const CHECKS = {
     const hand = m.pickLaunchTransport(probeOf(m), place, { ...mine, stamp: {} })
     assert.deepEqual(hand.where, { window: { name: 'claude-overflow', pos: [1920, 0], size: [140, 60] } })
     assert.deepEqual(m.pickLaunchTransport(probeOf(m), null, { ...mine, stamp: {} }).where, { window: true })
-    // A replacing launch's input rule only when it asks (PM6).
-    assert.equal(m.pickLaunchTransport(probeOf(m, { inputIdleSec: 1 }), null, { ...mine, needsInput: true }).wait, 'input')
-    assert.deepEqual(m.pickLaunchTransport(probeOf(m, { inputIdleSec: 1 }), null, mine).where, { window: true })
+    // A replacing launch's input rule only when it asks (PM6): an unread idle waits; a short one is the launch's own to check.
+    assert.equal(m.pickLaunchTransport(probeOf(m, { inputIdleSec: null }), null, { ...mine, needsInput: true }).wait, 'input')
+    assert.deepEqual(m.pickLaunchTransport(probeOf(m, { inputIdleSec: 1 }), null, { ...mine, needsInput: true }).where, { window: true })
+    assert.deepEqual(m.pickLaunchTransport(probeOf(m, { inputIdleSec: null }), null, mine).where, { window: true })
     assert.equal(m.claimOf({ slot: SLOT }), `slot:${SLOT}`)
     assert.equal(m.claimOf({ tab: { window: 'a', title: 'a' } }), undefined, 'a launch\'s own, fresh each time')
     assert.equal(m.claimOf({ window: { name: 'a' } }), undefined)
@@ -1132,7 +1188,7 @@ const CHECKS = {
     assert.deepEqual(m.parseLaunch('place placed\r\nlaunched tab a-1\r\n').place, { said: 'placed' })
     assert.equal(m.parseLaunch('launched tab a-1\r\n').place, undefined)
     // Nothing on the caller's side acts on a window: the launch makes two events and waits; it calls no window function.
-    assert.ok(!/SetWindowPos|ShowWindow|ClaudeSelfToolsPlace|MoveWindow|SetForegroundWindow|SetWindowPlacement|FindWindow|EnumWindows/.test(s), 'the launch acts on no window, and lists none (its one Add-Type is the input idle read, ClaudeSelfToolsInput)')
+    assert.ok(!/SetWindowPos|ShowWindow|ClaudeSelfToolsPlace|MoveWindow|SetForegroundWindow|SetWindowPlacement|FindWindow|EnumWindows/.test(s), 'the launch acts on no window, and lists none (its Add-Types are the input check: ClaudeSelfToolsInput and ClaudeSelfToolsKeys, whose one window is its own message-only listener)')
     // One place, set one way; a named window's rect is still not built.
     assert.throws(() => m.launchScriptText({ ...first, where: { tab: { window: 'a-1', title: 'alpha', rect: [-7, 0, 494, 523], maximized: true } } }), /takes no pos, size or maximized/)
     assert.throws(() => m.launchScriptText({ ...first, where: { tab: { window: 'a-1', title: 'alpha', rect: [0, 0, 100, 100] } } }), /rect is not four whole numbers/)
@@ -1272,9 +1328,18 @@ const FAULTS = [
   ['`last` taken as a window name', 'folders', '!/^(?:new|last|_quake)$/i.test(name)', '!/^(?:new|_quake)$/i.test(name)'],
   ['a C1 control let through', 'folders', '\\u007f-\\u009f]/\n\n/**\n * Whether `path` is fit', '\\u007f]/\n\n/**\n * Whether `path` is fit'],
   ['the PSModulePath reset removed from the launch', 'moduleReset', "    PSMODULEPATH_RESET,\n    '[Console]::OutputEncoding = [Text.Encoding]::UTF8',\n    `$tool = ", "    '[Console]::OutputEncoding = [Text.Encoding]::UTF8',\n    `$tool = "],
-  ['null read as idle', 'inputIdle', 'probe.inputIdleSec !== null && probe.inputIdleSec * 1000 >= INPUT_IDLE_MS', 'probe.inputIdleSec === null || probe.inputIdleSec * 1000 >= INPUT_IDLE_MS'],
-  ['null read as idle, in the script', 'inputIdle', "  `if ($null -eq $inputIdleSec) { Refuse 'input' 'the machine''s input idle could not be read, and that is not idle' }`,\n", ''],
-  ['the input rule dropped for slots', 'inputIdle', '  if (!inputIdle(probe)) return notIdle\n  if (opts.configDir', '  if (opts.configDir'],
+  ['null read as idle', 'inputCheck', 'export const inputReadable = (probe: Probe): boolean => probe.inputIdleSec !== null', 'export const inputReadable = (probe: Probe): boolean => true'],
+  ['null read as idle, in the verdict', 'inputCheck', '  if (idleMs === null) return { refuse: INPUT_REFUSALS.unread }\n', ''],
+  ['null read as idle, in the script', 'inputCheck', "  `if ($null -eq $inputIdleSec) { Refuse 'input' '${psQuote(INPUT_REFUSALS.unread)}' }`,\n", ''],
+  ['the input rule dropped for slots', 'inputCheck', '  if (!inputReadable(probe)) return notIdle\n  if (opts.configDir', '  if (opts.configDir'],
+  ['the mouse counted again: 60 s of any input', 'inputCheck', 'export const INPUT_QUIET_MS = 5_000', 'export const INPUT_QUIET_MS = 60_000'],
+  ['a listen that failed read as quiet', 'inputCheck', '  if (keyEvents === null || keyEvents === undefined) return { refuse: INPUT_REFUSALS.unheard }\n', '  if (keyEvents === null || keyEvents === undefined) return { go: true }\n'],
+  ['a listen that failed read as quiet, in the script', 'inputCheck', "  `  if ($null -eq $keyEvents) { Refuse 'input' '${psQuote(INPUT_REFUSALS.unheard)}' }`,\n", ''],
+  ['a key heard let through, in the script', 'inputCheck', "  `  if ($keyEvents -gt 0) { Refuse 'input' '${psQuote(INPUT_REFUSALS.typed)}' }`,\n", ''],
+  ['the idle wrapping to 49.7 days again', 'inputCheck', ' if (last.dwTime > now) return 0;', ''],
+  ['the clamp dropped from the model', 'inputCheck', '(lastInput > tick ? 0 : tick - lastInput)', '((tick - lastInput) >>> 0)'],
+  ['injected key events counted', 'inputCheck', "if (header.Type == 1 && header.Source != IntPtr.Zero) keys++;", 'if (header.Type == 1) keys++;'],
+  ['the listen left registered', 'inputCheck', "  '    if (listening) { keyboard[0].Flags = 0x1; keyboard[0].Target = IntPtr.Zero; RegisterRawInputDevices(keyboard, 1, deviceSize); }',\n", ''],
   ['the 6 GB term dropped', 'floorRules', 'Math.max(FLOOR_MIN_GB * 1024 * 1024, HEAVY_FLOOR_GB * 1024 * 1024 + largestKb)', 'HEAVY_FLOOR_GB * 1024 * 1024 + largestKb'],
   ['the largest-private-bytes term dropped', 'floorRules', 'Math.max(FLOOR_MIN_GB * 1024 * 1024, HEAVY_FLOOR_GB * 1024 * 1024 + largestKb)', 'FLOOR_MIN_GB * 1024 * 1024'],
   ['the heavy-waiter check removed', 'floorRules', "  if ((probe.heavyWaiters ?? 0) > 0) return 'heavy'\n", ''],

@@ -2,6 +2,80 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-04: self-check 0.2.17, self-chrome 0.3.2, self-exit 0.1.17, self-restart 0.4.16, self-switch 0.6.2, self-wake 0.4.6, self-update 0.1.1: a launch waits for typing, not for the mouse; one go opens a refused call's sessions over several calls; launch_sessions is served at tool.run too; self-update ends a command from the top down
+
+- **The input check (the shared launcher, all six plugins that carry it).** A launch of another process waited for 60 s
+  with no input of any kind, so a person using the mouse kept every launch refused. Its purpose is narrower: no new
+  window opens under someone typing, so keystrokes never land in it. The check now, in the launch's own run
+  (`inputVerdict`, `INPUT_LINES`):
+  - With the machine's input idle at least 5 s (`INPUT_QUIET_MS`), the launch goes ahead.
+  - Under 5 s, the launch listens to the keyboard for 3 s (`KEY_SAMPLE_MS`), and a hardware key event in that time
+    refuses it. The mouse, the wheel and clicks never refuse.
+  - The listener is a Raw Input one (`KEY_SAMPLE_CS`): a message-only window registered for the keyboard alone (usage
+    page 1, usage 6) with `RIDEV_INPUTSINK`, so it hears keys whichever window has the focus. It counts events and
+    records nothing typed: it reads each event's header alone (`GetRawInputData` with `RID_HEADER`: its kind and its
+    device), never the key or a character, and counts an event whose device is a hardware one (input another program
+    injects has none). It sets no hook, so it can't block or delay a key, and it removes its registration and its
+    window when the 3 s are up.
+  - A reading of the idle, or a listen, that fails refuses. A last input stamped later than the tick count reads as
+    idle 0 (`idleMsOf`), never as a wrap to about 49.7 days.
+  - The refusals' words are `INPUT_REFUSALS`, one place for the script and the verdict: "the person typed on this
+    machine in the last 3 seconds; a launch waits until the keyboard rests, so keystrokes don't land in its new window";
+    "the keyboard could not be listened to, and that is not quiet"; "the machine's input idle could not be read, and
+    that is not idle".
+  - The probe reads the idle as before. `pickLaunchTransport` waits for input (`wait: 'input'`) only when the idle
+    can't be read (`inputReadable`, in place of `inputIdle`); a short idle is the launch's own run to check.
+    `INPUT_IDLE_MS` is gone.
+  - The person's go (`checks.input: { waivedBy }`) waives the whole check, the listen included, and nothing else.
+  - The other five plugins carry the new copy and change nothing else.
+- **One go per refused call, each session once (self-switch).** A call whose launches the input check refused offers
+  one go for all of them, as before. Once given, it now lasts its 10 minutes for any number of calls: each call names
+  some or all of its sessions, and each session opens with it once. A call spends the sessions its plan launches,
+  before its first launch, whatever those launches answer; a session the grid had no place for stays the go's. A call
+  that names a session the go opened already opens nothing, and says which (`opened <names> already: it opens each of
+  its sessions once`). `InputGo.spentAt` is now `used`, the sessions spent (`usedFor`). The refusal's line, the log
+  and the tool's description say so; a launch opened with the go says "the input check waived".
+- **launch_sessions is served at tool.run too (self-switch).** A call of a tool a plugin registered that no hook of
+  the plugin answers reaches Claude Code's tool server for that plugin, which answers "<plugin> registered the tool
+  <name> but no hook answered this call: add on("tool.run", …) to the plugin". The tool is still served at `tool.call`,
+  ahead of the permission check, and now at `tool.run` too (`serveLaunch`): a call answered at `tool.call` never runs,
+  so never reaches `tool.run`, and a call that does reach it is served there. The README says what the message means
+  when it still appears: the plugin's hooks were not running in that session at that moment (Claude Code passes a
+  plugin's hooks over while they are unloaded, reloading or not admitted), and `/reload-plugins` loads them again.
+- **self-update ends a command out of time from the top down (self-update 0.1.1).** It ended the command's tree with
+  `taskkill /T /F`, which could end a child before its parent: a command then ran its next step after its child had
+  ended, before it was ended itself. The script now reads the tree from the process table by parent id and start time
+  (a process counts as a child only when it started no earlier than its parent), ends the command first, then each
+  process before the ones it started, each waited for, and reads the table a second time for one started meanwhile.
+  It ends them itself (`Process.Kill`) and runs no other program. Ending a tree takes 10 s at the most, its two reads
+  included, inside the plugin's own 20 s of room over the command's 55 s.
+- **Tests:**
+  - `scripts/placement-rules.test.mjs`, `inputCheck` (in place of `inputIdle`): the decision table, every row in one
+    run (an idle of 5 s, of an hour, under 5 s with no key, with one key and with keys held, a failed listen, no
+    listen, an unread idle with and without keys); the idle's clamp (5 s ago, now, 1 ms ahead, ahead across the wrap);
+    the probe's reading and the pick's wait; the script's lines in order, in the same words as `INPUT_REFUSALS`, the
+    listen and its refusals inside the block that runs under 5 s; the listener's registration, its header-only read,
+    its hardware-only count, its removal; and no hook, key or character read anywhere. `inputWaiver` now also holds
+    that a waiver leaves the listen out. Twelve planted faults, in place of the three for the old rule.
+  - `plugins/self-switch/tests/input-go.test.ts`: the use table gains the rest opened by a later call (in time, at
+    the last moment, past it), a session opened already beside the rest, and every session opened; `usedFor` spends
+    the sessions named, each once, and spends nothing for a call that launches nothing.
+  - `plugins/self-switch/tests/self-switch.test.ts`: one go for the whole refused call, a part opened with it, the
+    rest by a later call, and a session opened already refused; a go past its 10 minutes refusing the rest; every call
+    of `launch_sessions` answered by the plugin's own hook under the name it registered, at `tool.call` and at
+    `tool.run`, with a test hook beneath each that must hear none of them.
+  - `scripts/launch-sessions-wiring.test.mjs`: both serving hooks hand their own `next.signal` to the one serving;
+    two new planted faults. `scripts/input-go-wiring.test.mjs`: the spend takes the sessions the plan launches; one
+    new planted fault.
+  - `plugins/self-switch/tests/launch.test.ts`: `ANOTHER` is typed `LaunchChecks`, so `input` is `true` and not a
+    `boolean`; `claude plugin validate --strict` refused the file's six uses of it.
+  - `plugins/self-update/tests/update-logic.test.ts`: the tree ended from the top down, in order, each by its start
+    time and waited for, read twice; no program run by `&`, no `taskkill`. `scripts/self-update.test.mjs`: the command
+    that runs out gets 5 s more than the least a start needs (10 s), its child 15 s, so a slow start on a busy machine
+    still starts it; it still must not run its next line after its child ends, and neither child writes its mark.
+- **Not yet seen live:** no run on Windows has listened to a keyboard through this check, or ended a command's tree
+  from the top down outside the test's stand-in.
+
 ## 2026-12-03: self-switch 0.6.1: a go counts as lapsed while the clock reads earlier than its offer or its giving; the go's wiring test reads each write whole and every plugin's hooks
 
 - **A clock that moved back.** A go waits 30 minutes for the person, then lasts 10 once given. While the clock reads

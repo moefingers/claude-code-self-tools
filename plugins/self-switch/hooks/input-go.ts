@@ -1,13 +1,13 @@
-// The person's go for launches the input idle refused (launch_sessions).
+// The person's go for launches the input check refused (launch_sessions).
 //
-// A launch of another process waits until the machine has had no input for a minute (machine.ts, INPUT_IDLE_MS), so it
-// never opens a window under someone typing. Software that shares a keyboard and mouse keeps the machine's input timer
-// from going idle, and then every launch is refused, even one the person asked for. The go is the way through, and only
-// the person can give it:
+// A launch of another process makes the input check first (machine.ts, inputVerdict), so its new window never opens
+// under someone typing: the machine's input idle of 5 s goes ahead, and under it the launch listens to the keyboard for
+// 3 s, and a hardware key event refuses it. While the person types on and off, every launch can be refused, even one
+// they asked for. The go is the way through, and only the person can give it:
 //
-//   1. A call whose launches the input idle refused issues a one-time code for those sessions, in this conversation
+//   1. A call whose launches the input check refused issues one code for all of those sessions, in this conversation
 //      (issueGo), and its answer says how the person gives it (goRefusalLine). The plugin keeps it as `inputGo`
-//      (types/index.d.ts, InputGo).
+//      (types/index.d.ts, InputGo), in place of any go before it.
 //   2. The person gives it with a prompt of their own whose whole text is `launch anyway <code>` (givenBy, isPhrase).
 //      A prompt that only holds the phrase gives nothing, so pasting the refusal, or a message or log that quotes it,
 //      gives no go. The prompt's origin is the one Claude Code stamps where the prompt is queued, and it must be one of
@@ -15,17 +15,21 @@
 //      queued, or a click on a transcript link". No tool call, argument or file gets that stamp: a plugin's prompt is
 //      `plugin` even when it is sent as the person's words, another session's message is `peer` or
 //      `peer-send-message`, and a prompt of no known provenance is `unclassified`.
-//   3. A call that names the code (`go`) opens those sessions with the input idle waived (machine.ts, InputWaiver) and
-//      every other check made as ever (goVerdict). That call spends the go before its first launch, whatever its
-//      launches answer; a call whose plan opens nothing leaves it.
+//   3. A call that names the code (`go`) opens sessions of the go with the input check waived (machine.ts, InputWaiver)
+//      and every other check made as ever (goVerdict): all of them, or some, and a later call the rest.
 //
-// A go waits GO_GIVE_MS for the person, then lasts GO_USE_MS once given, and counts in its own conversation alone. A
-// clock that reads earlier than the go's refusal, or than its giving, counts as past its time: how long has passed can't
-// be told. The plugin keeps it in its session state, which Claude Code holds in memory and empties at a /clear or a
-// /resume.
+// Its lifetime: a go waits GO_GIVE_MS for the person, then lasts GO_USE_MS once given, for any number of calls, in its
+// own conversation alone. A clock that reads earlier than the go's refusal, or than its giving, counts as past its time:
+// how long has passed can't be told. The plugin keeps it in its session state, which Claude Code holds in memory and
+// empties at a /clear or a /resume.
+//
+// Once only, per session: each session of the go opens with it once. A call spends the sessions its plan launches
+// (usedFor), before its first launch, whatever those launches answer; a session the plan doesn't launch (the grid had no
+// place for it) stays the go's. A launch with the go that another check refused (open elsewhere, too little memory)
+// spends its session all the same: if the input check refuses it on a later call, that call offers a new go.
 //
 // What it is for, and its limits:
-// - It waives the input check alone, for the sessions its refusal named, once. Which origins count (GO_ORIGINS) was
+// - It waives the input check alone, for the sessions its refusal named, each once. Which origins count (GO_ORIGINS) was
 //   judged for that and nothing heavier: a later tool that reuses this go to permit something more needs a review of
 //   its own of which origins count.
 // - A prompt typed at the terminal is only as strong as the terminal: anything that can type into it as the person
@@ -49,7 +53,6 @@
 //
 // Pure: no `$` and no I/O.
 import type { InputGo } from '../types'
-import { INPUT_IDLE_MS } from './machine'
 
 export type { InputGo }
 
@@ -141,10 +144,10 @@ export function isPhrase(text: string, code: string): boolean {
 /**
  * The go as a prompt leaves it: given by that prompt, or undefined when the prompt gives none. Only a prompt the person
  * typed (its origin one of GO_ORIGINS, and not isMeta), in the go's own conversation, within GO_GIVE_MS of its refusal,
- * whose whole text is its phrase (isPhrase), gives it. A go already given or spent is left as it is.
+ * whose whole text is its phrase (isPhrase), gives it. A go given already is left as it is.
  */
 export function givenBy(go: InputGo | null | undefined, prompt: GoPrompt, conversation: string, now: number): InputGo | undefined {
-  if (go === null || go === undefined || go.given !== undefined || go.spentAt !== undefined) return undefined
+  if (go === null || go === undefined || go.given !== undefined) return undefined
   if (!GO_ORIGINS.has(prompt.origin) || prompt.isMeta) return undefined
   if (conversation !== go.conversation) return undefined
   if (now < go.issuedAt || now - go.issuedAt > GO_GIVE_MS) return undefined
@@ -153,15 +156,14 @@ export function givenBy(go: InputGo | null | undefined, prompt: GoPrompt, conver
 }
 
 /**
- * Whether a call may use the go it names: it is this conversation's go of that code, unspent, given by the person no more
- * than GO_USE_MS ago, and issued for every session the call names (a part of them is enough). Otherwise why not. While
- * the clock reads earlier than its refusal, or than its giving, it counts as lapsed.
+ * Whether a call may use the go it names: it is this conversation's go of that code, given by the person no more than
+ * GO_USE_MS ago, issued for every session the call names (a part of them is enough), and none of those opened with it
+ * already. Otherwise why not. While the clock reads earlier than its refusal, or than its giving, it counts as lapsed.
  */
 export function goVerdict(go: InputGo | null | undefined, call: GoCall): GoVerdict {
   const { code, now } = call
   if (!GO_CODE.test(code)) return { why: "`go` is the code a refusal for input gave: 6 lowercase letters and digits" }
-  if (go === null || go === undefined || go.code !== code || go.conversation !== call.conversation) return { why: `no go ${code} waits in this conversation; a call whose launches the input idle refused gives one` }
-  if (go.spentAt !== undefined) return { why: `the go ${code} was used already: a go opens its sessions once` }
+  if (go === null || go === undefined || go.code !== code || go.conversation !== call.conversation) return { why: `no go ${code} waits in this conversation; a call whose launches the input check refused gives one` }
   if (go.given === undefined) {
     if (now < go.issuedAt) return { why: `the go ${code} lapsed: the clock reads earlier than its refusal` }
     if (now - go.issuedAt > GO_GIVE_MS) return { why: `the go ${code} lapsed: the person didn't give it within ${minutes(GO_GIVE_MS)}` }
@@ -171,11 +173,13 @@ export function goVerdict(go: InputGo | null | undefined, call: GoCall): GoVerdi
   if (now - go.given.at > GO_USE_MS) return { why: `the go ${code} lapsed: the person gave it more than ${minutes(GO_USE_MS)} ago` }
   const outside = call.sessions.filter(s => !go.sessions.includes(goKey(s)))
   if (outside.length > 0) return { why: `the go ${code} wasn't given for ${outside.map(s => s.name).join(', ')}: it opens ${go.names.join(', ')} alone, by name, id and folder` }
+  const opened = call.sessions.filter(s => (go.used ?? []).includes(goKey(s)))
+  if (opened.length > 0) return { why: `the go ${code} opened ${opened.map(s => s.name).join(', ')} already: it opens each of its sessions once` }
   return { ok: go }
 }
 
-/** The go once a call has used it: spent, so no other call can. */
-export const spentGo = (go: InputGo, now: number): InputGo => ({ ...go, spentAt: now })
+/** The go once a call has launched these of its sessions with it: each spent, so no call opens it with the go again. */
+export const usedFor = (go: InputGo, sessions: readonly GoSession[]): InputGo => ({ ...go, used: [...new Set([...(go.used ?? []), ...sessions.map(goKey)])] })
 
 /** The label a launch's waiver names it by (machine.ts, INPUT_WAIVER_LABEL): `prompt:<origin>:<code>`. */
 export function waiverLabel(go: InputGo): string {
@@ -183,23 +187,24 @@ export function waiverLabel(go: InputGo): string {
   return `prompt:${go.given.origin}:${go.code}`
 }
 
-/** The refusal's line: which sessions the input idle refused, and how the person opens them anyway. */
+/** The refusal's line: which sessions the input check refused, and how the person opens them anyway. */
 export function goRefusalLine(go: InputGo): string {
   return (
-    `Not opened for input on this machine in the last ${INPUT_IDLE_MS / 1000} seconds: ${go.names.join(', ')}. ` +
+    `Not opened while the person was typing on this machine (or while the keyboard couldn't be checked): ${go.names.join(', ')}. ` +
     `To open them anyway, ${howToGive(go.code)}, within ${minutes(GO_GIVE_MS)}; ` +
-    `then call launch_sessions again with these sessions and go: "${go.code}". Every other check still holds, and the go opens them once.`
+    `then call launch_sessions again with these sessions, or some of them, and go: "${go.code}", in one call or several within ${minutes(GO_USE_MS)} of the person's go. ` +
+    'Every other check still holds, and the go opens each of them once.'
   )
 }
 
 /** The log's line when the person gives a go. */
 export function goGivenLine(go: InputGo): string {
   const origin = go.given?.origin ?? ''
-  return `self-switch: the person's go ${go.code} was given, in a prompt ${ORIGIN_WORDS[origin] ?? origin}, for ${go.names.join(', ')}; it opens them once, within ${minutes(GO_USE_MS)}.`
+  return `self-switch: the person's go ${go.code} was given, in a prompt ${ORIGIN_WORDS[origin] ?? origin}, for ${go.names.join(', ')}; it opens each of them once, within ${minutes(GO_USE_MS)}.`
 }
 
 /** What a launch opened with the go says of it: the go, how and when the person gave it. */
 export function goUsedWords(go: InputGo): string {
   const origin = go.given?.origin ?? ''
-  return `the input idle waived by the person's go ${go.code}, given in a prompt ${ORIGIN_WORDS[origin] ?? origin} at ${stamp(go.given?.at ?? 0)}`
+  return `the input check waived by the person's go ${go.code}, given in a prompt ${ORIGIN_WORDS[origin] ?? origin} at ${stamp(go.given?.at ?? 0)}`
 }

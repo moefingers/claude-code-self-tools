@@ -23,6 +23,7 @@ import {
   launch,
   LAUNCH_SCRIPT_SHA256,
   launchScriptText,
+  type LaunchChecks,
   type LaunchInput,
   lanesUpdateScript,
   leftScript,
@@ -94,8 +95,8 @@ function noWait(change: Partial<LaunchInput> = {}): LaunchInput {
 /** A start's launch: a new id and name in a window, its id checked new, after nothing. */
 const START = noWait({ kind: 'start', name: 'lane-x', checks: { fresh: true, floor: true, input: true } })
 
-/** The checks a launch of another process must ask for. */
-const ANOTHER = { floor: true, input: true, live: true }
+/** The checks a launch of another process must ask for, typed as the launcher takes them (`input` is `true` or a waiver, never `false`). */
+const ANOTHER: LaunchChecks = { floor: true, input: true, live: true }
 
 /** Every place a launch goes in this version, one script each. */
 const SCRIPTS: [string, string][] = [

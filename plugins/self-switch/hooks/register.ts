@@ -110,16 +110,16 @@
 //
 // A second tool, launch_sessions (#91): it opens a list of sessions the caller passes, each in a tab of a named Windows
 // Terminal window where placement.json's grid puts it, one launch at a time, and answers in the call with each one's
-// outcome; `plan: true` opens nothing. Launches the input idle refused get a one-time go the person gives in a prompt
-// of their own, which a later call names to open them with that one check waived (input-go.ts). Its section is above
-// `register`.
+// outcome; `plan: true` opens nothing. Launches the input check refused get one go the person gives in a prompt of
+// their own, which later calls name to open them with that one check waived, each session once (input-go.ts). Its
+// section is above `register`.
 import type { EngineInterface, Register, Timer } from 'claude-code'
 import type { Heartbeat, Queued, Ticket } from '../types'
 import { idleWords } from './at-idle'
 import { type ClassicIo, classicRuns, classicSeen, configureClassic, keepClassic, type Move, moveBegins, moveLook, movePending, startPartner, type StartSource, takeOwedStart } from './classic'
 import { go } from './go'
 import { runGridSteps, type RunStep, type StepOutcome } from './grid-run'
-import { GO_CODE, GO_ORIGINS, givenBy, goCode, goGivenLine, goRefusalLine, goUsedWords, goVerdict, type InputGo, issueGo, spentGo, waiverLabel } from './input-go'
+import { GO_CODE, GO_ORIGINS, givenBy, goCode, goGivenLine, goRefusalLine, goUsedWords, goVerdict, type InputGo, issueGo, usedFor, waiverLabel } from './input-go'
 import type { AgentLike, GridSession, LaunchInput, LaunchWhere, LeftStat, Pane, PlaceSaid, Placement, Probe, ProcessRef, Transport } from './machine'
 import {
   AREA_NAME,
@@ -1798,8 +1798,8 @@ const LAUNCH_DESCRIPTION = [
   "Each session is `{ name, id?, folder, prompt? }`: with `id` it resumes that conversation; without one it starts a new session under `name`, which is its tab's title either way; `folder` is the conversation's own; `prompt` is a first prompt the session gets once.",
   "A window that isn't open yet opens at the grid's rectangle (its first tab places it) or maximized; one open already gains a tab.",
   '`plan: true` opens nothing: it answers what it would open, one line per session.',
-  'Every launch takes its own look first, and one refused never stops the rest: a conversation open elsewhere, too little free memory, the cap of sessions, or input on the machine in the last 60 seconds refuses it. It answers once every launch has run, one line per session.',
-  "Launches the input refused give the person a one-time go, and the answer says how they give it: in a prompt of their own, never through a tool. Once they have, `go` with its code opens those sessions with that one check waived, every other check made as ever, once.",
+  'Every launch takes its own look first, and one refused never stops the rest: a conversation open elsewhere, too little free memory, the cap of sessions, or the person typing refuses it (with no input for 5 seconds it goes ahead; else it listens to the keyboard for 3 seconds, and a key pressed refuses it; the mouse never does). It answers once every launch has run, one line per session.',
+  "Launches the input check refused give the person one go for all of them, and the answer says how they give it: in a prompt of their own, never through a tool. Once they have, `go` with its code opens those sessions with that one check waived, every other check made as ever: all at once or in several calls, each session once.",
   'Windows only, with Windows Terminal 1.19 or later and the slot runner copied at its pinned hash; never from a subagent.',
 ].join(' ')
 
@@ -1845,9 +1845,9 @@ function whereWords(run: RunStep, place: PlaceSaid | undefined): string {
 
 /**
  * One step of a grid launch: one run of the shared launcher, a tab in the step's window running the slot runner, under
- * a claim of its own, with the checks a launch of another process makes (the floor, the input idle, and NOT LIVE for a
+ * a claim of its own, with the checks a launch of another process makes (the floor, the input check, and NOT LIVE for a
  * resume or a new id for a start), and the window's place on its first tab alone. With the person's go (input-go.ts),
- * the input idle is waived, named by the go (InputWaiver), and every other check stays. Its outcome, as one line,
+ * the input check is waived, named by the go (InputWaiver), and every other check stays. Its outcome, as one line,
  * whether it answered `launched`, and the launcher's refusal code when it refused.
  */
 async function launchStep($: EngineInterface, at: { readonly powershell: string; readonly state: string }, configDirs: readonly string[], heavySlotRoot: string | null, maxSessions: number, run: RunStep, go?: InputGo): Promise<StepOutcome & { readonly refused?: string }> {
@@ -1898,9 +1898,9 @@ async function wtRead($: EngineInterface, powershell: string, script: string, fa
 
 /**
  * launch_sessions: the list checked, the person's go when the call names one, placement.json's grid, Windows Terminal,
- * the probe, the plan; then, unless `plan`, the go spent when the plan has a launch in it (one with none leaves it),
- * and each launch in turn (runGridSteps), until the person's Stop (`signal`, the hook's own). Launches the input idle
- * refused get a go of their own (input-go.ts), said last.
+ * the probe, the plan; then, unless `plan`, the sessions the plan launches spent from the go (one with no launch spends
+ * nothing), and each launch in turn (runGridSteps), until the person's Stop (`signal`, the hook's own). Launches the
+ * input check refused get one go for all of them (input-go.ts), said last.
  */
 async function launchSessions($: EngineInterface, input: { readonly sessions?: unknown; readonly plan?: unknown; readonly go?: unknown }, signal?: AbortSignal): Promise<{ readonly result: string } | { readonly deny: string }> {
   const asked = sessionsOf(input.sessions)
@@ -1916,8 +1916,9 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
   if (grid === undefined) return { deny: `Nothing opened: placement.json ${read.placement === null ? 'is not there' : 'has no grid'}, so no window is named for the sessions (the README's "A grid of sessions" says how to write one).` }
   const own = await sessionId($)
   if (own === undefined || !SESSION_ID.test(own)) return { deny: "Nothing opened: this session's id can't be read, so the machine can't be probed." }
-  // The person's go, when the call names one: this conversation's, given by the person, unspent, for these sessions
-  // (goVerdict), read before anything runs. It is spent below, by a write that lands only while it stands as read here.
+  // The person's go, when the call names one: this conversation's, given by the person, for these sessions, none of
+  // them opened with it yet (goVerdict), read before anything runs. The sessions launched are spent below, by a write
+  // that lands only while it stands as read here.
   let held: { readonly go: InputGo; readonly version: number } | undefined
   if (typeof input.go === 'string') {
     const kept = await $.state.get(inputGoKey)
@@ -1961,9 +1962,9 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
     return { result: [`Plan only: nothing was opened. In this order, ${plan.steps.length} of the ${asked.sessions.length} sessions would open:`, ...plan.steps.map(gridPlanLine), ...refusedLines, ...notes].join('\n') }
   }
   const maxSessions = read.placement?.limits?.maxSessions ?? LIMITS_DEFAULT.maxSessions
-  // The go spent before the first launch, whatever the launches answer: one call opens with it, once. A plan with no
-  // launch in it (every session refused by the grid) opens nothing, and leaves the go to use.
-  const go = held === undefined || plan.steps.length === 0 ? undefined : await spendGo($, held, asked.sessions.map(s => s.name))
+  // The sessions this call launches spent from the go before the first launch, whatever the launches answer: each opens
+  // with it once. A session the grid refused isn't launched, and stays the go's; a plan with no launch spends nothing.
+  const go = held === undefined || plan.steps.length === 0 ? undefined : await spendGo($, held, plan.steps.map(s => s.session))
   if (go === null) return { deny: 'Nothing opened: the go changed while this call read it: another call used it, or a newer refusal replaced it.' }
   const refusedForInput: GridSession[] = []
   const outcomes = await runGridSteps({
@@ -1982,24 +1983,37 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
   return { result: [`Ran ${plan.steps.length} launches of the ${asked.sessions.length} sessions asked for, one at a time, in this order:`, ...outcomes, ...refusedLines, ...notes, ...goLines].join('\n') }
 }
 
+/** A call of launch_sessions as its hooks read it: the loop it runs in, and its arguments, checked by launchSessions. */
+type LaunchCall = { readonly agentId?: string; readonly sessions?: unknown; readonly plan?: unknown; readonly go?: unknown }
+
 /**
- * The go a call names, spent (input-go.ts): written spent only while it stands at the version the call read it at, so
- * two calls can't both use it; logged with the sessions the call opens with it. The go, or null when another write came first.
+ * One call of launch_sessions served, at tool.call or at tool.run (register): refused from a subagent, else run to its
+ * answer (launchSessions), until the person's Stop (`signal`, the serving hook's own).
  */
-async function spendGo($: EngineInterface, held: { readonly go: InputGo; readonly version: number }, names: readonly string[]): Promise<InputGo | null> {
-  const wrote = await $.state.set(inputGoKey, spentGo(held.go, await $.clock.now()), { ifVersion: held.version })
+async function serveLaunch($: EngineInterface, e: LaunchCall, signal: AbortSignal): Promise<{ readonly result: string } | { readonly deny: string }> {
+  if (e.agentId !== undefined) return { deny: SUBAGENT_LAUNCH }
+  return launchSessions($, e, signal)
+}
+
+/**
+ * The sessions a call launches with the go it names, spent (input-go.ts, usedFor): written only while the go stands at
+ * the version the call read it at, so two calls can't both open a session with it; logged with those sessions. The go,
+ * or null when another write came first.
+ */
+async function spendGo($: EngineInterface, held: { readonly go: InputGo; readonly version: number }, opening: readonly GridSession[]): Promise<InputGo | null> {
+  const wrote = await $.state.set(inputGoKey, usedFor(held.go, opening), { ifVersion: held.version })
   if (!wrote.isSet) return null
-  $.ui.log(`self-switch: launch_sessions opens ${names.join(', ')} with ${goUsedWords(held.go)}; every other check is made as ever.`)
+  $.ui.log(`self-switch: launch_sessions opens ${opening.map(s => s.name).join(', ')} with ${goUsedWords(held.go)}; every other check is made as ever.`)
   return held.go
 }
 
 /**
- * The go for the sessions the input idle refused (input-go.ts): a code of its own, kept as this conversation's waiting
- * go in place of any before it, and the line that tells the person how to give it.
+ * The go for the sessions the input check refused (input-go.ts): one code for all of them, kept as this conversation's
+ * waiting go in place of any before it, and the line that tells the person how to give it.
  */
 async function offerGo($: EngineInterface, conversation: string, sessions: readonly GridSession[]): Promise<string> {
   const code = goCode(crypto.getRandomValues(new Uint8Array(32)))
-  if (code === undefined) return `Not opened for input on this machine: ${sessions.map(s => s.name).join(', ')}. No go could be made for them this time (too few random bytes); a call refused again makes one.`
+  if (code === undefined) return `Not opened while the person was typing on this machine: ${sessions.map(s => s.name).join(', ')}. No go could be made for them this time (too few random bytes); a call refused again makes one.`
   const go = issueGo(code, conversation, sessions, await $.clock.now())
   await $.state.set(inputGoKey, go)
   return goRefusalLine(go)
@@ -2108,7 +2122,7 @@ export const register: Register = (on, options) => {
           go: {
             type: 'string',
             description:
-              "The code of the go a refusal for input offered, once the person has given it as that refusal says. It opens the sessions it was offered for (all of them, or some), in this conversation, with the input idle waived and every other check made as ever; once, within 10 minutes of the person's go.",
+              "The code of the go a refusal for input offered, once the person has given it as that refusal says. It opens the sessions it was offered for (all of them, or some, and a later call the rest), in this conversation, with the input check waived and every other check made as ever; each session once, within 10 minutes of the person's go.",
           },
         },
         required: ['sessions'],
@@ -2274,10 +2288,16 @@ export const register: Register = (on, options) => {
 
   // #91: launch_sessions answers in the call itself, once every launch has run: it queues nothing for the turn's end.
   // The person's Stop (Esc) aborts `next.signal`: no launch starts after it, and the steps not run say so.
-  on('tool.call', { tool: LAUNCH_TOOL }, async ($, e, next) => {
-    if (e.agentId !== undefined) return { deny: SUBAGENT_LAUNCH }
-    return launchSessions($, e as { sessions?: unknown; plan?: unknown; go?: unknown }, next.signal)
-  }).catch(($, e, next) => (next.called ? next(e) : { deny: 'self-switch: launch_sessions failed before it answered; what it opened, if anything, is in its own windows.' }))
+  // It is served at tool.call, ahead of the permission check, as switch_after_turn is; and at tool.run too, where Claude
+  // Code's own words for a registered tool no hook answered tell a plugin to serve it: a call answered at tool.call
+  // never runs, so never reaches tool.run, and a call that reaches tool.run is served there all the same. Either way
+  // no call of it reaches the tool server beneath, which answers "registered the tool ... but no hook answered".
+  on('tool.call', { tool: LAUNCH_TOOL }, async ($, e, next) => serveLaunch($, e as LaunchCall, next.signal)).catch(($, e, next) =>
+    next.called ? next(e) : { deny: 'self-switch: launch_sessions failed before it answered; what it opened, if anything, is in its own windows.' },
+  )
+  on('tool.run', { tool: LAUNCH_TOOL }, async ($, e, next) => serveLaunch($, e as LaunchCall, next.signal)).catch(($, e, next) =>
+    next.called ? next(e) : { deny: 'self-switch: launch_sessions failed before it answered; what it opened, if anything, is in its own windows.' },
+  )
 
   // launch_sessions' go (input-go.ts): a prompt of an origin GO_ORIGINS names, once it has entered, gives this
   // conversation's waiting go when its whole text is `launch anyway <code>`. Nothing of the prompt is kept, and it goes

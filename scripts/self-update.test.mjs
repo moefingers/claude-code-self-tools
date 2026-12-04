@@ -127,11 +127,11 @@ function place() {
   const [bin, home, repo] = [join(dir, 'bin'), join(dir, 'home'), join(dir, 'repo')]
   const npm = join(home, 'AppData', 'Roaming', 'npm')
   for (const d of [bin, npm, join(dir, 'empty'), join(repo, 'tools')]) mkdirSync(d, { recursive: true })
-  // The stand-in: says its arguments and its folder; told to, it starts a child that writes a mark 11 s on, runs a bare `node`, or fails.
+  // The stand-in: says its arguments and its folder; told to, it starts a child that writes a mark 15 s on, runs a bare `node`, or fails.
   const standIn = ['@echo off', 'echo stand-in args: %*', 'echo stand-in cwd: %CD%', 'if "%STAND_IN_LATE%"=="1" ( cmd /c ""%~dp0late.cmd"" )', 'if "%STAND_IN_NODE%"=="1" ( node --version )', 'if "%STAND_IN_FAIL%"=="1" (', '  echo progress before it failed', '  echo Error: the stand-in failed 1>&2', '  exit /b 7', ')', 'echo stand-in done', 'exit /b 0', ''].join('\r\n')
   writeFileSync(join(bin, 'claude.cmd'), standIn)
   writeFileSync(join(npm, 'claude.cmd'), standIn)
-  writeFileSync(join(bin, 'late.cmd'), ['@echo off', 'ping -n 12 127.0.0.1 >nul', 'echo late> "%STAND_IN_MARK%"', ''].join('\r\n'))
+  writeFileSync(join(bin, 'late.cmd'), ['@echo off', 'ping -n 16 127.0.0.1 >nul', 'echo late> "%STAND_IN_MARK%"', ''].join('\r\n'))
   // The repository's own: none of them may ever run.
   writeFileSync(join(repo, 'node.cmd'), '@echo off\r\necho REPO NODE RAN\r\n')
   writeFileSync(join(repo, 'claude.cmd'), '@echo off\r\necho REPO CLAUDE RAN\r\n')
@@ -262,14 +262,19 @@ test('a command whose time runs out is ended with every process it started, and 
   const { run, market, dir } = place()
   const wait = ms => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
   const withLimit = ms => scripts.UPDATE_SCRIPT.split(`$limitMs = ${scripts.STEP_MS}`).join(`$limitMs = ${ms}`)
-  assert.notEqual(withLimit(7_000), scripts.UPDATE_SCRIPT)
-  // In time: the command's child writes its mark 11 s on, and the command ends by itself.
+  // The limit for a command that is started and then runs out: 5 s more than the least a start needs, so a slow
+  // PowerShell start on a busy machine still starts it; the stand-in's child (15 s) outlasts it by 5 s.
+  const OVER_MS = scripts.STEP_LEAST_MS + 5_000
+  assert.notEqual(withLimit(OVER_MS), scripts.UPDATE_SCRIPT)
+  // In time: the command's child writes its mark 15 s on, and the command ends by itself.
   const marks = [1, 2, 3].map(n => join(dir, `mark-${n}.txt`))
   const inTime = run(market, { env: { STAND_IN_LATE: '1', STAND_IN_MARK: marks[0] } })
   assert.deepEqual([inTime.reply, existsSync(marks[0])], [{ code: 0, line: 'stand-in done' }, true])
-  // The same script with 7 s in all (the figure is the only change): started, and ended with its child, 7 s from the script's own start.
+  // The same script with OVER_MS in all (the figure is the only change): started, and ended with its child, OVER_MS from
+  // the script's own start. The command is ended first, so it never runs its next line (`echo stand-in done`) after
+  // its child ends.
   const started = Date.now()
-  const over = run(market, { script: withLimit(7_000), env: { STAND_IN_LATE: '1', STAND_IN_MARK: marks[1] } })
+  const over = run(market, { script: withLimit(OVER_MS), env: { STAND_IN_LATE: '1', STAND_IN_MARK: marks[1] } })
   assert.deepEqual([over.reply, over.code], ['ended', 95])
   assert.ok(over.out.includes('stand-in args: plugin marketplace update zz-stand-in'))
   assert.ok(!over.out.includes('stand-in done'))
@@ -280,7 +285,7 @@ test('a command whose time runs out is ended with every process it started, and 
   const never = run(market, { script: withLimit(3_000), env: { STAND_IN_LATE: '1', STAND_IN_MARK: marks[2] } })
   assert.deepEqual([never.reply, never.code, never.out.includes('stand-in')], ['ended', 95, false])
   assert.ok(Date.now() - begun < 30_000)
-  // Past the moment either child would have written its mark: neither did.
-  wait(9_000)
+  // Past the moment either child would have written its mark (15 s after its run began): neither did.
+  wait(Math.max(0, 17_000 - (Date.now() - started)))
   assert.deepEqual(marks.slice(1).map(mark => existsSync(mark)), [false, false])
 })

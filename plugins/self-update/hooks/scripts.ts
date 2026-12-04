@@ -245,7 +245,8 @@ export const STEP_MS = 55_000
 export const STEP_LEAST_MS = 5_000
 /**
  * The plugin's own timeout on the script: 20 s above STEP_MS, room for Windows PowerShell's start before the script's
- * first line, ending a tree and the last waits (9 s at the most), so it is only the backstop. It is given up on
+ * first line, ending a tree (10 s at the most, its two reads of the process table included) and the last waits (4 s),
+ * so it is only the backstop. It is given up on
  * RUN_GRACE_MS after that (update.ts), so one step takes 80 s at the most: a lock at most RENEW_AFTER_MS old as it
  * starts is still under LOCK_STALE_MS, at which another taker may take it over, when it ends.
  */
@@ -283,9 +284,14 @@ export const EXIT_SAID = 'self-update: exit '
  * Its time. STEP_MS is counted from the script's own first line (a stopwatch started there), so finding claude, a
  * cold PowerShell or a busy machine all come out of it: the child gets what is left of it, and with less than
  * STEP_LEAST_MS left it is never started. A command that ends in time: its exit code, on a last line of the script's
- * own. One that doesn't: the script ends its whole process tree (taskkill /T /F: claude, and the git or node it
- * started), says so on its last line (ENDED), and exits 95, so nothing is left running when the look goes on, and the
- * engine's own timeout (COMMAND_MS) can't arrive before that. The command's own output passes through.
+ * own. One that doesn't: the script ends its whole process tree from the top down (claude first, then the git or node it
+ * started, each before the processes it started, each waited for, so none runs a line of its own after a process it
+ * started has ended; the tree read twice from the process table by parent id and start time, the second read finding
+ * one started meanwhile; by Process.Kill, no other program run), says so on its last line (ENDED), and exits 95, so
+ * nothing is left running when the look goes on, and the engine's own timeout (COMMAND_MS) can't arrive before that.
+ * Ending the tree takes 4 s at the most, the table's reads aside (3 s each at the most). A process started under an id
+ * Windows reused in that moment, as the child of a process just ended, could be ended with it; one whose own parent
+ * ended before the first read is not in the tree, and is left running. The command's own output passes through.
  *
  * Which claude. Never one the folder it runs from could supply: for a project's or a local scope (run from that
  * project's folder, a repository), none anywhere under that folder, however PATH names it (a relative
@@ -365,8 +371,34 @@ export const UPDATE_SCRIPT = [
   '$ended = -not $child.WaitForExit($left)',
   'if ($ended) {',
   "  $ErrorActionPreference = 'Continue'",
-  "  try { & (Join-Path ([Environment]::SystemDirectory) 'taskkill.exe') /T /F /PID $child.Id 2>&1 | Out-Null } catch { }",
-  '  try { [void]$child.WaitForExit(5000) } catch { }',
+  '  # Out of time: the command and every process it started, ended from the command down, a parent before its children,',
+  '  # each waited for, so none runs a line of its own after a process it started has ended. The tree is read from the',
+  '  # process table by parent id, each process with its start time, twice: the second read finds one started meanwhile.',
+  '  $endBy = $clock.ElapsedMilliseconds + 4000',
+  '  $born = [datetime]::MinValue',
+  '  try { $born = $child.StartTime } catch { }',
+  '  $tree = @(@{ Id = [int]$child.Id; Born = $born })',
+  '  $inTree = @{ ([int]$child.Id) = $true }',
+  '  foreach ($read in 1, 2) {',
+  '    $table = @()',
+  '    try { $table = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, CreationDate -OperationTimeoutSec 3) } catch { }',
+  '    for ($i = 0; $i -lt $tree.Count; $i++) {',
+  '      $parent = $tree[$i]',
+  '      foreach ($p in $table) {',
+  '        $id = [int]$p.ProcessId',
+  '        if (-not $inTree.ContainsKey($id) -and [int]$p.ParentProcessId -eq $parent.Id -and $null -ne $p.CreationDate -and $p.CreationDate -ge $parent.Born) { $tree += @{ Id = $id; Born = $p.CreationDate }; $inTree[$id] = $true }',
+  '      }',
+  '    }',
+  '    foreach ($one in $tree) {',
+  '      try {',
+  '        $proc = [Diagnostics.Process]::GetProcessById($one.Id)',
+  '        if ($one.Born -eq [datetime]::MinValue -or [math]::Abs(($proc.StartTime - $one.Born).TotalSeconds) -lt 1) {',
+  '          $proc.Kill()',
+  '          [void]$proc.WaitForExit([int][math]::Max(0, [math]::Min(1000, $endBy - $clock.ElapsedMilliseconds)))',
+  '        }',
+  '      } catch { }',
+  '    }',
+  '  }',
   '}',
   'try { if ($out.Wait(3000)) { [Console]::Out.Write($out.Result) } } catch { }',
   'try { if ($err.Wait(1000)) { [Console]::Error.Write($err.Result) } } catch { }',

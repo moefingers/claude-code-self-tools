@@ -315,7 +315,7 @@ describe('what a look runs', () => {
     expect(UPDATE_SCRIPT.split('$words = ').length - 1).toBe(3)
     const refusal = UPDATE_SCRIPT.indexOf(`if ($null -eq $words) { '${REFUSED}'; exit 96 }`)
     expect(refusal).toBeGreaterThan(UPDATE_SCRIPT.indexOf('-ccontains $scope'))
-    for (const later of ['Get-Command', 'Test-Path', '.Start()', 'taskkill']) expect(UPDATE_SCRIPT.indexOf(later), later).toBeGreaterThan(refusal)
+    for (const later of ['Get-Command', 'Test-Path', '.Start()', '.Kill()']) expect(UPDATE_SCRIPT.indexOf(later), later).toBeGreaterThan(refusal)
   })
 
   test('the script starts the command once, as a child it can end, and ends its whole tree when its time runs out; nothing else is started', () => {
@@ -324,11 +324,32 @@ describe('what a look runs', () => {
     expect(UPDATE_SCRIPT).toContain('$start.UseShellExecute = $false')
     expect(UPDATE_SCRIPT).toContain("$start.EnvironmentVariables['NoDefaultCurrentDirectoryInExePath'] = '1'")
     expect(UPDATE_SCRIPT).toContain('$child.StandardInput.Close()')
-    expect(UPDATE_SCRIPT).toContain("& (Join-Path ([Environment]::SystemDirectory) 'taskkill.exe') /T /F /PID $child.Id")
     expect(UPDATE_SCRIPT).toContain(`[Console]::Out.WriteLine('${ENDED}')`)
-    // One start of a process, one program called by `&` (taskkill, to end a tree), and no other way to run one.
+    // One start of a process, no program called by `&`, and no other way to run one: the tree is ended by the script's
+    // own hand (Process.Kill), never by taskkill /T, whose order let a command run its next line once a child had ended.
     expect(UPDATE_SCRIPT.split('.Start()').length - 1).toBe(1)
-    expect(UPDATE_SCRIPT.split('\n').filter(line => !line.startsWith('#') && /(?:^|[\s{(;|])&\s/.test(line))).toEqual([expect.stringContaining('taskkill.exe')])
+    expect(UPDATE_SCRIPT.split('\n').filter(line => !line.trimStart().startsWith('#') && /(?:^|[\s{(;|])&\s/.test(line))).toEqual([])
+    expect(UPDATE_SCRIPT).not.toContain('taskkill')
+  })
+
+  test('a command out of time is ended from the top down: the command first, each process before the ones it started, each waited for; the tree read twice', () => {
+    const lines = UPDATE_SCRIPT.split('\n').map(line => line.trim())
+    const at = (text: string): number => lines.findIndex(line => line.includes(text))
+    // The tree: the command, then each process whose parent is in it and that started no earlier than its parent (an id
+    // Windows gave to a later process is never taken for one of them), read twice.
+    expect(lines).toContain('$tree = @(@{ Id = [int]$child.Id; Born = $born })')
+    expect(lines).toContain('foreach ($read in 1, 2) {')
+    expect(lines).toContain('try { $table = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, CreationDate -OperationTimeoutSec 3) } catch { }')
+    expect(lines).toContain('if (-not $inTree.ContainsKey($id) -and [int]$p.ParentProcessId -eq $parent.Id -and $null -ne $p.CreationDate -and $p.CreationDate -ge $parent.Born) { $tree += @{ Id = $id; Born = $p.CreationDate }; $inTree[$id] = $true }')
+    // Ended in the tree's order (the command first, a parent before its children), each by its start time, each waited for.
+    const order = ['foreach ($read in 1, 2) {', '$parent = $tree[$i]', 'foreach ($one in $tree) {', '$proc = [Diagnostics.Process]::GetProcessById($one.Id)', 'if ($one.Born -eq [datetime]::MinValue -or [math]::Abs(($proc.StartTime - $one.Born).TotalSeconds) -lt 1) {', '$proc.Kill()', '[void]$proc.WaitForExit([int][math]::Max(0, [math]::Min(1000, $endBy - $clock.ElapsedMilliseconds)))']
+    const places = order.map(at)
+    expect(places.filter(p => p < 0)).toEqual([])
+    expect(places).toEqual([...places].sort((a, b) => a - b))
+    // All inside the out-of-time branch, before the output is passed on and ENDED said.
+    expect(at('if ($ended) {')).toBeLessThan(places[0] ?? -1)
+    expect(places.at(-1) ?? Infinity).toBeLessThan(at('try { if ($out.Wait(3000))'))
+    expect(UPDATE_SCRIPT.split('.Kill()').length - 1).toBe(1)
   })
 
   test('the script’s time counts from its own first line, so the engine’s timeout can never come before the tree is ended', () => {

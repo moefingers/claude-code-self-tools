@@ -48,10 +48,10 @@ export type Folder = string | null
 export type Cancels = { key: string; count: number }
 
 /**
- * The person's go for launches the input idle refused (hooks/input-go.ts): its code, the conversation it was issued in,
+ * The person's go for launches the input check refused (hooks/input-go.ts): its code, the conversation it was issued in,
  * the sessions it opens (each as goKey names it) and their names, when it was issued, the person's prompt that gave it
- * (its origin and when), and when a call spent it. Kept in session state alone: Claude Code holds it in memory, and
- * empties it at a /clear or a /resume.
+ * (its origin and when), and the sessions calls have launched with it (each as goKey names it, each once). Kept in
+ * session state alone: Claude Code holds it in memory, and empties it at a /clear or a /resume.
  */
 export type InputGo = {
   readonly code: string
@@ -60,7 +60,7 @@ export type InputGo = {
   readonly names: readonly string[]
   readonly issuedAt: number
   readonly given?: { readonly origin: string; readonly at: number }
-  readonly spentAt?: number
+  readonly used?: readonly string[]
 }
 
 /**

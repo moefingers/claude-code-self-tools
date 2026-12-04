@@ -13,7 +13,7 @@ import {
   type InputGo,
   issueGo,
   ORIGIN_WORDS,
-  spentGo,
+  usedFor,
   waiverLabel,
 } from '../hooks/input-go'
 import { INPUT_WAIVER_LABEL } from '../hooks/machine'
@@ -67,7 +67,7 @@ test('which prompts give a go: every origin, then the text, the conversation and
     { name: 'before its refusal', at: ISSUED - 1, gives: false },
     { name: 'no go waiting', go: null, gives: false },
     { name: 'a go given already', go: given, gives: false },
-    { name: 'a go spent', go: spentGo(given, GIVEN_AT + 1000), gives: false },
+    { name: 'a go given and opened in part', go: usedFor(given, [SESSIONS[0]!]), gives: false },
   ]
   const wrong = rows
     .map(row => {
@@ -80,23 +80,29 @@ test('which prompts give a go: every origin, then the text, the conversation and
   expect(givenBy(waiting, { origin: 'composer', isMeta: false, text: PHRASE }, CONVERSATION, GIVEN_AT)).toEqual(given)
 })
 
-test('which calls may use a go: given, unspent, in time, here, for its own sessions', () => {
+test('which calls may use a go: given, in time, here, for its own sessions, each once', () => {
   const T2 = '00000000-0000-4000-a000-0000000000d2'
+  const alphaOpened = usedFor(given, [SESSIONS[0]!])
   const rows: [string, InputGo | null, { code?: string; conversation?: string; sessions?: typeof SESSIONS; now?: number }, string][] = [
     ['all its sessions, at once', given, {}, 'ok'],
     ['a part of them', given, { sessions: [SESSIONS[1]!] }, 'ok'],
     ['at the last moment it lasts', given, { now: GIVEN_AT + GO_USE_MS }, 'ok'],
     ['a moment past it', given, { now: GIVEN_AT + GO_USE_MS + 1 }, 'the go 7k3pqx lapsed: the person gave it more than 10 minutes ago'],
-    ['spent', spentGo(given, GIVEN_AT + 1000), {}, 'the go 7k3pqx was used already: a go opens its sessions once'],
+    // Once per session: a later call opens the rest, never a session opened with it already.
+    ['the rest, after a call opened a part', alphaOpened, { sessions: [SESSIONS[1]!] }, 'ok'],
+    ['the rest, at the last moment it lasts', alphaOpened, { sessions: [SESSIONS[1]!], now: GIVEN_AT + GO_USE_MS }, 'ok'],
+    ['the rest, a moment past it', alphaOpened, { sessions: [SESSIONS[1]!], now: GIVEN_AT + GO_USE_MS + 1 }, 'the go 7k3pqx lapsed: the person gave it more than 10 minutes ago'],
+    ['a session opened with it already, beside the rest', alphaOpened, {}, 'the go 7k3pqx opened alpha already: it opens each of its sessions once'],
+    ['every session opened', usedFor(given, SESSIONS), { sessions: [SESSIONS[1]!] }, 'the go 7k3pqx opened beta already: it opens each of its sessions once'],
     ['not given yet', waiting, { now: ISSUED + 1000 }, 'the go 7k3pqx isn\'t given yet: the person sends `launch anyway 7k3pqx` as a prompt of its own, with nothing else in it, typed at this terminal'],
     ['never given, past its wait', waiting, { now: ISSUED + GO_GIVE_MS + 1 }, "the go 7k3pqx lapsed: the person didn't give it within 30 minutes"],
     ['never given, the clock moved back before its refusal', waiting, { now: ISSUED - 1 }, 'the go 7k3pqx lapsed: the clock reads earlier than its refusal'],
     ['never given, at the moment of its refusal', waiting, { now: ISSUED }, 'the go 7k3pqx isn\'t given yet: the person sends `launch anyway 7k3pqx` as a prompt of its own, with nothing else in it, typed at this terminal'],
     ['given, the clock moved back before it was given', given, { now: GIVEN_AT - 1 }, 'the go 7k3pqx lapsed: the clock reads earlier than when the person gave it'],
     ['given, at the moment it was given', given, { now: GIVEN_AT }, 'ok'],
-    ['another code', given, { code: 'abcdef' }, 'no go abcdef waits in this conversation; a call whose launches the input idle refused gives one'],
-    ['another conversation', given, { conversation: ELSEWHERE }, 'no go 7k3pqx waits in this conversation; a call whose launches the input idle refused gives one'],
-    ['no go at all', null, {}, 'no go 7k3pqx waits in this conversation; a call whose launches the input idle refused gives one'],
+    ['another code', given, { code: 'abcdef' }, 'no go abcdef waits in this conversation; a call whose launches the input check refused gives one'],
+    ['another conversation', given, { conversation: ELSEWHERE }, 'no go 7k3pqx waits in this conversation; a call whose launches the input check refused gives one'],
+    ['no go at all', null, {}, 'no go 7k3pqx waits in this conversation; a call whose launches the input check refused gives one'],
     ['a session it was not issued for', given, { sessions: [...SESSIONS, { name: 'gamma', folder: 'C:\\work\\c' }] }, "the go 7k3pqx wasn't given for gamma: it opens alpha, beta alone, by name, id and folder"],
     ['its session in another folder', given, { sessions: [{ ...SESSIONS[0]!, folder: 'C:\\work\\z' }] }, "the go 7k3pqx wasn't given for alpha: it opens alpha, beta alone, by name, id and folder"],
     ['its new session given an id', given, { sessions: [{ ...SESSIONS[1]!, id: T2 }] }, "the go 7k3pqx wasn't given for beta: it opens alpha, beta alone, by name, id and folder"],
@@ -130,6 +136,18 @@ test("a waiver's label, and the refusal's words", () => {
   expect(INPUT_WAIVER_LABEL.test(waiverLabel(given))).toBe(true)
   expect(() => waiverLabel(waiting)).toThrow(/was not given/)
   expect(goRefusalLine(waiting)).toBe(
-    'Not opened for input on this machine in the last 60 seconds: alpha, beta. To open them anyway, the person sends `launch anyway 7k3pqx` as a prompt of its own, with nothing else in it, typed at this terminal, within 30 minutes; then call launch_sessions again with these sessions and go: "7k3pqx". Every other check still holds, and the go opens them once.',
+    "Not opened while the person was typing on this machine (or while the keyboard couldn't be checked): alpha, beta. To open them anyway, the person sends `launch anyway 7k3pqx` as a prompt of its own, with nothing else in it, typed at this terminal, within 30 minutes; then call launch_sessions again with these sessions, or some of them, and go: \"7k3pqx\", in one call or several within 10 minutes of the person's go. Every other check still holds, and the go opens each of them once.",
   )
+})
+
+test('a call that launches sessions with the go spends those alone, each once, and keeps the rest', () => {
+  const key = (s: { name: string; id?: string; folder: string }) => JSON.stringify([s.name, s.id ?? null, s.folder])
+  const first = usedFor(given, [SESSIONS[0]!])
+  expect(first.used).toEqual([key(SESSIONS[0]!)])
+  expect({ ...first, used: undefined }).toEqual({ ...given, used: undefined })
+  // The rest later, and a session named twice kept once.
+  expect(usedFor(first, [SESSIONS[1]!, SESSIONS[0]!]).used).toEqual([key(SESSIONS[0]!), key(SESSIONS[1]!)])
+  // A call that launches nothing spends nothing.
+  expect(usedFor(given, []).used).toEqual([])
+  expect(goVerdict(usedFor(given, []), { code: CODE, conversation: CONVERSATION, sessions: SESSIONS, now: GIVEN_AT + 1000 })).toEqual({ ok: usedFor(given, []) })
 })

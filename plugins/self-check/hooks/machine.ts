@@ -58,7 +58,8 @@
 // - The slot runner's hash (SLOT_SCRIPT_SHA256): plugins/self-switch/slot/claude-slot.ps1, byte for
 //   byte. A pane is used as a slot only when the script its parent runs has this hash. The probe's
 //   slots mode reads every slot runner, its beacon, memory, heavy-slot, the session count and the
-//   machine's input idle; floorOk and pickLaunchTransport judge them.
+//   machine's input idle; floorOk and pickLaunchTransport judge them (the keyboard is listened to only in
+//   a launch's own run, INPUT_LINES).
 // - Placement (readPlacement, placementPath): the file the person edits, which the layout script reads too.
 // - The trampoline (goStep, goRun, goAnswer, GO_VIA): a final command queued through a command of the plugin's own, whose
 //   handler checks again when it is dequeued. It ships as 'direct'.
@@ -595,8 +596,18 @@ export const SLOT_SCRIPT_SHA256 = 'f16afee8fa1487aaf6ea87f0b22b07cee18d8bd314d5e
  */
 export const LAYOUT_SCRIPT_SHA256 = '03b0592108fd58cdc37e10abe4da1f72142e33898dc9576dff1d578e9aa44047'
 
-/** Input idle for this long before any launch of another process (PM2): a null reading is not idle. */
-export const INPUT_IDLE_MS = 60_000
+/**
+ * The input check of a launch of another process (PM2), so its new window never opens under someone typing: the whole
+ * machine's input idle (any key, mouse move, wheel or click) of at least this long lets the launch go ahead. A reading
+ * that fails is not idle.
+ */
+export const INPUT_QUIET_MS = 5_000
+
+/**
+ * Under INPUT_QUIET_MS, how long the launch listens for hardware key events (KEY_SAMPLE_LINES): one key event in that
+ * time refuses it, and nothing else does. The mouse, the wheel and clicks never refuse. A listen that fails refuses.
+ */
+export const KEY_SAMPLE_MS = 3_000
 
 /** A slot takes a launch only once its beacon has said idle for this long. */
 export const SLOT_IDLE_MIN_MS = 10_000
@@ -1811,15 +1822,89 @@ const GET_CLASS = [
 
 /**
  * The machine's input idle, by GetLastInputInfo (Add-Type: a plugin's child reads the session's desktop):
- * `$inputIdleSec`, whole seconds, or $null when it can't be read, which no launch takes as idle.
+ * `$inputIdleSec`, whole seconds, or $null when it can't be read, which no launch takes as idle. A last input
+ * stamped later than the tick count reads as idle 0 (idleMsOf), never as a wrap to about 49.7 days.
  */
 const READ_INPUT_IDLE = [
   '$inputIdleSec = $null',
   'try {',
-  `  Add-Type -ErrorAction Stop -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class ClaudeSelfToolsInput { [StructLayout(LayoutKind.Sequential)] struct Last { public uint cbSize; public uint dwTime; } [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref Last last); public static long IdleMs() { Last last = new Last(); last.cbSize = (uint)Marshal.SizeOf(typeof(Last)); if (!GetLastInputInfo(ref last)) return -1; return unchecked((uint)Environment.TickCount - last.dwTime); } }'`,
+  `  Add-Type -ErrorAction Stop -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class ClaudeSelfToolsInput { [StructLayout(LayoutKind.Sequential)] struct Last { public uint cbSize; public uint dwTime; } [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref Last last); public static long IdleMs() { Last last = new Last(); last.cbSize = (uint)Marshal.SizeOf(typeof(Last)); if (!GetLastInputInfo(ref last)) return -1; uint now = unchecked((uint)Environment.TickCount); if (last.dwTime > now) return 0; return now - last.dwTime; } }'`,
   '  $idleMs = [ClaudeSelfToolsInput]::IdleMs()',
   '  if ($idleMs -ge 0) { $inputIdleSec = [long][math]::Floor($idleMs / 1000) }',
   '} catch { $inputIdleSec = $null }',
+]
+
+/**
+ * The idle GetLastInputInfo gives, as READ_INPUT_IDLE's C# computes it: the tick count less the last input's stamp,
+ * both 32-bit milliseconds; a stamp later than the tick reads as 0, never as a wrap to about 49.7 days.
+ */
+export const idleMsOf = (tick: number, lastInput: number): number => (lastInput > tick ? 0 : tick - lastInput)
+
+/**
+ * The keyboard, listened to for KEY_SAMPLE_MS (Add-Type, in a launch's own run): `$keyEvents`, how many hardware key
+ * events arrived, or $null when it couldn't listen. A Raw Input listener: a message-only window registered for the
+ * keyboard alone (usage page 1, usage 6) with RIDEV_INPUTSINK, so it hears keys whichever window has the focus. It reads
+ * each event's header alone (GetRawInputData with RID_HEADER: its type and its device), never the key or a character,
+ * and counts a keyboard event whose device is a hardware one (a non-zero device; input another program injects has
+ * none). No hook: nothing it does can block or delay a key. It removes its registration and its window after.
+ */
+const KEY_SAMPLE_CS = [
+  'using System; using System.Diagnostics; using System.Runtime.InteropServices;',
+  'public static class ClaudeSelfToolsKeys {',
+  '[StructLayout(LayoutKind.Sequential)] struct Device { public ushort UsagePage; public ushort Usage; public uint Flags; public IntPtr Target; }',
+  '[StructLayout(LayoutKind.Sequential)] struct Header { public uint Type; public uint Size; public IntPtr Source; public IntPtr Param; }',
+  '[StructLayout(LayoutKind.Sequential)] struct Spot { public int X; public int Y; }',
+  '[StructLayout(LayoutKind.Sequential)] struct Note { public IntPtr Window; public uint Message; public IntPtr WParam; public IntPtr LParam; public uint Time; public Spot At; }',
+  '[DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateWindowExW(uint exStyle, string className, string name, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);',
+  '[DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr window);',
+  '[DllImport("user32.dll")] static extern bool RegisterRawInputDevices(Device[] devices, uint count, uint size);',
+  '[DllImport("user32.dll")] static extern uint GetRawInputData(IntPtr input, uint command, ref Header data, ref uint size, uint headerSize);',
+  '[DllImport("user32.dll")] static extern bool PeekMessageW(out Note note, IntPtr window, uint min, uint max, uint remove);',
+  '[DllImport("user32.dll")] static extern IntPtr DispatchMessageW(ref Note note);',
+  '[DllImport("user32.dll")] static extern uint MsgWaitForMultipleObjects(uint count, IntPtr[] handles, bool all, uint ms, uint mask);',
+  'public static int Count(int ms) {',
+  '  IntPtr window = CreateWindowExW(0, "STATIC", null, 0, 0, 0, 0, 0, new IntPtr(-3), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);',
+  '  if (window == IntPtr.Zero) return -1;',
+  '  Device[] keyboard = new Device[1];',
+  '  keyboard[0].UsagePage = 1; keyboard[0].Usage = 6; keyboard[0].Flags = 0x100; keyboard[0].Target = window;',
+  '  uint deviceSize = (uint)Marshal.SizeOf(typeof(Device));',
+  '  uint headerSize = (uint)Marshal.SizeOf(typeof(Header));',
+  '  bool listening = false;',
+  '  try {',
+  '    listening = RegisterRawInputDevices(keyboard, 1, deviceSize);',
+  '    if (!listening) return -1;',
+  '    int keys = 0;',
+  '    Stopwatch clock = Stopwatch.StartNew();',
+  '    while (true) {',
+  '      Note note;',
+  '      while (PeekMessageW(out note, IntPtr.Zero, 0, 0, 1)) {',
+  '        if (note.Message == 0x00FF) {',
+  '          Header header = new Header(); uint size = headerSize;',
+  '          if (GetRawInputData(note.LParam, 0x10000005, ref header, ref size, headerSize) != headerSize) return -1;',
+  '          if (header.Type == 1 && header.Source != IntPtr.Zero) keys++;',
+  '        }',
+  '        DispatchMessageW(ref note);',
+  '      }',
+  '      long left = ms - clock.ElapsedMilliseconds;',
+  '      if (left <= 0) return keys;',
+  '      MsgWaitForMultipleObjects(0, null, false, (uint)left, 0x04FF);',
+  '    }',
+  '  } finally {',
+  '    if (listening) { keyboard[0].Flags = 0x1; keyboard[0].Target = IntPtr.Zero; RegisterRawInputDevices(keyboard, 1, deviceSize); }',
+  '    DestroyWindow(window);',
+  '  }',
+  '}',
+  '}',
+].join(' ')
+
+/** The keyboard listened to for KEY_SAMPLE_MS (KEY_SAMPLE_CS): `$keyEvents`, the hardware key events counted, or $null when it couldn't listen. */
+const KEY_SAMPLE_LINES = [
+  '$keyEvents = $null',
+  'try {',
+  `  Add-Type -ErrorAction Stop -TypeDefinition '${KEY_SAMPLE_CS}'`,
+  `  $heard = [ClaudeSelfToolsKeys]::Count(${KEY_SAMPLE_MS})`,
+  '  if ($heard -ge 0) { $keyEvents = $heard }',
+  '} catch { $keyEvents = $null }',
 ]
 
 /** A heavy-slot ticket or holder older than this is stale, as heavy-slot.sh's HEAVY_SLOT_STALE_SECS says. */
@@ -3717,7 +3802,9 @@ export const isPlainWindow = (where: LaunchWhere): boolean => where !== 'auto' &
  * - `floor`: free memory of at least max(6 GB, 4 GB + the largest session's private bytes), no heavy-slot
  *   waiter, fewer heavy slots busy than heavy-slot's cap, and the sessions under the cap, as floorOk reads them. Required of
  *   a launch of another process;
- * - `input`: the machine's input idle for at least 60 s; a reading that fails is not idle (PM2). Required
+ * - `input`: the input check (PM2, inputVerdict): the machine's input idle for at least INPUT_QUIET_MS (5 s), or else
+ *   no hardware key event while the keyboard is listened to for KEY_SAMPLE_MS (3 s); a reading or a listen that
+ *   fails refuses. The mouse, the wheel and clicks never refuse once it listens. Required
  *   of a launch of another process: `true`, or a waiver (InputWaiver) that names the person's go for this
  *   launch, which its caller checked at its source. One that replaces its caller may ask (a replacing
  *   fresh's window, PM6), and takes no waiver.
@@ -3727,7 +3814,7 @@ export type LaunchChecks = { readonly live?: boolean; readonly fresh?: boolean; 
 /**
  * The input idle waived for one launch of another process (`checks.input`): the person's own go for it, which the
  * caller checked at its source before it asked, named by a plain label (INPUT_WAIVER_LABEL) for the caller's log.
- * The launch script then leaves out the input idle's read and its refusal, and nothing else: memory, heavy-slot,
+ * The launch script then leaves out the input check (the idle's read, the keyboard's listen and their refusals), and nothing else: memory, heavy-slot,
  * the cap, NOT LIVE or a new id, the slot's checks and the claim are made as ever. The label never reaches the
  * script. This code never judges a go: it can't tell one from a forgery, so a caller without the person's go
  * asks for `true`.
@@ -4478,13 +4565,40 @@ function floorLines(heavyRoot: string | undefined, maxSessions: number): string[
 }
 
 /**
- * Input idle, in the launch script's own run (`checks.input: true`): at least 60 s; a reading that fails is not idle.
- * A waiver (InputWaiver) leaves these lines out, and only these.
+ * What the input check refuses with, word for word, in the launch script (INPUT_LINES) and in inputVerdict: the idle
+ * unread; the keyboard not listened to; a key event while it listened.
+ */
+export const INPUT_REFUSALS = {
+  unread: "the machine's input idle could not be read, and that is not idle",
+  unheard: 'the keyboard could not be listened to, and that is not quiet',
+  typed: `the person typed on this machine in the last ${KEY_SAMPLE_MS / 1000} seconds; a launch waits until the keyboard rests, so keystrokes don't land in its new window`,
+} as const
+
+/**
+ * The input check's verdict on its two readings, the rule INPUT_LINES runs: the machine's input idle in milliseconds
+ * (null: unread), then, only under INPUT_QUIET_MS, the hardware key events heard in KEY_SAMPLE_MS (null: it couldn't
+ * listen; undefined: not listened to). `go`, or the refusal's words.
+ */
+export function inputVerdict(idleMs: number | null, keyEvents?: number | null): { readonly go: true } | { readonly refuse: string } {
+  if (idleMs === null) return { refuse: INPUT_REFUSALS.unread }
+  if (idleMs >= INPUT_QUIET_MS) return { go: true }
+  if (keyEvents === null || keyEvents === undefined) return { refuse: INPUT_REFUSALS.unheard }
+  return keyEvents > 0 ? { refuse: INPUT_REFUSALS.typed } : { go: true }
+}
+
+/**
+ * The input check, in the launch script's own run (`checks.input: true`), by inputVerdict's rule: an idle of at least
+ * INPUT_QUIET_MS goes ahead; under it the keyboard is listened to for KEY_SAMPLE_MS, and a hardware key event refuses.
+ * A reading or a listen that fails refuses. A waiver (InputWaiver) leaves these lines out, and only these.
  */
 const INPUT_LINES = [
   ...READ_INPUT_IDLE,
-  `if ($null -eq $inputIdleSec) { Refuse 'input' 'the machine''s input idle could not be read, and that is not idle' }`,
-  `if ($inputIdleSec -lt ${INPUT_IDLE_MS / 1000}) { Refuse 'input' ('the machine had input ' + $inputIdleSec + ' seconds ago, under the ${INPUT_IDLE_MS / 1000} a launch waits for') }`,
+  `if ($null -eq $inputIdleSec) { Refuse 'input' '${psQuote(INPUT_REFUSALS.unread)}' }`,
+  `if ($inputIdleSec -lt ${INPUT_QUIET_MS / 1000}) {`,
+  ...KEY_SAMPLE_LINES.map(line => `  ${line}`),
+  `  if ($null -eq $keyEvents) { Refuse 'input' '${psQuote(INPUT_REFUSALS.unheard)}' }`,
+  `  if ($keyEvents -gt 0) { Refuse 'input' '${psQuote(INPUT_REFUSALS.typed)}' }`,
+  '}',
 ]
 
 /**
@@ -5426,8 +5540,8 @@ export function launchScriptText(input: LaunchInput): string {
           // The process the launch waits for is the caller's own claude.exe, by its id and its start.
           `if ([long]$session.ProcessId -ne ${v.waitFor.pid} -or [math]::Abs([long](Get-Created $session) - [long]'${v.waitFor.created}') -gt ${PROC_START_TOLERANCE}) { Refuse 'wait' ($tool + ': the process to wait for (${v.waitFor.pid}) is not the Claude Code this launch runs under') }`,
         ]),
-    // The floor, the cap and the input idle, read here, in the run that writes the record or opens the
-    // tab (the same-run must-check): never a probe a moment before. The input idle alone may be waived
+    // The floor, the cap and the input check, read here, in the run that writes the record or opens the
+    // tab (the same-run must-check): never a probe a moment before. The input check alone may be waived
     // (InputWaiver): its lines are left out, and the floor's stay.
     ...(v.checks.floor === true ? [...GET_CLI, ...floorLines(v.heavyRoot, v.maxSessions)] : []),
     ...(v.checks.input === true ? INPUT_LINES : []),
@@ -5919,8 +6033,12 @@ export function floorOk(probe: Probe, maxSessions: number): 'ok' | 'memory' | 'h
   return 'ok'
 }
 
-/** Whether the machine's input has been idle long enough for a launch: a null reading is not idle (PM2). */
-export const inputIdle = (probe: Probe): boolean => probe.inputIdleSec !== null && probe.inputIdleSec * 1000 >= INPUT_IDLE_MS
+/**
+ * Whether the probe's input reading lets a launch of another process be tried (PM2): any reading but a failed one. An
+ * idle of INPUT_QUIET_MS or more goes ahead, and under it the launch's own run listens to the keyboard (INPUT_LINES),
+ * which a probe doesn't; a reading that failed is not idle.
+ */
+export const inputReadable = (probe: Probe): boolean => probe.inputIdleSec !== null
 
 /**
  * The slot runners a launch of another process may use, first to last (\u00a75.5): the shipped hash; no
@@ -5973,7 +6091,7 @@ export type PickOptions = {
   readonly configDir?: string
   /** Now, for how long a beacon has said idle. */
   readonly now?: number
-  /** A launch that replaces its caller, whose tab or window waits for the input idle too (a replacing fresh, PM6). */
+  /** A launch that replaces its caller, whose tab or window waits while the input idle can't be read too (a replacing fresh, PM6). */
   readonly needsInput?: boolean
 }
 
@@ -6032,8 +6150,8 @@ function placedLegs(probe: Probe, placement: Placement | null, opts: PickOptions
  * pane's slot, its script of the shipped hash; else the placement's tab or window in the section's
  * `prefer` order; else a new window, `fallback` saying why a slot runner found here wasn't used.
  *
- * A launch of another process: the machine's input idle for at least 60 s, whichever the place (PM2: a null
- * reading is not idle, `wait: 'input'`); then, in `launch.prefer`'s order: the first idle slot (idleSlots);
+ * A launch of another process: the machine's input idle read, whichever the place (PM2: a null reading is not idle,
+ * `wait: 'input'`; the launch's own run makes the input check, inputVerdict); then, in `launch.prefer`'s order: the first idle slot (idleSlots);
  * a tab, with room in `maxTabs`; a window, when the placement allows it. With no placement: the first idle
  * slot, else today's window. Else `wait: 'slot'`.
  *
@@ -6046,7 +6164,7 @@ function placedLegs(probe: Probe, placement: Placement | null, opts: PickOptions
 export function pickLaunchTransport(probe: Probe, placement: Placement | null, opts: PickOptions): LaunchPick {
   if (!Number.isInteger(opts.configCount) || opts.configCount < 1 || opts.configCount > 8) throw new Error(`a launch reads 1 to 8 config folders, not ${JSON.stringify(opts.configCount)}`)
   if (typeof opts.needsLeft !== 'boolean') throw new Error('needsLeft says whether the verdict rests on a left record: true or false')
-  const notIdle: LaunchPick = { wait: 'input', why: probe.inputIdleSec === null ? "the machine's input idle could not be read, and that is not idle" : `the machine had input ${probe.inputIdleSec} seconds ago, under ${INPUT_IDLE_MS / 1000}` }
+  const notIdle: LaunchPick = { wait: 'input', why: INPUT_REFUSALS.unread }
   if (opts.replacing) {
     const tab = opts.pane
     const paneOk = tab !== undefined && PANE_TOKEN.test(tab.token) && paneFallback(probe, tab.pane) === undefined && paneReads(tab.pane, opts.configCount) === undefined && (!opts.needsLeft || paneNoLeft(tab.pane) === undefined)
@@ -6060,7 +6178,7 @@ export function pickLaunchTransport(probe: Probe, placement: Placement | null, o
     const slot = probe.slot
     if (slot !== null && slotVerified(slot)) return { where: { slot: slot.id } }
     const fallback = slot !== null ? slotFallback(slot) : probe.slotSeen ? SLOT_NOT_RECOGNISED : undefined
-    if (opts.needsInput === true && !inputIdle(probe)) return notIdle
+    if (opts.needsInput === true && !inputReadable(probe)) return notIdle
     if (paneOk) {
       const [first, ...then] = [...placedFirst, { pane: { token: tab.token } } as const]
       return { where: first as LaunchWhere, then }
@@ -6069,7 +6187,7 @@ export function pickLaunchTransport(probe: Probe, placement: Placement | null, o
     const [first, ...then] = [...legs, { window: true } as const]
     return { where: first as LaunchWhere, ...(fallback === undefined ? {} : { fallback }), ...(then.length === 0 ? {} : { then }) }
   }
-  if (!inputIdle(probe)) return notIdle
+  if (!inputReadable(probe)) return notIdle
   if (opts.configDir === undefined || opts.now === undefined) throw new Error('a launch of another process names the config folder it needs, and now')
   if (opts.workspace === undefined) throw new Error('a launch of another process names its workspace: with none, the tags on tabs and windows would not hold it')
   const slots = idleSlots(probe, placement, { configDir: opts.configDir, now: opts.now, ...(opts.workspace === undefined ? {} : { workspace: opts.workspace }) })
