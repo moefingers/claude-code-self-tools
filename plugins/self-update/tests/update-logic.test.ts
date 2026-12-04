@@ -337,65 +337,104 @@ describe('what a look runs', () => {
     const at = (text: string): number => lines.findIndex(line => line.includes(text))
     // The tree: the command, then each process whose parent is in it and that started no earlier than its parent (an id
     // Windows gave to a later process is never taken for one of them), read twice.
-    expect(lines).toContain('$tree = @(@{ Id = [int]$child.Id; Root = $true; Born = [datetime]::MinValue })')
+    expect(lines).toContain('$tree = @(@{ Id = [int]$child.Id; Root = $true; Born = [datetime]::MinValue; Held = $false })')
     expect(lines).toContain('foreach ($read in 1, 2) {')
     expect(lines).toContain('try { $table = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, CreationDate -OperationTimeoutSec 3) } catch { }')
-    expect(lines).toContain('if (-not $inTree.ContainsKey($id) -and [int]$p.ParentProcessId -eq $parent.Id -and $null -ne $p.CreationDate -and $p.CreationDate -ge $parentBorn) { $tree += @{ Id = $id; Root = $false; Born = $p.CreationDate }; $inTree[$id] = $true }')
+    expect(lines).toContain('if (-not $inTree.ContainsKey($id) -and [int]$p.ParentProcessId -eq $parent.Id -and $null -ne $p.CreationDate -and $p.CreationDate -ge $parentBorn) { $tree += @{ Id = $id; Root = $false; Born = $p.CreationDate; Held = $false }; $inTree[$id] = $true }')
     // Ended in the tree's order (the command first, a parent before its children), each once: one ended or found not to
-    // be it in the first pass is never looked at in the second.
+    // be it in the first read is never looked at in the second; in the second, only a confirmed member's children join.
     const order = [
+      '$handles = @()',
       'foreach ($read in 1, 2) {',
       '$parent = $tree[$i]',
+      'if ($read -eq 2 -and -not $parent.Held) { continue }',
       'foreach ($member in $tree) {',
       'if ($done.ContainsKey($member.Id)) { continue }',
       '$done[$member.Id] = $true',
-      // The command through the handle its start gave; every other through a handle opened here and held from its
-      // check to its end (Handle opens it, Dispose closes it after), so its id can't pass to another process between.
-      'if ($member.Root) { $proc = $child } else { $proc = [Diagnostics.Process]::GetProcessById($member.Id); [void]$proc.Handle }',
-      // Its start time within 1 ms of the table's (the table's is to the microsecond).
-      'if ($member.Root -or [math]::Abs(($proc.StartTime - $member.Born).TotalMilliseconds) -le 1) {',
+      // The command through the handle its start gave; every other through a handle opened here and kept in $handles
+      // until both reads are done, so no ended member's id can pass to another process before the second read.
+      'if ($member.Root) { $proc = $child } else { $proc = [Diagnostics.Process]::GetProcessById($member.Id); [void]$proc.Handle; $handles += $proc }',
+      // Its start time within 10000 ticks (1 ms) of the table's, in UTC ticks, whole numbers.
+      'if ($member.Root -or [math]::Abs($proc.StartTime.ToUniversalTime().Ticks - $member.Born.ToUniversalTime().Ticks) -le 10000) {',
+      '$member.Held = $true',
       '$proc.Kill()',
       '[void]$proc.WaitForExit([int][math]::Max(0, [math]::Min(1000, $endBy - $clock.ElapsedMilliseconds)))',
-      '} catch { } finally { if ($null -ne $proc -and -not $member.Root) { $proc.Dispose() } }',
+      // Every handle closed only after both reads.
+      'foreach ($held in $handles) { try { $held.Dispose() } catch { } }',
     ]
     const places = order.map(at)
     expect(order.filter((_, i) => (places[i] ?? -1) < 0)).toEqual([])
     expect(places).toEqual([...places].sort((a, b) => a - b))
+    // The handles close after the reads' loop ends: the line just before it closes that loop.
+    const closing = places.at(-1) ?? -1
+    expect(lines[closing - 1]).toBe('}')
     // All inside the out-of-time branch, before the output is passed on and ENDED said.
     expect(at('if ($ended) {')).toBeLessThan(places[0] ?? -1)
-    expect(places.at(-1) ?? Infinity).toBeLessThan(at('try { if ($out.Wait(3000))'))
+    expect(closing).toBeLessThan(at('try { if ($out.Wait(3000))'))
     expect(UPDATE_SCRIPT.split('.Kill()').length - 1).toBe(1)
-    // No looser match: no start time compared by the second, and no id looked at twice.
+    expect(UPDATE_SCRIPT.split('.Dispose()').length - 1).toBe(1)
+    // No looser match: no start time compared by the second or in local time, and no id looked at twice.
     expect(UPDATE_SCRIPT).not.toContain('TotalSeconds')
+    expect(UPDATE_SCRIPT).not.toContain('TotalMilliseconds')
     expect(UPDATE_SCRIPT).not.toContain('foreach ($one in')
   })
 
-  test('the tree end, as a model of its rules: which ids it ends, given what the table read and what each id holds now', () => {
-    // The script's rule, as a pure function here: ended when it is the command, or when the process now under that
-    // id (its handle held) started within 1 ms of the start the table gave; each id once over both reads.
-    type Member = { id: number; root?: true; born: number }
-    const ends = (passes: Member[][], startNow: (id: number) => number | undefined): number[] => {
+  test('the tree end, as a model of its rules: which processes it ends, read by read, as ids end and are given again', () => {
+    // The script's rule, as a pure function here, in moments: each read takes the process table as it stands then; a
+    // member is confirmed when it is the command or the process now under its id started within 1 ms of the table's
+    // start, and is ended then; its handle is held until both reads are done, so its id is given to no other process
+    // before the second read (the world below can't hand it on while held); in the second read only a confirmed
+    // member's children join; each id is looked at once.
+    type Proc = { id: number; parent: number; born: number }
+    type World = { reads: [Proc[], Proc[]]; now: [Record<number, number>, Record<number, number>] }
+    const ends = (world: World): number[] => {
+      const tree: { id: number; root: boolean; born: number; held: boolean }[] = [{ id: 10, root: true, born: -Infinity, held: false }]
       const done = new Set<number>()
       const out: number[] = []
-      for (const tree of passes) {
+      for (const read of [0, 1] as const) {
+        for (let i = 0; i < tree.length; i++) {
+          const parent = tree[i]!
+          if (read === 1 && !parent.held) continue
+          for (const p of world.reads[read]) {
+            if (!tree.some(m => m.id === p.id) && p.parent === parent.id && p.born >= parent.born) tree.push({ id: p.id, root: false, born: p.born, held: false })
+          }
+        }
         for (const m of tree) {
           if (done.has(m.id)) continue
           done.add(m.id)
-          const now = startNow(m.id)
-          if (now === undefined) continue
-          if (m.root === true || Math.abs(now - m.born) <= 1) out.push(m.id)
+          const now = world.now[read][m.id]
+          if (now === undefined && !m.root) continue
+          if (m.root || Math.abs((now ?? 0) - m.born) <= 1) {
+            m.held = true
+            out.push(m.id)
+          }
         }
       }
       return out
     }
-    const rows: [string, Member[][], Record<number, number>, number[]][] = [
-      ['the command and its child, as read', [[{ id: 10, root: true, born: 0 }, { id: 11, born: 5000 }]], { 10: 1, 11: 5000 }, [10, 11]],
-      ['a child whose id another process took (started 2 ms later): left alone', [[{ id: 10, root: true, born: 0 }, { id: 11, born: 5000 }]], { 10: 1, 11: 5002 }, [10]],
-      ['within 1 ms: ended', [[{ id: 10, root: true, born: 0 }, { id: 11, born: 5000 }]], { 10: 1, 11: 5001 }, [10, 11]],
-      ['one gone already: nothing to end', [[{ id: 10, root: true, born: 0 }, { id: 11, born: 5000 }]], { 10: 1 }, [10]],
-      ['the second read: an id ended in the first is never looked at again, even when another process has it now', [[{ id: 10, root: true, born: 0 }, { id: 11, born: 5000 }], [{ id: 10, root: true, born: 0 }, { id: 11, born: 5000 }, { id: 12, born: 6000 }]], { 10: 1, 11: 5000, 12: 6000 }, [10, 11, 12]],
+    const COMMAND = { id: 10, parent: 1, born: 0 }
+    const rows: [string, World, number[]][] = [
+      ['the command and its child, as read', { reads: [[COMMAND, { id: 11, parent: 10, born: 5000 }], []], now: [{ 10: 0, 11: 5000 }, {}] }, [10, 11]],
+      ['a child whose id another process took before its check (started 2 ms later): left alone', { reads: [[COMMAND, { id: 11, parent: 10, born: 5000 }], []], now: [{ 10: 0, 11: 5002 }, {}] }, [10]],
+      ['within 1 ms: ended', { reads: [[COMMAND, { id: 11, parent: 10, born: 5000 }], []], now: [{ 10: 0, 11: 5001 }, {}] }, [10, 11]],
+      ['one gone already: nothing to end', { reads: [[COMMAND, { id: 11, parent: 10, born: 5000 }], []], now: [{ 10: 0 }, {}] }, [10]],
+      // M (500) ended on its own before its check, its id given to U, and U's child C named 500 its parent: C is no
+      // child of the tree's, and is left alone, since M was never confirmed.
+      [
+        'M ends, its id goes to U, U starts C under 500: C is left alone',
+        { reads: [[COMMAND, { id: 500, parent: 10, born: 100 }], [{ id: 500, parent: 7, born: 900 }, { id: 600, parent: 500, born: 950 }]], now: [{ 10: 0, 500: 900 }, { 600: 950 }] },
+        [10],
+      ],
+      // M confirmed and ended in the first read, its handle held: its id goes to no one, so the 500 the second read
+      // finds as a parent is M's own; its child, started before M ended, is ended too.
+      [
+        'M confirmed and ended, its handle held: a child of M the first read missed is ended in the second',
+        { reads: [[COMMAND, { id: 500, parent: 10, born: 100 }], [{ id: 600, parent: 500, born: 150 }]], now: [{ 10: 0, 500: 100 }, { 600: 150 }] },
+        [10, 500, 600],
+      ],
+      ['the second read: an id ended in the first is never looked at again', { reads: [[COMMAND, { id: 11, parent: 10, born: 5000 }], [{ id: 12, parent: 10, born: 6000 }]], now: [{ 10: 0, 11: 5000 }, { 11: 9999, 12: 6000 }] }, [10, 11, 12]],
     ]
-    const wrong = rows.map(([name, passes, starts, want]) => [name, want, ends(passes, id => starts[id])] as const).filter(([, want, got]) => JSON.stringify(want) !== JSON.stringify(got))
+    const wrong = rows.map(([name, world, want]) => [name, want, ends(world)] as const).filter(([, want, got]) => JSON.stringify(want) !== JSON.stringify(got))
     expect(wrong.map(([name, want, got]) => `${name}: ${JSON.stringify(got)}, not ${JSON.stringify(want)}`)).toEqual([])
   })
 

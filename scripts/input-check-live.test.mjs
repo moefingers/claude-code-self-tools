@@ -27,7 +27,10 @@ function run(script) {
 }
 
 test('the input check compiles in one Add-Type, and its idle read and its 300 ms listen each answer with no error', { skip: SKIP }, () => {
+  // The module path's reset first, as every script a launch runs has it: run from a terminal that puts PowerShell 7's
+  // modules first (the hosted check runs from one), 5.1 would load 7's modules.
   const script = [
+    machine.PSMODULEPATH_RESET,
     "$ErrorActionPreference = 'Stop'",
     `Add-Type -ErrorAction Stop -TypeDefinition ${psq(machine.INPUT_CS)}`,
     '$idle = [ClaudeSelfToolsInput]::IdleMs()',
@@ -54,6 +57,7 @@ test('the launch script\'s own lines run it: the one compile, then the idle read
   // answers go (no refusal) or one of INPUT_REFUSALS' words, never an error and never another word.
   const lines = machine.INPUT_LINES
   const script = [
+    machine.PSMODULEPATH_RESET,
     "$ErrorActionPreference = 'Stop'",
     "function Refuse($code, $why) { [Console]::Out.WriteLine('refused ' + $code + ' ' + $why); exit 0 }",
     ...lines,
