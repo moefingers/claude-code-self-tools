@@ -80,6 +80,8 @@ type Options = {
   agentDuring?: boolean
   /** The session's kept custom title, self-remote-control's `title` (which the restart reads, never writes); left out, never read here. */
   title?: string | null
+  /** The read of that title refused, with this reason (as the engine refuses a read it can't serve). */
+  titleFails?: string
   /** This session's Remote Control, by the remote-control command's description, and the setting for all sessions; left out, neither is listed here. */
   rc?: { readonly state: 'connected' | 'not connected'; readonly forAll?: boolean }
 }
@@ -111,7 +113,7 @@ const listed = (a: { description: string; status: AgentStatus }, i: number): Age
 })
 
 /** The engine beneath the plugin; and what it was asked to run and say. */
-function engine(on: On, { token = TOKEN, pane = PANE, probe = probeOf(), paneScript: answer = 'writes', crons = [], exit = 'exits', launcher = 'window', agentDuring = false, title, rc }: Options = {}) {
+function engine(on: On, { token = TOKEN, pane = PANE, probe = probeOf(), paneScript: answer = 'writes', crons = [], exit = 'exits', launcher = 'window', agentDuring = false, title, titleFails, rc }: Options = {}) {
   const prompts: string[] = []
   const agents: AgentInfo[] = []
   const scripts: string[] = []
@@ -170,8 +172,17 @@ function engine(on: On, { token = TOKEN, pane = PANE, probe = probeOf(), paneScr
   })
   on('agent.list', () => ({ value: agents }))
   on('classic.SessionStart', () => ({}))
-  // self-remote-control's kept title, as its owner keeps it; and this session's Remote Control, as the engine lists it.
-  if (title !== undefined) on('state.get', (_, e, next) => (e.plugin === 'self-remote-control' && e.key === 'title' ? { value: { value: title, version: 1 } } : next(e)))
+  // self-remote-control's kept title, as its owner keeps it, each read of another plugin's value recorded as the engine
+  // got it; and this session's Remote Control, as the engine lists it.
+  const foreignReads: { plugin: string; key: string; id?: string }[] = []
+  if (title !== undefined || titleFails !== undefined) {
+    on('state.get', (_, e, next) => {
+      if (e.plugin === 'self-restart') return next(e)
+      foreignReads.push({ plugin: e.plugin, key: e.key, ...(e.id === undefined ? {} : { id: String(e.id) }) })
+      if (e.plugin !== 'self-remote-control' || e.key !== 'title') return next(e)
+      return titleFails !== undefined ? { deny: titleFails } : { value: { value: title ?? null, version: 1 } }
+    })
+  }
   if (rc !== undefined) {
     on('command.list', () => ({
       value: [{ name: 'remote-control', description: rc.state === 'connected' ? 'Disconnect Remote Control' : 'Control this session from your phone or claude.ai/code', source: 'builtin' as const }],
@@ -226,7 +237,7 @@ function engine(on: On, { token = TOKEN, pane = PANE, probe = probeOf(), paneScr
   })
   /** The rows the model reads, as text. */
   const rows = () => session.appended().flatMap(row => ((row as { message?: { content?: { text?: unknown }[] } }).message?.content ?? []).map(block => String(block.text)))
-  return { scripts, kinds, described, commands, toasts, logs, writes, files, held, world, clock, session, rows, prompts }
+  return { scripts, kinds, described, commands, toasts, logs, writes, files, held, world, clock, session, rows, prompts, foreignReads }
 }
 
 const start = { cwd: REPO, surface: 'terminal', isInteractive: true } as const
@@ -368,12 +379,14 @@ const PANE_4 = JSON.stringify({ v: 4, pid: 20, started: SHELL_STARTED })
 const PANE_3 = JSON.stringify({ v: 3, pid: 20, started: SHELL_STARTED })
 
 test("Remote Control connected, the session titled lane-x: the tab's ticket carries the name, for a wrapper of pane file version 4", async ($, on) => {
-  const { scripts, kinds, commands, logs, clock } = engine(on, { pane: PANE_4, title: 'lane-x', rc: { state: 'connected' } })
+  const { scripts, kinds, commands, logs, clock, foreignReads } = engine(on, { pane: PANE_4, title: 'lane-x', rc: { state: 'connected' } })
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
   await $.turn.complete(answered)
   await clock.advance(1000)
   expect(kinds).toEqual(['pane'])
+  // The one read of another plugin's value, as the engine gets it: exactly self-remote-control's title, once, no family id.
+  expect(foreignReads).toEqual([{ plugin: 'self-remote-control', key: 'title' }])
   const by = claimOf(scripts[0])
   expect(scripts).toEqual([launchScriptText({ ...launchFor(by, { pane: { token: TOKEN } }), remoteControl: 'lane-x' })])
   const written = /^\s*\$text = '(\{.+\})'$/m.exec(scripts[0] ?? '')?.[1] ?? ''
@@ -409,6 +422,21 @@ test('Remote Control on for all sessions, though not connected now: the name goe
   await clock.advance(1000)
   expect(kinds).toEqual(['pane'])
   expect(scripts).toEqual([launchScriptText({ ...launchFor(claimOf(scripts[0]), { pane: { token: TOKEN } }), remoteControl: 'lane-x' })])
+})
+
+test("a read of self-remote-control's kept title the engine refuses: said in the log, in its own words, and the restart goes on with no name", async ($, on) => {
+  const { scripts, kinds, logs, clock, foreignReads } = engine(on, { pane: PANE_3, titleFails: 'another plugin\'s value is not served here', rc: { state: 'connected' } })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(foreignReads).toEqual([{ plugin: 'self-remote-control', key: 'title' }])
+  const said = logs.filter(l => l.startsWith("self-remote-control's kept title for this session couldn't be read ("))
+  expect(said).toHaveLength(1)
+  expect(said[0]).toMatch(/another plugin's value is not served here[\s\S]*\), so the restart turns Remote Control on under no name\.$/)
+  // No name, so a wrapper of pane file version 3 keeps its tab, and nothing of Remote Control rides on the ticket.
+  expect(kinds).toEqual(['pane'])
+  expect(scripts).toEqual([launchScriptText(launchFor(claimOf(scripts[0]), { pane: { token: TOKEN } }))])
 })
 
 for (const [name, options] of [

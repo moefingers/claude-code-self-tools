@@ -366,8 +366,11 @@ async function remoteOf($: EngineInterface): Promise<{ readonly name: string } |
   let title: unknown
   try {
     title = (await $.state.get(keptTitle)).value
-  } catch {
-    title = undefined
+  } catch (err) {
+    // Said as the other reads that fail here are (placement.json's, the wrapper's pane file): in the log, in its own words.
+    const unread = `self-remote-control's kept title for this session couldn't be read (${why(err)})`
+    $.ui.log(`${unread}, so the restart turns Remote Control on under no name.`)
+    return { none: unread }
   }
   const named = remoteTitle(title)
   return 'none' in named ? named : remoteAtMove(named.name, await readRemoteControl($))

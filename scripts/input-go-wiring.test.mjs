@@ -66,7 +66,7 @@ const OFFER = 'await $.state.set(inputGoKey, go)'
 const WAIVER = 'input: go === undefined ? true : { waivedBy: waiverLabel(go) }'
 const HOOK = 'if (done.drop === undefined && GO_ORIGINS.has(e.origin.kind)) await takeGo($, { origin: e.origin.kind, isMeta: e.isMeta === true, text: e.text })'
 const SPEND_CALL = 'const go = held === undefined || plan.steps.length === 0 ? undefined : await spendGo($, held, plan.steps.map(s => s.session))'
-const LAUNCH_CALL = 'await launchStep($, at, dirs.configDirs, heavySlotRoot, maxSessions, run, go)'
+const LAUNCH_CALL = 'await launchStep($, at, dirs.configDirs, heavySlotRoot, maxSessions, run, go, rcForAll)'
 
 /** How many times `pattern` (global) matches `text`. */
 const count = (text, pattern) => (text.match(pattern) ?? []).length

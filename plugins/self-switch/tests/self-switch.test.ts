@@ -152,6 +152,8 @@ type Options = {
   inputBusy?: boolean
   /** The session's kept custom title, self-remote-control's `title` (which a switch reads, never writes); left out, never read here. */
   title?: string | null
+  /** The read of that title refused, with this reason (as the engine refuses a read it can't serve). */
+  titleFails?: string
   /** This session's Remote Control, by the remote-control command's description, and the setting for all sessions; left out, neither is listed here. */
   rc?: { readonly state: 'connected' | 'not connected'; readonly forAll?: boolean }
 }
@@ -212,6 +214,7 @@ function engine(
     tabRefusals = [],
     inputBusy = false,
     title,
+    titleFails,
     rc,
   }: Options = {},
 ) {
@@ -313,16 +316,29 @@ function engine(
       return { value: { isSet: true, version } }
     })
   }
-  // self-remote-control's kept title, as its owner keeps it; and this session's Remote Control, as the engine lists it.
-  if (title !== undefined && !perConversation) on('state.get', (_, e, next) => (e.plugin === 'self-remote-control' && e.key === 'title' ? answer({ value: { value: title, version: 1 } }) : next(e)))
-  if (rc !== undefined) {
-    on('command.list', () => ({
-      value: [{ name: 'remote-control', description: rc.state === 'connected' ? 'Disconnect Remote Control' : 'Control this session from your phone or claude.ai/code', source: 'builtin' as const }],
-    }))
-    on('config.list', () => ({
-      value: [{ key: 'remoteControl', label: 'Remote Control for all sessions', kind: 'choice', value: rc.forAll === true ? 'true' : 'false', options: ['true', 'false', 'default'], provider: { plugin: 'engine', tier: 'core' } as const, isLocked: false }],
-    }))
+  // self-remote-control's kept title, as its owner keeps it, each read of another plugin's value recorded as the engine
+  // got it; and this session's Remote Control, as the engine lists it: by default not listed, and the setting for all
+  // sessions off, so no test reads the settings of the machine it runs on.
+  const foreignReads: { plugin: string; key: string; id?: string }[] = []
+  if ((title !== undefined || titleFails !== undefined) && !perConversation) {
+    on('state.get', (_, e, next) => {
+      if (e.plugin === 'self-switch') return next(e)
+      foreignReads.push({ plugin: e.plugin, key: e.key, ...(e.id === undefined ? {} : { id: String(e.id) }) })
+      if (e.plugin !== 'self-remote-control' || e.key !== 'title') return next(e)
+      return titleFails !== undefined ? answer({ deny: titleFails }) : answer({ value: { value: title ?? null, version: 1 } })
+    })
   }
+  /** Each read of the setting for all sessions (`/config` listed). */
+  const settingReads: number[] = []
+  on('command.list', () => ({
+    value: rc === undefined ? [] : [{ name: 'remote-control', description: rc.state === 'connected' ? 'Disconnect Remote Control' : 'Control this session from your phone or claude.ai/code', source: 'builtin' as const }],
+  }))
+  on('config.list', () => {
+    settingReads.push(settingReads.length + 1)
+    return {
+      value: [{ key: 'remoteControl', label: 'Remote Control for all sessions', kind: 'choice', value: rc?.forAll === true ? 'true' : 'false', options: ['true', 'false', 'default'], provider: { plugin: 'engine', tier: 'core' } as const, isLocked: false }],
+    }
+  })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
   on('session.id', () => answer({ value: world.id }))
@@ -535,7 +551,7 @@ function engine(
   // The left record's runs are their own: lefts() (and the tests of the left record) read them.
   const kinds = () => runs.map(r => r.kind).filter(k => k !== 'git' && k !== 'left')
   const lefts = () => runs.filter(r => r.kind === 'left')
-  return { runs, commands, prompts, toasts, logs, screen, writes, files, described, tools, clock, session, world, held, tickets, kinds, lefts, registered, queuedGo }
+  return { runs, commands, prompts, toasts, logs, screen, writes, files, described, tools, clock, session, world, held, tickets, kinds, lefts, registered, queuedGo, foreignReads, settingReads }
 }
 
 /** A session id's shape, for the fake's own parsing. */
@@ -807,13 +823,26 @@ describe("Remote Control through a switch: the session's kept title carried to t
   const PANE_3 = JSON.stringify({ v: 3, pid: 20, started: ft(1) })
 
   test("a new window: claude-launch.ps1 -RemoteControl with the session's own name, never --name beside --resume", async ($, on) => {
-    const { runs, commands, clock } = engine(on, { probe: machine(elsewhere), store: THERE, ...ON })
+    const { runs, commands, clock, foreignReads } = engine(on, { probe: machine(elsewhere), store: THERE, ...ON })
     await $.session.start(start)
     await switchNow($, clock)
     const launch = runs.find(r => r.kind === 'launcher')
     expect(launch?.script).toBe(launchScriptText(launchOf({ window: true }, ELSEWHERE, LAUNCH, { remoteControl: 'lane-x' })))
     expect(launch?.script).toContain("$rcName = ''lane-x''")
     expect(commands).toEqual([{ command: 'exit' }])
+    // The one read of another plugin's value, as the engine gets it: exactly self-remote-control's title, once, no family id.
+    expect(foreignReads).toEqual([{ plugin: 'self-remote-control', key: 'title' }])
+  })
+
+  test("a read of self-remote-control's kept title the engine refuses: said in the log, in its own words; the switch goes on with no name", async ($, on) => {
+    const { runs, logs, clock, foreignReads } = engine(on, { probe: machine(elsewhere), store: THERE, titleFails: "another plugin's value is not served here", rc: { state: 'connected' } })
+    await $.session.start(start)
+    await switchNow($, clock)
+    expect(foreignReads).toEqual([{ plugin: 'self-remote-control', key: 'title' }])
+    const said = logs.filter(l => l.startsWith("self-remote-control's kept title for this session couldn't be read ("))
+    expect(said).toHaveLength(1)
+    expect(said[0]).toMatch(/another plugin's value is not served here[\s\S]*\), so the switch turns Remote Control on under no name\.$/)
+    expect(runs.find(r => r.kind === 'launcher')?.script).toBe(launchScriptText(launchOf({ window: true }, ELSEWHERE)))
   })
 
   test("this pane's slot: its record carries rc, which the slot runner hands claude-launch.ps1", async ($, on) => {
@@ -3272,6 +3301,34 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     expect(scripts[1]).toContain("Refuse 'fresh'")
     expect(scripts[1]).toContain("$promptText = 'Read notes/next.md, then begin.'")
     for (const s of scripts) for (const flag of PERMISSION_FLAGS) expect(s).not.toContain(flag)
+  })
+
+  test("Remote Control for all sessions on: each tab carries -RemoteControl under its session's own name, a resume's passed and a start's its own; the setting read once for the call", async ($, on) => {
+    const { files, runs, clock, settingReads } = engine(on, { probe: stamped, rc: { state: 'not connected', forAll: true } })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    const answer = await launchNow($, clock, { sessions: SESSIONS })
+    expect(answer.deny).toBeUndefined()
+    const [first, second, third] = lines(runs)
+    expect(first).toMatch(new RegExp(`^-w grid-1 nt --title alpha .* -Resume ${T} .* -Place r-7,0,974,527 -RemoteControl alpha$`))
+    expect(second).toMatch(/^-w grid-1 nt --title beta .* -Start [0-9a-f-]{36} -Name beta .* -Prompt -RemoteControl beta$/)
+    expect(third).toMatch(/^-w grid-3 -M nt --title delta .* -Start [0-9a-f-]{36} -Name delta .* -RemoteControl delta$/)
+    // Never --name beside --resume: the resume's name goes to Remote Control alone.
+    expect(first).not.toContain(' -Name ')
+    expect(settingReads).toHaveLength(1)
+  })
+
+  test('Remote Control for all sessions off: no tab carries -RemoteControl, the setting read once all the same; plan: true reads none', async ($, on) => {
+    const { files, runs, clock, settingReads } = engine(on, { probe: stamped })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    await launchNow($, clock, { sessions: SESSIONS, plan: true })
+    expect(settingReads).toHaveLength(0)
+    await launchNow($, clock, { sessions: SESSIONS })
+    const launched = lines(runs)
+    expect(launched).toHaveLength(3)
+    for (const line of launched) expect(line).not.toContain('-RemoteControl')
+    expect(settingReads).toHaveLength(1)
   })
 
   test('a launch refused never stops the rest: each says why', async ($, on) => {

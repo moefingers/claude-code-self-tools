@@ -664,6 +664,56 @@ test('a reconnect whose panel command is refused: nothing more runs, and the per
   expect(JSON.stringify(session.appended())).toMatch(/reconnect you queued didn't run: the command that opens its panel was refused/)
 })
 
+// The panel is Claude Code's terminal's: in VS Code and the Desktop app /remote-control while connected disconnects at once.
+for (const surfaces of [['vscode'], ['desktop'], ['desktop', 'mobile'], []] as RenderSurface[][]) {
+  test(`reconnect refuses where Claude Code's terminal doesn't draw the session (${surfaces.length === 0 ? 'no surface' : surfaces.join(', ')}): there /remote-control disconnects at once, with no choice`, async ($, on) => {
+    const { commands, clock } = engine(on, { description: CONNECTED, panel: 'disconnects', surfaces })
+    await $.session.start(start)
+    const denied = await $.tool.call({ tool: TOOL, action: 'reconnect', name: 'lane-x' })
+    expect(denied.deny).toBe(
+      `\`reconnect\` runs only where Claude Code's terminal draws the session (this one: ${surfaces.length === 0 ? 'no surface' : surfaces.join(', ')}). Elsewhere (VS Code, the Desktop app) /remote-control while connected disconnects at once, with no panel and no choice, and VS Code's takes no name, so reconnect isn't offered there: use rename, or disconnect and connect there yourself.`,
+    )
+    await $.turn.complete({ ...answered, turnId: 't1' })
+    await clock.advance(70_000)
+    expect(commands).toEqual([])
+  })
+}
+
+test('reconnect in the terminal with a phone attached runs; one no longer drawn there by its turn end runs nothing, and says why', async ($, on) => {
+  const shown: RenderSurface[] = ['terminal', 'mobile']
+  const { commands, toasts, rc, clock } = engine(on, { description: CONNECTED, panel: 'disconnects', surfaces: shown })
+  await $.session.start(start)
+  expect((await $.tool.call({ tool: TOOL, action: 'reconnect', name: 'lane-x' })).deny).toBeUndefined()
+  await $.turn.complete({ ...answered, turnId: 't1' })
+  await clock.advance(2001)
+  await clock.advance(3000)
+  expect(commands).toEqual(['remote-control', 'remote-control lane-x'])
+  // The terminal read again right before the command: gone by then, nothing runs.
+  expect((await $.tool.call({ tool: TOOL, action: 'reconnect', name: 'lane-y' })).deny).toBeUndefined()
+  shown.splice(0, shown.length, 'vscode')
+  await $.turn.complete({ ...answered, turnId: 't2' })
+  await clock.advance(70_000)
+  expect(commands).toEqual(['remote-control', 'remote-control lane-x'])
+  expect(rc.description).toBe(CONNECTED)
+  expect(toasts.some(t => t.startsWith("Remote Control not reconnected: `reconnect` runs only where Claude Code's terminal draws the session (this one: vscode)"))).toBe(true)
+})
+
+test('a rename after a reconnect in the same turn is refused: the reconnect keeps the name it was given, and nothing is renamed', async ($, on) => {
+  const { commands, rc, local, clock } = engine(on, { description: CONNECTED, panel: 'disconnects' })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, action: 'reconnect', name: 'lane-x' })
+  const rename = await $.tool.call({ tool: TOOL, action: 'rename', name: 'Auth refactor' })
+  expect(rename.deny).toBe(
+    "A reconnect is queued this turn, as \"lane-x\": a rename now would change the name it connects under. Call rename first and reconnect after it (the session is then renamed to the reconnect's name), or rename in a later turn.",
+  )
+  await $.turn.complete({ ...answered, turnId: 't1' })
+  await clock.advance(2001)
+  await clock.advance(3000)
+  expect(commands).toEqual(['remote-control', 'remote-control lane-x'])
+  expect(rc.title).toBe('lane-x')
+  expect(local.title).toBeUndefined()
+})
+
 test('an interrupted turn cancels a queued reconnect', async ($, on) => {
   const { commands, toasts, clock } = engine(on, { description: CONNECTED, panel: 'disconnects' })
   await $.session.start(start)

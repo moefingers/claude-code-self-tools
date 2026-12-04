@@ -2,8 +2,9 @@
  * What this turn asked of Remote Control, run once it ends. `connect`: connect the session, if it is
  * not connected then. `rename`: rename the session (/rename), nothing more; with a connect, the
  * rename runs first. `reconnect`: disconnect Remote Control (its panel's Disconnect this session, which
- * the person chooses), then connect it again titled `name`; with a rename, the rename runs first. `name`
- * titles them all, the last one the turn gave; a connect given none takes the session's title, or runs
+ * the person chooses), then connect it again titled `name`; with a rename queued before it, the rename runs
+ * first, to the reconnect's name (a rename after it is refused). `name` titles them all, the last one the turn
+ * gave; a connect given none takes the session's title, or runs
  * bare when it has none. `resume`, the last one the turn gave: the message that starts the next turn
  * once the action has run, after what happened (absent: the session waits for the next message).
  */

@@ -81,7 +81,11 @@ Each entry names a plugin and its version, as `version` in `plugins/<name>/.clau
   - self-restart and self-switch carry the session's kept custom title (self-remote-control's `title`, read, never
     written) through a restart or a switch out of the process, when it is a session name and the session reads
     connected or the setting for all sessions is on (`readRemoteControl`, `remoteTitle`, `remoteAtMove`). An in-place
-    switch keeps the process, and its Remote Control. With no such title, nothing changes.
+    switch keeps the process, and its Remote Control. With no such title, nothing changes. A read of that title the
+    engine refuses is said in the log, in its own words, and the move goes on with no name.
+  - launch_sessions reads the setting for all sessions once per call: when it is on, each tab carries
+    `-RemoteControl` under its session's own name (a resume's passed, a start's its own), so Claude Code, which
+    connects every session then, connects each under its name from the first connect.
   - The claude wrapper writes pane file version 4 (`PANE_VERSION`) and passes a ticket's `rc`; a tab of an older wrapper
     is passed over for such a move (`paneRemote`, in `pickTransport` and `pickLaunchTransport`), and the launch reads the
     pane file itself and refuses `pane` for one. Version 3 still takes every other move (`PANE_LOOKS_VERSION`).
@@ -94,10 +98,14 @@ Each entry names a plugin and its version, as `version` in `plugins/<name>/.clau
   - self-remote-control's `remote_control` gains `reconnect`, for a session connected under the wrong title: once the
     turn ends, under the Remote Control lock, it runs `/remote-control` while connected, which opens the Remote Control
     panel for the person to choose Disconnect this session (the only disconnect Claude Code offers), then connects again
-    titled `name` once the session reads not connected, within 60 seconds; else nothing more runs, and it says so. It
-    refuses no `name`, a name not of the session-name shape, a session not connected (use `connect`), an unknown
-    reading, no command, and a subagent. `rename` then `reconnect` in one turn renames, then reconnects. `connect` still
-    never runs the command while connected. self-hierarchy 0.1.6's reference says so.
+    titled `name` once the session reads not connected, within 60 seconds; else nothing more runs, and it says so. That
+    panel is Claude Code's terminal's: in VS Code and the Desktop app the command disconnects at once, with no choice
+    (VS Code's takes no name), so `reconnect` refuses in a session the terminal doesn't draw (`$.session.surfaces()`), at
+    the call and again right before the command. It refuses no `name`, a name not of the session-name shape, a session
+    not connected (use `connect`), an unknown reading, no command, and a subagent. `rename` then `reconnect` in one turn
+    renames to the reconnect's name, then reconnects; a `rename` after a `reconnect` in the same turn is refused, as it
+    would change the name the reconnect was given and checked. `connect` still never runs the command while connected.
+    self-hierarchy 0.1.6's reference says so.
 - **Tests:**
   - `scripts/placement-rules.test.mjs`, `inputCheck` (in place of `inputIdle`): the decision table, every row in one
     run (an idle of 5 s, of an hour, under 5 s with no key, with one key and with keys held, a failed listen, no
@@ -153,16 +161,24 @@ Each entry names a plugin and its version, as `version` in `plugins/<name>/.clau
     window's and the slot's record's for a version 3 one (the log and the row saying why), and no name when Remote
     Control is off, the title is no session name, or there is none. `plugins/self-switch/tests/self-switch.test.ts`, the
     same through a switch: the window, the slot's record, a version 4 tab, a version 3 tab passed over, on for all
-    sessions, in place (nothing launched), and no name when there is none to give.
+    sessions, in place (nothing launched), and no name when there is none to give. In both, the engine's own `state.get`
+    asked exactly once for `{ plugin: 'self-remote-control', key: 'title' }`, and a refused read said in the log. The
+    switch's engine lists no Remote Control and the setting off by default, so no test reads the machine's settings.
+  - launch_sessions: `plugins/self-switch/tests/self-switch.test.ts`, the setting on (each tab's line ending
+    `-RemoteControl <its name>`, a resume's and a start's, no `-Name` on the resume) and off (none), read once per call,
+    and not at all for `plan: true`. `scripts/input-go-wiring.test.mjs`: launchStep's one call, with the setting.
   - The reconnect: `plugins/self-remote-control/tests/self-remote-control.test.ts`, its two steps (the panel opened
     while connected, then once the person disconnects, `/remote-control <name>`), no one choosing Disconnect within 60
     seconds (nothing more runs, the lock goes back, the resume says so), its refusals, rename then reconnect in one
     turn, the panel's command refused, an interrupted turn, and `connect` still never running the command while
-    connected.
+    connected; refused where the terminal doesn't draw the session (VS Code, the Desktop app, none), run with a phone
+    attached, and refused at its turn's end once the terminal is gone; a rename after a reconnect refused, the
+    reconnect keeping its name.
 - **Not yet seen live:** no run on Windows has listened to a keyboard through this check, or ended a command's tree
   from the top down outside the test's stand-in. Nor has a resumed session been seen to connect under the name
   `--remote-control <name>` gives it beside `--resume` (Claude Code's docs put that name first for a session's title),
-  or `reconnect`'s panel been driven in a real terminal.
+  or `reconnect`'s panel been driven in a real terminal, or its refusal read from a VS Code or Desktop session's
+  surfaces.
 
 ## 2026-12-03: self-switch 0.6.1: a go counts as lapsed while the clock reads earlier than its offer or its giving; the go's wiring test reads each write whole and every plugin's hooks
 

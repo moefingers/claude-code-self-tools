@@ -15,7 +15,9 @@
 // runs, and refuses on any reading it doesn't recognise; and `reconnect` alone runs it while
 // connected, on purpose: the panel opens, the person chooses Disconnect this session, and once the
 // session reads not connected (within LOCK_HOLD_MS) the plugin connects it again under `name`. With no
-// one at the terminal, the panel stays open and nothing more runs, which the tool's description says.
+// one at the terminal, the panel stays open and nothing more runs, which the tool's description says. That
+// panel is the terminal's alone: in VS Code and the Desktop app the command disconnects at once, so
+// `reconnect` runs only in a session the terminal draws ($.session.surfaces(), outsideTerminal).
 //
 // The reading: the remote-control command's own description, which the engine works out from this
 // session's connection each time it lists the command. It is the one place the API says whether
@@ -153,8 +155,8 @@ const DESCRIPTION = [
   'Reports on, connects, reconnects or renames this session for Remote Control: the link that lets the user follow and steer the session from a phone or a browser, whose session list shows each session by its title.',
   '`status` says whether this session is connected now, its title, what the Remote Control for all sessions setting holds, and which clients are attached.',
   "`connect` connects this session once the current turn ends, only if it is not connected then: titled `name` when given, else the session's own title (its /rename title) when it has one. The app takes the title as the session connects.",
-  "`reconnect` is for a session connected under the wrong title: once the turn ends it disconnects Remote Control, then connects it again titled `name` (required: a session name, lowercase letters, digits and hyphens). Claude Code has no disconnect but its panel, so it runs /remote-control while connected, which opens that panel in the terminal; the person chooses Disconnect this session there within 60 seconds, and the session connects again under `name`. With no one at the terminal, the panel stays open and nothing more runs: call it only when the person is at the terminal, or says so. It refuses while not connected (use `connect`).",
-  "`rename` is how to give the session a proper title, a few words on what it is working on: once the turn ends it runs /rename with `name`, and nothing else. If the session is connected and the app doesn't show the new title, the session needs reconnecting (`reconnect`), or renaming in the app. `rename` then `reconnect` in one turn renames the session, then reconnects it under the new name.",
+  "`reconnect` is for a session connected under the wrong title: once the turn ends it disconnects Remote Control, then connects it again titled `name` (required: a session name, lowercase letters, digits and hyphens). Claude Code has no disconnect but its panel, so it runs /remote-control while connected, which opens that panel in the terminal; the person chooses Disconnect this session there within 60 seconds, and the session connects again under `name`. With no one at the terminal, the panel stays open and nothing more runs: call it only when the person is at the terminal, or says so. It refuses while not connected (use `connect`), and in a session Claude Code's terminal doesn't draw: in VS Code and the Desktop app, /remote-control while connected disconnects at once, with no panel and no choice (and VS Code's takes no name), so reconnect isn't offered there.",
+  "`rename` is how to give the session a proper title, a few words on what it is working on: once the turn ends it runs /rename with `name`, and nothing else. If the session is connected and the app doesn't show the new title, the session needs reconnecting (`reconnect`), or renaming in the app. `rename` then `reconnect` in one turn renames the session, then reconnects it under the new name; a `rename` after a `reconnect` in the same turn is refused, as it would change the name the reconnect connects under.",
   'Call `status` when the user asks whether they can reach this session remotely, and `connect` when they ask to be able to, such as before stepping away, with a `name` unless the session already has a title.',
   "Only `reconnect` runs /remote-control while connected, to open its panel; `connect` never does, and nothing disconnects without the user's own choice in that panel.",
   '`resume` is the message that starts your next turn once the action has run, after what happened: what to do next. Leave it out when the next step waits on someone else (the user, another session, a check).',
@@ -321,18 +323,15 @@ async function queueConnect($: EngineInterface, name: string | undefined, resume
   return `Queued: Remote Control connects once this turn ends (it reads not connected now)${under}. The session checks again right before, and runs nothing if it is connected by then.${then(value.resume)}`
 }
 
-/** Queues a rename, keeping a connect or a reconnect this turn already queued (the reconnect then under this name); answers the call. */
+/** Queues a rename, keeping a connect this turn already queued; answers the call. (A reconnect queued earlier this turn refuses the rename: the tool's call.) */
 async function queueRename($: EngineInterface, name: string, resume: string | undefined, reading: Reading, earlier: Queued | null): Promise<string> {
   const connect = earlier?.connect === true
-  const reconnect = reconnects(earlier)
-  const base = entry(connect, true, name, resume ?? earlier?.resume)
-  const value: Queued = reconnect && base.rename ? { ...base, connect: false, reconnect: true } : base
+  const value = entry(connect, true, name, resume ?? earlier?.resume)
   await $.state.set(queued, value)
   $.ui.status(`Session renamed "${name}" when this turn ends`)
   const renamed = `Queued: once this turn ends, the session's local title is set to "${name}" (/rename)`
-  const plan = reconnect
-    ? `${renamed}, then Remote Control reconnects under that name, as the reconnect queued earlier this turn asked: the person chooses Disconnect this session in the Remote Control panel in the terminal.`
-    : reading.state === 'connected'
+  const plan =
+    reading.state === 'connected'
       ? `${renamed}; Remote Control isn't touched. The app normally shows the new title; if it doesn't, the session needs reconnecting, or renaming in the app.`
       : connect && reading.state === 'not connected'
         ? `${renamed}, then Remote Control connects under that name.`
@@ -340,6 +339,19 @@ async function queueRename($: EngineInterface, name: string, resume: string | un
           ? `${renamed}. Remote Control isn't connected; connect takes this title when it connects.`
           : `${renamed}; Remote Control isn't touched.`
   return `${plan}${then(value.resume)}`
+}
+
+/**
+ * Why `reconnect` isn't offered in this session, or undefined when it is: it runs only where Claude Code's terminal
+ * draws the session, whose /remote-control, run while connected, opens the panel for the person to choose Disconnect
+ * this session. In VS Code and the Desktop app it disconnects at once, with no panel and no choice (VS Code's takes no
+ * name either), so a reconnect there would disconnect unasked and report it wrong.
+ */
+async function outsideTerminal($: EngineInterface): Promise<string | undefined> {
+  const surfaces = await $.session.surfaces()
+  if (surfaces.includes('terminal')) return undefined
+  const drawn = surfaces.length === 0 ? 'no surface' : surfaces.join(', ')
+  return `\`reconnect\` runs only where Claude Code's terminal draws the session (this one: ${drawn}). Elsewhere (VS Code, the Desktop app) /remote-control while connected disconnects at once, with no panel and no choice, and VS Code's takes no name, so reconnect isn't offered there: use rename, or disconnect and connect there yourself.`
 }
 
 /** A window counts as used up only while it resets more than this far ahead: a reading past its reset is stale. */
@@ -503,6 +515,13 @@ async function reconnectNow($: EngineInterface, name: string, resume: string | u
       resume,
       arm,
     )
+    return
+  }
+  // The terminal again, right before the command: anywhere else it would disconnect at once (outsideTerminal).
+  const notTerminal = await outsideTerminal($)
+  if (notTerminal !== undefined) {
+    await releaseLock($, held)
+    await report($, { toast: `${lead}Remote Control not reconnected: ${notTerminal}`, note: `${lead}The Remote Control reconnect you queued did not run: ${notTerminal}` }, resume, arm)
     return
   }
   // The disconnect: the panel opens, and the person chooses. The command's own answer comes when the panel
@@ -694,10 +713,20 @@ export const register: Register = (on, options) => {
     if (bad !== undefined) return { deny: bad }
     const resume = text(input.resume)
     const [reading, earlier] = await Promise.all([read($), $.state.get(queued)])
-    if (input.action === 'rename' && name !== undefined) return { result: await queueRename($, name, resume, reading, earlier.value ?? null) }
+    if (input.action === 'rename' && name !== undefined) {
+      // A rename after a reconnect in the same turn is refused, never folded in: the reconnect was given its name, checked
+      // as a session name, to connect under; a rename now would put another title (any text) in its place, or leave the
+      // session's own title and Remote Control's apart, which is the mismatch the reconnect is for. Rename first, then
+      // reconnect, and the session is renamed to the reconnect's name.
+      const armed = earlier.value ?? null
+      if (reconnects(armed)) return { deny: `A reconnect is queued this turn, as "${armed?.name ?? ''}": a rename now would change the name it connects under. Call rename first and reconnect after it (the session is then renamed to the reconnect's name), or rename in a later turn.` }
+      return { result: await queueRename($, name, resume, reading, armed) }
+    }
     if (input.action === 'reconnect' && name !== undefined) {
       if (reading.state === 'not connected') return { deny: `Remote Control isn't connected now, so there is nothing to reconnect: use \`connect\` with \`name\` "${name}".` }
       if (reading.state !== 'connected') return { deny: refusal(reading) }
+      const notTerminal = await outsideTerminal($)
+      if (notTerminal !== undefined) return { deny: notTerminal }
       return { result: await queueReconnect($, name, resume, earlier.value ?? null) }
     }
     if (reading.state === 'connected') {

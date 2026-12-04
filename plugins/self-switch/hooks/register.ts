@@ -1134,8 +1134,11 @@ async function remoteOf($: EngineInterface): Promise<{ readonly name: string } |
   let title: unknown
   try {
     title = (await $.state.get(keptTitle)).value
-  } catch {
-    title = undefined
+  } catch (err) {
+    // Said as the other reads that fail here are (placement.json's, the wrapper's pane file): in the log, in its own words.
+    const unread = `self-remote-control's kept title for this session couldn't be read (${why(err)})`
+    $.ui.log(`${unread}, so the switch turns Remote Control on under no name.`)
+    return { none: unread }
   }
   const named = remoteTitle(title)
   return 'none' in named ? named : remoteAtMove(named.name, await readRemoteControl($))
@@ -1885,10 +1888,11 @@ function whereWords(run: RunStep, place: PlaceSaid | undefined): string {
  * One step of a grid launch: one run of the shared launcher, a tab in the step's window running the slot runner, under
  * a claim of its own, with the checks a launch of another process makes (the floor, the input check, and NOT LIVE for a
  * resume or a new id for a start), and the window's place on its first tab alone. With the person's go (input-go.ts),
- * the input check is waived, named by the go (InputWaiver), and every other check stays. Its outcome, as one line,
- * whether it answered `launched`, and the launcher's refusal code when it refused.
+ * the input check is waived, named by the go (InputWaiver), and every other check stays. With Remote Control for all
+ * sessions on (`rcForAll`, read once by the call), the tab turns it on under the session's name. Its outcome, as one
+ * line, whether it answered `launched`, and the launcher's refusal code when it refused.
  */
-async function launchStep($: EngineInterface, at: { readonly powershell: string; readonly state: string }, configDirs: readonly string[], heavySlotRoot: string | null, maxSessions: number, run: RunStep, go?: InputGo): Promise<StepOutcome & { readonly refused?: string }> {
+async function launchStep($: EngineInterface, at: { readonly powershell: string; readonly state: string }, configDirs: readonly string[], heavySlotRoot: string | null, maxSessions: number, run: RunStep, go: InputGo | undefined, rcForAll: boolean): Promise<StepOutcome & { readonly refused?: string }> {
   const s = run.step.session
   const claim = `launch:${crypto.randomUUID()}`
   const id = s.id ?? crypto.randomUUID()
@@ -1911,6 +1915,9 @@ async function launchStep($: EngineInterface, at: { readonly powershell: string;
     // The input check's listen and compile get time of their own (INPUT_CHECK_MS), past the deadline every launch has.
     deadline: (await $.clock.now()) + LAUNCH_DEADLINE_MS + inputCheckMs(checks),
     ...(s.prompt === undefined ? {} : { prompt: s.prompt }),
+    // With Remote Control for all sessions on, Claude Code connects each session it opens: under the session's own name
+    // from its first connect, a resume's passed (a resume gets no --name), a start's its own (`true`).
+    ...(rcForAll ? { remoteControl: s.id === undefined ? (true as const) : s.name } : {}),
   }
   const tried = await placeLaunch($, input, s.folder)
   if ('placed' in tried) {
@@ -2008,6 +2015,9 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
   // when a call may start with it (goVerdict, read above), not how long the call runs.
   const go = held === undefined || plan.steps.length === 0 ? undefined : await spendGo($, held, plan.steps.map(s => s.session))
   if (go === null) return { deny: 'Nothing opened: the go changed while this call read it: another call used it, or a newer refusal replaced it.' }
+  // Remote Control for all sessions, read once for the call: when it is on, each session opened connects under its own
+  // name from its first connect. Off, or unread, none is turned on here.
+  const rcForAll = (await readRemoteControl($)).forAll
   const refusedForInput: GridSession[] = []
   const outcomes = await runGridSteps({
     steps: plan.steps,
@@ -2016,7 +2026,7 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
     ...(signal === undefined ? {} : { signal }),
     pause: stop => $.clock.sleep(LAUNCH_PAUSE_MS, stop === undefined ? undefined : { signal: stop }),
     launch: async run => {
-      const outcome = await launchStep($, at, dirs.configDirs, heavySlotRoot, maxSessions, run, go)
+      const outcome = await launchStep($, at, dirs.configDirs, heavySlotRoot, maxSessions, run, go, rcForAll)
       if (outcome.refused === 'input') refusedForInput.push(run.step.session)
       return outcome
     },
