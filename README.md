@@ -410,6 +410,8 @@ To run every check at once (the copies, the tools' tests, self-secret's secret-r
 node scripts/test-all.mjs
 ```
 
+Every pull request to `main` runs that same command on a Windows machine that GitHub hosts: the check `check (windows)`, from `.github/workflows/check-windows.yml`.
+
 To try a plugin from your working copy, start a session with `claude --plugin-dir plugins/<name>`.
 
 Each plugin's `tsconfig.json` extends `.claude-plugin/types/tsconfig.json` inside that plugin. Claude Code writes that folder, with type definitions for the version you run, when it loads the plugin from `--plugin-dir` in an interactive session. The folder is not committed.
