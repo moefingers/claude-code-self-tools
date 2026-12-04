@@ -3588,8 +3588,9 @@ export function pickTransport(
 // A plain window (`{ window: true }`, or placed: `{ window: { rect?, maximized? } }`) alone takes Remote Control and a first prompt (`remoteControl`,
 // `promptFile`), handed to claude-launch.ps1 as -RemoteControl and -PromptFile: the prompt by its file's
 // path, never its text, which no command line of the launch's carries (Windows Terminal's splits at `;`).
-// A launch of another process (no waitForExit) must ask for the floor and input idle, and each is read
-// in this same run, right before the claim and the record: never a probe a moment before.
+// A launch of another process (no waitForExit) must ask for the floor, and for the input idle or name the
+// person's go that waives it (InputWaiver); each check asked for is read in this same run, right before the
+// claim and the record: never a probe a moment before.
 // It answers `launched <transport> <label> [<pid>]`, or `refused <code> <why>` (a lock it took given
 // back first), and `claim <by>` once the lock is taken. Nothing is written after a failed check.
 //
@@ -3717,9 +3718,33 @@ export const isPlainWindow = (where: LaunchWhere): boolean => where !== 'auto' &
  *   waiter, fewer heavy slots busy than heavy-slot's cap, and the sessions under the cap, as floorOk reads them. Required of
  *   a launch of another process;
  * - `input`: the machine's input idle for at least 60 s; a reading that fails is not idle (PM2). Required
- *   of a launch of another process. One that replaces its caller may ask (a replacing fresh's window, PM6).
+ *   of a launch of another process: `true`, or a waiver (InputWaiver) that names the person's go for this
+ *   launch, which its caller checked at its source. One that replaces its caller may ask (a replacing
+ *   fresh's window, PM6), and takes no waiver.
  */
-export type LaunchChecks = { readonly live?: boolean; readonly fresh?: boolean; readonly floor?: boolean; readonly input?: boolean }
+export type LaunchChecks = { readonly live?: boolean; readonly fresh?: boolean; readonly floor?: boolean; readonly input?: true | InputWaiver }
+
+/**
+ * The input idle waived for one launch of another process (`checks.input`): the person's own go for it, which the
+ * caller checked at its source before it asked, named by a plain label (INPUT_WAIVER_LABEL) for the caller's log.
+ * The launch script then leaves out the input idle's read and its refusal, and nothing else: memory, heavy-slot,
+ * the cap, NOT LIVE or a new id, the slot's checks and the claim are made as ever. The label never reaches the
+ * script. This code never judges a go: it can't tell one from a forgery, so a caller without the person's go
+ * asks for `true`.
+ */
+export type InputWaiver = { readonly waivedBy: string }
+
+/** An input waiver's label: a lowercase letter, then lowercase letters, digits, `:`, `_` or `-`; 80 at most. */
+export const INPUT_WAIVER_LABEL = /^[a-z][a-z0-9:_-]{0,79}$/
+
+/** `checks.input` checked: `true`, or a waiver of exactly `{ waivedBy }` with a label of INPUT_WAIVER_LABEL's shape. Throws otherwise. */
+function checkInputCheck(value: unknown): void {
+  if (value === true) return
+  const keys = isRecord(value) ? Object.keys(value) : []
+  if (!isRecord(value) || keys.length !== 1 || keys[0] !== 'waivedBy' || typeof value.waivedBy !== 'string' || !INPUT_WAIVER_LABEL.test(value.waivedBy)) {
+    throw new Error(`checks.input is true, or a waiver { waivedBy } naming the person's go as a plain label (INPUT_WAIVER_LABEL): ${JSON.stringify(value)}`)
+  }
+}
 
 /** A launch: what is started, where, under which claim, after which checks. */
 export type LaunchInput = {
@@ -4312,8 +4337,11 @@ function checkLaunch(input: LaunchInput) {
   const waitFor = input.waitForExit
   if (waitFor !== undefined && (!isPid(waitFor.pid) || !isTicks(waitFor.created))) throw new Error('the process to wait for is not a pid and a time as a string')
   if (checks.live === true && waitFor !== undefined) throw new Error('a launch that waits for its caller takes its last look after the wait, not now')
-  // A launch of another process adds a process, in a pane or a window the person may be typing in.
-  if (waitFor === undefined && (checks.floor !== true || checks.input !== true)) throw new Error('a launch of another process checks the floor and the input idle (checks.floor, checks.input)')
+  // A launch of another process adds a process, in a pane or a window the person may be typing in: it asks for the
+  // input idle, or names the person's go that waives it (InputWaiver); it never leaves it out.
+  if (waitFor === undefined && (checks.floor !== true || checks.input === undefined)) throw new Error('a launch of another process checks the floor and the input idle (checks.floor, checks.input)')
+  if (checks.input !== undefined) checkInputCheck(checks.input)
+  if (waitFor !== undefined && checks.input !== undefined && checks.input !== true) throw new Error('an input waiver is for a launch of another process: one that replaces its caller has no input idle of its own to waive')
   if (waitFor === undefined && input.kind === 'resume' && checks.live !== true) throw new Error('a resume that waits for nothing checks NOT LIVE now (checks.live)')
   if (checks.floor === true && (input.heavySlotRoot === undefined || input.maxSessions === undefined)) throw new Error('a floor names its heavy-slot folder (null: this machine has none) and its cap: heavySlotRoot, maxSessions')
   const maxSessions = input.maxSessions ?? LIMITS_DEFAULT.maxSessions
@@ -4449,7 +4477,10 @@ function floorLines(heavyRoot: string | undefined, maxSessions: number): string[
   ]
 }
 
-/** Input idle, in the launch script's own run (`checks.input`): at least 60 s; a reading that fails is not idle. */
+/**
+ * Input idle, in the launch script's own run (`checks.input: true`): at least 60 s; a reading that fails is not idle.
+ * A waiver (InputWaiver) leaves these lines out, and only these.
+ */
 const INPUT_LINES = [
   ...READ_INPUT_IDLE,
   `if ($null -eq $inputIdleSec) { Refuse 'input' 'the machine''s input idle could not be read, and that is not idle' }`,
@@ -5396,7 +5427,8 @@ export function launchScriptText(input: LaunchInput): string {
           `if ([long]$session.ProcessId -ne ${v.waitFor.pid} -or [math]::Abs([long](Get-Created $session) - [long]'${v.waitFor.created}') -gt ${PROC_START_TOLERANCE}) { Refuse 'wait' ($tool + ': the process to wait for (${v.waitFor.pid}) is not the Claude Code this launch runs under') }`,
         ]),
     // The floor, the cap and the input idle, read here, in the run that writes the record or opens the
-    // tab (the same-run must-check): never a probe a moment before.
+    // tab (the same-run must-check): never a probe a moment before. The input idle alone may be waived
+    // (InputWaiver): its lines are left out, and the floor's stay.
     ...(v.checks.floor === true ? [...GET_CLI, ...floorLines(v.heavyRoot, v.maxSessions)] : []),
     ...(v.checks.input === true ? INPUT_LINES : []),
     ...(elsewhere ? [...GET_BEACON, ...slotIdleLines(v.state, where.slot), "$transport = 'slot'"] : []),

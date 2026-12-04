@@ -2,6 +2,49 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-03: self-check 0.2.16, self-chrome 0.3.1, self-exit 0.1.16, self-restart 0.4.15, self-switch 0.6.0, self-wake 0.4.5: a launch the input idle refused opens on the person's own go, typed at the terminal
+
+- **The problem.** A launch of another process waits for a minute with no input on the machine, so it never opens a
+  window under someone typing. Software that shares a keyboard and mouse keeps the machine's input timer from going
+  idle, and then `launch_sessions` refused every launch, even one the person asked for.
+- **The go (self-switch 0.6.0).** Launches refused for input get a one-time go, offered in the answer's last line.
+  - **The person gives it** by typing `launch anyway <code>` at the session's terminal, as a prompt with nothing else
+    in it (any case, blanks around it). Only a prompt Claude Code stamps as typed at the terminal (`composer`) counts,
+    and a prompt that only holds the phrase (a pasted refusal, a quoted message) gives nothing. `GO_ORIGINS` in
+    `plugins/self-switch/hooks/input-go.ts` names the origins that count.
+  - **A later call with `go: "<code>"`** opens those sessions, or some of them, with the input idle waived and every
+    other check made as ever. The go waits 30 minutes for the person, lasts 10 once given, and counts in its own
+    conversation. The call that uses it spends it before its first launch, whatever its launches answer; a call whose
+    plan opens nothing leaves it. Of two calls on one go, one opens; the other opens nothing, and is told the go
+    changed (when both read it before either spent it) or that it was used already (when it read it after). The log
+    says when it is given and when it is used, and each line it opened says so.
+  - **It waives the input check alone.** A prompt typed at the terminal is only as strong as the terminal: anything
+    that can type into it as the person can give a go. Installed plugins run in the same engine and can change what
+    this plugin reads, so the go is only as strong as the plugins installed. `input-go.ts`'s header lists these limits.
+- **The shared launcher (all six plugins).** `checks.input` takes `true`, or a waiver `{ waivedBy }` (`InputWaiver`)
+  that names the go by a plain label (`INPUT_WAIVER_LABEL`). The launch script then leaves out the input idle's read
+  and refusal, and nothing else. A launch of another process still asks for the floor, and for the input idle or its
+  waiver; one that replaces its caller takes no waiver. `checks.input: false` is refused, as any value but `true` or a
+  waiver is; no caller passes it. The other five plugins carry the new copy and change nothing else.
+- **Unchanged:** the 60-second rule and its reading; a reading that fails is still not idle. Nothing tries to tell
+  injected input from a person's: one input time can't show a person typing under input that never stops, and such
+  software may be delivering a person's own input.
+- **Tests:**
+  - `scripts/placement-rules.test.mjs`, `inputWaiver`: seven places a launch of another process goes (a slot
+    elsewhere, a start and a resume; a tab, a start and a resume; a named window; a plain window; a placed plain
+    window), each with the input idle asked for and waived. For each script it checks the input idle's read and
+    refusal, the floor's three refusals (memory, heavy-slot, the cap), NOT LIVE or a new id, a slot's own refusal, and
+    the claim. A second table holds eleven inputs it must refuse, each with its words. Seven new planted faults.
+  - `scripts/input-go-wiring.test.mjs`: the go's writes as session state alone, the spend and the take each written
+    only while the go stands as read, the spend after the plan and before the first launch (a call stopped before its
+    first step has spent it), the one waiver naming the go, and the prompt hook; nine planted faults.
+  - `plugins/self-switch/tests/input-go.test.ts`: every prompt origin, the phrase and its near misses, the
+    conversation and the times, which calls may use a go, the code.
+  - `launch_sessions`' engine tests in `plugins/self-switch/tests/self-switch.test.ts`: the offer; the go typed here;
+    used once; two calls at once; launches that all refuse; a plan that opens nothing; prompts from elsewhere, a
+    dropped prompt and an isMeta one, each giving nothing; a session outside the go.
+- **Not yet seen live:** no run on Windows has given a go.
+
 ## 2026-12-02: self-secret 0.2.2: a check sends the key exactly as pasted and says why it failed in fixed words; masking finds a key's forms by a direct search, and a run stops when its output can't be masked
 
 - **After updating,** end any hold started before the update (`--end-hold <profile>`): a hold is served by the version

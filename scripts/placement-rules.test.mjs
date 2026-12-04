@@ -281,6 +281,69 @@ const CHECKS = {
     assert.ok(s.includes("if ($inputIdleSec -lt 60) { Refuse 'input'"))
     assert.ok(s.includes('GetLastInputInfo'))
   },
+  inputWaiver(m) {
+    // Every place a launch of another process goes, with the input idle asked for (true) and waived by the person's go
+    // (InputWaiver): what its own script reads and refuses. Every row in one run, each that differs listed. A waiver
+    // leaves out the input idle's read and refusal, and nothing else: the floor, NOT LIVE or a new id, a slot's own
+    // checks and the claim stay.
+    const WAIVER = { waivedBy: 'prompt:composer:7k3pqx' }
+    const PLACES = [
+      ['a slot elsewhere, a start', { kind: 'start', id: FRESH, name: 'lane-x', claim: `slot:${SLOT}`, where: { slot: SLOT } }, 'fresh'],
+      ['a slot elsewhere, a resume', { claim: `slot:${SLOT}`, where: { slot: SLOT } }, 'live'],
+      ['a tab, a start', { kind: 'start', id: FRESH, name: 'lane-x', claim: `launch:${FRESH}`, where: { tab: { window: 'claude-4', title: 'lane-x' } } }, 'fresh'],
+      ['a tab, a resume', { claim: `launch:${FRESH}`, where: { tab: { window: 'claude-4', title: 'lane-z' } } }, 'live'],
+      ['a named window, a resume', { claim: `launch:${FRESH}`, where: { window: { name: 'claude-overflow', pos: [1920, 0], size: [140, 60] } } }, 'live'],
+      ['a plain window, a resume', { claim: `launch:${FRESH}`, where: { window: true } }, 'live'],
+      ['a placed plain window, a start', { kind: 'start', id: FRESH, name: 'lane-x', claim: `launch:${FRESH}`, where: { window: { rect: [0, 0, 800, 600] } } }, 'fresh'],
+    ]
+    const facts = script => ({
+      refusesInput: script.includes("Refuse 'input'"),
+      readsInput: script.includes('GetLastInputInfo'),
+      memory: script.includes("Refuse 'memory'"),
+      heavy: script.includes("Refuse 'heavy'"),
+      cap: script.includes("Refuse 'cap'"),
+      live: script.includes("Refuse 'live'"),
+      fresh: script.includes("Refuse 'fresh'"),
+      slot: script.includes("Refuse 'slot'"),
+      claim: script.includes("Refuse 'claim'"),
+    })
+    const rows = PLACES.flatMap(([name, change, look]) => [true, WAIVER].map(input => ({ name: `${name}, input ${JSON.stringify(input)}`, change, look, input })))
+    const wrong = rows
+      .map(({ name, change, look, input }) => {
+        const want = { refusesInput: input === true, readsInput: input === true, memory: true, heavy: true, cap: true, live: look === 'live', fresh: look === 'fresh', slot: 'slot' in change.where, claim: true }
+        const got = facts(m.launchScriptText(launchInput({ waitForExit: undefined, heavySlotRoot: 'O:\\heavy', ...change, checks: { floor: true, input, [look]: true } })))
+        return [name, want, got]
+      })
+      .filter(([, want, got]) => JSON.stringify(want) !== JSON.stringify(got))
+    assert.deepEqual(wrong.map(([name, want, got]) => `${name}: ${JSON.stringify(got)}, not ${JSON.stringify(want)}`), [])
+    // What may not be asked: every row in one run, each with the words it must throw, each that differs listed.
+    const BAD = [
+      ['input false', { checks: { floor: true, input: false, live: true } }, /^checks\.input is true, or a waiver \{ waivedBy \}/],
+      ['an empty waiver', { checks: { floor: true, input: {}, live: true } }, /^checks\.input is true, or a waiver \{ waivedBy \}/],
+      ['an empty label', { checks: { floor: true, input: { waivedBy: '' }, live: true } }, /^checks\.input is true, or a waiver \{ waivedBy \}/],
+      ['a label with a space', { checks: { floor: true, input: { waivedBy: 'prompt composer' }, live: true } }, /^checks\.input is true, or a waiver \{ waivedBy \}/],
+      ['a label with a line break', { checks: { floor: true, input: { waivedBy: 'prompt:composer\n' }, live: true } }, /^checks\.input is true, or a waiver \{ waivedBy \}/],
+      ['a label in capitals', { checks: { floor: true, input: { waivedBy: 'Prompt:composer' }, live: true } }, /^checks\.input is true, or a waiver \{ waivedBy \}/],
+      ['a label of 81 characters', { checks: { floor: true, input: { waivedBy: 'a'.repeat(81) }, live: true } }, /^checks\.input is true, or a waiver \{ waivedBy \}/],
+      ['a waiver with another key', { checks: { floor: true, input: { ...WAIVER, also: true }, live: true } }, /^checks\.input is true, or a waiver \{ waivedBy \}/],
+      ['a waiver with no floor', { checks: { input: WAIVER, live: true } }, /^a launch of another process checks the floor and the input idle/],
+      ['no input idle asked for at all', { checks: { floor: true, live: true } }, /^a launch of another process checks the floor and the input idle/],
+      ['a waiver for a launch that replaces its caller', { waitForExit: { pid: 100, created: '134062345688901240' }, checks: { input: WAIVER } }, /^an input waiver is for a launch of another process/],
+    ]
+    const said = BAD.map(([name, change, want]) => {
+      try {
+        m.launchScriptText(launchInput({ waitForExit: undefined, ...change }))
+        return [name, 'it was built', want]
+      } catch (err) {
+        return [name, err.message, want]
+      }
+    }).filter(([, message, want]) => !want.test(message))
+    assert.deepEqual(said.map(([name, message]) => `${name}: ${message}`), [])
+    // A label of 80 is one, and the label never reaches the script.
+    const long = `p${'q'.repeat(79)}`
+    assert.ok(!m.launchScriptText(launchInput({ waitForExit: undefined, checks: { floor: true, input: { waivedBy: long }, live: true } })).includes(long))
+    assert.ok(!m.launchScriptText(launchInput({ waitForExit: undefined, checks: { floor: true, input: WAIVER, live: true } })).includes('7k3pqx'))
+  },
   floorRules(m) {
     assert.equal(m.floorOk(probeOf(m), 12), 'ok')
     // 6 GB governs while the largest is small; 4 GB + the largest past it.
@@ -1219,7 +1282,14 @@ const FAULTS = [
   ['the largest-private-bytes term dropped, in the script', 'floorScript', '`$needBytes = [math]::Max([long]${FLOOR_MIN_GB} * 1073741824, [long]${HEAVY_FLOOR_GB} * 1073741824 + $largest)`', '`$needBytes = [long]${FLOOR_MIN_GB} * 1073741824`'],
   ['the heavy-waiter check removed, in the script', 'floorScript', `          "if ($heavyWaiters -gt 0) { Refuse 'heavy' ($heavyWaiters.ToString() + ' heavy jobs are waiting, and they go first') }",\n`, ''],
   ['the record written by a second script run: no floor in this one', 'floorScript', '...(v.checks.floor === true ? [...GET_CLI, ...floorLines(v.heavyRoot, v.maxSessions)] : []),', ''],
-  ['a launch of another process that skips the floor', 'floorScript', "if (waitFor === undefined && (checks.floor !== true || checks.input !== true)) throw new Error('a launch of another process checks the floor and the input idle (checks.floor, checks.input)')", ''],
+  ['a launch of another process that skips the floor', 'floorScript', "if (waitFor === undefined && (checks.floor !== true || checks.input === undefined)) throw new Error('a launch of another process checks the floor and the input idle (checks.floor, checks.input)')", ''],
+  ['a waiver that drops the floor too', 'inputWaiver', '...(v.checks.floor === true ? [...GET_CLI, ...floorLines(v.heavyRoot, v.maxSessions)] : []),', '...(v.checks.floor === true && v.checks.input === true ? [...GET_CLI, ...floorLines(v.heavyRoot, v.maxSessions)] : []),'],
+  ['a waiver with no floor accepted', 'inputWaiver', 'if (waitFor === undefined && (checks.floor !== true || checks.input === undefined)) throw', 'if (waitFor === undefined && checks.input === undefined) throw'],
+  ['the input lines left out for true, and kept for a waiver', 'inputWaiver', '...(v.checks.input === true ? INPUT_LINES : []),', '...(v.checks.input !== true ? INPUT_LINES : []),'],
+  ['a waiver with any label accepted', 'inputWaiver', " || !INPUT_WAIVER_LABEL.test(value.waivedBy)) {", ') {'],
+  ['a waiver of any shape accepted', 'inputWaiver', "  if (!isRecord(value) || keys.length !== 1 || keys[0] !== 'waivedBy' || typeof value.waivedBy !== 'string'", "  if (!isRecord(value) || typeof value.waivedBy !== 'string'"],
+  ['a waiver for a launch that replaces its caller accepted', 'inputWaiver', 'if (waitFor !== undefined && checks.input !== undefined && checks.input !== true) throw', 'if (false) throw'],
+  ['checks.input never checked: any value taken as a waiver', 'inputWaiver', '  if (checks.input !== undefined) checkInputCheck(checks.input)\n', ''],
   ['a bash call added', 'noBash', "  '$room = 0',\n", "  'bash -c true',\n  '$room = 0',\n"],
   ['a running slot counted idle', 'pickRules', 'slot.child !== null || ', ''],
   ['the 10 s removed, in the pick', 'pickRules', '  if (opts.now - beacon.since < SLOT_IDLE_MIN_MS) return false\n'.replace('  if', '      if'), ''],
