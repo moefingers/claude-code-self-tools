@@ -410,7 +410,7 @@ To run every check at once (the copies, the tools' tests, self-secret's secret-r
 node scripts/test-all.mjs
 ```
 
-Every pull request to `main`, and every push to it, runs that same command on a Windows machine that GitHub hosts: the check `check (windows)`, from `.github/workflows/check-windows.yml`.
+Every pull request to `main` runs that same command on a Windows machine that GitHub hosts: the check `check (windows)`, from `.github/workflows/check-windows.yml`.
 
 To try a plugin from your working copy, start a session with `claude --plugin-dir plugins/<name>`.
 

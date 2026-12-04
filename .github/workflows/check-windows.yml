@@ -1,6 +1,6 @@
 # Every check of this repository, `node scripts/test-all.mjs` (README, Develop), on a Windows machine that GitHub
-# hosts: for each pull request to main, and each push to it. The plugins drive PowerShell, Windows processes and
-# Windows Terminal, so much of what the checks test runs only on Windows.
+# hosts, for each pull request to main. The plugins drive PowerShell, Windows processes and Windows Terminal, so
+# much of what the checks test runs only on Windows.
 #
 # A pull request from a fork runs its own copy of this file, so the job holds nothing to lose: a machine GitHub
 # hosts and throws away, a token that only reads this public repository, no secret, no cache, and nothing kept
@@ -10,13 +10,11 @@ name: Check (Windows)
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: [main]
 
 permissions:
   contents: read
 
-# One run at a time for each branch or pull request: a newer push cancels the run before it.
+# One run at a time for each pull request: a newer push to it cancels the run before it.
 concurrency:
   group: check-windows-${{ github.ref }}
   cancel-in-progress: true
@@ -29,7 +27,7 @@ jobs:
   check:
     name: check (windows)
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
