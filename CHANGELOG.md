@@ -60,9 +60,13 @@ Each entry names a plugin and its version, as `version` in `plugins/<name>/.clau
   ended, before it was ended itself. The script now reads the tree from the process table by parent id and start time
   (a process counts as a child only when it started no earlier than its parent), ends the command first, then each
   process before the ones it started, each waited for (up to 1 s each, 4 s in all), and reads the table a second time
-  for one started meanwhile. Each is checked and ended through one handle held open from its check to its end, so its
-  id can't pass to another process in between, and only when its start time is within 1 ms of the table's; one ended,
-  or found not to be it, is never looked at again. It ends them itself (`Process.Kill`) and runs no other program.
+  for one started meanwhile. Each is checked and ended through a handle opened before its check and held until both
+  reads are done, so no ended process's id can pass to another before the second read, and only when its start time
+  is within 1 ms of the table's, compared in UTC ticks (the table gives it to the microsecond, Process to 100 ns, and a
+  change of summer time moves neither). In the second read only the children of a process the script confirmed and
+  ended join the tree, so a process under a reused id is never taken for one; a child the second read adds that starts
+  a child of its own leaves that one running. One ended, or found not to be it, is never looked at again. It ends them
+  itself (`Process.Kill`) and runs no other program.
   Its first line now resets PSModulePath to Windows PowerShell 5.1's own folders (`PSMODULEPATH_RESET`, the shared
   machine code's, word for word), so the tree's read works from a terminal that puts PowerShell 7's modules first.
   Ending a tree takes about 15 s at the most (the reads, the first loading the CIM module, the ends and the output's
@@ -119,7 +123,8 @@ Each entry names a plugin and its version, as `version` in `plugins/<name>/.clau
   - `scripts/input-check-live.test.mjs` (Windows only): `INPUT_CS` compiled by one Add-Type in Windows PowerShell
     5.1, one class; its idle read answering a reading; its listen, for 300 ms, answering a count with no error; and
     the launch's own lines (`INPUT_LINES`) answering go or one of `INPUT_REFUSALS`' words, never a failed read or
-    listen. It sends no key: a test that did would type into the window that has the focus.
+    listen. It sends no key: a test that did would type into the window that has the focus. Each of its scripts resets
+    the module path first, as the launch's do.
   - `scripts/command-lines.test.mjs`: `INPUT_CHECK_MS` and `inputCheckMs`, and `launch_sessions` passing them to its
     deadline and its run.
   - `plugins/self-switch/tests/input-go.test.ts`: the use table gains the rest opened by a later call (in time, at
@@ -136,9 +141,11 @@ Each entry names a plugin and its version, as `version` in `plugins/<name>/.clau
   - `plugins/self-switch/tests/launch.test.ts`: `ANOTHER` is typed `LaunchChecks`, so `input` is `true` and not a
     `boolean`; `claude plugin validate --strict` refused the file's six uses of it.
   - `plugins/self-update/tests/update-logic.test.ts`: the module path's reset first; the tree ended from the top down,
-    in order, each through a handle held from its check, by its start time to 1 ms, each once over both reads, waited
-    for; no program run by `&`, no `taskkill`, no match by the second; and a table of the rule as a model (an id
-    another process took, within 1 ms, gone already, the second read). `scripts/self-update.test.mjs`: the reset equal
+    in order, each through a handle held until both reads are done and closed after them, by its start time to 1 ms in
+    UTC ticks, each once over both reads, waited for, the second read adding only a confirmed member's children; no
+    program run by `&`, no `taskkill`, no match by the second or in local time; and a model of the rule, read by read
+    (an id another process took, within 1 ms, gone already, a member that ended on its own whose id went to another
+    process that started a child under it, left alone, a confirmed member's late child, ended, the second read). `scripts/self-update.test.mjs`: the reset equal
     to the machine code's and first; the command that runs out gets 5 s more than the least a start needs (10 s), its
     child 15 s, so a slow start on a busy machine still starts it; it still must not run its next line after its child
     ends (the proof), and neither child writes its mark within 15 s of the run's end; and the same run from a terminal
