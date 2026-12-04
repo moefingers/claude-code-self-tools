@@ -19,8 +19,10 @@
 //      every other check made as ever (goVerdict). That call spends the go before its first launch, whatever its
 //      launches answer; a call whose plan opens nothing leaves it.
 //
-// A go waits GO_GIVE_MS for the person, then lasts GO_USE_MS once given, and counts in its own conversation alone. The
-// plugin keeps it in its session state, which Claude Code holds in memory and empties at a /clear or a /resume.
+// A go waits GO_GIVE_MS for the person, then lasts GO_USE_MS once given, and counts in its own conversation alone. A
+// clock that reads earlier than the go's refusal, or than its giving, counts as past its time: how long has passed can't
+// be told. The plugin keeps it in its session state, which Claude Code holds in memory and empties at a /clear or a
+// /resume.
 //
 // What it is for, and its limits:
 // - It waives the input check alone, for the sessions its refusal named, once. Which origins count (GO_ORIGINS) was
@@ -152,7 +154,8 @@ export function givenBy(go: InputGo | null | undefined, prompt: GoPrompt, conver
 
 /**
  * Whether a call may use the go it names: it is this conversation's go of that code, unspent, given by the person no more
- * than GO_USE_MS ago, and issued for every session the call names (a part of them is enough). Otherwise why not.
+ * than GO_USE_MS ago, and issued for every session the call names (a part of them is enough). Otherwise why not. While
+ * the clock reads earlier than its refusal, or than its giving, it counts as lapsed.
  */
 export function goVerdict(go: InputGo | null | undefined, call: GoCall): GoVerdict {
   const { code, now } = call
@@ -160,9 +163,11 @@ export function goVerdict(go: InputGo | null | undefined, call: GoCall): GoVerdi
   if (go === null || go === undefined || go.code !== code || go.conversation !== call.conversation) return { why: `no go ${code} waits in this conversation; a call whose launches the input idle refused gives one` }
   if (go.spentAt !== undefined) return { why: `the go ${code} was used already: a go opens its sessions once` }
   if (go.given === undefined) {
+    if (now < go.issuedAt) return { why: `the go ${code} lapsed: the clock reads earlier than its refusal` }
     if (now - go.issuedAt > GO_GIVE_MS) return { why: `the go ${code} lapsed: the person didn't give it within ${minutes(GO_GIVE_MS)}` }
     return { why: `the go ${code} isn't given yet: ${howToGive(code)}` }
   }
+  if (now < go.given.at) return { why: `the go ${code} lapsed: the clock reads earlier than when the person gave it` }
   if (now - go.given.at > GO_USE_MS) return { why: `the go ${code} lapsed: the person gave it more than ${minutes(GO_USE_MS)} ago` }
   const outside = call.sessions.filter(s => !go.sessions.includes(goKey(s)))
   if (outside.length > 0) return { why: `the go ${code} wasn't given for ${outside.map(s => s.name).join(', ')}: it opens ${go.names.join(', ')} alone, by name, id and folder` }

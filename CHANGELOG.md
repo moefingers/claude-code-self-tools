@@ -2,6 +2,26 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-03: self-switch 0.6.1: a go counts as lapsed while the clock reads earlier than its offer or its giving; the go's wiring test reads each write whole and every plugin's hooks
+
+- **A clock that moved back.** A go waits 30 minutes for the person, then lasts 10 once given. While the clock reads
+  earlier than the refusal that offered the go, or than the prompt that gave it, a call that names it opens nothing and
+  is told the go lapsed, and why: "the clock reads earlier than its refusal", or "the clock reads earlier than when the
+  person gave it". How long has passed can't be told then. A prompt sent while the clock reads earlier than the refusal
+  gives nothing, as before.
+- **Tests:**
+  - `plugins/self-switch/tests/input-go.test.ts`: two rows in the table of calls that may use a go: the clock moved back
+    before the refusal, the go not given; and before the giving, the go given.
+  - `scripts/input-go-wiring.test.mjs`:
+    - It finds the plugin that holds the go from the code: the one hooks module that declares the go's state key, that
+      plugin's `register.ts`.
+    - It reads each `$.state.set(inputGoKey, …)` call whole, across its lines, and holds its options to `{ ifVersion }`
+      written in the call: no `lasts`, no options held in a variable, no spread.
+    - It counts the waiver's key across every plugin's hooks modules, the `machine.ts` copies (which declare its type)
+      aside: exactly one mention, so a waiver in shorthand or with a quoted key counts too.
+    - It holds `spendGo` and `takeGo` to one declaration and one call each in `register.ts`.
+    - Eight new planted faults.
+
 ## 2026-12-03: self-check 0.2.16, self-chrome 0.3.1, self-exit 0.1.16, self-restart 0.4.15, self-switch 0.6.0, self-wake 0.4.5: a launch the input idle refused opens on the person's own go, typed at the terminal
 
 - **The problem.** A launch of another process waits for a minute with no input on the machine, so it never opens a

@@ -90,6 +90,8 @@ test('which calls may use a go: given, unspent, in time, here, for its own sessi
     ['spent', spentGo(given, GIVEN_AT + 1000), {}, 'the go 7k3pqx was used already: a go opens its sessions once'],
     ['not given yet', waiting, { now: ISSUED + 1000 }, 'the go 7k3pqx isn\'t given yet: the person sends `launch anyway 7k3pqx` as a prompt of its own, with nothing else in it, typed at this terminal'],
     ['never given, past its wait', waiting, { now: ISSUED + GO_GIVE_MS + 1 }, "the go 7k3pqx lapsed: the person didn't give it within 30 minutes"],
+    ['never given, the clock moved back before its refusal', waiting, { now: ISSUED - 1 }, 'the go 7k3pqx lapsed: the clock reads earlier than its refusal'],
+    ['given, the clock moved back before it was given', given, { now: GIVEN_AT - 1 }, 'the go 7k3pqx lapsed: the clock reads earlier than when the person gave it'],
     ['another code', given, { code: 'abcdef' }, 'no go abcdef waits in this conversation; a call whose launches the input idle refused gives one'],
     ['another conversation', given, { conversation: ELSEWHERE }, 'no go 7k3pqx waits in this conversation; a call whose launches the input idle refused gives one'],
     ['no go at all', null, {}, 'no go 7k3pqx waits in this conversation; a call whose launches the input idle refused gives one'],
