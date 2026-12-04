@@ -2,7 +2,7 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
-## 2026-12-04: self-check 0.2.17, self-chrome 0.3.2, self-exit 0.1.17, self-restart 0.4.16, self-switch 0.6.2, self-wake 0.4.6, self-update 0.1.1: a launch waits for typing, not for the mouse; one go opens a refused call's sessions over several calls; launch_sessions is served at tool.run too; self-update ends a command from the top down
+## 2026-12-04: self-check 0.2.17, self-chrome 0.3.2, self-exit 0.1.17, self-hierarchy 0.1.6, self-remote-control 0.4.8, self-restart 0.4.16, self-switch 0.6.2, self-wake 0.4.6, self-update 0.1.1: a launch waits for typing, not for the mouse; one go opens a refused call's sessions over several calls; launch_sessions is served at tool.run too; self-update ends a command from the top down; Remote Control connects under the session's own name from the first connect, and reconnects under it
 
 - **The input check (the shared launcher, all six plugins that carry it).** A launch of another process waited for 60 s
   with no input of any kind, so a person using the mouse kept every launch refused. Its purpose is narrower: no new
@@ -67,6 +67,37 @@ Each entry names a plugin and its version, as `version` in `plugins/<name>/.clau
   machine code's, word for word), so the tree's read works from a terminal that puts PowerShell 7's modules first.
   Ending a tree takes about 15 s at the most (the reads, the first loading the CIM module, the ends and the output's
   last reads), inside the plugin's own 20 s of room over the command's 55 s.
+- **Remote Control under the session's own name, from the first connect (the shared launcher, self-restart,
+  self-switch, self-remote-control 0.4.8).** Every launch and every resume that turns Remote Control on passes
+  `--remote-control <name>`, so the session connects under its canonical name and needs no reconnect:
+  - `launch()`'s `remoteControl` goes to every place, always under a name: the window hands `claude-launch.ps1
+    -RemoteControl <name>` (never bare); a slot's record carries `rc` and a tab's line `-RemoteControl <name>`, which the
+    slot runner hands on; the claude wrapper's ticket carries `rc`, which the wrapper passes as `--remote-control <name>`
+    beside its `--resume`. `true` is a start's own name; a resume names one (`true` throws). A first prompt's file stays
+    a plain window's alone.
+  - Never `--name` beside `--resume`: Claude Code 2.1.336's `claude --help` gives `-n, --name` and `-r, --resume` each
+    alone, and nothing says the two may go together. A resume's name goes to Remote Control alone; the launcher, the
+    wrapper and `checkLaunch` say so where the resume's arguments are built.
+  - self-restart and self-switch carry the session's kept custom title (self-remote-control's `title`, read, never
+    written) through a restart or a switch out of the process, when it is a session name and the session reads
+    connected or the setting for all sessions is on (`readRemoteControl`, `remoteTitle`, `remoteAtMove`). An in-place
+    switch keeps the process, and its Remote Control. With no such title, nothing changes.
+  - The claude wrapper writes pane file version 4 (`PANE_VERSION`) and passes a ticket's `rc`; a tab of an older wrapper
+    is passed over for such a move (`paneRemote`, in `pickTransport` and `pickLaunchTransport`), and the launch reads the
+    pane file itself and refuses `pane` for one. Version 3 still takes every other move (`PANE_LOOKS_VERSION`).
+  - Pins moved: `claude-wrapper.ps1` (`WRAPPER_SCRIPT_SHA256` 245e33a4fe3f6abbdedd63b28bbd3faa55b6d0e204dc411856ed58229382e303),
+    `claude-launch.ps1` version 8 (its `$WrapperSha256` and comments; `LAUNCH_SCRIPT_SHA256`
+    b0d2c5c350150854fb626a4aa0fcec75201a3e84fb06e890e3c16727858b87ef), `claude-slot.ps1` runner version 3
+    (`SLOT_SCRIPT_SHA256` 752d2b07f53b1a361f4d4c9892abc4a916f0db714d5015369ef4a23e5c7b0744) and `claude-layout.ps1`, which
+    pins the runner (`LAYOUT_SCRIPT_SHA256` 99d0f931327123ae685d31de59b7e8a630c1471105c0f071c1aae9b38aa146c3). Copy the
+    slot runner again and restart the slot panes; copy the wrapper again into a profile that dot-sources it.
+  - self-remote-control's `remote_control` gains `reconnect`, for a session connected under the wrong title: once the
+    turn ends, under the Remote Control lock, it runs `/remote-control` while connected, which opens the Remote Control
+    panel for the person to choose Disconnect this session (the only disconnect Claude Code offers), then connects again
+    titled `name` once the session reads not connected, within 60 seconds; else nothing more runs, and it says so. It
+    refuses no `name`, a name not of the session-name shape, a session not connected (use `connect`), an unknown
+    reading, no command, and a subagent. `rename` then `reconnect` in one turn renames, then reconnects. `connect` still
+    never runs the command while connected. self-hierarchy 0.1.6's reference says so.
 - **Tests:**
   - `scripts/placement-rules.test.mjs`, `inputCheck` (in place of `inputIdle`): the decision table, every row in one
     run (an idle of 5 s, of an hour, under 5 s with no key, with one key and with keys held, a failed listen, no
@@ -104,8 +135,34 @@ Each entry names a plugin and its version, as `version` in `plugins/<name>/.clau
     child 15 s, so a slow start on a busy machine still starts it; it still must not run its next line after its child
     ends (the proof), and neither child writes its mark within 15 s of the run's end; and the same run from a terminal
     that puts PowerShell 7's modules first.
+  - Remote Control's name: `plugins/self-switch/tests/launch.test.ts`, every place a launch goes carrying it (the
+    ticket's `rc`, a slot's record's `rc` for a resume and a start, a tab's and a named window's `-RemoteControl <name>`,
+    the named window's plain fallback and the window's `-RemoteControl $rcName`, `'auto'` both ways), never a bare
+    `-RemoteControl`; `true` on a resume throwing, and `name` on one; a prompt's file still a plain window's alone; the
+    launch's own read of pane file version 4 before the claim; `pickLaunchTransport` passing over a version 3 tab for
+    it. `plugins/self-switch/tests/machine.test.ts`: pane file version 4, `paneRemote`, `pickTransport`'s `remote`, the
+    ticket's `rc` read in the wrapper's order and words, and `paneTicket` writing it. `scripts/claude-wrapper.test.mjs`:
+    a ticket's `rc` resumed as `--resume <id> --remote-control <name>`, two tickets refused for it, and two planted
+    faults (the name dropped, the check removed). `scripts/slot-runner.test.mjs`: the runner's `-RemoteControl` and a
+    record's `rc` checked and handed to the launcher, never an argument of its own; five planted faults.
+    `scripts/slot-live.test.mjs`: a record's `rc` and a tab's `-RemoteControl` reaching claude beside `--resume`, and a
+    name of another shape refused. `scripts/launch-live.test.mjs`: a tab of pane file version 3 refused for a ticket
+    with `rc`, version 4 taking it. `scripts/claude-launch.test.mjs`: pane file version 4, and the wrapper's `rc` rule.
+  - The carried title: `plugins/self-restart/tests/self-restart-pane.test.ts`, a restart with Remote Control connected
+    (or on for all sessions) and the session titled with a session name: the ticket's `rc` for a version 4 tab, the
+    window's and the slot's record's for a version 3 one (the log and the row saying why), and no name when Remote
+    Control is off, the title is no session name, or there is none. `plugins/self-switch/tests/self-switch.test.ts`, the
+    same through a switch: the window, the slot's record, a version 4 tab, a version 3 tab passed over, on for all
+    sessions, in place (nothing launched), and no name when there is none to give.
+  - The reconnect: `plugins/self-remote-control/tests/self-remote-control.test.ts`, its two steps (the panel opened
+    while connected, then once the person disconnects, `/remote-control <name>`), no one choosing Disconnect within 60
+    seconds (nothing more runs, the lock goes back, the resume says so), its refusals, rename then reconnect in one
+    turn, the panel's command refused, an interrupted turn, and `connect` still never running the command while
+    connected.
 - **Not yet seen live:** no run on Windows has listened to a keyboard through this check, or ended a command's tree
-  from the top down outside the test's stand-in.
+  from the top down outside the test's stand-in. Nor has a resumed session been seen to connect under the name
+  `--remote-control <name>` gives it beside `--resume` (Claude Code's docs put that name first for a session's title),
+  or `reconnect`'s panel been driven in a real terminal.
 
 ## 2026-12-03: self-switch 0.6.1: a go counts as lapsed while the clock reads earlier than its offer or its giving; the go's wiring test reads each write whole and every plugin's hooks
 

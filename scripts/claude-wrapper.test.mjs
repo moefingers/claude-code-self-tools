@@ -228,7 +228,7 @@ async function resumesOnce(shell, wrapper = WRAPPER, env = {}) {
     const apart = BigInt(pane.started) - BigInt(result.after.created)
     check(apart <= 10_000n && apart >= -10_000n, `the pane file's start is the shell's, within 1 ms, as the probe reads it (${apart} ticks apart)`)
   }
-  check(pane !== undefined && JSON.parse(first?.pane ?? '{}').v === 3, 'the pane file is version 3: the wrapper that checks the claim and takes the last look in every config folder the ticket names')
+  check(pane !== undefined && JSON.parse(first?.pane ?? '{}').v === 4, 'the pane file is version 4: the wrapper that checks the claim, takes the last look in every config folder the ticket names, and passes its Remote Control name')
   // Typed at a prompt, never hosted: a move out of it keeps the tab, as ever.
   check(pane !== undefined && !('why' in pane) && pane.hosted === undefined && !('hosted' in JSON.parse(first?.pane ?? '{}')), `a profile's pane file says nothing of hosting (${first?.pane})`)
   check(second !== undefined && JSON.stringify(second.args) === JSON.stringify(['--resume', dirs.id]), `the resume runs claude --resume <id>, nothing more (${JSON.stringify(second?.args)})`)
@@ -243,6 +243,25 @@ async function resumesOnce(shell, wrapper = WRAPPER, env = {}) {
   check(result.stdout.includes(`Resuming ${dirs.id} here, in ${dirs.work}.`), 'the resume is said')
   check(!result.stdout.includes(NOT_USED), 'no ticket is refused')
   check(result.after?.lastExit === 7, `$LASTEXITCODE is the last claude's (${result.after?.lastExit})`)
+  leftAsItWas(check, dirs, result)
+  return found
+}
+
+/**
+ * A ticket that carries Remote Control's name (a move out of a session with Remote Control on): the resume runs
+ * claude --resume <id> --remote-control <name>, so the session connects under that name from its first connect;
+ * never --name beside --resume.
+ */
+async function resumesNamed(shell, wrapper = WRAPPER) {
+  const dirs = lab()
+  const result = await run(shell, dirs, { wrapper, plan: { 1: ticketFor(dirs, { rc: 'lane-x' }) } })
+  const { found, check } = problems()
+  const [, second, third] = result.runs
+  check(result.runs.length === 2, `claude ran twice, the user's run and one resume (${result.runs.length})`)
+  check(second !== undefined && JSON.stringify(second.args) === JSON.stringify(['--resume', dirs.id, '--remote-control', 'lane-x']), `the resume runs claude --resume <id> --remote-control <name>, nothing more (${JSON.stringify(second?.args)})`)
+  check(second?.cwd === dirs.work, `the resume runs in the ticket's folder (${second?.cwd})`)
+  check(third === undefined, 'nothing runs after a resume that left no ticket')
+  check(!result.stdout.includes(NOT_USED), 'no ticket is refused')
   leftAsItWas(check, dirs, result)
   return found
 }
@@ -273,6 +292,8 @@ const BROKEN = [
   { name: 'with a left record stat of both kinds', why: machine.PANE_WHY.left, pure: true, ticket: dirs => ticketFor(dirs, { left: { size: 1, mtime: 2, exitAt: 3 } }) },
   { name: 'with a left record exit time below zero', why: machine.PANE_WHY.left, pure: true, ticket: dirs => ticketFor(dirs, { left: { exitAt: -5 } }) },
   { name: 'with a left record stat that is text', why: machine.PANE_WHY.left, pure: true, ticket: dirs => ticketFor(dirs, { left: 'size 1' }) },
+  { name: 'with a Remote Control name that is no session name', why: machine.PANE_WHY.rc, pure: true, ticket: dirs => ticketFor(dirs, { rc: 'Lane X' }) },
+  { name: 'with a Remote Control name that is no text', why: machine.PANE_WHY.rc, pure: true, ticket: dirs => ticketFor(dirs, { rc: 5 }) },
   { name: 'a missing transcript', why: machine.PANE_WHY.transcript, pure: false, ticket: dirs => ticketFor(dirs, { dir: dirs.start }) },
   { name: 'withdrawn', why: machine.PANE_WHY.withdrawn, pure: true, ticket: () => JSON.stringify({ v: 1, cancelled: true }) },
   { name: 'version 2', why: machine.PANE_WHY.version, pure: true, ticket: dirs => ticketFor(dirs, { v: 2 }) },
@@ -684,6 +705,9 @@ describe('the claude wrapper, in each PowerShell', { skip: !isWindows && 'Window
       test("under a Restricted execution policy, set for this process alone (Windows' default on a client): the function runs no script file, so a ticket that holds resumes all the same", async () => {
         assert.deepEqual(await resumesOnce(shell, WRAPPER, { PSExecutionPolicyPreference: 'Restricted' }), [])
       })
+      test("a ticket carrying Remote Control's name: claude --resume <id> --remote-control <name>, never --name", async () => {
+        assert.deepEqual(await resumesNamed(shell), [])
+      })
       for (const broken of BROKEN) {
         test(`a ticket ${broken.name} is refused, saying "${broken.why}", and deleted`, async () => {
           assert.deepEqual(await refused(shell, broken), [])
@@ -786,7 +810,7 @@ function planted(from, to) {
 describe('planted faults, each caught', { skip: !isWindows && 'Windows only', concurrency: 2 }, () => {
   const shell = SHELLS.at(-1)?.[1] ?? WINDOWS_POWERSHELL
   const DELETE = '      try { [IO.File]::Delete($ticketFile) } catch { $deleted = $false }\n'
-  const RESUME = '      & $exe --resume $t.resume\n'
+  const RESUME = '      & $exe --resume $t.resume @remote\n'
   const CLEAR = '      foreach ($name in $markers) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }\n'
   const CAP_HOUR = '        elseif (@($resumes | Where-Object { ($now - $_) / $ticks -lt $hourSecs }).Count -ge $hourCap) { "this $place resumed $hourCap times within the last hour" }\n'
   const CAP_30S = '        elseif (@($resumes | Where-Object { ($now - $_) / $ticks -lt $guardSecs }).Count -ge 3) { "this $place resumed 3 times within $guardSecs seconds" }\n'
@@ -868,7 +892,16 @@ describe('planted faults, each caught', { skip: !isWindows && 'Windows only', co
   })
 
   test('the pane file left at version 1: the plugins would give that tab no ticket', async () => {
-    assert.notDeepEqual(await resumesOnce(shell, planted('[ordered]@{ v = 3; pid = $PID; started = $started }', '[ordered]@{ v = 1; pid = $PID; started = $started }')), [])
+    assert.notDeepEqual(await resumesOnce(shell, planted('[ordered]@{ v = 4; pid = $PID; started = $started }', '[ordered]@{ v = 1; pid = $PID; started = $started }')), [])
+  })
+
+  test("the ticket's Remote Control name dropped from the resume: claude --resume <id> alone, and Remote Control under whatever title", async () => {
+    assert.notDeepEqual(await resumesNamed(shell, planted("      if ($null -ne $t.rc) { $remote = @('--remote-control', $t.rc) }\n", '')), [])
+  })
+
+  test("the ticket's Remote Control name taken unchecked: one that is no session name reaches claude", async () => {
+    const path = planted("        elseif ($null -ne $t.rc -and ($t.rc -isnot [string] -or $t.rc -cnotmatch $areaName)) { 'its Remote Control name is not a session name' }\n", '')
+    assert.notDeepEqual(await refused(shell, BROKEN.find(b => b.name === 'with a Remote Control name that is no session name'), path), [])
   })
 
   test("the ticket's config folders left out of the last look: a conversation held under the second is resumed", async () => {

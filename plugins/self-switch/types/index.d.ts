@@ -67,9 +67,14 @@ export type InputGo = {
  * The plugin's session state. #53, shared/hooks/classic.ts: `classic`, true once a classic hook reached this process
  * (Claude Code's built-in guard isn't loaded here); `started`, the conversation whose start this process took up,
  * so a reload doesn't take it again. `inputGo`: the person's go, while one waits or lasts (hooks/input-go.ts).
+ *
+ * And the one value of another plugin's this plugin reads, never writes: self-remote-control's `title`, the
+ * session's custom title as the last SessionStart or UserPromptSubmit carried it (null: none), which a switch
+ * turns Remote Control on under. Its owner's contract (plugins/self-remote-control/types) declares the same shape.
  */
 declare module 'claude-code' {
   interface PluginState {
     'self-switch': { queued: Queued | null; folder: Folder; cancels: Cancels | null; classic: boolean | null; started: string | null; inputGo: InputGo | null }
+    'self-remote-control': { title: string | null }
   }
 }

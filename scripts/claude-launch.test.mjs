@@ -169,9 +169,11 @@ test("the claude wrapper's copy (WRAPPER_SCRIPT_TEXT) is tools/claude-wrapper/cl
   const code = script.split('\n').filter(line => !line.trimStart().startsWith('#')).join('\n')
   assert.ok(!code.includes('claude-wrapper.ps1'), "the person's own copy is never named in code")
   assert.throws(() => machine.wrapperScriptPath(state, 'not-a-sha'), /not a SHA-256/)
-  // The formats a window's copy and a profile's copy share: it writes the pane file of PANE_VERSION (3), and
-  // reads the ticket of version 1 the plugins write (paneTicket), with its config folders and left record.
-  assert.equal(machine.PANE_VERSION, 3)
+  // The formats a window's copy and a profile's copy share: it writes the pane file of PANE_VERSION (4), and
+  // reads the ticket of version 1 the plugins write (paneTicket), with its config folders, left record and Remote Control name.
+  assert.equal(machine.PANE_VERSION, 4)
+  assert.ok(machine.WRAPPER_SCRIPT_TEXT.includes("        elseif ($null -ne $t.rc -and ($t.rc -isnot [string] -or $t.rc -cnotmatch $areaName)) { 'its Remote Control name is not a session name' }\n"))
+  assert.ok(machine.WRAPPER_SCRIPT_TEXT.includes("  $areaName = '^[a-z0-9][a-z0-9-]{0,39}\\z'\n"))
   assert.ok(machine.WRAPPER_SCRIPT_TEXT.includes(`[ordered]@{ v = ${machine.PANE_VERSION}; pid = $PID; started = $started }`))
   assert.ok(machine.WRAPPER_SCRIPT_TEXT.includes("elseif (-not ((& $isNumber $t.v) -and $t.v -eq 1)) { 'it is not version 1' }"))
   assert.equal(JSON.parse(machine.paneTicket({ token: '00000000-0000-4000-8000-000000000000', resume: '00000000-0000-4000-8000-000000000001', by: 'launch:00000000-0000-4000-8000-000000000002', dir: state, at: 1, configDirs: [state] })).v, 1)
@@ -462,7 +464,7 @@ const near = (a, b) => {
 /**
  * What a launch through the claude wrapper must look like in claude's process, beside launched()'s: claude
  * runs right under the PowerShell that ran the script (`shell`, process `pid`), with a fresh
- * CLAUDE_PANE_TOKEN, not the one inherited, and the wrapper's pane file (version 3) naming that PowerShell
+ * CLAUDE_PANE_TOKEN, not the one inherited, and the wrapper's pane file (version 4) naming that PowerShell
  * by its id and start; everything else of the launch environment as without it.
  */
 function throughWrapper(result, args, cwd, shell, { hosted = false } = {}) {
@@ -476,7 +478,7 @@ function throughWrapper(result, args, cwd, shell, { hosted = false } = {}) {
   check(only.parent?.path?.toLowerCase() === shell.toLowerCase(), `that PowerShell is ${shell} (${only.parent?.path})`)
   check(only.env.includes('CLAUDE_PANE_TOKEN') && typeof only.token === 'string' && only.token !== '00000000-0000-4000-a000-0000000000ff', `claude carries a fresh CLAUDE_PANE_TOKEN (${only.token})`)
   const pane = only.pane === null ? undefined : machine.parsePane(only.pane)
-  check(pane !== undefined && !('why' in pane) && pane.v === 3 && pane.hosted === (hosted ? true : undefined), `the pane file is written, version 3, ${hosted ? 'hosted' : 'not hosted'} (${only.pane})`)
+  check(pane !== undefined && !('why' in pane) && pane.v === 4 && pane.hosted === (hosted ? true : undefined), `the pane file is written, version 4, ${hosted ? 'hosted' : 'not hosted'} (${only.pane})`)
   if (pane !== undefined && !('why' in pane) && only.parent) {
     check(pane.pid === only.parent.pid, `the pane file names claude.exe's parent (${pane.pid})`)
     check(near(pane.started, only.parent.created), `the pane file's start is that process's (${pane.started}, ${only.parent.created})`)

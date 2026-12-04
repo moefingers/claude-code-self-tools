@@ -36,12 +36,17 @@
 //   claude-launch.ps1 (plugins/self-switch/slot/claude-launch.ps1, LAUNCH_SCRIPT_SHA256, installed by
 //   its hash's name: launchScriptPath), the only script that starts claude: it takes the same last look
 //   again, by hand too, then alone clears LAUNCH_ENV_CLEAR and LAUNCH_ENV_DROP and sets LAUNCH_ENV_SET
-//   right before claude, passes claude only --resume, or --session-id and --name, and, when a plain
-//   window's launch asks, --remote-control and a first prompt read from a file; never a
-//   permission flag. A window runs in PowerShell 7 when it is at its standard path (PWSH_PATH) and no
+//   right before claude, passes claude only --resume, or --session-id and --name; --remote-control
+//   <name> when the launch turns Remote Control on (at any place: the window hands it to
+//   claude-launch.ps1, a slot's record and a tab's line to the slot runner, which hands it on, and the
+//   claude wrapper's ticket to the wrapper's own resume); and, when a plain window's launch asks, a
+//   first prompt read from a file; never a permission flag, and never --name beside --resume. A window runs in PowerShell 7 when it is at its standard path (PWSH_PATH) and no
 //   Group Policy execution policy stops its file, else in Windows PowerShell, and runs claude through
 //   the claude wrapper's verified copy (WRAPPER_SCRIPT_TEXT, wrapperScriptPath, claude-launch.ps1
 //   -Wrapper), so the session's later moves come back in that window.
+// - Remote Control at a move (readRemoteControl, remoteTitle, remoteAtMove): a restart or a switch turns it
+//   on in the process it places, under the session's kept title, when the session reads connected or the
+//   setting for all sessions is on.
 // - The left record (leftScript, the probe's `left`, liveness's waiver): a record, MAC'd under a local
 //   key that never leaves the scripts, that a plugin moved its own process off a conversation; it
 //   waives L3 and L5 for that conversation only, and the last look checks its transcript again.
@@ -588,13 +593,13 @@ export const REGISTRY_VERSION_MARKERS = ['v', 'schema', 'schemaVersion', 'format
 export const LAUNCH_LINE_TRUSTED_AFTER_MS = 60_000
 
 /** The SHA-256 of plugins/self-switch/slot/claude-slot.ps1, as it is committed. */
-export const SLOT_SCRIPT_SHA256 = 'f16afee8fa1487aaf6ea87f0b22b07cee18d8bd314d5ef5a28e4ba2b000703cf'
+export const SLOT_SCRIPT_SHA256 = '752d2b07f53b1a361f4d4c9892abc4a916f0db714d5015369ef4a23e5c7b0744'
 
 /**
  * The SHA-256 of plugins/self-switch/slot/claude-layout.ps1, as it is committed: a release pin, tested and
  * printed in the README for the person to compare. Nothing runs that script but the person, by hand.
  */
-export const LAYOUT_SCRIPT_SHA256 = '03b0592108fd58cdc37e10abe4da1f72142e33898dc9576dff1d578e9aa44047'
+export const LAYOUT_SCRIPT_SHA256 = '99d0f931327123ae685d31de59b7e8a630c1471105c0f071c1aae9b38aa146c3'
 
 /**
  * The input check of a launch of another process (PM2), so its new window never opens under someone typing: the whole
@@ -632,14 +637,14 @@ export const WT_MIN = { names: '1.8', pos: '1.17', stamps: '1.19' } as const
  * starts claude. A window runs it only from launchScriptPath, with this hash, checked by .NET just
  * before it runs. scripts/embed-launch.mjs writes it.
  */
-export const LAUNCH_SCRIPT_SHA256 = 'b6f184304c95ba2ac4b68803ec980f03657a4d099cbf68c93417f63caf44116a'
+export const LAUNCH_SCRIPT_SHA256 = 'b0d2c5c350150854fb626a4aa0fcec75201a3e84fb06e890e3c16727858b87ef'
 
 /**
  * claude-launch.ps1's version, its `# claude-launch version <n>` line: one more with every change to the
  * script. The copy kept for use by hand (launchHandPath) is replaced only by a higher one, so plugins of
  * two versions never trade it back and forth. scripts/embed-launch.mjs writes it from the script.
  */
-export const LAUNCH_SCRIPT_VERSION = 7
+export const LAUNCH_SCRIPT_VERSION = 8
 
 /**
  * Where a launch puts claude-launch.ps1 and a window runs it from: beside the slot runner, named by the
@@ -665,7 +670,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# claude-launch.ps1: starts Claude Code as a top-level session. The one script in",
   "# claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the",
   "# coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.",
-  "# claude-launch version 7",
+  "# claude-launch version 8",
   "#",
   "# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody",
   "# copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\\claude-self-tools,",
@@ -752,8 +757,11 @@ export const LAUNCH_SCRIPT_TEXT = [
   "#    CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1 and CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1. It never",
   "#    touches WT_SESSION or WT_PROFILE_ID: Claude Code reads WT_SESSION to draw its prompt and its links.",
   "# 6. It runs claude with --resume <id>, or --session-id <id> --name <name>, or neither; then, as asked,",
-  "#    --remote-control [<name>]; then '--' and the prompt. Never a permission flag, so the session starts",
-  "#    in the mode a new one would. Its exit code is claude's. '--' ends claude's options: a prompt that",
+  "#    --remote-control [<name>]; then '--' and the prompt. --name goes with --session-id alone, never",
+  "#    beside --resume: claude --help (2.1.336) gives -n/--name and -r/--resume each alone, and nothing says",
+  "#    the two may go together; a resume's name goes to Remote Control alone, as -RemoteControl <name>",
+  "#    (the plugins give one whenever a resume turns Remote Control on). Never a permission flag, so the",
+  "#    session starts in the mode a new one would. Its exit code is claude's. '--' ends claude's options: a prompt that",
   "#    starts with '-' is a prompt, and --remote-control or --resume, whose values may be left out, never",
   "#    take the prompt for theirs. The prompt is one argument built by the C runtime's quoting rules (the",
   "#    whole in double quotes, each '\"' as '\\\"', a run of backslashes before one, or at the end, doubled),",
@@ -773,9 +781,9 @@ export const LAUNCH_SCRIPT_TEXT = [
   "#    ticket the wrapper doesn't use ends this script with exit 3, the reason left for the window that",
   "#    ran it ($ClaudeLaunchUnused), which records it and stays open; $ClaudeLaunchLast names the",
   "#    conversation the wrapper resumed last, for the window's closing lines. The wrapper gives these",
-  "#    arguments to its first claude alone: a restart or a switch it takes later runs claude --resume <id>",
-  "#    and nothing more, so the prompt and --remote-control are sent once. (Claude Code's docs say a",
-  "#    conversation started with --remote-control has Remote Control back when it is resumed.)",
+  "#    arguments to its first claude alone: a restart or a switch it takes later runs claude --resume <id>,",
+  "#    with --remote-control <name> when that move's ticket names one (the session it moved had Remote",
+  "#    Control on), and nothing more, so the prompt is sent once.",
   "#",
   "# The threat model: this script is pinned by its SHA-256 (the plugins' LAUNCH_SCRIPT_SHA256), and the",
   "# wrapper's copy it loads by $WrapperSha256, inside this pinned text; the bytes it hashes are the bytes",
@@ -800,7 +808,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "$Drop = 'PSExecutionPolicyPreference', 'CLAUDE_PANE_TOKEN'",
   "$Set = [ordered]@{ CLAUDE_CODE_FORCE_SESSION_PERSISTENCE = '1'; CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = '1' }",
   "# The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.",
-  "$WrapperSha256 = '20083123ff9850af6a743373b4e5b38cc3b03500a35447166687c40fc0a09bdd'",
+  "$WrapperSha256 = '245e33a4fe3f6abbdedd63b28bbd3faa55b6d0e204dc411856ed58229382e303'",
   "",
   "function Stop-Launch($why) {",
   "  Write-Host ('claude-launch: ' + $why + ' Nothing was started.')",
@@ -1023,7 +1031,8 @@ export const LAUNCH_SCRIPT_TEXT = [
   "}",
   "# The arguments claude gets: the launch's own; Remote Control, under its name or the launch's; then '--',",
   "# quoted so that PowerShell hands it on (a bare -- is PowerShell's own, and a function never gets it),",
-  "# and the prompt.",
+  "# and the prompt. A resume gets no --name: claude --help (2.1.336) gives -n/--name and -r/--resume each",
+  "# alone, and nothing says the two may go together; its name rides on --remote-control <name> alone.",
   "$claudeArgs = @()",
   "if ($Resume) { $claudeArgs += '--resume', $Resume } elseif ($Start) { $claudeArgs += '--session-id', $Start, '--name', $Name }",
   "if ($RemoteControl) {",
@@ -1152,7 +1161,7 @@ export const LAUNCH_SCRIPT_TEXT = [
  * inside its own pinned text, and checks the copy's bytes against it before it defines the function from
  * those bytes. scripts/embed-launch.mjs writes both.
  */
-export const WRAPPER_SCRIPT_SHA256 = '20083123ff9850af6a743373b4e5b38cc3b03500a35447166687c40fc0a09bdd'
+export const WRAPPER_SCRIPT_SHA256 = '245e33a4fe3f6abbdedd63b28bbd3faa55b6d0e204dc411856ed58229382e303'
 
 /**
  * Where a launch puts the claude wrapper's copy, and claude-launch.ps1 -Wrapper loads it from: beside the
@@ -1178,26 +1187,28 @@ export const WRAPPER_SCRIPT_TEXT = [
   "# the plugins carry this same file, pinned by its SHA-256 (WRAPPER_SCRIPT_SHA256), put it beside",
   "# claude-launch.ps1 as claude-wrapper-<the first 8 hex digits of that SHA-256>.ps1, and the window's",
   "# claude-launch.ps1 -Wrapper runs claude through that copy, checked byte for byte, whatever the execution",
-  "# policy. Your copy here is never read by a launch. Both write the pane file of version 3 (the window's",
+  "# policy. Your copy here is never read by a launch. Both write the pane file of version 4 (the window's",
   "# adds \"hosted\": true) and read the same ticket (version 1).",
   "#",
   "# What it does:",
   "# - It runs the real claude.exe with your arguments, in this tab, and waits for it, as before.",
   "# - It gives this run a fresh token, CLAUDE_PANE_TOKEN, which claude inherits, and writes a pane file,",
-  "#   %LOCALAPPDATA%\\claude-self-tools\\panes\\<token>.json (version 3), naming this PowerShell by its",
+  "#   %LOCALAPPDATA%\\claude-self-tools\\panes\\<token>.json (version 4), naming this PowerShell by its",
   "#   process id and start time. self-restart and self-switch leave this tab a ticket only when claude's",
   "#   parent process is that one; otherwise they open a new window, as they do without this function.",
   "# - When claude exits, it looks for that ticket, panes\\<token>.next.json, and deletes it before anything",
   "#   else. It uses it only when the ticket is for this token, names a conversation by its id and the",
   "#   claim on it, is at most 120 seconds old, names an existing folder whose project holds that",
   "#   conversation's transcript (by name; it is never read), and names its config folders, if it does,",
-  "#   as absolute folders, and its left record's stat, if it does, as whole numbers; when the claim lock",
+  "#   as absolute folders, its left record's stat, if it does, as whole numbers, and its Remote Control",
+  "#   name, if it does, as a session name (lowercase letters, digits and hyphens); when the claim lock",
   "#   on that conversation names the ticket's claim; and when, read again right before claude runs, no",
   "#   running Claude Code holds the conversation (the same last look a switch's window and slot take), in",
   "#   this tab's own config folder or any the ticket names: a switch that reads more than one gets the",
   "#   same look here as in its window; and, for a switch back to a conversation left moments ago (one that",
   "#   rests on a left record), its transcript is as the record says, unchanged since. Then it runs",
-  "#   claude --resume <id> in that folder, in this tab, and loops: a resumed session can restart again.",
+  "#   claude --resume <id> in that folder, in this tab, with --remote-control <name> when the ticket names",
+  "#   a Remote Control name, and loops: a resumed session can restart again.",
   "#   At most 30 resumes within any hour, never a fourth within 30 seconds, and never a ninth in a row",
   "#   when each of the 8 before it ended within 5 minutes of its start: those stop a loop. One run of 5",
   "#   minutes or more starts that count again, and nothing caps a tab's resumes in all, so a long-lived",
@@ -1211,7 +1222,9 @@ export const WRAPPER_SCRIPT_TEXT = [
   "#   $ClaudeWrapperLast, the conversation it resumed last and its folder, and $ClaudeWrapperUnused, a",
   "#   ticket it didn't use and why, so that window can name the right conversation, record the refusal and",
   "#   stay open for you to read it. In your profile they are two harmless variables of your session.",
-  "# - A resumed claude gets no argument but --resume <id>, and the environment a new session would:",
+  "# - A resumed claude gets no argument but --resume <id>, and --remote-control <name> when its ticket",
+  "#   names one (a move out of a session with Remote Control on: it connects under the session's own name",
+  "#   from its first connect), and the environment a new session would:",
   "#   the variables Claude Code sets in the processes it starts are cleared, NO_COLOR among them, and",
   "#   CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1 and CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1 are set (the",
   "#   launch environment, as claude-launch.ps1 sets it). WT_SESSION and WT_PROFILE_ID are left alone.",
@@ -1255,6 +1268,8 @@ export const WRAPPER_SCRIPT_TEXT = [
   "  $place = if ($hosted) { 'window' } else { 'tab' }",
   "  $uuid = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\z'",
   "  $claim = '^launch:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\z'",
+  "  # A ticket's Remote Control name: a session name, as claude-launch.ps1's -RemoteControl takes one.",
+  "  $areaName = '^[a-z0-9][a-z0-9-]{0,39}\\z'",
   "  # Set by Claude Code in the processes it starts, and NO_COLOR: a resumed claude must not inherit them.",
   "  $markers = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'NO_COLOR'",
   "  # Set for a resumed claude: LAUNCH_ENV_SET in the plugins' machine code, as claude-launch.ps1 sets it.",
@@ -1350,7 +1365,7 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      if (-not ((& $isNumber $owner.pid) -and (Get-Process -Id $owner.pid -ErrorAction SilentlyContinue))) { Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue }",
   "    }",
   "    $started = [string](Get-Process -Id $PID).StartTime.ToFileTimeUtc()",
-  "    $paneText = [ordered]@{ v = 3; pid = $PID; started = $started }",
+  "    $paneText = [ordered]@{ v = 4; pid = $PID; started = $started }",
   "    if ($hosted) { $paneText['hosted'] = $true }",
   "    [IO.File]::WriteAllText($paneFile, (ConvertTo-Json -Compress -InputObject $paneText))",
   "    $env:CLAUDE_PANE_TOKEN = $token",
@@ -1390,6 +1405,7 @@ export const WRAPPER_SCRIPT_TEXT = [
   "        elseif ($t.dir -isnot [string] -or $t.dir -cnotmatch '^[A-Za-z]:\\\\' -or $t.dir -match '[\\x00-\\x1f\"''\\u2018-\\u201e]' -or -not (Test-Path -LiteralPath $t.dir -PathType Container)) { 'its folder is not an existing folder' }",
   "        elseif ($null -ne $t.configDirs -and -not (& $isFolders $t.configDirs)) { 'its config folders are not absolute folders' }",
   "        elseif ($null -ne $t.left -and -not (& $isLeft $t.left)) { 'its left record''s stat is not a size and a time, or an exit time' }",
+  "        elseif ($null -ne $t.rc -and ($t.rc -isnot [string] -or $t.rc -cnotmatch $areaName)) { 'its Remote Control name is not a session name' }",
   "        elseif (-not (Test-Path -LiteralPath (Join-Path $config ('projects\\' + ($t.dir -replace '[^A-Za-z0-9]', '-') + '\\' + $t.resume + '.jsonl')) -PathType Leaf)) { \"no transcript of it is under its folder's project\" }",
   "        elseif ($null -eq $lock -or $lock.by -cne $t.by) { 'the claim lock on that conversation does not name this ticket' }",
   "        elseif (@($resumes | Where-Object { ($now - $_) / $ticks -lt $hourSecs }).Count -ge $hourCap) { \"this $place resumed $hourCap times within the last hour\" }",
@@ -1422,7 +1438,13 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      Set-Location -LiteralPath $t.dir",
   "      Write-Host \"Resuming $($t.resume) here, in $($t.dir).\"",
   "      $runStart = [Diagnostics.Stopwatch]::GetTimestamp()",
-  "      & $exe --resume $t.resume",
+  "      # Remote Control under the session's own name, when the move turns it on: --remote-control <name>",
+  "      # beside --resume, so it connects under that name from its first connect. Never --name beside",
+  "      # --resume: claude --help (2.1.336) gives -n/--name and -r/--resume each alone, and nothing says the",
+  "      # two may go together.",
+  "      $remote = @()",
+  "      if ($null -ne $t.rc) { $remote = @('--remote-control', $t.rc) }",
+  "      & $exe --resume $t.resume @remote",
   "      $code = $LASTEXITCODE",
   "      if (([Diagnostics.Stopwatch]::GetTimestamp() - $runStart) / $ticks -lt $shortSecs) { $shortRuns++ } else { $shortRuns = 0 }",
   "    }",
@@ -3625,7 +3647,8 @@ export const slotVerified = (slot: SlotParent | null): boolean => slot !== null 
  * - else in the slot this claude.exe runs under, only when its script has the shipped hash;
  * - else in this tab, by a ticket for the claude wrapper (`pane`: the session's CLAUDE_PANE_TOKEN and
  *   the pane file it names), only when the wrapper's PowerShell is this claude.exe's own parent
- *   (paneFallback), and its last look reads the `configCount` config folders the switch reads (paneReads);
+ *   (paneFallback), its last look reads the `configCount` config folders the switch reads (paneReads),
+ *   and, for a move that turns Remote Control on under a name (`remote`), it passes that name (paneRemote);
  * - else a new window, with `fallback` saying why when this claude.exe runs under a slot runner that
  *   isn't used (slotFallback).
  * The slot, the tab and the window resume `to` in `folder` (its own, from its heartbeat): an absolute
@@ -3638,6 +3661,7 @@ export function pickTransport(
   folder: string | undefined,
   pane?: { readonly token: string; readonly pane: Pane },
   configCount = 1,
+  remote = false,
 ): Transport | { refusal: string } {
   const own = probe.transcripts.filter(t => t.id === from)
   const target = probe.transcripts.filter(t => t.id === to)
@@ -3653,10 +3677,60 @@ export function pickTransport(
   const slot = probe.slot
   // The slot's id as the probe printed it: a FILETIME through a JavaScript number would not round-trip.
   if (slot !== null && slotVerified(slot)) return { transport: 'slot', slot: slot.id, folder }
-  if (pane !== undefined && PANE_TOKEN.test(pane.token) && paneFallback(probe, pane.pane) === undefined && paneReads(pane.pane, configCount) === undefined) return { transport: 'pane', token: pane.token, folder }
+  if (pane !== undefined && PANE_TOKEN.test(pane.token) && paneFallback(probe, pane.pane) === undefined && paneReads(pane.pane, configCount) === undefined && (!remote || paneRemote(pane.pane) === undefined)) return { transport: 'pane', token: pane.token, folder }
   if (slot !== null) return { transport: 'window', folder, fallback: slotFallback(slot) }
   if (probe.slotSeen) return { transport: 'window', folder, fallback: SLOT_NOT_RECOGNISED }
   return { transport: 'window', folder }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Remote Control at a move: whether a restart or a switch turns it on in the process it places, and under
+// which name, so it connects under the session's own name from its first connect (launch()'s `remoteControl`).
+
+/** The remote-control command's description while this session is connected, and while it is not, as Claude Code words them (self-remote-control reads the same). */
+export const RC_CONNECTED = 'Disconnect Remote Control'
+export const RC_NOT_CONNECTED = 'Control this session from your phone or claude.ai/code'
+
+/** This session's Remote Control as a move reads it: connected or not, by the remote-control command's description (`unread` for anything else), and whether the setting for all sessions (`/config remoteControl`) turns it on. */
+export type RemoteReading = { readonly state: 'connected' | 'not connected' | 'unread'; readonly forAll: boolean }
+
+/** This session's Remote Control, read; never throws: a list that can't be read is `unread`, or the setting off. */
+export async function readRemoteControl($: EngineInterface): Promise<RemoteReading> {
+  let state: RemoteReading['state'] = 'unread'
+  try {
+    const command = (await $.command.list()).find(c => c.name === 'remote-control' && c.source === 'builtin')
+    state = command?.description === RC_CONNECTED ? 'connected' : command?.description === RC_NOT_CONNECTED ? 'not connected' : 'unread'
+  } catch {
+    state = 'unread'
+  }
+  let forAll = false
+  try {
+    const row = (await $.config.list()).find(r => r.key === 'remoteControl')
+    forAll = row !== undefined && String(row.value) === 'true'
+  } catch {
+    forAll = false
+  }
+  return { state, forAll }
+}
+
+/**
+ * The name a move's Remote Control may come up under: the session's kept custom title (self-remote-control's
+ * `title`, which `--name`, /rename or the app sets), when it is a session name (AREA_NAME), the one shape every
+ * place a launch goes takes; else why none. A pure function.
+ */
+export function remoteTitle(title: unknown): { readonly name: string } | { readonly none: string } {
+  if (typeof title !== 'string' || title === '') return { none: 'the session has no kept custom title (self-remote-control keeps the one --name or /rename sets)' }
+  if (!AREA_NAME.test(title)) return { none: `the session's title "${oneLine(title, 80)}" is not a session name (lowercase letters, digits and hyphens), which is the one name every place a move goes takes` }
+  return { name: title }
+}
+
+/**
+ * Whether a move turns Remote Control on, under `name`: when this session reads connected now, or the setting for
+ * all sessions turns it on in every session; else why not. A pure function.
+ */
+export function remoteAtMove(name: string, reading: RemoteReading): { readonly name: string } | { readonly none: string } {
+  if (reading.state === 'connected' || reading.forAll) return { name }
+  return { none: reading.state === 'unread' ? "this session's Remote Control couldn't be read, and the setting for all sessions is off" : 'Remote Control is off in this session, and the setting for all sessions is off' }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3691,9 +3765,13 @@ export function pickTransport(
 //   runs; the wrapper's copy beside it at its own hash's name (wrapperScriptPath), never refused on;
 // - `auto`: this pane's slot when its runner is verified and takes the folder, else the window, decided
 //   in the script (self-restart's choice).
-// A plain window (`{ window: true }`, or placed: `{ window: { rect?, maximized? } }`) alone takes Remote Control and a first prompt (`remoteControl`,
-// `promptFile`), handed to claude-launch.ps1 as -RemoteControl and -PromptFile: the prompt by its file's
-// path, never its text, which no command line of the launch's carries (Windows Terminal's splits at `;`).
+// Remote Control (`remoteControl`) goes to every place, always under a name (a session name): the window
+// hands claude-launch.ps1 -RemoteControl <name>; a slot's record carries `rc`, and a tab's line -RemoteControl
+// <name>, which the slot runner hands claude-launch.ps1; the claude wrapper's ticket carries `rc`, which the
+// wrapper of pane file version 4 passes as --remote-control <name> beside its --resume, and a tab of an older
+// one is refused `pane` for it. A plain window (`{ window: true }`, or placed: `{ window: { rect?, maximized? } }`)
+// alone takes a first prompt's file (`promptFile`), handed to claude-launch.ps1 as -PromptFile: the prompt by its
+// file's path, never its text, which no command line of the launch's carries (Windows Terminal's splits at `;`).
 // A launch of another process (no waitForExit) must ask for the floor, and for the input idle or name the
 // person's go that waives it (InputWaiver); each check asked for is read in this same run, right before the
 // claim and the record: never a probe a moment before.
@@ -3900,10 +3978,13 @@ export type LaunchInput = {
    */
   readonly noPlainFallback?: boolean
   /**
-   * Remote Control at launch (claude-launch.ps1 -RemoteControl): `true`, under the start's name (a resume's
-   * is unnamed: Claude Code names it), or a name of its own (AREA_NAME). Only with a plain window, placed or not, whose
-   * script runs claude-launch.ps1 itself: the claude wrapper's ticket, a slot's record and a tab's line carry
-   * neither this nor `promptFile` (the slot runner would need them in its record and its arguments first).
+   * Remote Control at launch, under a name from its first connect: a session name (AREA_NAME), or `true` for a
+   * start's own `name`. A resume names it: `true` throws, as a resume has no name of its own to fall back on,
+   * and never gets one beside --resume (claude --help, 2.1.336, gives -n/--name and -r/--resume each alone, and
+   * nothing says the two may go together). At every place: the window passes claude-launch.ps1 -RemoteControl
+   * <name>; a slot's record carries `rc` and a tab's line -RemoteControl <name>, for the slot runner to pass on;
+   * the claude wrapper's ticket carries `rc`, which a wrapper of pane file version PANE_VERSION passes as
+   * --remote-control <name> (the launch refuses `pane` for an older one).
    */
   readonly remoteControl?: true | string
   /**
@@ -3911,7 +3992,7 @@ export type LaunchInput = {
    * its first prompt. A path of launchFolderFault's shape (absolute, no quote, control character or `;`): it
    * travels as a path, never the text. The launch reads it before the claim, by claude-launch.ps1's own checks
    * (PROMPT_CHECK), and refuses (`prompt`), saying why, what the window would refuse. Only with a plain
-   * window, placed or not, as `remoteControl`.
+   * window, placed or not: the claude wrapper's ticket, a slot's record and a tab's line carry none.
    */
   readonly promptFile?: string
   /**
@@ -4340,13 +4421,14 @@ export const wtFolder = (folder: string): string => (folder.length > 3 ? folder.
 
 /**
  * What a tab's slot runner is opened to do. A start or a resume may carry `place` (#91: -Place, its own window's
- * rectangle, which it sets when that window holds its console alone, then says so to its launch) and `prompt` (-Prompt:
- * its launch wrote a first prompt to promptPath for its claim, which the runner hands to claude-launch.ps1).
+ * rectangle, which it sets when that window holds its console alone, then says so to its launch), `prompt` (-Prompt:
+ * its launch wrote a first prompt to promptPath for its claim, which the runner hands to claude-launch.ps1) and
+ * `remoteControl` (-RemoteControl <name>: Remote Control on under that session name, which the runner hands on too).
  */
 export type TabRun =
   | { readonly idle: true }
-  | { readonly start: string; readonly name: string; readonly claim: string; readonly configDirs?: readonly string[]; readonly place?: PixelRect; readonly prompt?: true }
-  | { readonly resume: string; readonly claim: string; readonly waitFor?: ProcessRef; readonly configDirs?: readonly string[]; readonly left?: LeftStat; readonly place?: PixelRect; readonly prompt?: true }
+  | { readonly start: string; readonly name: string; readonly claim: string; readonly configDirs?: readonly string[]; readonly place?: PixelRect; readonly prompt?: true; readonly remoteControl?: string }
+  | { readonly resume: string; readonly claim: string; readonly waitFor?: ProcessRef; readonly configDirs?: readonly string[]; readonly left?: LeftStat; readonly place?: PixelRect; readonly prompt?: true; readonly remoteControl?: string }
 
 /**
  * A rect as the slot runner's -Place takes it: `r<x>,<y>,<width>,<height>`, checked by isRect first. The leading `r`
@@ -4394,10 +4476,11 @@ export function wtTabLine(input: { readonly powershell: string; readonly stateDi
     return ['-Claim', by]
   }
   let doing: string[]
-  // #91: its own window's place and its first prompt, each after the launcher, only when asked.
-  const extra = (r: { readonly place?: PixelRect; readonly prompt?: true }): string[] => {
+  // #91: its own window's place and its first prompt, each after the launcher, only when asked; then Remote Control's name.
+  const extra = (r: { readonly place?: PixelRect; readonly prompt?: true; readonly remoteControl?: string }): string[] => {
     if (r.prompt !== undefined && r.prompt !== true) throw new Error('a tab\'s prompt is true or left out')
-    return [...(r.place === undefined ? [] : ['-Place', placeArgument(r.place)]), ...(r.prompt === true ? ['-Prompt'] : [])]
+    if (r.remoteControl !== undefined && !AREA_NAME.test(r.remoteControl)) throw new Error(`a tab's Remote Control name is a session name: ${JSON.stringify(r.remoteControl)}`)
+    return [...(r.place === undefined ? [] : ['-Place', placeArgument(r.place)]), ...(r.prompt === true ? ['-Prompt'] : []), ...(r.remoteControl === undefined ? [] : ['-RemoteControl', r.remoteControl])]
   }
   if ('idle' in run) doing = ['-Idle']
   else if ('start' in run) {
@@ -4473,17 +4556,25 @@ function checkLaunch(input: LaunchInput) {
     if (typeof where === 'object' && waitFor !== undefined && ('tab' in where || ('window' in where && !isPlainWindow(where)))) throw new Error('a start in a tab waits for nothing: only a resume in one does')
     if (input.left !== undefined) throw new Error('a left record is a resumed conversation\'s')
   } else if (input.kind === 'resume') {
+    // Never --name beside --resume: claude --help (2.1.336) gives -n/--name and -r/--resume each alone, and nothing
+    // says the two may go together. A resume's name goes to Remote Control alone (`remoteControl`).
     if (input.name !== undefined) throw new Error('a resume takes no name')
     if (checks.fresh === true) throw new Error('a resume is not of a new id')
   } else throw new Error(`not a launch's kind: ${JSON.stringify(input.kind)}`)
+  // Remote Control's name from the first connect, at every place: a session name, or a start's own for `true`. A
+  // resume has no name of its own to fall back on, so it names one.
+  const remoteControl = input.remoteControl
+  if (remoteControl !== undefined && remoteControl !== true && (typeof remoteControl !== 'string' || !AREA_NAME.test(remoteControl))) throw new Error(`Remote Control at launch is true or a session name: ${JSON.stringify(remoteControl)}`)
+  if (remoteControl === true && input.kind !== 'start') throw new Error("a resume's Remote Control names the session: `remoteControl` takes its name, as a resume has no name of its own (and gets no --name beside --resume)")
+  const rcName = remoteControl === undefined ? undefined : remoteControl === true ? (input.name as string) : remoteControl
   let label: string | undefined
   let ticket: string | undefined
   /** The string wt.exe is given, for a tab or a named window. */
   let wtLine: string | undefined
   /** The tab's stamp, for a tab or a named window. */
   let stamp: { readonly window: string; readonly tab: string } | undefined
-  // #91: a tab's own window's place (a grid window's rect) and its first prompt ride on its line.
-  const tabExtra = (place?: PixelRect): { place?: PixelRect; prompt?: true } => ({ ...(place === undefined ? {} : { place }), ...(input.prompt === undefined ? {} : { prompt: true as const }) })
+  // #91: a tab's own window's place (a grid window's rect) and its first prompt ride on its line; and Remote Control's name.
+  const tabExtra = (place?: PixelRect): { place?: PixelRect; prompt?: true; remoteControl?: string } => ({ ...(place === undefined ? {} : { place }), ...(input.prompt === undefined ? {} : { prompt: true as const }), ...(rcName === undefined ? {} : { remoteControl: rcName }) })
   const tabRun = (place?: PixelRect): TabRun =>
     input.kind === 'start'
       ? { start: id, name: input.name as string, claim: input.claim, configDirs, ...tabExtra(place) }
@@ -4507,8 +4598,9 @@ function checkLaunch(input: LaunchInput) {
     if (!input.claim.startsWith('launch:')) throw new Error("the pane's ticket names a launch's claim")
     if (typeof input.now !== 'number') throw new Error("the pane's ticket needs the time")
     // The ticket names every config folder this launch reads, and the left record's stat when there is
-    // one: the wrapper's last look (pane file version 3) reads them all, and checks the transcript.
-    ticket = paneTicket({ token: where.pane.token, resume: id, by: input.claim, dir: folder, at: input.now, configDirs, ...(input.left === undefined ? {} : { left: input.left }) })
+    // one: the wrapper's last look (pane file version 3 and later) reads them all, and checks the transcript.
+    // And Remote Control's name, which the wrapper of pane file version PANE_VERSION passes beside --resume.
+    ticket = paneTicket({ token: where.pane.token, resume: id, by: input.claim, dir: folder, at: input.now, configDirs, ...(input.left === undefined ? {} : { left: input.left }), ...(rcName === undefined ? {} : { rc: rcName }) })
     label = where.pane.token
   } else if ('slot' in where) {
     idPath(state, 'slotRecord', where.slot)
@@ -4528,15 +4620,13 @@ function checkLaunch(input: LaunchInput) {
   if (input.left !== undefined) leftRecheck(input.left)
   if (input.deadline !== undefined && !isCount(input.deadline)) throw new Error('the deadline is not a time')
   if (input.noPlainFallback !== undefined && typeof input.noPlainFallback !== 'boolean') throw new Error('noPlainFallback is true or false')
-  const remoteControl = input.remoteControl
-  if (remoteControl !== undefined && remoteControl !== true && (typeof remoteControl !== 'string' || !AREA_NAME.test(remoteControl))) throw new Error(`Remote Control at launch is true or a session name: ${JSON.stringify(remoteControl)}`)
   const promptFile = input.promptFile
   if (promptFile !== undefined) {
     const fault = launchFolderFault(promptFile)
     if (fault !== undefined) throw new Error(`the prompt file ${JSON.stringify(promptFile)} ${fault}, so a launch never takes it: it takes an absolute path with no quote, control character, semicolon, < > | ? * or /, and no '.' or '..' part`)
   }
-  // Only a plain window runs claude-launch.ps1 itself: the wrapper's ticket, a slot's record and a tab's line carry neither.
-  if ((remoteControl !== undefined || promptFile !== undefined) && !isPlainWindow(where)) throw new Error("Remote Control and a first prompt's file at launch go to a plain window ({ window: true }) alone, placed or not: the claude wrapper's ticket, a slot's record and a tab's line carry neither (a tab takes a prompt's text, `prompt`)")
+  // Only a plain window runs claude-launch.ps1 itself with a prompt's file: the wrapper's ticket, a slot's record and a tab's line carry none.
+  if (promptFile !== undefined && !isPlainWindow(where)) throw new Error("a first prompt's file at launch goes to a plain window ({ window: true }) alone, placed or not: the claude wrapper's ticket, a slot's record and a tab's line carry none (a tab takes a prompt's text, `prompt`)")
   // #91: a first prompt's text goes to a tab alone, which its launch writes to a file of its own; never with a file of the caller's.
   const prompt = input.prompt
   if (prompt !== undefined) {
@@ -4547,7 +4637,7 @@ function checkLaunch(input: LaunchInput) {
   }
   /** A tab's own window's place (#91): the first tab of a new window sets it, and the launch waits for its word. */
   const tabPlace = typeof where === 'object' && 'tab' in where ? where.tab.rect : undefined
-  return { id, folder, state, configDirs, tool, checks, where, waitFor, label, ticket, wtLine, stamp, maxSessions, heavyRoot, deadline: input.deadline, remoteControl, promptFile, place, prompt, tabPlace }
+  return { id, folder, state, configDirs, tool, checks, where, waitFor, label, ticket, wtLine, stamp, maxSessions, heavyRoot, deadline: input.deadline, remoteControl: rcName, promptFile, place, prompt, tabPlace }
 }
 
 /** A plain window's place, checked: a rect within RECT_LIMITS, maximized true, at least one, nothing else. Throws otherwise. */
@@ -4973,7 +5063,7 @@ export function windowPlaceLines(place: PlainPlace): string[] {
  * checked numbers. With a `place`, the window places itself (windowPlaceLines) right after its module path, before
  * anything waits; without one, not a line of it is there.
  */
-function windowScript(v: { id: string; kind: 'resume' | 'start'; name?: string; folder: string; state: string; configDirs: readonly string[]; by: string; file: string; signal: string; waitFor?: ProcessRef; left?: LeftStat; remoteControl?: true | string; promptFile?: string; place?: PlainPlace }): string {
+function windowScript(v: { id: string; kind: 'resume' | 'start'; name?: string; folder: string; state: string; configDirs: readonly string[]; by: string; file: string; signal: string; waitFor?: ProcessRef; left?: LeftStat; remoteControl?: string; promptFile?: string; place?: PlainPlace }): string {
   const resume = v.kind === 'resume'
   // A line that runs as it is printed: the script's whole path, and the folder quoted, whatever it holds
   // (neither can hold a quote). The copy kept for use by hand: the one this window pins may be what changed.
@@ -4990,10 +5080,10 @@ function windowScript(v: { id: string; kind: 'resume' | 'start'; name?: string; 
   // session's later restarts and switches come back in this window (the `pane` transport). -Hosted: this
   // window exists to host them (its pane file says hosted, so a move out of it goes to placement.json's place first); only this
   // script passes it, so a -Wrapper run by hand keeps a profile's ways. Then Remote Control and the first
-  // prompt, as the launch asked: the name checked (AREA_NAME), the file by its path, never its text;
-  // claude-launch.ps1 checks both again, reads the file, and gives claude its text once. The by-hand lines
-  // name neither: they are a way back into the conversation, and a prompt goes once, by the launch.
-  const asked = `${v.remoteControl === undefined ? '' : v.remoteControl === true ? ' -RemoteControl' : ' -RemoteControl $rcName'}${v.promptFile === undefined ? '' : ' -PromptFile $promptFile'}`
+  // prompt, as the launch asked: Remote Control always under its name (checked, AREA_NAME), the file by its
+  // path, never its text; claude-launch.ps1 checks both again, reads the file, and gives claude its text once.
+  // The by-hand lines name neither: they are a way back into the conversation, and a prompt goes once, by the launch.
+  const asked = `${v.remoteControl === undefined ? '' : ' -RemoteControl $rcName'}${v.promptFile === undefined ? '' : ' -PromptFile $promptFile'}`
   const runs = resume ? `& $launchPath -Resume $id -Dir $folder -ConfigDir $configDirs${leftArgs} -Wrapper -Hosted${asked}` : `& $launchPath -Start $id -Name $name -Dir $folder -ConfigDir $configDirs -Wrapper -Hosted${asked}`
   return [
     // The window began: its launch's start signal, set first, before anything that could fail or wait. The
@@ -5024,7 +5114,7 @@ function windowScript(v: { id: string; kind: 'resume' | 'start'; name?: string; 
     `$launchPath = ${literal(launchScriptPath(v.state))}`,
     `$handPath = ${literal(launchHandPath(v.state))}`,
     `$stateDir = ${literal(v.state)}`,
-    ...(typeof v.remoteControl === 'string' ? [`$rcName = '${v.remoteControl}'`] : []),
+    ...(v.remoteControl === undefined ? [] : [`$rcName = '${v.remoteControl}'`]),
     ...(v.promptFile === undefined ? [] : [`$promptFile = ${literal(v.promptFile)}`]),
     ...GET_SHA256,
     ...RELEASE_CLAIM,
@@ -5456,14 +5546,16 @@ export function launchScriptText(input: LaunchInput): string {
           `$placed = '${transport} ${v.label ?? ''}'`,
         ]
   const leftField = input.left === undefined ? '' : 'size' in input.left ? `; left = [ordered]@{ size = ${input.left.size}; mtime = ${input.left.mtime} }` : `; left = [ordered]@{ exitAt = ${input.left.exitAt} }`
-  /** The slot's record: the conversation, its folder, when, the config folders the runner's re-check also reads, the launcher it runs by this release's pin (put in place below, before the record), and a left record's stat. */
+  /** Remote Control's name (checked, AREA_NAME), which the slot runner hands claude-launch.ps1 as -RemoteControl <name>. */
+  const rcField = v.remoteControl === undefined ? '' : `rc = '${v.remoteControl}'; `
+  /** The slot's record: the conversation, its folder, when, Remote Control's name, the config folders the runner's re-check also reads, the launcher it runs by this release's pin (put in place below, before the record), and a left record's stat. */
   const writeRecord = [
     // The slot asked for, by the path built from its checked id; or, for 'auto', the slot found here,
     // whose id the script made of two numbers.
     where !== 'auto' && 'slot' in where ? `$final = ${literal(slotRecordPath(v.state, where.slot))}` : '$final = Join-Path $state ("slots\\" + $slot["id"] + ".next.json")',
     input.kind === 'start'
-      ? `$text = [ordered]@{ v = 1; start = $id; name = '${input.name}'; folder = $folder; at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); configDirs = [object[]]$configDirs; launcher = '${LAUNCH_SCRIPT_SHA256}' } | ConvertTo-Json -Compress`
-      : `$text = [ordered]@{ v = 1; resume = $id; folder = $folder; at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); configDirs = [object[]]$configDirs; launcher = '${LAUNCH_SCRIPT_SHA256}'${leftField} } | ConvertTo-Json -Compress -Depth 3`,
+      ? `$text = [ordered]@{ v = 1; start = $id; name = '${input.name}'; folder = $folder; at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); ${rcField}configDirs = [object[]]$configDirs; launcher = '${LAUNCH_SCRIPT_SHA256}' } | ConvertTo-Json -Compress`
+      : `$text = [ordered]@{ v = 1; resume = $id; folder = $folder; at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); ${rcField}configDirs = [object[]]$configDirs; launcher = '${LAUNCH_SCRIPT_SHA256}'${leftField} } | ConvertTo-Json -Compress -Depth 3`,
     // A slot elsewhere: CreateNew, so that of a switch and a launch racing for it, one wins, and a record
     // already there refuses; the runner reads it only once this handle lets go. This pane's own: whole, by
     // a move or a replace (a withdrawn record of its own may sit there until claude exits).
@@ -5594,14 +5686,18 @@ export function launchScriptText(input: LaunchInput): string {
             : []),
     ...wtCheck,
     // A tab whose ticket names more than one config folder, or carries a left record's stat, needs the
-    // wrapper of pane file version 3, whose last look reads them: read here, whatever the caller judged
-    // (a wrapper of version 2 reads its own config folder alone and checks no left record).
-    ...(where !== 'auto' && 'pane' in where && (v.configDirs.length > 1 || input.left !== undefined)
+    // wrapper of pane file version PANE_LOOKS_VERSION or later, whose last look reads them; one whose ticket
+    // carries Remote Control's name, the wrapper of version PANE_VERSION, which passes it beside its resume:
+    // read here, whatever the caller judged (a wrapper of version 2 reads its own config folder alone and
+    // checks no left record; one of version 3 passes no Remote Control name).
+    ...(where !== 'auto' && 'pane' in where && (v.configDirs.length > 1 || input.left !== undefined || v.remoteControl !== undefined)
       ? [
           `$paneFile = ${literal(panePath(v.state, where.pane.token) ?? '')}`,
           '$paneV = $null',
           'try { $paneDoc = [IO.File]::ReadAllText($paneFile) | ConvertFrom-Json; if ($paneDoc.v -is [ValueType]) { $paneV = [long]$paneDoc.v } } catch { $paneV = $null }',
-          `if ($null -eq $paneV -or $paneV -lt ${PANE_VERSION}) { Refuse 'pane' ($tool + ': this tab' + [char]39 + 's claude wrapper is not of pane file version ${PANE_VERSION}, whose last look reads every config folder its ticket names and checks a left record, and this move needs that: copy the current claude-wrapper.ps1 into place') }`,
+          v.remoteControl === undefined
+            ? `if ($null -eq $paneV -or $paneV -lt ${PANE_LOOKS_VERSION}) { Refuse 'pane' ($tool + ': this tab' + [char]39 + 's claude wrapper is not of pane file version ${PANE_LOOKS_VERSION}, whose last look reads every config folder its ticket names and checks a left record, and this move needs that: copy the current claude-wrapper.ps1 into place') }`
+            : `if ($null -eq $paneV -or $paneV -lt ${PANE_VERSION}) { Refuse 'pane' ($tool + ': this tab' + [char]39 + 's claude wrapper is not of pane file version ${PANE_VERSION}, which passes the Remote Control name beside its resume, and this move turns Remote Control on under one: copy the current claude-wrapper.ps1 into place') }`,
         ]
       : []),
     // A window's interpreter, and a Group Policy execution policy that would stop its script's file: refused
@@ -6111,6 +6207,8 @@ export type PickOptions = {
   readonly configCount: number
   /** Whether the verdict rests on a left record (it waived L3 and L5). */
   readonly needsLeft: boolean
+  /** Whether the launch turns Remote Control on under a name: a tab whose claude wrapper is older than pane file version PANE_VERSION passes none on its resume (paneRemote). */
+  readonly remoteControl?: boolean
   /** The placement's section: `restart` for self-restart, else `launch`. */
   readonly using?: 'launch' | 'restart'
   /** This tab's stamp, as its environment says (`same`, and a tab's label). */
@@ -6191,7 +6289,8 @@ function placedLegs(probe: Probe, placement: Placement | null, opts: PickOptions
  *
  * Two are required, never defaulted, so a caller can't leave out what weakens a tab's last look:
  * `configCount` (1 to 8), and `needsLeft`, whether the verdict rests on a left record. The launch itself
- * refuses a tab of pane file version 2 for either all the same. Throws on a count that isn't 1 to 8. A launch
+ * refuses a tab of pane file version 2 for either all the same. `remoteControl` passes over a tab whose wrapper
+ * passes no Remote Control name (paneRemote); the launch refuses one all the same. Throws on a count that isn't 1 to 8. A launch
  * of another process names `configDir`, `now` and `workspace` too, or it throws: with no workspace, idleSlots
  * would pass over a tagged slot and the placed legs take a tagged tab or window instead.
  */
@@ -6201,7 +6300,7 @@ export function pickLaunchTransport(probe: Probe, placement: Placement | null, o
   const notIdle: LaunchPick = { wait: 'input', why: INPUT_REFUSALS.unread }
   if (opts.replacing) {
     const tab = opts.pane
-    const paneOk = tab !== undefined && PANE_TOKEN.test(tab.token) && paneFallback(probe, tab.pane) === undefined && paneReads(tab.pane, opts.configCount) === undefined && (!opts.needsLeft || paneNoLeft(tab.pane) === undefined)
+    const paneOk = tab !== undefined && PANE_TOKEN.test(tab.token) && paneFallback(probe, tab.pane) === undefined && paneReads(tab.pane, opts.configCount) === undefined && (!opts.needsLeft || paneNoLeft(tab.pane) === undefined) && (opts.remoteControl !== true || paneRemote(tab.pane) === undefined)
     // A window a launch opened (its wrapper hosted, the pane file says): the places placement.json names
     // come first, so a session that landed in a plain window only because its tab or named window was
     // refused goes back to it; this window is the fallback, before a new one. A tab you typed `claude`
@@ -6589,9 +6688,10 @@ export function claimCheckScript(input: { readonly stateDir: string; readonly id
 // The claude wrapper (tools/claude-wrapper/claude-wrapper.ps1) is a `claude` function in the
 // person's PowerShell profile. Each time `claude` is typed it gives claude.exe a fresh token,
 // CLAUDE_PANE_TOKEN (a lowercase UUID), and writes a pane file, panePath(state, token):
-// `{ "v": 3, "pid": <its PowerShell's process id>, "started": "<that process's start, a FILETIME>" }`.
+// `{ "v": 4, "pid": <its PowerShell's process id>, "started": "<that process's start, a FILETIME>" }`.
 // When claude exits, it looks for the ticket, paneTicketPath(state, token), deletes it before
-// anything else, and runs `claude --resume <id>` in that tab only when the ticket holds: the rules of
+// anything else, and runs `claude --resume <id>` in that tab (with `--remote-control <name>` when the
+// ticket names Remote Control's name, `rc`) only when the ticket holds: the rules of
 // checkPaneTicket, and on disk, its folder is there, its project holds the conversation's transcript,
 // and the claim lock on the conversation names the ticket's claim (`by`); then, at most 30 resumes within
 // any hour and never a fourth within 30 seconds; and last, right before claude runs, the same last look the slot
@@ -6602,22 +6702,24 @@ export function claimCheckScript(input: { readonly stateDir: string; readonly id
 //
 // The token is no secret (it names the pane file, and every process under claude has it), so the
 // claim and the last look are what keep a ticket from putting a second process on a conversation.
-// The plugins write a ticket only for a pane file of version 3, the wrapper that makes those checks
-// and reads the ticket's config folders, or of version 2 (the wrapper before that, which reads its
-// own config folder alone) when the launch reads that one config folder alone (paneReads); an older
-// or edited one gets a new window. And only when the pane file's process is this claude.exe's own
-// parent (paneFallback): a claude started under another one inherits the token, but its parent is a
-// tool's shell, and it gets a new window as before.
+// The plugins write a ticket for a pane file of version 4, the wrapper that makes those checks, reads
+// the ticket's config folders and passes its Remote Control name; of version 3 (the wrapper before
+// that, which passes no Remote Control name) when the move turns Remote Control on under no name
+// (paneRemote); or of version 2 (the one before that, which reads its own config folder alone) when the
+// launch reads that one config folder alone as well (paneReads); an older or edited one gets a new
+// window. And only when the pane file's process is this claude.exe's own parent (paneFallback): a
+// claude started under another one inherits the token, but its parent is a tool's shell, and it gets a
+// new window as before.
 
 /**
  * The claude wrapper's pane file: the PowerShell that runs claude, by its process id and its start (a
- * FILETIME as an exact decimal string), and the wrapper's version: 3 reads every config folder a
- * ticket names at its last look, 2 its own alone.
+ * FILETIME as an exact decimal string), and the wrapper's version: 4 passes a ticket's Remote Control
+ * name beside its resume; 3 and 4 read every config folder a ticket names at their last look, 2 its own alone.
  */
 export type Pane = {
   readonly pid: number
   readonly started: string
-  readonly v: 2 | 3
+  readonly v: 2 | 3 | 4
   /**
    * The wrapper is hosted by claude-launch.ps1 -Wrapper -Hosted in a window a launch opened (`"hosted": true` in the
    * file), not typed at a prompt: a move out of it goes first to the place placement.json names, when it
@@ -6626,11 +6728,14 @@ export type Pane = {
   readonly hosted?: true
 }
 
-/** The pane file's version that the current claude wrapper writes: the claim check, the last look, and the ticket's config folders read. */
-export const PANE_VERSION = 3
+/** The pane file's version that the current claude wrapper writes: the claim check, the last look, the ticket's config folders read, and its Remote Control name passed beside the resume. */
+export const PANE_VERSION = 4
+
+/** The pane file's version from which the wrapper's last look reads every config folder its ticket names and checks its left record. */
+export const PANE_LOOKS_VERSION = 3
 
 /**
- * A pane file's text, checked: `{ v: 3, pid, started }`, or version 2's; `why` naming what it isn't.
+ * A pane file's text, checked: `{ v: 4, pid, started }`, or version 3's or 2's; `why` naming what it isn't.
  * Version 1 is a wrapper without the claim check and the last look: no ticket for it.
  */
 export function parsePane(text: string): Pane | { readonly why: string } {
@@ -6643,17 +6748,28 @@ export function parsePane(text: string): Pane | { readonly why: string } {
   if (isRecord(raw) && raw.v === 1) {
     return { why: "this tab's claude wrapper is an older one (its pane file is version 1), which checks neither the claim nor whether the conversation is open: copy the current claude-wrapper.ps1 into place" }
   }
-  if (!isRecord(raw) || (raw.v !== PANE_VERSION && raw.v !== 2) || !isPid(raw.pid) || !isTicks(raw.started)) return { why: "this tab's pane file is not { v: 3, pid, started }" }
-  return { pid: raw.pid as number, started: raw.started as string, v: raw.v as 2 | 3, ...(raw.hosted === true ? { hosted: true as const } : {}) }
+  if (!isRecord(raw) || (raw.v !== PANE_VERSION && raw.v !== 3 && raw.v !== 2) || !isPid(raw.pid) || !isTicks(raw.started)) return { why: "this tab's pane file is not { v: 4, pid, started }" }
+  return { pid: raw.pid as number, started: raw.started as string, v: raw.v as 2 | 3 | 4, ...(raw.hosted === true ? { hosted: true as const } : {}) }
+}
+
+/**
+ * Why the claude wrapper's tab can't take a move that turns Remote Control on under a name, or undefined
+ * when it can: the wrapper of pane file version PANE_VERSION passes the ticket's `rc` as --remote-control
+ * <name> beside its --resume; an older one resumes with --resume alone, and Remote Control would come
+ * back under whatever title Claude Code gives it.
+ */
+export function paneRemote(pane: Pane): string | undefined {
+  if (pane.v >= PANE_VERSION) return undefined
+  return `this tab's claude wrapper is an older one (its pane file is version ${pane.v}), which passes no Remote Control name on its resume, and this move turns Remote Control on under the session's name: copy the current claude-wrapper.ps1 into place`
 }
 
 /**
  * Why the claude wrapper's tab can't take a launch whose last look must read `configCount` config
  * folders, or undefined when it can: a wrapper of pane file version 2 reads its own config folder
- * alone, so it takes a launch that reads that one alone; version 3 reads every one the ticket names.
+ * alone, so it takes a launch that reads that one alone; version 3 and later read every one the ticket names.
  */
 export function paneReads(pane: Pane, configCount: number): string | undefined {
-  if (pane.v >= 3 || configCount <= 1) return undefined
+  if (pane.v >= PANE_LOOKS_VERSION || configCount <= 1) return undefined
   return `this tab's claude wrapper is an older one (its pane file is version 2), whose last look reads its own config folder alone, and this move reads ${configCount}: copy the current claude-wrapper.ps1 into place`
 }
 
@@ -6662,7 +6778,7 @@ export function paneReads(pane: Pane, configCount: number): string | undefined {
  * undefined when it can: version 3 checks the transcript against the ticket's `left` at its last look.
  */
 export function paneNoLeft(pane: Pane): string | undefined {
-  if (pane.v >= 3) return undefined
+  if (pane.v >= PANE_LOOKS_VERSION) return undefined
   return "this tab's claude wrapper is an older one (its pane file is version 2), whose last look doesn't check a left record, and this move rests on one (a return trip soon after a switch): copy the current claude-wrapper.ps1 into place"
 }
 
@@ -6719,13 +6835,18 @@ export type PaneTicket = {
   readonly configDirs?: readonly string[]
   /** A left record's stat, when the switch rests on one: the wrapper's last look checks the transcript against it (LEFT_RECHECK). */
   readonly left?: LeftStat
+  /**
+   * Remote Control's name (AREA_NAME), when the move turns it on: the wrapper of pane file version PANE_VERSION
+   * passes it as --remote-control <name> beside its --resume, so the session connects under it from its first connect.
+   */
+  readonly rc?: string
 }
 
 
 /**
  * Why the claude wrapper doesn't use a ticket, each as it prints it, in the order it checks them; it
- * checks the last three on disk, past checkPaneTicket. Then come its caps, and last the re-check
- * (RECHECK), whose words are the slot runner's and the window's.
+ * checks the folder's being there, the transcript and the lock on disk, past checkPaneTicket. Then come
+ * its caps, and last the re-check (RECHECK), whose words are the slot runner's and the window's.
  */
 export const PANE_WHY = {
   json: 'it is not a JSON object',
@@ -6738,6 +6859,7 @@ export const PANE_WHY = {
   dir: 'its folder is not an existing folder',
   configs: 'its config folders are not absolute folders',
   left: "its left record's stat is not a size and a time, or an exit time",
+  rc: 'its Remote Control name is not a session name',
   transcript: "no transcript of it is under its folder's project",
   lock: 'the claim lock on that conversation does not name this ticket',
 } as const
@@ -6753,7 +6875,7 @@ const TICKET_DIR_UNSAFE = /[\u0000-\u001f"'\u2018-\u201e]/
  * number within the last 120 seconds (and not more than 5 seconds ahead); `dir` a drive-absolute
  * folder with no quote or control character; `configDirs`, when there, a list of 1 to 8 such folders
  * (each at most 240 characters); `left`, when there, `{ size, mtime }` or `{ exitAt }` in whole
- * numbers and nothing else. The wrapper then checks on disk that `dir` is there,
+ * numbers and nothing else; `rc`, when there, a session name (AREA_NAME). The wrapper then checks on disk that `dir` is there,
  * that its project, in its own config folder, holds `<resume>.jsonl` (by name; it never reads it),
  * and that the claim lock on `resume` names `by`; then its caps; and right before claude runs, RECHECK,
  * then with `left` LEFT_RECHECK.
@@ -6782,6 +6904,9 @@ export function checkPaneTicket(text: string, token: string, now: number): { rea
   const absent = raw.left === undefined || raw.left === null
   const left = absent ? undefined : ticketLeft(raw.left)
   if (!absent && left === undefined) return { why: PANE_WHY.left }
+  // No Remote Control name, or null, as the wrapper reads it ($null): --resume alone.
+  const rc = raw.rc === undefined || raw.rc === null ? undefined : raw.rc
+  if (rc !== undefined && (typeof rc !== 'string' || !AREA_NAME.test(rc))) return { why: PANE_WHY.rc }
   return {
     ticket: {
       v: 1,
@@ -6792,6 +6917,7 @@ export function checkPaneTicket(text: string, token: string, now: number): { rea
       at: raw.at as number,
       ...(dirs === undefined ? {} : { configDirs: dirs as string[] }),
       ...(left === undefined ? {} : { left }),
+      ...(rc === undefined ? {} : { rc: rc as string }),
     },
   }
 }
@@ -6826,6 +6952,7 @@ export function paneTicket(input: PaneTicketInput): string {
     at: input.at,
     ...(input.configDirs === undefined ? {} : { configDirs: input.configDirs }),
     ...(input.left === undefined ? {} : { left: 'size' in input.left ? { size: input.left.size, mtime: input.left.mtime } : { exitAt: input.left.exitAt } }),
+    ...(input.rc === undefined ? {} : { rc: input.rc }),
   })
   const checked = checkPaneTicket(text, input.token, input.at)
   if ('why' in checked) throw new Error(`not a ticket the claude wrapper takes: ${checked.why}`)

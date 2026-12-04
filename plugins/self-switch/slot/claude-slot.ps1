@@ -1,7 +1,7 @@
 # claude-slot.ps1: a Windows Terminal pane that runs Claude Code, and runs it again here when told to.
 #
 # Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-slot.ps1). Slot runner
-# version 2. Copy it, unchanged, to %LOCALAPPDATA%\claude-self-tools\claude-slot.ps1, and give a Windows
+# version 3. Copy it, unchanged, to %LOCALAPPDATA%\claude-self-tools\claude-slot.ps1, and give a Windows
 # Terminal profile this command line (the layout script, claude-layout.ps1, makes such tabs too):
 #
 #   powershell.exe -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File "%LOCALAPPDATA%\claude-self-tools\claude-slot.ps1" -Idle
@@ -50,6 +50,8 @@
 #   script; it hands that file to claude-launch.ps1 -PromptFile, which reads and checks it, and deletes it once claude
 #   has ended, or when this tab refuses (its checks, or a launcher of another hash). The path is built from -Claim,
 #   never read off the command line.
+# - With -RemoteControl <name> as well: Remote Control on, under that name (a session name: lowercase letters,
+#   digits and hyphens), from the first connect; it hands claude-launch.ps1 -RemoteControl <name>.
 # - When Claude Code exits, it looks for the record a switch, a restart or a launch left for this pane:
 #   slots\<pid>-<created>.next.json, where <pid> is this script's process id and <created> its creation
 #   time (a FILETIME), so a record names one run of one pane. It deletes the record before anything else,
@@ -61,7 +63,8 @@
 #   folder must be the conversation's own, no running Claude Code holds the conversation, and with a left
 #   record's stat its transcript is unchanged since; then claude --resume <id> in that folder. A `start`
 #   record names a name too, and its id must be new on this machine; then
-#   claude --session-id <id> --name <name> in that folder.
+#   claude --session-id <id> --name <name> in that folder. A record's `rc`, when it has one, is a session
+#   name, and Remote Control comes on under it from the first connect (claude-launch.ps1 -RemoteControl <name>).
 # - Its own floor and cap, whatever a record or an argument says: before a start, or a -Resume, free
 #   memory of at least limits.minFreeGb (default 5) and fewer Claude Codes running than
 #   limits.maxSessions (default 12), from placement.json beside this script; before a `resume` record
@@ -74,10 +77,10 @@
 # - With no record it waits: Enter starts a new Claude Code here, and a record that arrives meanwhile is
 #   honoured (it looks every 200 ms). Ctrl+C leaves the slot, at a PowerShell prompt.
 #
-# It passes claude no other argument: no permission flag of any kind. A resumed session starts in the
-# mode a new session would.
+# It passes claude no other argument but --remote-control <name>, when a record or -RemoteControl names
+# one: no permission flag of any kind. A resumed session starts in the mode a new session would.
 
-param([switch]$Idle, [string]$Start, [string]$Name, [string]$Resume, [string]$WaitFor, [string]$ConfigDirs, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [string]$Launcher, [string]$Claim, [string]$Place, [switch]$Prompt)
+param([switch]$Idle, [string]$Start, [string]$Name, [string]$Resume, [string]$WaitFor, [string]$ConfigDirs, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [string]$Launcher, [string]$Claim, [string]$Place, [switch]$Prompt, [string]$RemoteControl)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -476,6 +479,8 @@ function Get-Next($keyed) {
       else { $why = 'its left record''s stat is not a size and a time, or an exit time' }
     }
   }
+  # Remote Control under a session name, when the move turns it on: the record's `rc`, handed to the launcher alone.
+  if ($null -eq $why -and $null -ne $record.rc -and ($record.rc -isnot [string] -or $record.rc -cnotmatch $AreaName)) { $why = 'its Remote Control name is not a session name' }
   # Its own floor and cap: a start adds a process; a resume record replaces one.
   if ($null -eq $why) { $why = Get-FloorWhy $isStart }
   $dirs = Join-Dirs $(if ($null -ne $record) { @($record.configDirs) } else { @() })
@@ -497,6 +502,7 @@ function Get-Next($keyed) {
   $run = @{ Launcher = $record.launcher; Claim = ('slot:' + $slotId); Dir = $record.folder }
   if ($dirs.Count -gt 1) { $run.ConfigDir = @($dirs[1..($dirs.Count - 1)]) }
   if ($isStart) { $run.Start = $id; $run.Name = $record.name } else { $run.Resume = $id; foreach ($k in $leftArgs.Keys) { $run[$k] = $leftArgs[$k] } }
+  if ($null -ne $record.rc) { $run.RemoteControl = $true; $run.RemoteControlName = $record.rc }
   return $run
 }
 
@@ -546,6 +552,8 @@ function Get-Asked {
   if ($null -eq $why -and $Start -and $Name -cnotmatch $AreaName) { $why = '-Start takes -Name: lowercase letters, digits and hyphens' }
   if ($null -eq $why -and $Launcher -cnotmatch $Sha256) { $why = 'it names no launcher by its SHA-256 (-Launcher), so a plugin older than this slot runner opened it: update the plugins, then launch it again' }
   if ($null -eq $why -and $Claim -cnotmatch $LaunchClaim) { $why = 'it names no claim of its own (-Claim), so a plugin older than this slot runner opened it: update the plugins, then launch it again' }
+  # Remote Control under a session name (-RemoteControl), handed to the launcher alone.
+  if ($null -eq $why -and $RemoteControl -and $RemoteControl -cnotmatch $AreaName) { $why = '-RemoteControl takes a session name: lowercase letters, digits and hyphens' }
   # A first prompt (#91): its launch's own file, by this tab's -Claim, never a path off the command line; claude-launch.ps1
   # reads and checks it. Built whenever -Claim is a launch's, so a refusal below deletes it too.
   $promptPath = $null
@@ -619,6 +627,7 @@ function Get-Asked {
   if ($dirs.Count -gt 1) { $run.ConfigDir = @($dirs[1..($dirs.Count - 1)]) }
   if ($Start) { $run.Start = $id; $run.Name = $Name } else { $run.Resume = $id; foreach ($k in $leftArgs.Keys) { $run[$k] = $leftArgs[$k] } }
   if ($null -ne $promptPath) { $run.PromptFile = $promptPath }
+  if ($RemoteControl) { $run.RemoteControl = $true; $run.RemoteControlName = $RemoteControl }
   return $run
 }
 
@@ -686,7 +695,7 @@ function Start-Claude($run) {
 }
 
 try {
-  if ($Start -or $Resume -or $Name -or $WaitFor -or $Launcher -or $Claim -or $Place -or $Prompt) {
+  if ($Start -or $Resume -or $Name -or $WaitFor -or $Launcher -or $Claim -or $Place -or $Prompt -or $RemoteControl) {
     # Its own window first, when its launch asked (#91): before anything that waits, so that launch's next tab comes after it.
     if ($Place) { Send-PlaceWord (Set-OwnPlace) }
     # A tab that waits to run what it was opened for is no idle slot: a launch's record would lie unread until

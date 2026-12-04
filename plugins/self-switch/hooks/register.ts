@@ -41,6 +41,11 @@
 // named window, or its named window, each running the slot runner, which waits for this process to exit;
 // else, or where Windows Terminal or the slot runner isn't up to it, the plain window. A bad file means
 // no placement, said in the log.
+// Remote Control goes with the session: when it reads connected, or the setting for all sessions is on, the
+// slot's record, the tab's ticket and the window turn it on in the process they place, under the session's kept
+// custom title (self-remote-control's `title`, read here, never written) when that title is a session name; a tab
+// whose wrapper passes no name on its resume (pane file version 3) is passed over for it (remoteOf). In place, the
+// process and its Remote Control carry on. Never --name beside --resume.
 // The final command (/resume or /exit) goes through the trampoline when GO_VIA says so (it ships as
 // 'direct'): a command of this plugin's own, self-switch-go, whose hook never reads `next` and checks
 // again when the engine dequeues it; a turn that came first stands the switch down.
@@ -152,8 +157,12 @@ import {
   placeAfter,
   paneNoLeft,
   paneReads,
+  paneRemote,
   paneTicketPath,
   readPane,
+  readRemoteControl,
+  remoteAtMove,
+  remoteTitle,
   type Baseline,
   checkTrees,
   CLAIM_CHECK_LIVE,
@@ -208,6 +217,8 @@ const folderKey = { plugin: 'self-switch', key: 'folder' } as const
 const cancelsKey = { plugin: 'self-switch', key: 'cancels' } as const
 /** launch_sessions' go, while one waits for the person or lasts (input-go.ts). */
 const inputGoKey = { plugin: 'self-switch', key: 'inputGo' } as const
+/** The session's kept custom title: self-remote-control's own value, read here and never written (any plugin reads any value). */
+const keptTitle = { plugin: 'self-remote-control', key: 'title' } as const
 
 /** After this many cancels in a row by a new turn, the row says the session is busy. */
 const BUSY_AFTER = 3
@@ -1113,6 +1124,24 @@ async function probe($: EngineInterface, ctx: Context, to: string): Promise<Prob
 }
 
 /**
+ * Remote Control at this switch: the name it comes up under in the process a slot, a tab or a window places for
+ * the conversation switched to, from its first connect, or why none. The session's kept custom title
+ * (self-remote-control's `title`, read here, never written): the name stays with the session as it moves, when it
+ * is a session name and the session reads connected now or the setting for all sessions is on (remoteTitle,
+ * remoteAtMove). Read the title first: with no name to give, Remote Control isn't read at all.
+ */
+async function remoteOf($: EngineInterface): Promise<{ readonly name: string } | { readonly none: string }> {
+  let title: unknown
+  try {
+    title = (await $.state.get(keptTitle)).value
+  } catch {
+    title = undefined
+  }
+  const named = remoteTitle(title)
+  return 'none' in named ? named : remoteAtMove(named.name, await readRemoteControl($))
+}
+
+/**
  * One run of the shared launcher (launch, machine.ts): it checks this is the claude.exe the probe
  * judged, takes the claim the probe took again for this launch, and places it (this pane's slot's
  * record, this tab's ticket, a tab or a named window, or a new window). Why it wasn't placed, the refusal's
@@ -1418,7 +1447,12 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
   // PowerShell is this claude.exe's own parent, on the probe that judged, and its last look reads every
   // config folder this switch reads (a wrapper of pane file version 2 reads its own alone).
   const tab = await tabOf($, ctx.state)
-  const picked = pickTransport(found, ctx.own, to, beat?.folder === '' ? undefined : beat?.folder, tab !== undefined && 'pane' in tab ? tab : undefined, ctx.configDirs.length)
+  // Remote Control under the session's own name in the process a slot, a tab or a window places, from its first
+  // connect, when it is on: a tab whose claude wrapper passes no name on its resume is passed over for it. An
+  // in-place move keeps this process, and its Remote Control with it.
+  const remote = await remoteOf($)
+  const rcName = 'name' in remote ? remote.name : undefined
+  const picked = pickTransport(found, ctx.own, to, beat?.folder === '' ? undefined : beat?.folder, tab !== undefined && 'pane' in tab ? tab : undefined, ctx.configDirs.length, rcName !== undefined)
   if ('refusal' in picked) return held(picked.refusal)
   // A left record waives L3 and L5 only where the last look checks the transcript against it: in place,
   // in a slot (a verified runner is version 2), in a tab or the window, and in a tab whose claude wrapper
@@ -1431,7 +1465,7 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
   // because its tab or named window was refused goes back to one. A tab you typed `claude` in keeps it.
   const hostedLegs: readonly LaunchWhere[] | undefined = (() => {
     if (picked.transport !== 'pane' || tabNoLeft !== undefined || tab === undefined || !('pane' in tab) || tab.pane.hosted !== true || ctx.placement === null) return undefined
-    const placed = pickLaunchTransport(found, ctx.placement, { replacing: true, using: 'launch', configCount: ctx.configDirs.length, needsLeft: restsOnLeft, title: resumeTitle(to), folder: picked.folder, pane: tab })
+    const placed = pickLaunchTransport(found, ctx.placement, { replacing: true, using: 'launch', configCount: ctx.configDirs.length, needsLeft: restsOnLeft, remoteControl: rcName !== undefined, title: resumeTitle(to), folder: picked.folder, pane: tab })
     if (!('where' in placed) || (typeof placed.where === 'object' && 'pane' in placed.where)) return undefined
     return [placed.where, ...(placed.then ?? [])]
   })()
@@ -1451,7 +1485,7 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
   const left = pick.transport === 'pane' && tab !== undefined && 'pane' in tab && paneNoLeft(tab.pane) !== undefined ? undefined : live.waived
   const own: ProcessRef | undefined = found.session === null ? undefined : { pid: found.session.pid, created: found.session.created }
   // A tab with a token that a new window is used instead of: why, for the log.
-  const tabPassed = pick.transport !== 'window' || tab === undefined ? undefined : 'why' in tab ? tab.why : (tabNoLeft ?? paneFallback(found, tab.pane) ?? paneReads(tab.pane, ctx.configDirs.length))
+  const tabPassed = pick.transport !== 'window' || tab === undefined ? undefined : 'why' in tab ? tab.why : (tabNoLeft ?? paneFallback(found, tab.pane) ?? paneReads(tab.pane, ctx.configDirs.length) ?? (rcName === undefined ? undefined : paneRemote(tab.pane)))
   // A move that ends this process (a slot, a tab, a window) ends its session crons with it (CronCreate,
   // /loop, ScheduleWakeup), and its /exit would stop to ask about one: it holds on one, or on crons
   // that can't be read (the shared reader, CronList, as self-exit's and self-restart's pre-check). A
@@ -1577,6 +1611,7 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
   // The launch, through the shared launcher, in one run: this pane's slot's record, this tab's ticket, or
   // a new window running claude-launch.ps1; each waits for this process to exit, then takes its last look.
   if (own === undefined) return undo("this session's own claude.exe wasn't found above the probe")
+  if ('none' in remote) $.ui.log(`the switch turns no Remote Control on under a name: ${remote.none}.`, { to: 'debug' })
   const base = {
     powershell: ctx.powershell,
     kind: 'resume',
@@ -1588,6 +1623,8 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
     waitForExit: own,
     tool: 'self-switch',
     deadline: (await $.clock.now()) + LAUNCH_DEADLINE_MS,
+    // Remote Control under the session's own name from its first connect, at whichever place it goes.
+    ...(rcName === undefined ? {} : { remoteControl: rcName }),
   } as const
   let record: string | undefined
   /** Where the new window went, when placement.json put it somewhere: a tab or a named window. */

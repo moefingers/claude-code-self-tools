@@ -1,7 +1,7 @@
 # claude-launch.ps1: starts Claude Code as a top-level session. The one script in
 # claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the
 # coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.
-# claude-launch version 7
+# claude-launch version 8
 #
 # Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody
 # copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\claude-self-tools,
@@ -88,8 +88,11 @@
 #    CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1 and CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1. It never
 #    touches WT_SESSION or WT_PROFILE_ID: Claude Code reads WT_SESSION to draw its prompt and its links.
 # 6. It runs claude with --resume <id>, or --session-id <id> --name <name>, or neither; then, as asked,
-#    --remote-control [<name>]; then '--' and the prompt. Never a permission flag, so the session starts
-#    in the mode a new one would. Its exit code is claude's. '--' ends claude's options: a prompt that
+#    --remote-control [<name>]; then '--' and the prompt. --name goes with --session-id alone, never
+#    beside --resume: claude --help (2.1.336) gives -n/--name and -r/--resume each alone, and nothing says
+#    the two may go together; a resume's name goes to Remote Control alone, as -RemoteControl <name>
+#    (the plugins give one whenever a resume turns Remote Control on). Never a permission flag, so the
+#    session starts in the mode a new one would. Its exit code is claude's. '--' ends claude's options: a prompt that
 #    starts with '-' is a prompt, and --remote-control or --resume, whose values may be left out, never
 #    take the prompt for theirs. The prompt is one argument built by the C runtime's quoting rules (the
 #    whole in double quotes, each '"' as '\"', a run of backslashes before one, or at the end, doubled),
@@ -109,9 +112,9 @@
 #    ticket the wrapper doesn't use ends this script with exit 3, the reason left for the window that
 #    ran it ($ClaudeLaunchUnused), which records it and stays open; $ClaudeLaunchLast names the
 #    conversation the wrapper resumed last, for the window's closing lines. The wrapper gives these
-#    arguments to its first claude alone: a restart or a switch it takes later runs claude --resume <id>
-#    and nothing more, so the prompt and --remote-control are sent once. (Claude Code's docs say a
-#    conversation started with --remote-control has Remote Control back when it is resumed.)
+#    arguments to its first claude alone: a restart or a switch it takes later runs claude --resume <id>,
+#    with --remote-control <name> when that move's ticket names one (the session it moved had Remote
+#    Control on), and nothing more, so the prompt is sent once.
 #
 # The threat model: this script is pinned by its SHA-256 (the plugins' LAUNCH_SCRIPT_SHA256), and the
 # wrapper's copy it loads by $WrapperSha256, inside this pinned text; the bytes it hashes are the bytes
@@ -136,7 +139,7 @@ $Clear = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'C
 $Drop = 'PSExecutionPolicyPreference', 'CLAUDE_PANE_TOKEN'
 $Set = [ordered]@{ CLAUDE_CODE_FORCE_SESSION_PERSISTENCE = '1'; CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = '1' }
 # The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.
-$WrapperSha256 = '20083123ff9850af6a743373b4e5b38cc3b03500a35447166687c40fc0a09bdd'
+$WrapperSha256 = '245e33a4fe3f6abbdedd63b28bbd3faa55b6d0e204dc411856ed58229382e303'
 
 function Stop-Launch($why) {
   Write-Host ('claude-launch: ' + $why + ' Nothing was started.')
@@ -359,7 +362,8 @@ if ($PromptFile) {
 }
 # The arguments claude gets: the launch's own; Remote Control, under its name or the launch's; then '--',
 # quoted so that PowerShell hands it on (a bare -- is PowerShell's own, and a function never gets it),
-# and the prompt.
+# and the prompt. A resume gets no --name: claude --help (2.1.336) gives -n/--name and -r/--resume each
+# alone, and nothing says the two may go together; its name rides on --remote-control <name> alone.
 $claudeArgs = @()
 if ($Resume) { $claudeArgs += '--resume', $Resume } elseif ($Start) { $claudeArgs += '--session-id', $Start, '--name', $Name }
 if ($RemoteControl) {

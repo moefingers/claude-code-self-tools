@@ -12,6 +12,7 @@ import {
   launchHandPath,
   launchScriptPath,
   LAUNCH_SCRIPT_VERSION,
+  PANE_LOOKS_VERSION,
   PANE_VERSION,
   FIND_CLAUDE,
   PROMPT_CHECK,
@@ -55,6 +56,7 @@ import {
   windowScriptPath,
   windowSignalName,
   wrapperScriptPath,
+  wtTabLine,
   LAUNCH_ID,
   LAUNCH_DEADLINE_MS,
   placeAfter,
@@ -599,8 +601,8 @@ describe('the checks, the claim and the place, in one run, in that order', () =>
   })
 
   test('a ticket naming more than one config folder, or carrying a left record\'s stat, needs pane file version 3, read by the launch itself before the claim, whatever its caller judged (F4)', () => {
-    const versionRead = `if ($null -eq $paneV -or $paneV -lt ${PANE_VERSION}) { Refuse 'pane'`
-    expect(PANE_VERSION).toBe(3)
+    const versionRead = `if ($null -eq $paneV -or $paneV -lt ${PANE_LOOKS_VERSION}) { Refuse 'pane'`
+    expect(PANE_LOOKS_VERSION).toBe(3)
     const two = SCRIPTS[4]?.[1] ?? ''
     const oneLeft = launchScriptText(input({ where: { pane: { token: TOKEN } }, now: NOW, configDirs: [CONFIG], left: { exitAt: NOW - 60_000 } }))
     for (const script of [two, oneLeft]) {
@@ -609,9 +611,25 @@ describe('the checks, the claim and the place, in one run, in that order', () =>
       const read = script.indexOf(versionRead)
       expect(read).toBeGreaterThan(script.indexOf("$transport = 'pane'"))
       expect(read).toBeLessThan(script.indexOf('$taken = New-Claim $claimPath $claimText'))
+      expect(script).toContain("s claude wrapper is not of pane file version 3, whose last look reads every config folder its ticket names and checks a left record")
     }
     // One config folder and no left record: a version 2 wrapper takes it, so nothing is read.
     expect(launchScriptText(input({ where: { pane: { token: TOKEN } }, now: NOW, configDirs: [CONFIG] }))).not.toContain('$paneFile')
+  })
+
+  test('a ticket carrying Remote Control\'s name needs pane file version 4, which passes it beside its resume: read by the launch itself before the claim, whatever its caller judged', () => {
+    expect(PANE_VERSION).toBe(4)
+    const versionRead = `if ($null -eq $paneV -or $paneV -lt ${PANE_VERSION}) { Refuse 'pane' ($tool + ': this tab' + [char]39 + 's claude wrapper is not of pane file version 4, which passes the Remote Control name beside its resume, and this move turns Remote Control on under one: copy the current claude-wrapper.ps1 into place') }`
+    // One config folder and no left record: the name alone asks for the read.
+    for (const configDirs of [[CONFIG], [CONFIG, OTHER_CONFIG]]) {
+      const script = launchScriptText(input({ where: { pane: { token: TOKEN } }, now: NOW, configDirs, remoteControl: 'lane-x' }))
+      const read = script.indexOf(versionRead)
+      expect(read).toBeGreaterThan(script.indexOf("$transport = 'pane'"))
+      expect(read).toBeLessThan(script.indexOf('$taken = New-Claim $claimPath $claimText'))
+      // The ticket carries the name, last; the wrapper passes it as --remote-control <name>.
+      expect(script).toContain(`$text = '${paneTicket({ token: TOKEN, resume: T, by: LAUNCH, dir: ELSEWHERE, at: NOW, configDirs, rc: 'lane-x' })}'`)
+      expect(script).not.toContain('pane file version 3, whose last look')
+    }
   })
 
   test("this pane's slot: its runner verified (the shipped hash, the id asked for) before the claim, then the record written whole", () => {
@@ -746,6 +764,15 @@ describe('pickLaunchTransport: the coordinating note\'s order, for a launch that
     expect(paneNoLeft(PANE.pane)).toBeUndefined()
   })
 
+  test("a launch that turns Remote Control on under a name: a tab of pane file version 4, whose wrapper passes it, or this pane's slot; else a window", () => {
+    const current = { token: TOKEN, pane: { pid: 20, started: ft(1), v: 4 as const } }
+    expect(pickLaunchTransport(probeOf(), null, { replacing: true, pane: current, configCount: 1, needsLeft: false, remoteControl: true })).toEqual({ where: { pane: { token: TOKEN } } })
+    // A version 3 wrapper resumes with --resume alone: passed over for a new window when Remote Control is on, kept when it is off.
+    expect(pickLaunchTransport(probeOf(), null, { replacing: true, pane: PANE, configCount: 1, needsLeft: false, remoteControl: true })).toEqual({ where: { window: true } })
+    expect(pickLaunchTransport(probeOf(), null, { replacing: true, pane: PANE, configCount: 1, needsLeft: false })).toEqual({ where: { pane: { token: TOKEN } } })
+    expect(pickLaunchTransport(probeOf(p => inSlot(p)), null, { replacing: true, pane: PANE, configCount: 1, needsLeft: false, remoteControl: true })).toEqual({ where: { slot: SLOT } })
+  })
+
   test("a window a launch opened (its wrapper hosted): placement.json's places first when it names any, then this window; with none, this window; a tab typed in keeps its session", () => {
     const HOSTED = { token: TOKEN, pane: { ...PANE.pane, hosted: true as const } }
     const read = readPlacement(JSON.stringify({ v: 1, layout: [], restart: { prefer: ['slot', 'window'] }, launch: { prefer: ['window'], window: { name: 'claude-overflow' } } }))
@@ -822,21 +849,58 @@ describe('every path named by an id is built by one helper, which refuses any ot
   })
 })
 
-describe('launch(): Remote Control and a first prompt at launch (#63), for a plain window alone', () => {
+describe('launch(): Remote Control at launch, always under a name, at every place; a first prompt\'s file (#63), for a plain window alone', () => {
   const PROMPT = 'C:\\Users\\u\\briefs\\lane x.md'
   const RUN = '  & $launchPath -Resume $id -Dir $folder -ConfigDir $configDirs -Wrapper -Hosted'
 
-  test('the window hands claude-launch.ps1 -RemoteControl [<name>] and -PromptFile <path>, after -Wrapper -Hosted, the prompt by its path alone', () => {
-    expect(innerOf(launchScriptText(input({ remoteControl: true })))).toContain(`${RUN} -RemoteControl\r\n`)
+  test('the window hands claude-launch.ps1 -RemoteControl <name> and -PromptFile <path>, after -Wrapper -Hosted, the prompt by its path alone', () => {
+    const resumed = innerOf(launchScriptText(input({ remoteControl: 'lane-y' })))
+    expect(resumed).toContain(`${RUN} -RemoteControl $rcName\r\n`)
+    expect(resumed).toContain("\r\n$rcName = 'lane-y'\r\n")
     expect(innerOf(launchScriptText(input({ promptFile: PROMPT })))).toContain(`${RUN} -PromptFile $promptFile\r\n`)
     const both = innerOf(launchScriptText(input({ remoteControl: 'lane-y', promptFile: PROMPT })))
     expect(both).toContain(`${RUN} -RemoteControl $rcName -PromptFile $promptFile\r\n`)
     expect(both).toContain("\r\n$rcName = 'lane-y'\r\n")
     expect(both).toContain(`\r\n$promptFile = '${PROMPT}'\r\n`)
+    // A start's `true` is its own name, given by name: claude-launch.ps1 never names it for the launch.
     const start = innerOf(launchScriptText({ ...START, remoteControl: true, promptFile: PROMPT }))
-    expect(start).toContain('  & $launchPath -Start $id -Name $name -Dir $folder -ConfigDir $configDirs -Wrapper -Hosted -RemoteControl -PromptFile $promptFile\r\n')
+    expect(start).toContain('  & $launchPath -Start $id -Name $name -Dir $folder -ConfigDir $configDirs -Wrapper -Hosted -RemoteControl $rcName -PromptFile $promptFile\r\n')
+    expect(start).toContain("\r\n$rcName = 'lane-x'\r\n")
+    // No line passes a bare -RemoteControl, whatever was asked.
+    for (const script of [resumed, both, start]) expect(script).not.toMatch(/-RemoteControl(\r\n| -PromptFile)/)
     // The by-hand lines name neither: a way back into the conversation, and a prompt goes once, by the launch.
     for (const line of both.split('\r\n').filter(line => line.includes('$handPath + "'))) expect(line).not.toMatch(/RemoteControl|PromptFile|rcName|promptFile/)
+  })
+
+  test('a resume names its Remote Control: `true` throws, as a resume has no name of its own and never gets --name beside --resume', () => {
+    for (const where of [{ window: true } as const, { pane: { token: TOKEN } }]) {
+      expect(() => launchScriptText(input({ where, now: NOW, remoteControl: true }))).toThrow(/a resume's Remote Control names the session: `remoteControl` takes its name/)
+    }
+    expect(() => launchScriptText(input({ name: 'lane-x' } as Partial<LaunchInput>))).toThrow(/a resume takes no name/)
+  })
+
+  test('every place carries Remote Control\'s name: the ticket\'s rc, the record\'s rc, the tab\'s and the named window\'s -RemoteControl, the plain window\'s -RemoteControl $rcName, and \'auto\' either way', () => {
+    const named = { remoteControl: 'lane-x' }
+    // This tab: the ticket's rc, which the wrapper of pane file version 4 passes beside its resume.
+    const pane = launchScriptText(input({ where: { pane: { token: TOKEN } }, now: NOW, ...named }))
+    expect(pane).toContain(`$text = '${paneTicket({ token: TOKEN, resume: T, by: LAUNCH, dir: ELSEWHERE, at: NOW, configDirs: [CONFIG, OTHER_CONFIG], rc: 'lane-x' })}'`)
+    // This pane's slot, and an idle slot elsewhere (a resume and a start): the record's rc, which the slot runner hands on.
+    const RECORD_RC = "at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); rc = 'lane-x'; configDirs = [object[]]$configDirs; launcher = '"
+    expect(launchScriptText(input({ where: { slot: SLOT }, claim: `slot:${SLOT}`, ...named }))).toContain(`$text = [ordered]@{ v = 1; resume = $id; folder = $folder; ${RECORD_RC}${LAUNCH_SCRIPT_SHA256}' } | ConvertTo-Json -Compress -Depth 3`)
+    expect(launchScriptText(noWait({ kind: 'start', name: 'lane-x', where: { slot: SLOT }, claim: `slot:${SLOT}`, checks: { fresh: true, floor: true, input: true }, remoteControl: true }))).toContain(`$text = [ordered]@{ v = 1; start = $id; name = 'lane-x'; folder = $folder; ${RECORD_RC}${LAUNCH_SCRIPT_SHA256}' } | ConvertTo-Json -Compress`)
+    // A tab, and a named window: -RemoteControl <name> on the slot runner's line, after the launcher.
+    const tab = launchScriptText(input({ where: { tab: { window: 'claude-1', title: 'tab one' } }, claim: `launch:${T}`, ...named }))
+    expect(tab).toContain(` -Claim launch:${T} -Launcher ${LAUNCH_SCRIPT_SHA256} -RemoteControl lane-x'`)
+    const window = launchScriptText(noWait({ where: { window: { name: 'claude-overflow' } }, claim: `launch:${T}`, checks: ANOTHER, ...named }))
+    expect(window).toContain(` -Launcher ${LAUNCH_SCRIPT_SHA256} -RemoteControl lane-x'`)
+    // Its plain fallback, when Windows Terminal or the slot runner isn't there: the window's own -RemoteControl $rcName.
+    expect(innerOf(window)).toContain(' -Wrapper -Hosted -RemoteControl $rcName\r\n')
+    // 'auto': this pane's slot's record, or the window.
+    const auto = launchScriptText(input({ id: W, folder: REPO, where: 'auto', ...named }))
+    expect(auto).toContain(RECORD_RC)
+    expect(innerOf(auto)).toContain("\r\n$rcName = 'lane-x'\r\n")
+    // The tab's line: a session name only.
+    expect(() => wtTabLine({ powershell: POWERSHELL, stateDir: STATE, window: 'claude-1', title: 'tab one', folder: ELSEWHERE, run: { resume: T, claim: `launch:${T}`, remoteControl: 'Lane X' } })).toThrow(/a tab's Remote Control name is a session name/)
   })
 
   test('without them, every script is what it was: no -RemoteControl, no -PromptFile, no prompt check', () => {
@@ -890,7 +954,7 @@ describe('launch(): Remote Control and a first prompt at launch (#63), for a pla
     for (const promptFile of ['relative\\brief.md', 'C:\\a;b.md', "C:\\o'brien.md", 'C:\\a\\..\\b.md', 'C:\\a/b.md', `C:\\${'x'.repeat(240)}`]) expect(() => launchScriptText(input({ promptFile }))).toThrow(/the prompt file .+ so a launch never takes it/)
   })
 
-  test("only a plain window takes them: the claude wrapper's ticket, a slot's record, a tab, a named window and 'auto' throw", () => {
+  test("only a plain window takes a prompt's file: the claude wrapper's ticket, a slot's record, a tab, a named window and 'auto' throw; each takes Remote Control's name", () => {
     const places: [Partial<LaunchInput>, string][] = [
       [{ where: { pane: { token: TOKEN } }, now: NOW }, 'this tab'],
       [{ where: { slot: SLOT }, claim: `slot:${SLOT}` }, "this pane's slot"],
@@ -899,17 +963,16 @@ describe('launch(): Remote Control and a first prompt at launch (#63), for a pla
       [{ id: W, folder: REPO, where: 'auto' }, "'auto'"],
     ]
     for (const [place, name] of places) {
-      // The place itself is a launch it builds; only the two fields turn it away.
+      // The place itself is a launch it builds; only the prompt's file turns it away.
       expect(launchScriptText(input(place))).toContain("$ErrorActionPreference = 'Stop'")
-      for (const asked of [{ remoteControl: true as const }, { promptFile: PROMPT }]) {
-        let said = ''
-        try {
-          launchScriptText(input({ ...place, ...asked }))
-        } catch (error) {
-          said = String(error)
-        }
-        expect([name, said]).toEqual([name, expect.stringMatching(/go to a plain window \(\{ window: true \}\) alone/)])
+      expect([name, launchScriptText(input({ ...place, remoteControl: 'lane-x' })).includes('lane-x')]).toEqual([name, true])
+      let said = ''
+      try {
+        launchScriptText(input({ ...place, promptFile: PROMPT }))
+      } catch (error) {
+        said = String(error)
       }
+      expect([name, said]).toEqual([name, expect.stringMatching(/a first prompt's file at launch goes to a plain window \(\{ window: true \}\) alone/)])
     }
   })
 })

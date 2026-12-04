@@ -150,6 +150,10 @@ type Options = {
    * launch script does; one with the input check waived doesn't make it.
    */
   inputBusy?: boolean
+  /** The session's kept custom title, self-remote-control's `title` (which a switch reads, never writes); left out, never read here. */
+  title?: string | null
+  /** This session's Remote Control, by the remote-control command's description, and the setting for all sessions; left out, neither is listed here. */
+  rc?: { readonly state: 'connected' | 'not connected'; readonly forAll?: boolean }
 }
 
 /**
@@ -207,6 +211,8 @@ function engine(
     wtexe = 'wtexe yes',
     tabRefusals = [],
     inputBusy = false,
+    title,
+    rc,
   }: Options = {},
 ) {
   const runs: Run[] = []
@@ -306,6 +312,16 @@ function engine(
       hashOut = false
       return { value: { isSet: true, version } }
     })
+  }
+  // self-remote-control's kept title, as its owner keeps it; and this session's Remote Control, as the engine lists it.
+  if (title !== undefined && !perConversation) on('state.get', (_, e, next) => (e.plugin === 'self-remote-control' && e.key === 'title' ? answer({ value: { value: title, version: 1 } }) : next(e)))
+  if (rc !== undefined) {
+    on('command.list', () => ({
+      value: [{ name: 'remote-control', description: rc.state === 'connected' ? 'Disconnect Remote Control' : 'Control this session from your phone or claude.ai/code', source: 'builtin' as const }],
+    }))
+    on('config.list', () => ({
+      value: [{ key: 'remoteControl', label: 'Remote Control for all sessions', kind: 'choice', value: rc.forAll === true ? 'true' : 'false', options: ['true', 'false', 'default'], provider: { plugin: 'engine', tier: 'core' } as const, isLocked: false }],
+    }))
   }
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
@@ -781,6 +797,86 @@ describe('transports', () => {
     expect(tickets()).toEqual({})
     expect(rows(session)).toMatch(/didn't happen after all: no window opened \(the launcher exited 4: self-switch: no claude on PATH/)
   })
+})
+
+describe("Remote Control through a switch: the session's kept title carried to the conversation switched to", () => {
+  const WRAPPED = { ...WINDOWS, CLAUDE_PANE_TOKEN: TOKEN }
+  const THERE = { [`alive:${T}`]: { at: NOW - HOUR, folder: ELSEWHERE, project: 'C--work-other' } }
+  const ON = { title: 'lane-x', rc: { state: 'connected' } } as const
+  const PANE_4 = JSON.stringify({ v: 4, pid: 20, started: ft(1) })
+  const PANE_3 = JSON.stringify({ v: 3, pid: 20, started: ft(1) })
+
+  test("a new window: claude-launch.ps1 -RemoteControl with the session's own name, never --name beside --resume", async ($, on) => {
+    const { runs, commands, clock } = engine(on, { probe: machine(elsewhere), store: THERE, ...ON })
+    await $.session.start(start)
+    await switchNow($, clock)
+    const launch = runs.find(r => r.kind === 'launcher')
+    expect(launch?.script).toBe(launchScriptText(launchOf({ window: true }, ELSEWHERE, LAUNCH, { remoteControl: 'lane-x' })))
+    expect(launch?.script).toContain("$rcName = ''lane-x''")
+    expect(commands).toEqual([{ command: 'exit' }])
+  })
+
+  test("this pane's slot: its record carries rc, which the slot runner hands claude-launch.ps1", async ($, on) => {
+    const { runs, clock } = engine(on, { probe: machine(p => (elsewhere(p), inSlot(p))), store: THERE, ...ON })
+    await $.session.start(start)
+    await switchNow($, clock)
+    const slot = `20-${ft(1)}`
+    const written = runs.find(r => r.kind === 'slot')?.script
+    expect(written).toBe(launchScriptText(launchOf({ slot }, ELSEWHERE, `slot:${slot}`, { remoteControl: 'lane-x' })))
+    expect(written).toContain("rc = 'lane-x'; configDirs = [object[]]$configDirs;")
+  })
+
+  test('this tab, a wrapper of pane file version 4: its ticket carries rc', async ($, on) => {
+    const { runs, kinds, clock } = engine(on, { env: WRAPPED, pane: PANE_4, probe: machine(elsewhere), store: THERE, ...ON })
+    await $.session.start(start)
+    await switchNow($, clock)
+    expect(kinds()).toEqual(['probe', 'pane'])
+    const written = runs.find(r => r.kind === 'pane')?.script
+    expect(written).toBe(launchScriptText(launchOf({ pane: { token: TOKEN } }, ELSEWHERE, LAUNCH, { now: NOW + 500, remoteControl: 'lane-x' })))
+    expect(written).toContain('"rc":"lane-x"')
+  })
+
+  test('this tab, a wrapper of pane file version 3, which passes no name: a new window carries it, and the log says why the tab was passed over', async ($, on) => {
+    const { runs, kinds, logs, clock } = engine(on, { env: WRAPPED, pane: PANE_3, probe: machine(elsewhere), store: THERE, ...ON })
+    await $.session.start(start)
+    await switchNow($, clock)
+    expect(kinds()).toEqual(['probe', 'launcher'])
+    expect(runs.find(r => r.kind === 'launcher')?.script).toBe(launchScriptText(launchOf({ window: true }, ELSEWHERE, LAUNCH, { remoteControl: 'lane-x' })))
+    expect(logs).toContain(
+      `this tab's claude wrapper isn't used: this tab's claude wrapper is an older one (its pane file is version 3), which passes no Remote Control name on its resume, and this move turns Remote Control on under the session's name: copy the current claude-wrapper.ps1 into place. A new window resumes ${T}.`,
+    )
+  })
+
+  test('on for all sessions, not connected now: the name goes all the same', async ($, on) => {
+    const { runs, clock } = engine(on, { probe: machine(elsewhere), store: THERE, title: 'lane-x', rc: { state: 'not connected', forAll: true } })
+    await $.session.start(start)
+    await switchNow($, clock)
+    expect(runs.find(r => r.kind === 'launcher')?.script).toBe(launchScriptText(launchOf({ window: true }, ELSEWHERE, LAUNCH, { remoteControl: 'lane-x' })))
+  })
+
+  test('in place: this process, and its Remote Control, carry on; nothing is launched', async ($, on) => {
+    const { commands, kinds, clock } = engine(on, ON)
+    await $.session.start(start)
+    await switchNow($, clock)
+    expect(commands).toEqual([{ command: 'resume', args: T }])
+    expect(kinds()).toEqual(['probe', 'check'])
+  })
+
+  for (const [name, options] of [
+    ['Remote Control off', { title: 'lane-x', rc: { state: 'not connected', forAll: false } }],
+    ['a title that is no session name', { title: 'Auth refactor', rc: { state: 'connected' } }],
+    ['no kept title', { title: null, rc: { state: 'connected' } }],
+  ] as const) {
+    test(`${name}: no Remote Control name, and a wrapper of pane file version 3 keeps its tab, as before`, async ($, on) => {
+      const { runs, kinds, clock } = engine(on, { env: WRAPPED, pane: PANE_3, probe: machine(elsewhere), store: THERE, ...options })
+      await $.session.start(start)
+      await switchNow($, clock)
+      expect(kinds()).toEqual(['probe', 'pane'])
+      const written = runs.find(r => r.kind === 'pane')?.script
+      expect(written).toBe(launchScriptText(launchOf({ pane: { token: TOKEN } }, ELSEWHERE, LAUNCH, { now: NOW + 500 })))
+      expect(written).not.toMatch(/RemoteControl|"rc"/)
+    })
+  }
 })
 
 describe("the claude wrapper's tab", () => {

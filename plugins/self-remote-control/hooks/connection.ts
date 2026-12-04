@@ -4,6 +4,12 @@ import type { EngineInterface } from 'claude-code'
 
 const title = { plugin: 'self-remote-control', key: 'title' } as const
 
+/**
+ * A session name: lowercase letters, digits and hyphens, 40 at most, a letter or digit first. The shape of the
+ * name a launch gives a session (--name) and turns Remote Control on under; `reconnect` takes one alone.
+ */
+export const AREA_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/
+
 /** The remote-control command's description while this session is connected, and while it is not. */
 export const CONNECTED = 'Disconnect Remote Control'
 export const NOT_CONNECTED = 'Control this session from your phone or claude.ai/code'

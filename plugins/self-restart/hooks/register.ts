@@ -34,6 +34,12 @@
 // claude.exe's parent, the slot or the window, as before; a token's tab passed over is said in the
 // log and in the row the restarted session reads.
 //
+// Remote Control: when the session reads connected, or the setting for all sessions is on, the launch turns it on
+// in the process it places, under the session's kept custom title (self-remote-control's `title`, read here, never
+// written) when that title is a session name, so the resumed session connects under it from its first connect; a
+// tab whose wrapper passes no name on its resume (pane file version 3) is passed over for it (remoteOf, paneOf).
+// Never --name beside --resume.
+//
 // The placement: where no tab and no slot takes the restart, it follows placement.json's `restart.prefer`
 // when the file reads: a tab in this tab's own window (`same`, from the stamp CLAUDE_SELF_TOOLS_WT_WINDOW
 // in this process's environment; a hand-started tab has none, and falls through), or the placement's
@@ -95,7 +101,7 @@ import { idleWords } from './at-idle'
 import { go } from './go'
 import { launch as buildLaunch, parseLaunch, powershellPath, RELEASED, releaseScript, SESSION_ID, stateFolder, SYSTEM_ROOT } from './launcher'
 import type { AgentLike, LaunchInput, LaunchWhere, Pane, PendingKind, Placement, Probe } from './machine'
-import { goAnswer, goRun, agentsHeld, agentsWayOut, blockersText, claimOf, exitBlockers, idLag, isBusyAgent, isSafeFolder, isWindowName, LAUNCH_DEADLINE_MS, LAUNCH_RETRY_MS, LAUNCH_RUN_MS, launchFolderFault, launchFolderSaid, loadPlacement, markPending, movesConversation, oneLine, paneAfter, paneFallback, placeAfter, paneTicketPath, pickLaunchTransport, plainOutput, powershellCall, quoted, readExit, readGit, readPane, resumeTitle, runProbe, safePoint, SLOT_SCRIPT_SHA256, idPathOrNone, TAB_LABEL } from './machine'
+import { goAnswer, goRun, agentsHeld, agentsWayOut, blockersText, claimOf, exitBlockers, idLag, isBusyAgent, isSafeFolder, isWindowName, LAUNCH_DEADLINE_MS, LAUNCH_RETRY_MS, LAUNCH_RUN_MS, launchFolderFault, launchFolderSaid, loadPlacement, markPending, movesConversation, oneLine, paneAfter, paneFallback, paneRemote, placeAfter, paneTicketPath, pickLaunchTransport, plainOutput, powershellCall, quoted, readExit, readGit, readPane, readRemoteControl, remoteAtMove, remoteTitle, resumeTitle, runProbe, safePoint, SLOT_SCRIPT_SHA256, idPathOrNone, TAB_LABEL } from './machine'
 import { checkTranscript, findTranscript, isProjectOf, type Transcript, transcriptFolder } from './start-folder'
 import { type ClassicIo, classicSeen, configureClassic, keepClassic, type Move, moveBegins, moveLook, movePending, startPartner, startTaken, takeOwedStart } from './classic'
 import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './update-check'
@@ -103,6 +109,8 @@ import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './updat
 const queued = { plugin: 'self-restart', key: 'queued' } as const
 const folder = { plugin: 'self-restart', key: 'folder' } as const
 const cancelsKey = { plugin: 'self-restart', key: 'cancels' } as const
+/** The session's kept custom title: self-remote-control's own value, read here and never written (any plugin reads any value). */
+const keptTitle = { plugin: 'self-remote-control', key: 'title' } as const
 
 /** After this many cancels in a row by a new turn, the row says the session is busy. */
 const BUSY_AFTER = 3
@@ -140,7 +148,7 @@ const DESCRIPTION = [
   'Call it when a restart is the fix: the person switched accounts, changed a setting that takes effect at startup, or a plugin won\'t reload (try reload_plugins_after_turn first, if it is available). Only at a finished break: never mid-merge, mid-push or mid-task. Never on your own to clear a problem a restart doesn\'t fix.',
   'Windows only, in a session run in a terminal.',
   '`reason` (required) says why; it is recorded in the transcript. `resume` is the message that starts your first turn in the restarted session: what to check or do next. Give it whenever you have a next step of your own; leave it out only when the next step waits on someone else.',
-  'It refuses unless the session is at a safe point: while a session cron is set (delete it with CronDelete), while subagents you started are still running, while a wake-up from wake_after is pending (cancel it with cancel_wake), while anything runs under this session (a background Bash, PowerShell or Monitor job, git, a build, test or lint, a dev server or Playwright, a heavy-slot job), while a git operation is in flight in the repo, and while any of that can\'t be read; each is named with how to stop it. It refuses a second restart within 2 minutes of the last. What still ends with this process: Remote Control (with Remote Control on for all sessions, the resumed session connects again).',
+  'It refuses unless the session is at a safe point: while a session cron is set (delete it with CronDelete), while subagents you started are still running, while a wake-up from wake_after is pending (cancel it with cancel_wake), while anything runs under this session (a background Bash, PowerShell or Monitor job, git, a build, test or lint, a dev server or Playwright, a heavy-slot job), while a git operation is in flight in the repo, and while any of that can\'t be read; each is named with how to stop it. It refuses a second restart within 2 minutes of the last. What still ends with this process: Remote Control; when it is on (connected now, or on for all sessions), the resumed session connects it again under the session\'s own title from its first connect, when that title is a session name (lowercase letters, digits and hyphens).',
   "It can run only when the session is idle: Claude Code queues a plugin's command behind anything already waiting (a message typed during this turn, a background task's notification) and has no slot between turns ahead of them. A turn that starts first cancels the restart, and you are told, so nothing waiting is lost or carried into another conversation; under a nonstop stream of work and notifications it may not run for a long time, so call it again when the stream pauses.",
   idleWords(),
 ].join(' ')
@@ -324,10 +332,11 @@ async function notSafe($: EngineInterface, launch: { powershell: string; id: str
 /**
  * This tab's claude wrapper, when the restart can use it: the session carries CLAUDE_PANE_TOKEN, the
  * wrapper's pane file for it reads, and the PowerShell it names is this claude.exe's own parent on
- * `probe`, the one the safe point was judged on (paneFallback). `fallback` says why a session with a
- * token can't use its tab; undefined when it has none (it wasn't started through the wrapper).
+ * `probe`, the one the safe point was judged on (paneFallback); and, when the restart turns Remote Control
+ * on under `rcName`, the wrapper passes that name on its resume (paneRemote). `fallback` says why a session
+ * with a token can't use its tab; undefined when it has none (it wasn't started through the wrapper).
  */
-async function paneOf($: EngineInterface, launch: { id: string; cwd: string }, probe: Probe): Promise<{ readonly token: string; readonly state: string; readonly pane: Pane } | { readonly fallback: string } | undefined> {
+async function paneOf($: EngineInterface, launch: { id: string; cwd: string }, probe: Probe, rcName: string | undefined): Promise<{ readonly token: string; readonly state: string; readonly pane: Pane } | { readonly fallback: string } | undefined> {
   const token = await env($, () => $.env.get('CLAUDE_PANE_TOKEN'))
   if (token === undefined || token === '') return undefined
   const local = await env($, () => $.env.get('LOCALAPPDATA'))
@@ -342,7 +351,26 @@ async function paneOf($: EngineInterface, launch: { id: string; cwd: string }, p
     $.ui.log("this tab's claude wrapper is an older one (its pane file is version 2): a session it resumes gets no CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP, and its last look reads less. Copy the current claude-wrapper.ps1 into place.")
   }
   const passed = paneFallback(probe, pane)
-  return passed === undefined ? { token, state, pane } : { fallback: passed }
+  if (passed !== undefined) return { fallback: passed }
+  const unnamed = rcName === undefined ? undefined : paneRemote(pane)
+  return unnamed === undefined ? { token, state, pane } : { fallback: unnamed }
+}
+
+/**
+ * Remote Control at this restart: the name it comes up under in the process the restart places, from its first
+ * connect, or why none. The session's kept custom title (self-remote-control's `title`, read here, never written),
+ * when it is a session name, and the session reads connected now or the setting for all sessions is on
+ * (remoteTitle, remoteAtMove). Read the title first: with no name to give, Remote Control isn't read at all.
+ */
+async function remoteOf($: EngineInterface): Promise<{ readonly name: string } | { readonly none: string }> {
+  let title: unknown
+  try {
+    title = (await $.state.get(keptTitle)).value
+  } catch {
+    title = undefined
+  }
+  const named = remoteTitle(title)
+  return 'none' in named ? named : remoteAtMove(named.name, await readRemoteControl($))
 }
 
 /** placement.json, or null: a bad file means no placement, said in the log once. */
@@ -682,8 +710,12 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
   }
   // A turn that started while the checks above ran has taken it back, and said so.
   if (armed !== value) return
+  // Remote Control under the session's own name in the process the restart places, from its first connect, when it is on.
+  const remote = await remoteOf($)
+  const rcName = 'name' in remote ? remote.name : undefined
+  if ('none' in remote) $.ui.log(`the restart turns no Remote Control on under a name: ${remote.none}.`, { to: 'debug' })
   // This tab's claude wrapper, tried first; without a token, or with one it can't use, the launcher.
-  const pane = await paneOf($, launch, judged.probe)
+  const pane = await paneOf($, launch, judged.probe, rcName)
   const tabFallback = pane !== undefined && 'fallback' in pane ? oneLine(pane.fallback, 300) : undefined
   // Kept before the window opens: the process it starts reads it once this one has exited. This process has taken its
   // own start up: a reload of the plugin here never takes the record for a restart that arrived (#53, classic.ts).
@@ -722,7 +754,7 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
     // placement.json's tab and window, then 'auto'. The next only when one is refused for want of Windows
     // Terminal or the slot runner; past a Group Policy execution policy that stops a window's script, only
     // this tab's ticket (placeAfter): every other place runs a script file the same policy stops.
-    const legs = await restartLegs($, site.state, judged.probe, launch, pane)
+    const legs = await restartLegs($, site.state, judged.probe, launch, pane, rcName !== undefined)
     /** The place tried next (placeAfter): the ones before it are passed over. */
     let from = 0
     for (const [n, where] of legs.entries()) {
@@ -750,6 +782,8 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
           deadline: now + LAUNCH_DEADLINE_MS,
           // A named window with this tab's ticket after it (a hosted window): refused rather than a plain window.
           ...(paneAfter(legs, n) ? { noPlainFallback: true } : {}),
+          // Remote Control under the session's own name from its first connect, at whichever place it goes.
+          ...(rcName === undefined ? {} : { remoteControl: rcName }),
         }
         let call: ReturnType<typeof buildLaunch>
         try {
@@ -936,14 +970,14 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
  * wrapper hosted), placement.json's places come first when it names any, then that window again
  * (pickLaunchTransport): a session there only because its tab was refused goes back to it.
  */
-async function restartLegs($: EngineInterface, state: string, probe: Probe, launch: { readonly id: string; readonly cwd: string }, pane: { readonly token: string; readonly pane: Pane } | { readonly fallback: string } | undefined): Promise<readonly LaunchWhere[]> {
+async function restartLegs($: EngineInterface, state: string, probe: Probe, launch: { readonly id: string; readonly cwd: string }, pane: { readonly token: string; readonly pane: Pane } | { readonly fallback: string } | undefined, remoteControl: boolean): Promise<readonly LaunchWhere[]> {
   if (pane !== undefined && 'token' in pane) {
     const here: LaunchWhere = { pane: { token: pane.token } }
     if (pane.pane.hosted !== true) return [here]
     const placement = await placementOf($, state)
     if (placement === null) return [here]
     const stamp = await stampOf($)
-    const placed = pickLaunchTransport(probe, placement, { replacing: true, using: 'restart', configCount: 1, needsLeft: false, stamp, title: stamp.tab ?? resumeTitle(launch.id), folder: launch.cwd, pane: { token: pane.token, pane: pane.pane } })
+    const placed = pickLaunchTransport(probe, placement, { replacing: true, using: 'restart', configCount: 1, needsLeft: false, remoteControl, stamp, title: stamp.tab ?? resumeTitle(launch.id), folder: launch.cwd, pane: { token: pane.token, pane: pane.pane } })
     return 'wait' in placed ? [here] : [placed.where, ...(placed.then ?? [])]
   }
   if (probe.slot !== null && probe.slot.sha256 === SLOT_SCRIPT_SHA256) return ['auto']

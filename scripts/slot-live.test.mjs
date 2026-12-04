@@ -235,6 +235,41 @@ describe('the slot runner, run for real against the stub', { skip: !isWindows &&
     }
   })
 
+  test("Remote Control's name: a `resume` record's rc, and a tab's -RemoteControl, reach claude as --remote-control <name> beside --resume, never --name; a record's name of another shape is refused, and nothing runs", async () => {
+    const dirs = lab()
+    const runner = startRunner(dirs, ['-Idle'])
+    try {
+      await until(() => runner.id() !== undefined, 'the beacon')
+      const slot = runner.id()
+      const old = randomUUID()
+      transcript(dirs, old)
+      claim(dirs, old, `slot:${slot}`)
+      record(dirs, slot, { v: 1, resume: old, folder: dirs.folder, at: Date.now(), rc: 'lane-x', configDirs: [dirs.config] })
+      await until(() => runsOf(dirs).length === 1, `the run\n${runner.out()}`)
+      assert.deepEqual(runsOf(dirs)[0].args, ['--resume', old, '--remote-control', 'lane-x'])
+      await until(() => beaconOf(dirs, slot).state === 'idle', 'idle again')
+      const other = randomUUID()
+      transcript(dirs, other)
+      claim(dirs, other, `slot:${slot}`)
+      record(dirs, slot, { v: 1, resume: other, folder: dirs.folder, at: Date.now(), rc: 'Lane X', configDirs: [dirs.config] })
+      await until(() => /its Remote Control name is not a session name/.test(runner.out()), `the refusal\n${runner.out()}`)
+      assert.equal(runsOf(dirs).length, 1)
+    } finally {
+      runner.stop()
+    }
+    const id = randomUUID()
+    transcript(dirs, id)
+    const by = `launch:${randomUUID()}`
+    claim(dirs, id, by)
+    const tabbed = startRunner(dirs, ['-Resume', id, '-RemoteControl', 'lane-y', ...tab(by)])
+    try {
+      await until(() => runsOf(dirs).length === 2, `the tab's run\n${tabbed.out()}`)
+      assert.deepEqual(runsOf(dirs)[1].args, ['--resume', id, '--remote-control', 'lane-y'])
+    } finally {
+      tabbed.stop()
+    }
+  })
+
   test('a record refused: too old, a bad name, a folder with a semicolon, no claim, a claim naming another, not new (a transcript in another config folder it names), held; each said, none run', async () => {
     const dirs = lab()
     const runner = startRunner(dirs, ['-Idle'])
