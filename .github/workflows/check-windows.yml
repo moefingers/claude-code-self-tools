@@ -1,0 +1,88 @@
+# Every check of this repository, `node scripts/test-all.mjs` (README, Develop), on a Windows machine that GitHub
+# hosts: for each pull request to main, and each push to it. The plugins drive PowerShell, Windows processes and
+# Windows Terminal, so much of what the checks test runs only on Windows.
+#
+# A pull request from a fork runs its own copy of this file, so the job holds nothing to lose: a machine GitHub
+# hosts and throws away, a token that only reads this public repository, no secret, no cache, and nothing kept
+# after it.
+name: Check (Windows)
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One run at a time for each branch or pull request: a newer push cancels the run before it.
+concurrency:
+  group: check-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  check:
+    name: check (windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Node's current LTS: the repository pins no version. test-all's `node --test` expands its own patterns (21 or
+      # later), secret-run needs 22 or later on Windows, and dev-run 24 or later.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+
+      # For `claude plugin validate` and `claude plugin test`, which need no sign-in and no network: Claude Code
+      # from its stable channel, its version in the log.
+      - name: Claude Code
+        run: |
+          npm install --global @anthropic-ai/claude-code@stable
+          claude --version
+
+      # aim.py's tests run its arithmetic with these, installed as their skip line says; without them, that part
+      # skips.
+      - name: numpy and Pillow, for aim.py's tests
+        run: python -m pip install numpy pillow
+
+      # Windows PowerShell 5.1's modules as Windows ships them. The image adds about 3 GB more (Az, AWS, Microsoft
+      # Graph, SqlServer and others) in Program Files' WindowsPowerShell\Modules and in C:\Modules, and a 5.1
+      # started as the tests start it, with a fresh profile, looks through them for 20 seconds or more before its
+      # first command. They are set aside; Windows' own modules stay.
+      - name: Windows PowerShell's modules as Windows ships them
+        run: |
+          $aside = Join-Path $env:SystemDrive 'modules-aside'
+          $modules = Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules'
+          $inbox = 'Microsoft.PowerShell.Operation.Validation', 'PackageManagement', 'Pester', 'PowerShellGet', 'PSReadLine'
+          New-Item -ItemType Directory -Path $aside | Out-Null
+          Get-ChildItem -LiteralPath $modules -Directory | Where-Object Name -NotIn $inbox | Move-Item -Destination $aside
+          $machine = Join-Path $env:SystemDrive 'Modules'
+          if (Test-Path -LiteralPath $machine) { Move-Item -LiteralPath $machine -Destination (Join-Path $aside 'Modules') }
+          'Left in ' + $modules + ': ' + ((Get-ChildItem -LiteralPath $modules -Directory).Name -join ', ')
+
+      # A temporary folder as a user's own, for the checks: a long name (the image's TEMP is its 8.3 short name,
+      # which cmd.exe doesn't expand, so a folder a test makes there reads back under another name), and only this
+      # account, SYSTEM and Administrators can write in it, passed on to what is made in it (secret-run keeps its
+      # state only where no other account can write).
+      - name: A temporary folder as a user's own
+        run: |
+          $temp = Join-Path $env:RUNNER_TEMP 'tests'
+          New-Item -ItemType Directory -Path $temp | Out-Null
+          $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          icacls $temp /inheritance:r /grant:r "*${me}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+          if ($LASTEXITCODE -ne 0) { throw "icacls ended with $LASTEXITCODE" }
+          icacls $temp
+          "TEMP=$temp" >> $env:GITHUB_ENV
+          "TMP=$temp" >> $env:GITHUB_ENV
+
+      - name: Every check
+        run: node scripts/test-all.mjs
