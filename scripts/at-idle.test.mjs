@@ -40,6 +40,7 @@ const QUEUES_NOTHING = new Map([
   ['settings_read', 'answers at once, and only reads'],
   ['settings_set', "answers at once with the option changed, or why not: it queues nothing for the turn's end"],
   ['launch_sessions', 'answers in the call itself, once every launch has run (or, with plan, at once): it queues nothing for the turn\'s end'],
+  ['qr_show', 'answers at once with the code shown and its PNG written: it queues nothing for the turn\'s end'],
 ])
 
 /**
@@ -62,6 +63,7 @@ const TOOLS = [
   'desktop_windows',
   'exit_after_turn',
   'launch_sessions',
+  'qr_show',
   'reconnect_mcp_after_turn',
   'reload_plugins_after_turn',
   'remote_control',

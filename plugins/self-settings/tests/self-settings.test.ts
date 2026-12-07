@@ -565,7 +565,7 @@ test('every option on the list is changed through $.config.set, read back, said 
     sets: asks.map(({ key, value }) => `${key}=${JSON.stringify(value)}`),
     toasts: asks.map(({ key, value }) => `self-settings set ${key}: it now reads ${JSON.stringify(value)}`),
   })
-  expect(MAY_SET).toHaveLength(18)
+  expect(MAY_SET).toHaveLength(19)
 })
 
 test("a hook's refusal of a change is passed on as it came, from the serving, and nothing is toasted", async ($, on) => {

@@ -32,6 +32,7 @@ export const MAY_SET: readonly string[] = Object.freeze([
   'self-desktop.updateCheck',
   'self-exit.updateCheck',
   'self-mcp.updateCheck',
+  'self-qr.updateCheck',
   'self-reload.updateCheck',
   'self-remote-control.updateCheck',
   'self-restart.updateCheck',
@@ -86,6 +87,7 @@ export const KNOWN: Known = Object.freeze({
   'self-desktop': { updateCheck: UPDATE_CHECK, enabled: { default: 'off', options: ['off', 'on'] } },
   'self-exit': { updateCheck: UPDATE_CHECK },
   'self-mcp': { updateCheck: UPDATE_CHECK },
+  'self-qr': { updateCheck: UPDATE_CHECK },
   'self-reload': { updateCheck: UPDATE_CHECK },
   'self-remote-control': {
     reconnectOnLoginChange: { default: true },
