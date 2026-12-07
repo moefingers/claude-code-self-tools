@@ -105,6 +105,7 @@ test('the list is the frozen one: self-compact\'s compact reminder and the updat
       'self-desktop.updateCheck',
       'self-exit.updateCheck',
       'self-mcp.updateCheck',
+      'self-qr.updateCheck',
       'self-reload.updateCheck',
       'self-remote-control.updateCheck',
       'self-restart.updateCheck',
