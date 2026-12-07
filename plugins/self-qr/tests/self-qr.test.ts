@@ -14,6 +14,7 @@ import {
   capacitySaid,
   clip,
   codeOf,
+  columnsNeeded,
   coordinate,
   crc32,
   DARK,
@@ -574,9 +575,17 @@ test('the row on a terminal narrower than the code: one line saying so, with the
   const path = /PNG: (\S+\.png),/.exec(await call($, { kind: 'url', url: URL_TEXT, png: 'always' }))?.[1]
   expect(path).toMatch(/^C:\\Users\\u\\AppData\\Local\\Temp\\self-qr\\qr-[0-9a-f]{16}\.png$/)
   const ui = await $.ui.mount({ plugin: 'self-qr', surface: 'terminal', component: 'Placed', props: { id: w.placed[0] ?? '', plugin: 'self-qr' }, viewport: { columns: 30, rows: 40 } })
-  expect((await ui.findAll({ type: 'Text' })).map(t => t.text)).toEqual([tooNarrow(33, 30, path)])
-  expect(tooNarrow(33, 30, path)).toBe(`QR code: it needs 33 columns and the terminal has 30. Widen the window to see it, or open the PNG at ${path ?? ''}.`)
-  expect(tooNarrow(33, 30, undefined)).toBe('QR code: it needs 33 columns and the terminal has 30. Widen the window to see it.')
+  expect((await ui.findAll({ type: 'Text' })).map(t => t.text)).toEqual([tooNarrow(35, 30, path)])
+  expect(tooNarrow(35, 30, path)).toBe(`QR code: it needs 35 columns and the terminal has 30. Widen the window to see it, or open the PNG at ${path ?? ''}.`)
+  expect(tooNarrow(35, 30, undefined)).toBe('QR code: it needs 35 columns and the terminal has 30. Widen the window to see it.')
+  // The code with its quiet zone, and two columns spare: 35 columns draw it, 34 don't.
+  const code = codeOf(URL_TEXT, 'M')
+  if ('refusal' in code) throw new Error(code.refusal)
+  expect(columnsNeeded(code.grid)).toBe(35)
+  const fits = await $.ui.mount({ plugin: 'self-qr', surface: 'terminal', component: 'Placed', props: { id: w.placed[0] ?? '', plugin: 'self-qr' }, viewport: { columns: 35, rows: 40 } })
+  expect(await fits.findAll({ type: 'Text' })).toHaveLength(17)
+  const short = await $.ui.mount({ plugin: 'self-qr', surface: 'terminal', component: 'Placed', props: { id: w.placed[0] ?? '', plugin: 'self-qr' }, viewport: { columns: 34, rows: 40 } })
+  expect((await short.findAll({ type: 'Text' })).map(t => t.text)).toEqual([tooNarrow(35, 34, path)])
 })
 
 test('the row in an app: the code as an SVG with its description, then the caption; the same on the phone and in VS Code', async ($, on) => {

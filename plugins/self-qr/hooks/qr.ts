@@ -464,6 +464,15 @@ export const ROWS_KEPT = 16
 /** The line a row draws when its code is no longer held. */
 export const GONE = `This QR code is no longer held: self-qr was reloaded, or has shown ${ROWS_KEPT} newer ones since. Ask for it again.`
 
+/**
+ * The columns the terminal row keeps spare beside the code: a line that wraps breaks the code beyond reading, and the
+ * row may sit a column or two in from the window's edge.
+ */
+export const SPARE_COLUMNS = 2
+
+/** The columns a code's row needs: the code with its quiet zone, and SPARE_COLUMNS. */
+export const columnsNeeded = (grid: readonly (readonly boolean[])[]): number => grid.length + SPARE_COLUMNS
+
 /** The line a terminal too narrow for the code draws instead of it. */
 export function tooNarrow(width: number, columns: number, png: string | undefined): string {
   return `QR code: it needs ${width} columns and the terminal has ${columns}. Widen the window to see it${png === undefined ? '' : `, or open the PNG at ${png}`}.`

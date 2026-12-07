@@ -28,6 +28,7 @@ import {
   clip,
   type Code,
   codeOf,
+  columnsNeeded,
   DARK,
   GONE,
   halfBlocks,
@@ -212,9 +213,9 @@ function drawRow($: EngineInterface, e: RenderInput<'Placed'>): RenderElement | 
   if (e.surface === 'terminal') {
     const { Box, Text } = $.ui.resolve(e)
     if (row === undefined) return Text({ dimColor: true, children: GONE })
-    const width = row.grid.length
+    const needed = columnsNeeded(row.grid)
     const columns = e.viewport?.columns
-    if (columns !== undefined && width > columns) return Text({ children: tooNarrow(width, columns, row.png) })
+    if (columns !== undefined && needed > columns) return Text({ children: tooNarrow(needed, columns, row.png) })
     const code = halfBlocks(row.grid).map(line => Text({ color: DARK, backgroundColor: LIGHT, children: line }))
     return Box({ flexDirection: 'column', children: row.label === undefined ? code : [...code, Text({ children: row.label })] })
   }
