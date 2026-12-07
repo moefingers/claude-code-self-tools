@@ -88,6 +88,14 @@ export function masked(text: string, secret: string | undefined): string {
   return secret === undefined || secret === '' ? text : text.split(secret).join('[password]')
 }
 
+/**
+ * `text` on one line of at most `max` characters (clip), with `secret` masked: masked before it is shortened, so a cut
+ * or squeezed spaces never show a part of it, and again after, so squeezed spaces never put it together.
+ */
+export function shown(text: string, max: number, secret: string | undefined): string {
+  return masked(clip(masked(text, secret), max), secret)
+}
+
 /** A lone half of a surrogate pair: text that has no UTF-8 form, which no QR code can hold. */
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
 
@@ -227,8 +235,8 @@ function optionsOf(input: Readonly<Record<string, unknown>>): { ecc: Ecc; label?
   }
   const label = input.label
   if (label !== undefined && label !== null && typeof label !== 'string') return { refusal: '`label` must be text.' }
-  const line = typeof label === 'string' ? clip(label, LABEL_MAX) : ''
-  return { ecc: ecc as Ecc, png: png as PngMode, scale, ...(line === '' ? {} : { label: line }) }
+  // Kept as given: it is shortened once the secret to mask is known (requestOf).
+  return { ecc: ecc as Ecc, png: png as PngMode, scale, ...(typeof label === 'string' && !isBlank(label) ? { label } : {}) }
 }
 
 /** The text a kind's fields make, what it is in a few words, and the secret to mask; or why it is refused. */
@@ -262,7 +270,7 @@ function made(kind: Kind, f: Readonly<Record<string, string | boolean | number |
       if (security !== 'nopass' && !hasPassword) return { refusal: `security ${security} needs \`password\`; an open network is security nopass.` }
       if (security === 'nopass' && hasPassword) return { refusal: 'security nopass takes no `password`: leave it out, or say WPA or WEP.' }
       const hidden = f.hidden === true
-      const said = `the Wi-Fi network "${clip(ssid, 60)}" (${security}${hidden ? ', hidden' : ''}${hasPassword ? ', its password given and not shown' : ', no password'})`
+      const said = `the Wi-Fi network "${shown(ssid, 60, password)}" (${security}${hidden ? ', hidden' : ''}${hasPassword ? ', its password given and not shown' : ', no password'})`
       return { payload: wifiText(ssid, security, password, hidden), summary: masked(said, password), ...(hasPassword ? { secret: password } : {}) }
     }
     case 'contact': {
@@ -357,7 +365,7 @@ export function requestOf(input: Readonly<Record<string, unknown>>): Request | {
     summary: masked(out.summary, secret),
     ...(secret === undefined ? {} : { secret }),
     ecc: options.ecc,
-    ...(options.label === undefined ? {} : { label: masked(options.label, secret) }),
+    ...(options.label === undefined ? {} : { label: shown(options.label, LABEL_MAX, secret) }),
     png: options.png,
     scale: options.scale,
   }

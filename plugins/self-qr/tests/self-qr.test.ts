@@ -37,6 +37,7 @@ import {
   QUIET,
   requestOf,
   rowsOf,
+  shown,
   smsText,
   STDIN_BOOTSTRAP,
   svgOf,
@@ -745,6 +746,33 @@ test('the Wi-Fi password is never in the answer, a refusal, the caption or the r
   expect(over).not.toContain(long)
   expect(masked(`a ${phrase} b ${phrase}`, phrase)).toBe('a [password] b [password]')
   expect(masked('nothing', undefined)).toBe('nothing')
+})
+
+test('the Wi-Fi password is masked before a caption or a network name is shortened: no cut or squeezed space shows a part of it', () => {
+  // Fake values, put together as the test runs.
+  const spaced = ['Kp4', '  ', 'Zw9', '\t', 'Rm2'].join('')
+  const squeezed = spaced.replace(/\s+/g, ' ')
+  const tail = ['Qx7', 'Lm2', 'Rt5', 'Vb8'].join('')
+  const ask = (password: string, ssid: string, label: string) => {
+    const r = requestOf({ kind: 'wifi', ssid, password, label })
+    if ('refusal' in r) throw new Error(r.refusal)
+    return r
+  }
+  // A run of spaces and a tab: squeezed to one space first, it would no longer match the password as given.
+  const a = ask(spaced, 'Example Guest', `pw ${spaced} here`)
+  expect(a.label).toBe('pw [password] here')
+  expect(`${a.label} ${a.summary}`).not.toContain(squeezed)
+  // Cut at the caption's 80 characters first, its start would show.
+  const b = ask(tail, 'Example Guest', `${'c'.repeat(74)} ${tail}`)
+  expect(b.label).toBe(clip(`${'c'.repeat(74)} [password]`, 80))
+  expect(b.label).not.toContain(tail.slice(0, 3))
+  // A network name that holds it, cut at 60 characters.
+  const c = ask(tail, `${'n'.repeat(55)}${tail}`, 'x')
+  expect(c.summary).toContain(`the Wi-Fi network "${clip(`${'n'.repeat(55)}[password]`, 60)}"`)
+  expect(c.summary).not.toContain(tail.slice(0, 3))
+  // Squeezed spaces never put it together.
+  expect(shown(`a ${spaced.replace(/\s+/g, '  ')} b`, 80, squeezed)).toBe('a [password] b')
+  expect(shown(' plain\n text ', 80, undefined)).toBe('plain text')
 })
 
 test('refused at the call, with one plain line, and nothing placed or run: a subagent, a bad call, too much', async ($, on) => {
