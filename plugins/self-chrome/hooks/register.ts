@@ -13,9 +13,11 @@
 //    launch is short and returns at once; looks of their own then wait up to 20 s for the browser process. A lock
 //    made with an exclusive create, one per user whatever the config folder, keeps two sessions from starting Chrome
 //    at once (chrome.ts: windowsStartScript; macLockPath).
-//    Once that start's browser process shows, and only then, it opens a window of each profile folder the alsoOpen
-//    setting lists, each checked as a named one is, in the Chrome it started: a launch of Chrome on that folder, with
-//    the start's flags, which hands off to it, once it shows a window (chrome.ts: windowsAlsoOpenScript). Windows only.
+//    Once that start's browser process shows, and only when it is the process the start's own launch made (Windows
+//    named it, by its id and its start time), it opens a window of each profile folder the alsoOpen setting lists (the
+//    first 8), each checked as a named one is, in the Chrome it started: a launch of Chrome on that folder, with the
+//    start's flags, which hands off to it, once it shows a window, the browser checked again before each launch
+//    (chrome.ts: windowsAlsoOpenScript). Windows only.
 // 3. Never quits, kills or restarts Chrome: that closes every session's tabs and tab groups. A Chrome running without
 //    the flag the person opted in to is said, with how the person fixes it. With nothing naming a profile, a Chrome
 //    running is said to run on the account match's folder, or another, as far as its command line shows. It opens no
@@ -52,6 +54,7 @@ import {
   isProfileName,
   isRunning,
   judge,
+  type Launched,
   LOCAL_STATE,
   LOCAL_STATE_MAX_BYTES,
   type Look,
@@ -196,7 +199,7 @@ const DESCRIPTION = [
   'Makes sure Chrome runs for Claude in Chrome, and reconnects Claude in Chrome: for when its tools say the browser is not connected, before asking the person.',
   "It looks for the person's Chrome (its browser process on the default user data folder; never a test or isolated Chrome), starts it when it isn't running (on the profile folder named, else on the profile folder whose Google account has the email of Claude Code's account; the last session restored; and --silent-debugger-extension-api when the person opted in), and queues /mcp reconnect claude-in-chrome for when this turn ends whenever Chrome runs, at most 3 times in 10 minutes.",
   "It never quits, kills or restarts Chrome, which would close every session's tabs and tab groups: when Chrome runs without the flag the person opted in to, it says how the person can fix it. It never opens a profile in a Chrome it didn't just start, signs in, or types anything into Chrome.",
-  "On Windows, right after a start, it also opens a window of each profile folder the person's alsoOpen setting lists, in the Chrome it started; never when Chrome was running already.",
+  "On Windows, right after a start, it also opens a window of each profile folder the person's alsoOpen setting lists (the first 8), in the Chrome it started: only when Windows named the process the start launched, with its start time, and that process is the browser that showed; never when Chrome was running already.",
   "`profile` (optional) is the profile folder a start opens, by its folder's name (Default, Profile 2), never an account, and only one that is in Chrome's user data folder; left out, the plugin's profile setting, else the account match: the one profile folder whose Google account (in Chrome's Local State) has the email of Claude Code's Claude account (in its .claude.json). That email counts only when this session's own sign-in (as Claude Code answers it) runs on a Claude account whose id is the one .claude.json records; where Claude Code won't say, the file stands alone, and the answer says so.",
   "The match stands in for the profile whose Claude in Chrome is signed in to Claude Code's account, and fails where the two emails differ. When no folder or several match, or either account can't be read or confirmed, it starts nothing and says why: then name the profile, which is also how to start the profile Chrome used last. With Chrome running and no profile named, it says whether Chrome's command line names the matched folder. It names profile folders only, never an account.",
   '`reconnect` (default true) queues the reconnect. `resume` is the message that starts your next turn once the reconnect has run: what to try again.',
@@ -275,11 +278,12 @@ async function now($: EngineInterface): Promise<number> {
 // The machine: a look, and a start, on Windows or macOS.
 
 /**
- * What a start's run came to. `unknown`: its answer didn't come (a timeout), so it may have launched: the looks tell.
- * `held`: another start holds the lock, so nothing was launched. `refused`: nothing was launched, for sure.
+ * What a start's run came to. `launched`: with the id Windows gave the launched process, and when it started (`at`),
+ * each when known. `unknown`: its answer didn't come (a timeout), so it may have launched: the looks tell. `held`:
+ * another start holds the lock, so nothing was launched. `refused`: nothing was launched, for sure.
  */
 type StartRun =
-  | { readonly kind: 'launched'; readonly pid?: number }
+  | { readonly kind: 'launched'; readonly pid?: number; readonly at?: number }
   | { readonly kind: 'running' }
   | { readonly kind: 'held' }
   | { readonly kind: 'refused'; readonly why: string }
@@ -304,10 +308,11 @@ type Machine = {
   /** The start on `profile`, a profile folder checked by isProfileFolder, under the lock, named by `claim`: a fresh UUID. */
   start(profile: string, flag: boolean, claim: string): Promise<StartRun>
   /**
-   * The alsoOpen launches, right after a start whose browser process `browser` showed, under its lock: one launch on
-   * each of `folders` (profile folders checked by isProfileFolder), with the start's flag. Never throws.
+   * The alsoOpen launches, right after a start whose own launch made the browser process that showed (`browser`), under
+   * its lock: one launch on each of `folders` (profile folders checked by isProfileFolder), with the start's flag. Never
+   * throws. Windows only: macOS's machine has none (macMachine says why).
    */
-  alsoOpen(folders: readonly string[], flag: boolean, browser: number): Promise<AlsoOpen['run']>
+  alsoOpen?(folders: readonly string[], flag: boolean, browser: Launched): Promise<AlsoOpen['run']>
   /** Lets the start's lock go, when it is still `claim`'s own. Never throws. */
   release(claim: string): Promise<void>
 }
@@ -361,7 +366,7 @@ async function windowsMachine($: EngineInterface): Promise<Machine | string> {
       if (typeof said === 'string') return { kind: 'unknown', why: said }
       if (said.kind === 'running' || said.kind === 'held') return { kind: said.kind }
       if (said.kind === 'mismatch') return { kind: 'refused', why: MISMATCH }
-      return said.pid === undefined ? { kind: 'launched' } : { kind: 'launched', pid: said.pid }
+      return said.pid === undefined ? { kind: 'launched' } : { kind: 'launched', pid: said.pid, ...(said.at === undefined ? {} : { at: said.at }) }
     },
     async alsoOpen(folders, flag, browser) {
       // A start ran, so a chrome.exe was there; this holds the types to it.
@@ -377,7 +382,8 @@ async function windowsMachine($: EngineInterface): Promise<Machine | string> {
       if ('exited' in run) return { kind: 'unknown', why: `their run ${run.exited}` }
       const said = parseWindowsAlsoOpen(run.stdout, folders.length)
       if (typeof said === 'string') return { kind: 'unknown', why: said }
-      return said.kind === 'launched' ? { kind: 'launched', marks: said.marks } : { kind: 'none', why: said.kind }
+      if (said.kind !== 'launched') return { kind: 'none', why: said.kind }
+      return said.gone === true ? { kind: 'launched', marks: said.marks, gone: true } : { kind: 'launched', marks: said.marks }
     },
     async release(claim) {
       await powershell($, exe, windowsReleaseScript(claim), LOOK_MS)
@@ -484,11 +490,9 @@ async function macMachine($: EngineInterface): Promise<Machine | string> {
         return { kind: 'unknown', why: `open didn't answer (${why(err)})` }
       }
     },
-    // Decided on principle: on macOS no other profile is opened. `open -a` passes a running Chrome no arguments, and a
-    // launch of the binary that hands off isn't known there to ask before it ends a Chrome that doesn't take it in time.
-    async alsoOpen() {
-      return { kind: 'none', why: 'macos' }
-    },
+    // No alsoOpen. Decided on principle: on macOS no other profile is opened. `open -a` passes a running Chrome no
+    // arguments, and a launch of the binary that hands off isn't known there to ask before it ends a Chrome that doesn't
+    // take it in time.
     release: releaseLock,
   }
 }
@@ -691,28 +695,35 @@ async function waitForBrowser($: EngineInterface, m: Machine, looks: number): Pr
 }
 
 /**
- * What a start on `started` does with the alsoOpen setting (chrome.ts: alsoOpenPlan): each entry that is a profile
- * folder's name checked as a named profile is (isProfileFolder). Undefined when the setting lists nothing, so a start
- * then reads nothing more than it did without the setting.
+ * What a start on `started` does with the alsoOpen setting (chrome.ts: alsoOpenPlan): each of the first ALSO_OPEN_MAX
+ * entries that are profile folders' names (alsoOpenNames) checked as a named profile is (isProfileFolder); the rest
+ * aren't checked. Undefined when the setting lists nothing, so a start then reads nothing more than it did without the
+ * setting.
  */
 async function planAlsoOpen($: EngineInterface, m: Machine, entries: Entries | undefined, started: string): Promise<AlsoPlan | undefined> {
   const present: string[] = []
-  for (const name of alsoOpenNames(alsoOpenSetting)) if (name !== started && (await isProfileFolder($, m, entries, name))) present.push(name)
+  for (const name of alsoOpenNames(alsoOpenSetting, started)) if (await isProfileFolder($, m, entries, name)) present.push(name)
   const plan = alsoOpenPlan(alsoOpenSetting, started, present)
   return plan.open.length === 0 && plan.skipped.length === 0 ? undefined : plan
 }
 
 /**
  * The alsoOpen launches, once the start's wait is over and while its lock is held: only when a browser process of the
- * start showed, and it is the one the start launched where Windows named one (a launch that handed off to a Chrome
- * already starting opens nothing in it).
+ * start showed, and it is the very process the start's own launch made. The start's answer must name that process, by
+ * the id Windows gave it and when it started, and the browser that showed must have that id; the launches check the id
+ * and the start time again (a process id can be reused). Anything less opens nothing: a start that failed, whose answer
+ * never came, or for which Windows named no process may have handed off to a Chrome it didn't start, and a launch that
+ * handed off to a Chrome already starting opens nothing in it.
  */
-async function openAlso(m: Machine, plan: AlsoPlan, flag: boolean, launched: number | undefined, shown: Browser | undefined): Promise<AlsoOpen> {
+async function openAlso(m: Machine, plan: AlsoPlan, flag: boolean, run: StartRun, shown: Browser | undefined): Promise<AlsoOpen> {
   const planned = { folders: plan.open, skipped: plan.skipped }
   if (plan.open.length === 0) return { ...planned, run: { kind: 'none', why: 'empty' } }
   if (shown === undefined) return { ...planned, run: { kind: 'none', why: 'no-browser' } }
-  if (launched !== undefined && launched !== shown.pid) return { ...planned, run: { kind: 'none', why: 'handed-off' } }
-  return { ...planned, run: await m.alsoOpen(plan.open, flag, shown.pid) }
+  if (m.alsoOpen === undefined) return { ...planned, run: { kind: 'none', why: 'macos' } }
+  if (run.kind !== 'launched' || run.pid === undefined) return { ...planned, run: { kind: 'none', why: 'unconfirmed' } }
+  if (run.pid !== shown.pid) return { ...planned, run: { kind: 'none', why: 'handed-off' } }
+  if (run.at === undefined) return { ...planned, run: { kind: 'none', why: 'unconfirmed' } }
+  return { ...planned, run: await m.alsoOpen(plan.open, flag, { pid: run.pid, at: run.at }) }
 }
 
 /** What the look and the start came to; `account`, the account match while Chrome runs and nothing names a profile. */
@@ -774,7 +785,7 @@ async function ensureChrome($: EngineInterface, platform: Platform, flag: FlagCh
     if (run.kind === 'failed' && shown === undefined) return { look: found, start: { kind: 'failed', why: run.why } }
     const launched = run.kind === 'launched' ? run.pid : undefined
     // The alsoOpen windows, before the lock is let go.
-    const also = plan === undefined ? undefined : await openAlso(m, plan, flag.on, launched, shown)
+    const also = plan === undefined ? undefined : await openAlso(m, plan, flag.on, run, shown)
     return {
       look: found,
       start: {
@@ -788,7 +799,7 @@ async function ensureChrome($: EngineInterface, platform: Platform, flag: FlagCh
       },
     }
   } finally {
-    // The lock is let go once the wait is over, so the next start needn't wait out its age.
+    // The lock is let go once the wait and the alsoOpen launches are over, so the next start needn't wait out its age.
     await m.release(claim)
   }
 }

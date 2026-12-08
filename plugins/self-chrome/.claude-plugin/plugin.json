@@ -39,7 +39,7 @@
       "type": "string",
       "multiple": true,
       "title": "Also open these profiles",
-      "description": "Profile folders, by their folders' names (Default, Profile 2), to open a window of right after this plugin starts Chrome, in that same Chrome: for a tool that runs only while a window of its profile is open. Each must be one of Chrome's profile folders; one that isn't is skipped and said. Windows only. Never when Chrome was running already, and never the profile the start opened. Empty: none.",
+      "description": "Profile folders, by their folders' names (Default, Profile 2), to open a window of right after this plugin starts Chrome, in that same Chrome: for a tool that runs only while a window of its profile is open. Each must be one of Chrome's profile folders; one that isn't is skipped and said. The first 8 are opened, and the rest skipped. Windows only. Never when Chrome was running already, and never the profile the start opened. Empty: none.",
       "default": []
     }
   }
