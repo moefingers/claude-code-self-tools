@@ -6,6 +6,13 @@ import {
   accountFolders,
   accountMatch,
   type AccountPick,
+  ALSO_OPEN_MAX,
+  ALSO_WINDOW_WAIT_MS,
+  type AlsoOpen,
+  alsoOpenEntries,
+  alsoOpenNames,
+  alsoOpenPlan,
+  alsoSaid,
   answer,
   chooseProfile,
   CLAIM_MAX_BYTES,
@@ -31,6 +38,7 @@ import {
   mayHoldClaudeAccount,
   missingProfile,
   parsePs,
+  parseWindowsAlsoOpen,
   parseWindowsStart,
   pgrepArgv,
   type Platform,
@@ -43,6 +51,7 @@ import {
   silentSetting,
   START_LOCK_MS,
   switchValue,
+  windowsAlsoOpenScript,
   windowsChromeFault,
   windowsLaunchArgs,
   windowsLookScript,
@@ -91,6 +100,8 @@ const signedIn = (email: unknown) => ({ user_name: email, name: plant(6), gaia_n
 const CACHE = { Default: signedIn(SOMEONE), 'Profile 3': signedIn(OWNER) }
 const NOW = 1_000_000
 const MINUTE = 60_000
+/** When the process a fake start launched started, as the start script writes it: Unix milliseconds, made up. */
+const STARTED_AT = 1_765_000_000_123
 /** A tool of Claude in Chrome's. */
 const IN_CHROME = 'mcp__claude-in-chrome__tabs_context_mcp'
 
@@ -128,8 +139,8 @@ type World = {
   appear?: { after: number; procs: Proc[] }
   /** The look's `start`: the chrome.exe that is there to start (null: none is). */
   start?: string | null
-  /** What the start's run does. */
-  startRun?: 'launched' | 'no-pid' | 'running' | 'fails' | 'hangs' | 'held' | 'mismatch'
+  /** What the start's run does; `no-time`: it launched, and names the process, but not when it started. */
+  startRun?: 'launched' | 'no-pid' | 'no-time' | 'running' | 'fails' | 'hangs' | 'held' | 'mismatch'
   /** macOS's lock folder: there, made by another start now (`held`), or long ago (`stale`). */
   macLock?: 'held' | 'stale'
   /** The id the start's run says it launched. */
@@ -157,6 +168,12 @@ type World = {
   store?: Record<string, unknown>
   /** Writes of the session's reconnect count fail. */
   stateFails?: boolean
+  /**
+   * What the alsoOpen launches' run does: every launch taken (left out), the first alone taken, the browser gone, the
+   * browser gone after the first launch, no window of it, an environment that isn't the login's, a run that exits 1,
+   * or one that never answers.
+   */
+  alsoRun?: 'launched' | 'first-only' | 'gone' | 'gone-after-first' | 'windowless' | 'mismatch' | 'fails' | 'hangs'
 }
 
 const ANSWERED = { answer: 'done', durationMs: 1, turnId: 't1', isAborted: false, reason: 'answer' } as const
@@ -166,6 +183,11 @@ const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
 function argumentsOf(script: string): string {
   const m = /^\$arguments = '((?:[^']|'')*)'\r?$/m.exec(script)
   return (m?.[1] ?? '').replace(/''/g, "'")
+}
+
+/** The arguments of each launch a Windows alsoOpen script makes, in order: its `$launch.Arguments` literals, unquoted. */
+function alsoArgumentsOf(script: string): string[] {
+  return [...script.matchAll(/^\$launch\.Arguments = '((?:[^']|'')*)'\r?$/gm)].map(m => (m[1] ?? '').replace(/''/g, "'"))
 }
 
 /** The engine beneath the plugin: the machine's processes, Chrome's folders, the store, the session's tools; and what the plugin ran. */
@@ -178,6 +200,8 @@ function engine(on: On, world: World = {}) {
   let asks = 0
   const scripts: string[] = []
   const starts: string[] = []
+  /** The Windows alsoOpen scripts run. */
+  const alsos: string[] = []
   const argvs: string[][] = []
   /** The paths the plugin read, stat'd, asked to exist and listed, each as it asked for it (asked). */
   const reads: string[] = []
@@ -287,6 +311,17 @@ function engine(on: On, world: World = {}) {
     if (!isMac) {
       const script = String(e.init?.stdin ?? '')
       scripts.push(script)
+      // The alsoOpen launches: they hand off to the running browser, so what runs stays as it is.
+      if (script.includes('GetProcessById(')) {
+        alsos.push(script)
+        const count = alsoArgumentsOf(script).length
+        const run = world.alsoRun ?? 'launched'
+        if (run === 'fails') return failed('Add-Type : Cannot add type. Compilation errors occurred.')
+        if (run === 'hangs') return { deny: 'the command was still running after 30000 ms' }
+        if (run === 'gone' || run === 'windowless' || run === 'mismatch') return ok(`{"v":1,"${run}":true}\r\n`)
+        if (run === 'gone-after-first') return ok('{"v":1,"launched":"1","gone":true}\r\n')
+        return ok(`{"v":1,"launched":"${run === 'first-only' ? `1${'0'.repeat(count - 1)}` : '1'.repeat(count)}"}\r\n`)
+      }
       if (script.includes('[System.Diagnostics.Process]::Start(')) {
         starts.push(script)
         const after = world.after ?? [{ pid: 4321, cmd: `"${CHROME}" ${argumentsOf(script)}` }]
@@ -298,7 +333,8 @@ function engine(on: On, world: World = {}) {
         if (run === 'hangs') return { deny: 'the command was still running after 30000 ms' }
         if (run === 'running') return ok(`${JSON.stringify({ v: 1, running: after[0]?.pid ?? 1 })}\r\n`)
         if (run === 'no-pid') return ok('{"v":1,"started":null}\r\n')
-        return ok(`{"v":1,"started":${world.launchedPid ?? 4321}}\r\n`)
+        if (run === 'no-time') return ok(`{"v":1,"started":${world.launchedPid ?? 4321},"at":null}\r\n`)
+        return ok(`{"v":1,"started":${world.launchedPid ?? 4321},"at":${STARTED_AT}}\r\n`)
       }
       if (/^Free-Lock\r?$/m.test(script)) {
         releases.push(script)
@@ -348,7 +384,7 @@ function engine(on: On, world: World = {}) {
     commands.push(`${e.command} ${e.args}`)
     return {}
   })
-  return { scripts, starts, releases, argvs, reads, stats, existed, lists, commands, prompts, toasts, described, store, clock, session, macLock: () => macLockThere, identityAsks: () => asks }
+  return { scripts, starts, alsos, releases, argvs, reads, stats, existed, lists, commands, prompts, toasts, described, store, clock, session, macLock: () => macLockThere, identityAsks: () => asks }
 }
 
 /**
@@ -1270,7 +1306,8 @@ test("an environment that isn't the login's exactly launches nothing, and the an
 })
 
 test('a lock is stale once older than a start can take', () => {
-  expect(START_LOCK_MS).toBeGreaterThanOrEqual(30_000 + 20_000 + 30_000)
+  // The start's run, its wait, one more look, and the alsoOpen launches' run, each at its longest, all under the lock.
+  expect(START_LOCK_MS).toBeGreaterThanOrEqual(30_000 + 20_000 + 30_000 + 30_000)
   expect(isStaleLock(NOW - START_LOCK_MS - 1, NOW)).toBe(true)
   expect(isStaleLock(NOW - START_LOCK_MS, NOW)).toBe(false)
   expect(isStaleLock(NOW, NOW)).toBe(false)
@@ -1506,6 +1543,417 @@ test('a platform Claude Code leaves unsaid, with OS=Windows_NT, is Windows', asy
 })
 
 // ---------------------------------------------------------------------------------------------
+// The alsoOpen setting: a window of each listed profile folder, right after a start, in the Chrome it started.
+
+/** The fakes' profile folders with one more, the one alsoOpen names first. */
+const PROFILES = ['Default', 'Profile 3', 'Profile 4']
+const ALSO = { alsoOpen: ['Profile 4', 'Default'] }
+const RECONNECT_QUEUED = `Reconnect: /mcp reconnect claude-in-chrome runs once this turn ends, so ${GO_IDLE} ${WHY_IDLE} Then the session waits for the next message`
+/** The answer of a start on the account match's folder, flag off, with nothing more: the same with alsoOpen unset or empty. */
+const TODAY = [
+  'Chrome: not running.',
+  "Flag: off: the silentDebugger setting is auto, and CLAUDE_CHROME_SILENT_DEBUGGER doesn't turn it on (1, true or on would).",
+  STARTED_ON_3,
+  RECONNECT_QUEUED,
+  'Left for the person: nothing.',
+].join('\n')
+/** A Preferences file the plugin asked about, by its profile folder's name. */
+const prefsOf = (paths: readonly string[]) => paths.map(path => /[\\/]([^\\/]+)[\\/]Preferences$/.exec(path)?.[1] ?? path)
+/** What each script a Windows call ran was, in order. */
+const kinds = (fakes: ReturnType<typeof engine>) =>
+  fakes.scripts.map(s => (fakes.starts.includes(s) ? 'start' : fakes.alsos.includes(s) ? 'also' : fakes.releases.includes(s) ? 'release' : 'look'))
+
+test("started, alsoOpen set: once the browser shows, each listed folder is launched once, with the start's flags, handed to the Chrome it started, before the lock is let go", { options: ALSO }, async ($, on) => {
+  const fakes = engine(on, { env: { CLAUDE_CHROME_SILENT_DEBUGGER: '1' }, profiles: PROFILES })
+  const { alsos, argvs, scripts, commands, clock } = fakes
+  await $.session.start(START)
+  const said = await ensure($)
+  expect(said).toContain(`Did: started Chrome, with the profile folder "Profile 3" (its Google account has the email of Claude Code's account), --restore-last-session and ${FLAG}. It runs as PID 4321, and the flag took.`)
+  expect(said).toMatch(/^Also open: launched Chrome on "Profile 4" and "Default", each handed off to the Chrome it started to open a window of that profile\.$/m)
+  expect(said).toMatch(/^Left for the person: nothing\.$/m)
+  // The look, the start, its look, then the launches in one run, then the lock let go.
+  expect(kinds(fakes)).toEqual(['look', 'start', 'look', 'also', 'release'])
+  expect(alsoArgumentsOf(alsos[0] ?? '')).toEqual([`--profile-directory="Profile 4" --restore-last-session ${FLAG}`, `--profile-directory="Default" --restore-last-session ${FLAG}`])
+  // To the browser process the start made, known by its id and its start time as the start's answer named them, and
+  // only once it shows a window.
+  expect(alsos[0]).toContain('[System.Diagnostics.Process]::GetProcessById(4321)')
+  expect(alsos[0]).toContain(`.ToUnixTimeMilliseconds() -eq ${STARTED_AT})`)
+  expect(alsos[0]).toContain('$browser.MainWindowHandle -ne [IntPtr]::Zero')
+  // The match's folder, then each listed folder, checked as a named one is: by its Preferences file.
+  expect(prefsOf(fakes.existed)).toEqual(['Profile 3', 'Profile 4', 'Default'])
+  heldToFolders(said, fakes)
+  expect(killsAnything(scripts, argvs)).toBe(false)
+  await $.turn.complete(ANSWERED)
+  await clock.advance(1000)
+  expect(commands).toEqual(['mcp reconnect claude-in-chrome'])
+})
+
+test('Chrome running, alsoOpen set: nothing opened, no listed folder checked, and the answer as without it', { options: ALSO }, async ($, on) => {
+  const fakes = engine(on, { profiles: PROFILES, running: [{ pid: 777, cmd: `"${CHROME}" --profile-directory="Profile 3"` }] })
+  await $.session.start(START)
+  const said = await ensure($)
+  expect(said).toMatch(/^Did: nothing: Chrome runs, and the flag is off\.$/m)
+  expect(said).not.toMatch(/Also open/)
+  expect(kinds(fakes)).toEqual(['look'])
+  expect(prefsOf(fakes.existed)).toEqual(['Profile 3'])
+  heldToFolders(said, fakes)
+})
+
+test('Chrome come up just before the start, alsoOpen set: nothing opened in it', { options: ALSO }, async ($, on) => {
+  const fakes = engine(on, { profiles: PROFILES, startRun: 'running', after: [{ pid: 808, cmd: `"${CHROME}"` }] })
+  await $.session.start(START)
+  const said = await ensure($)
+  expect(said).toMatch(/^Did: nothing: Chrome came up just before the start/m)
+  expect(said).not.toMatch(/Also open/)
+  expect(fakes.alsos).toEqual([])
+})
+
+test("another session's start holding the lock, alsoOpen set: nothing opened in what it makes", { options: ALSO }, async ($, on) => {
+  const fakes = engine(on, { profiles: PROFILES, startRun: 'held', after: [], appear: { after: 2, procs: [{ pid: 515, cmd: `"${CHROME}"` }] } })
+  await $.session.start(START)
+  expect(await ensure($)).not.toMatch(/Also open/)
+  expect(fakes.alsos).toEqual([])
+})
+
+const NOT_FOLDERS = { alsoOpen: ['Profile 9', mail('person'), 'Profile 4', '  '] }
+
+test("a listed folder that isn't one of Chrome's is skipped and said by its place, never by what it says; the rest open", { options: NOT_FOLDERS }, async ($, on) => {
+  const fakes = engine(on, { profiles: PROFILES })
+  await $.session.start(START)
+  const said = await ensure($)
+  const length = mail('person').length
+  expect(said).toContain(
+    `Also open: launched Chrome on "Profile 4", handed off to the Chrome it started to open a window of that profile. Skipped: alsoOpen's entry 1, which names no profile folder in Chrome's user data folder (Chrome would make a new, empty profile of that name); alsoOpen's entry 2, which isn't a profile folder's name (it is ${length} characters long).`,
+  )
+  expect(said).toMatch(/^Left for the person: set alsoOpen's entries 1 and 2 to Chrome's profile folders, by their folders' names \(Default, Profile 2\), or remove them\.$/m)
+  expect(said).not.toContain('Profile 9')
+  expect(alsoArgumentsOf(fakes.alsos[0] ?? '')).toEqual(['--profile-directory="Profile 4" --restore-last-session'])
+  // Checked as a named one is: "Profile 9" isn't in Chrome's user data folder, so no Preferences of it is asked for,
+  // and an entry that isn't a folder's name never reaches a path.
+  expect(prefsOf(fakes.existed)).toEqual(['Profile 3', 'Profile 4'])
+  heldToFolders(said, fakes)
+})
+
+test('the started profile listed too, and a folder listed twice: each opened once, and the started one never again', { options: { alsoOpen: ['Profile 3', 'Profile 4', ' Profile 4 '] } }, async ($, on) => {
+  const fakes = engine(on, { profiles: PROFILES })
+  await $.session.start(START)
+  const said = await ensure($)
+  expect(said).toContain('Also open: launched Chrome on "Profile 4", handed off to the Chrome it started to open a window of that profile. Skipped: "Profile 3", the profile Chrome was started on.')
+  expect(said).toMatch(/^Left for the person: nothing\.$/m)
+  expect(alsoArgumentsOf(fakes.alsos[0] ?? '')).toEqual(['--profile-directory="Profile 4" --restore-last-session'])
+  // The started folder isn't checked again for alsoOpen; Profile 4 once.
+  expect(prefsOf(fakes.existed)).toEqual(['Profile 3', 'Profile 4'])
+})
+
+test('only the started profile listed: nothing launched, and said', { options: { alsoOpen: ['Profile 3'] } }, async ($, on) => {
+  const fakes = engine(on, { profiles: PROFILES })
+  await $.session.start(START)
+  const said = await ensure($)
+  expect(said).toMatch(/^Also open: nothing to open\. Skipped: "Profile 3", the profile Chrome was started on\.$/m)
+  expect(kinds(fakes)).toEqual(['look', 'start', 'look', 'release'])
+})
+
+/** A start with alsoOpen unset, empty or blank: the answer, the scripts and the folders checked exactly as with no setting. */
+async function startsAsToday($: Engine, on: On): Promise<void> {
+  const fakes = engine(on, { profiles: PROFILES })
+  await $.session.start(START)
+  expect(await ensure($)).toBe(TODAY)
+  expect(kinds(fakes)).toEqual(['look', 'start', 'look', 'release'])
+  expect(prefsOf(fakes.existed)).toEqual(['Profile 3'])
+}
+
+test('alsoOpen unset: a start as it always was', async ($, on) => startsAsToday($, on))
+test('alsoOpen empty: exactly as unset', { options: { alsoOpen: [] } }, async ($, on) => startsAsToday($, on))
+test('alsoOpen of blank entries only: exactly as unset', { options: { alsoOpen: ['', '   '] } }, async ($, on) => startsAsToday($, on))
+
+test('no browser process of the start showed, alsoOpen set: nothing launched, and opening them is left to the person', { options: ALSO }, async ($, on) => {
+  const fakes = engine(on, { profiles: PROFILES, after: [] })
+  await $.session.start(START)
+  const said = await ensure($)
+  expect(said).toMatch(/^Also open: launched nothing for "Profile 4" and "Default": no browser process of the start showed, so there was none to hand them to\.$/m)
+  expect(said).toMatch(/^Left for the person: check whether Chrome opened; .* open "Profile 4" and "Default" from Chrome's profile menu, if they aren't open already\.$/m)
+  expect(fakes.alsos).toEqual([])
+})
+
+test('a launch that handed off to a Chrome already starting, alsoOpen set: nothing opened in a Chrome this tool didn\'t start', { options: ALSO }, async ($, on) => {
+  const fakes = engine(on, { profiles: PROFILES, launchedPid: 9999 })
+  await $.session.start(START)
+  const said = await ensure($)
+  expect(said).toMatch(/^Also open: launched nothing for "Profile 4" and "Default": the launch handed off to a Chrome that was starting already, which this tool didn't start, and it opens no profile in a Chrome it didn't start\.$/m)
+  expect(fakes.alsos).toEqual([])
+})
+
+/** The Also open line when the start's answer doesn't name the process its launch made, with its start time. */
+const UNCONFIRMED =
+  /^Also open: launched nothing for "Profile 4" and "Default": the start's own answer didn't name the process it launched and when that process started, so it can't tell that the browser that showed is the Chrome it started, and it opens no profile in a Chrome it didn't start\.$/m
+
+/**
+ * A start whose answer doesn't name the process its launch made, while a browser does show: no alsoOpen script runs,
+ * the reason is said, opening them is left to the person, and the lock is still let go.
+ */
+async function opensNothingUnconfirmed($: Engine, on: On, world: World): Promise<string> {
+  const fakes = engine(on, { profiles: PROFILES, ...world })
+  await $.session.start(START)
+  const said = await ensure($)
+  expect(said).toMatch(/It runs as PID 4321/)
+  expect(said).toMatch(UNCONFIRMED)
+  expect(said).toMatch(/^Left for the person: .*open "Profile 4" and "Default" from Chrome's profile menu, if they aren't open already\.$/m)
+  expect(fakes.alsos).toEqual([])
+  expect(kinds(fakes).at(-1)).toBe('release')
+  heldToFolders(said, fakes)
+  expect(killsAnything(fakes.scripts, fakes.argvs)).toBe(false)
+  return said
+}
+
+test("a start that failed, whose one look found a browser, alsoOpen set: nothing launched, since that browser may be one it didn't start", { options: ALSO }, async ($, on) => {
+  // The browser shows from the look after the start: the person's Chrome, or another session's start, at that moment.
+  const said = await opensNothingUnconfirmed($, on, { startRun: 'fails', after: [], appear: { after: 1, procs: [{ pid: 4321, cmd: `"${CHROME}"` }] } })
+  expect(said).toMatch(/^Did: started Chrome, with .+; the start's own answer didn't come \(the start exited 1: .+\)\. It runs as PID 4321\.$/m)
+})
+
+test("a start whose answer never came, with a browser found, alsoOpen set: nothing launched, and said", { options: ALSO }, async ($, on) => {
+  await opensNothingUnconfirmed($, on, { startRun: 'hangs' })
+})
+
+test('a start Windows named no process for, with a browser found, alsoOpen set: nothing launched, and said', { options: ALSO }, async ($, on) => {
+  await opensNothingUnconfirmed($, on, { startRun: 'no-pid' })
+})
+
+test("a start that names its process but not when it started, alsoOpen set: nothing launched, and said", { options: ALSO }, async ($, on) => {
+  await opensNothingUnconfirmed($, on, { startRun: 'no-time' })
+})
+
+test("the browser gone after the first launch: the rest aren't launched, each said, and left to the person", { options: ALSO }, async ($, on) => {
+  const fakes = engine(on, { profiles: PROFILES, alsoRun: 'gone-after-first' })
+  await $.session.start(START)
+  const said = await ensure($)
+  expect(said).toMatch(
+    /^Also open: launched Chrome on "Profile 4", handed off to the Chrome it started to open a window of that profile; launched nothing for "Default": the browser process the start made was gone by then, and a launch now would start a Chrome of its own\.$/m,
+  )
+  expect(said).toMatch(/^Left for the person: open "Default" from Chrome's profile menu, if it isn't open already\.$/m)
+  expect(kinds(fakes).at(-1)).toBe('release')
+})
+
+/** Ten profile folders, listed after the one the start opens: more than a start checks. */
+const TEN = Array.from({ length: 10 }, (_, i) => `Profile ${i + 10}`)
+
+test('more than 8 listed: only the first 8 other than the started one are checked and opened; the rest skipped unchecked, by place', { options: { alsoOpen: ['Profile 3', ...TEN] } }, async ($, on) => {
+  const fakes = engine(on, { profiles: ['Default', 'Profile 3', ...TEN] })
+  await $.session.start(START)
+  const said = await ensure($)
+  expect(said).toMatch(
+    /Skipped: "Profile 3", the profile Chrome was started on; alsoOpen's entry 10, past the first 8 folders it checks; alsoOpen's entry 11, past the first 8 folders it checks\.$/m,
+  )
+  expect(alsoArgumentsOf(fakes.alsos[0] ?? '')).toEqual(TEN.slice(0, ALSO_OPEN_MAX).map(folder => `--profile-directory="${folder}" --restore-last-session`))
+  // The match's folder, then the first 8 listed alone: the two past them never reach a path.
+  expect(prefsOf(fakes.existed)).toEqual(['Profile 3', ...TEN.slice(0, ALSO_OPEN_MAX)])
+  expect(said).toMatch(/^Left for the person: nothing\.$/m)
+  heldToFolders(said, fakes)
+})
+
+test('the launches find no window of the Chrome it started: nothing launched, and said', { options: ALSO }, async ($, on) => {
+  const fakes = engine(on, { profiles: PROFILES, alsoRun: 'windowless' })
+  await $.session.start(START)
+  const said = await ensure($)
+  expect(said).toMatch(/^Also open: launched nothing for "Profile 4" and "Default": the Chrome it started showed no window within 10 s, and Chrome ends a browser with no window that doesn't take a launch in time, without asking\.$/m)
+  expect(fakes.alsos).toHaveLength(1)
+  expect(kinds(fakes).at(-1)).toBe('release')
+})
+
+test("Windows takes the first launch, not the second: each said, and the second left to the person", { options: ALSO }, async ($, on) => {
+  const fakes = engine(on, { profiles: PROFILES, alsoRun: 'first-only' })
+  await $.session.start(START)
+  const said = await ensure($)
+  expect(said).toMatch(/^Also open: launched Chrome on "Profile 4", handed off to the Chrome it started to open a window of that profile; Windows didn't take the launch on "Default"\.$/m)
+  expect(said).toMatch(/^Left for the person: open "Default" from Chrome's profile menu, if it isn't open already\.$/m)
+})
+
+test("the launches' run that fails: some may have gone, and the person checks", { options: ALSO }, async ($, on) => {
+  const fakes = engine(on, { profiles: PROFILES, alsoRun: 'fails' })
+  await $.session.start(START)
+  const said = await ensure($)
+  expect(said).toMatch(/^Also open: the launches on "Profile 4" and "Default" didn't answer as they should \(their run exited 1: Add-Type : Cannot add type\. Compilation errors occurred\.\), so some may have gone\.$/m)
+  expect(said).toMatch(/^Left for the person: check whether windows of "Profile 4" and "Default" opened, and open any that didn't from Chrome's profile menu\.$/m)
+  // The start still stands, and the lock is still let go.
+  expect(said).toMatch(/^Did: started Chrome/m)
+  expect(kinds(fakes).at(-1)).toBe('release')
+})
+
+test('macOS, alsoOpen set: the start as ever, no other profile opened, and said', { options: ALSO }, async ($, on) => {
+  const fakes = engine(on, { platform: 'macos', profiles: PROFILES })
+  await $.session.start(START)
+  const said = await ensure($)
+  expect(said).toMatch(/^Did: started Chrome/m)
+  expect(said).toMatch(/^Also open: launched nothing for "Profile 4" and "Default": on macOS it opens no other profile: an open of a running Chrome passes it no arguments\.$/m)
+  expect(fakes.argvs.filter(a => a[0] === '/usr/bin/open')).toHaveLength(1)
+  heldToFolders(said, fakes)
+})
+
+test("alsoOpen's entries and plan: each a table compared whole", () => {
+  const entryRows: [string, unknown, readonly unknown[]][] = [
+    ['unset', undefined, []],
+    ['a list, as given', ['Profile 4', ' Default '], ['Profile 4', ' Default ']],
+    ['one text, as a list of it', 'Profile 4', ['Profile 4']],
+    ['anything else, none', 7, []],
+  ]
+  expect(differing(entryRows, raw => alsoOpenEntries(raw))).toEqual([])
+  const many = Array.from({ length: ALSO_OPEN_MAX + 2 }, (_, i) => `Profile ${i + 20}`)
+  const nameRows: [string, [readonly unknown[], string], string[]][] = [
+    ['names once trimmed, each once, in order', [['Profile 4', ' Profile 4 ', 'Default', '', mail('x'), 7, '../x', 'Work'], 'Profile 3'], ['Profile 4', 'Default', 'Work']],
+    ['never the started folder', [['Profile 3', 'Profile 4'], 'Profile 3'], ['Profile 4']],
+    ['the first ALSO_OPEN_MAX alone', [many, 'Profile 3'], many.slice(0, ALSO_OPEN_MAX)],
+    ['the started folder not counted among them', [['Profile 3', ...many], 'Profile 3'], many.slice(0, ALSO_OPEN_MAX)],
+    ['a name listed again not counted again', [[many[0], ...many], 'Profile 3'], many.slice(0, ALSO_OPEN_MAX)],
+  ]
+  expect(differing(nameRows, ([entries, started]) => alsoOpenNames(entries, started))).toEqual([])
+  const rows: [string, [readonly unknown[], string, readonly string[]], ReturnType<typeof alsoOpenPlan>][] = [
+    ['each listed folder, in order', [['Profile 4', 'Default'], 'Profile 3', ['Profile 4', 'Default']], { open: ['Profile 4', 'Default'], skipped: [] }],
+    ['the started folder never again', [['Profile 3', 'Profile 4'], 'Profile 3', ['Profile 4']], { open: ['Profile 4'], skipped: [{ folder: 'Profile 3', why: 'started' }] }],
+    ['a name listed again, once', [['Profile 4', ' Profile 4 ', 'Profile 4'], 'Profile 3', ['Profile 4']], { open: ['Profile 4'], skipped: [] }],
+    ['no such folder: by its place', [['Work', 'Profile 4'], 'Profile 3', ['Profile 4']], { open: ['Profile 4'], skipped: [{ entry: 1, why: 'no-folder' }] }],
+    ['another case is another folder', [['profile 4'], 'Profile 3', ['Profile 4']], { open: [], skipped: [{ entry: 1, why: 'no-folder' }] }],
+    ['not a name: its length, or none', [[mail('p'), 7, 'Profile 4'], 'Profile 3', ['Profile 4']], { open: ['Profile 4'], skipped: [{ entry: 1, why: 'not-a-name', length: mail('p').length }, { entry: 2, why: 'not-a-name' }] }],
+    ['blanks passed over, and still counted', [['', '  ', 'Work'], 'Profile 3', []], { open: [], skipped: [{ entry: 3, why: 'no-folder' }] }],
+    ['at most ALSO_OPEN_MAX', [many, 'Profile 3', many], { open: many.slice(0, ALSO_OPEN_MAX), skipped: [{ entry: ALSO_OPEN_MAX + 1, why: 'past-max' }, { entry: ALSO_OPEN_MAX + 2, why: 'past-max' }] }],
+    [
+      'past the first ALSO_OPEN_MAX names by place, unchecked, though one of them had no folder',
+      [many, 'Profile 3', many.slice(1)],
+      { open: many.slice(1, ALSO_OPEN_MAX), skipped: [{ entry: 1, why: 'no-folder' }, { entry: ALSO_OPEN_MAX + 1, why: 'past-max' }, { entry: ALSO_OPEN_MAX + 2, why: 'past-max' }] },
+    ],
+    [
+      'the started folder not counted toward ALSO_OPEN_MAX',
+      [['Profile 3', ...many], 'Profile 3', many],
+      { open: many.slice(0, ALSO_OPEN_MAX), skipped: [{ folder: 'Profile 3', why: 'started' }, { entry: ALSO_OPEN_MAX + 2, why: 'past-max' }, { entry: ALSO_OPEN_MAX + 3, why: 'past-max' }] },
+    ],
+    ['nothing listed', [[], 'Profile 3', []], { open: [], skipped: [] }],
+  ]
+  expect(differing(rows, ([entries, started, present]) => alsoOpenPlan(entries, started, present))).toEqual([])
+})
+
+test("the Also open line and what it leaves the person, for each way the launches end: a table compared whole", () => {
+  const two = { folders: ['Profile 4', 'Default'], skipped: [] }
+  const handed = 'handed off to the Chrome it started to open a window of that profile'
+  const gone = 'the browser process the start made was gone by then, and a launch now would start a Chrome of its own'
+  const byHand = `open "Profile 4" and "Default" from Chrome's profile menu, if they aren't open already.`
+  const rows: [string, AlsoOpen, ReturnType<typeof alsoSaid>][] = [
+    ['all taken', { ...two, run: { kind: 'launched', marks: [true, true] } }, { line: `Also open: launched Chrome on "Profile 4" and "Default", each ${handed}.`, left: [] }],
+    ['one of one taken', { folders: ['Profile 4'], skipped: [], run: { kind: 'launched', marks: [true] } }, { line: `Also open: launched Chrome on "Profile 4", ${handed}.`, left: [] }],
+    ['none taken', { ...two, run: { kind: 'launched', marks: [false, false] } }, { line: `Also open: Windows didn't take the launch on "Profile 4" and "Default".`, left: [byHand] }],
+    ['empty, the started one skipped', { folders: [], skipped: [{ folder: 'Profile 3', why: 'started' }], run: { kind: 'none', why: 'empty' } }, { line: 'Also open: nothing to open. Skipped: "Profile 3", the profile Chrome was started on.', left: [] }],
+    ['gone', { ...two, run: { kind: 'none', why: 'gone' } }, { line: `Also open: launched nothing for "Profile 4" and "Default": ${gone}.`, left: [byHand] }],
+    [
+      'gone after the first launch',
+      { ...two, run: { kind: 'launched', marks: [true], gone: true } },
+      { line: `Also open: launched Chrome on "Profile 4", ${handed}; launched nothing for "Default": ${gone}.`, left: [`open "Default" from Chrome's profile menu, if it isn't open already.`] },
+    ],
+    [
+      'gone after a launch Windows did not take',
+      { folders: ['Profile 4', 'Default', 'Profile 5'], skipped: [], run: { kind: 'launched', marks: [false], gone: true } },
+      {
+        line: `Also open: Windows didn't take the launch on "Profile 4"; launched nothing for "Default" and "Profile 5": ${gone}.`,
+        left: [`open "Profile 4", "Default" and "Profile 5" from Chrome's profile menu, if they aren't open already.`],
+      },
+    ],
+    [
+      'unconfirmed',
+      { ...two, run: { kind: 'none', why: 'unconfirmed' } },
+      {
+        line: `Also open: launched nothing for "Profile 4" and "Default": the start's own answer didn't name the process it launched and when that process started, so it can't tell that the browser that showed is the Chrome it started, and it opens no profile in a Chrome it didn't start.`,
+        left: [byHand],
+      },
+    ],
+    ['mismatch', { ...two, run: { kind: 'none', why: 'mismatch' } }, { line: `Also open: launched nothing for "Profile 4" and "Default": the environment it would have launched them with wasn't the login environment exactly (it never hands Chrome the session's).`, left: [byHand] }],
+    ['unknown', { ...two, run: { kind: 'unknown', why: 'x' } }, { line: `Also open: the launches on "Profile 4" and "Default" didn't answer as they should (x), so some may have gone.`, left: [`check whether windows of "Profile 4" and "Default" opened, and open any that didn't from Chrome's profile menu.`] }],
+    [
+      'skips of each kind, and one entry to fix',
+      { folders: ['Profile 4'], skipped: [{ entry: 2, why: 'no-folder' }, { entry: 12, why: 'past-max' }, { entry: 4, why: 'not-a-name', length: 1 }], run: { kind: 'launched', marks: [true] } },
+      {
+        line: `Also open: launched Chrome on "Profile 4", ${handed}. Skipped: alsoOpen's entry 2, which names no profile folder in Chrome's user data folder (Chrome would make a new, empty profile of that name); alsoOpen's entry 12, past the first ${ALSO_OPEN_MAX} folders it checks; alsoOpen's entry 4, which isn't a profile folder's name (it is 1 character long).`,
+        left: ["set alsoOpen's entries 2 and 4 to Chrome's profile folders, by their folders' names (Default, Profile 2), or remove them."],
+      },
+    ],
+    [
+      'one entry to fix, by its place alone',
+      { folders: [], skipped: [{ entry: 1, why: 'not-a-name' }], run: { kind: 'none', why: 'empty' } },
+      { line: "Also open: nothing to open. Skipped: alsoOpen's entry 1, which isn't a profile folder's name.", left: ["set alsoOpen's entry 1 to one of Chrome's profile folders, by its folder's name (Default, Profile 2), or remove it."] },
+    ],
+  ]
+  expect(differing(rows, also => alsoSaid(also))).toEqual([])
+  expect(ALSO_WINDOW_WAIT_MS).toBe(10_000)
+})
+
+test("Windows' alsoOpen launches: each command line exact; the compile, the login read and the launches made first; then the swap, the check, the browser and its window, and the launches, the browser checked again before each; nothing quit", () => {
+  const MADE = { pid: 4321, at: STARTED_AT }
+  const also = windowsAlsoOpenScript(CHROME, [windowsLaunchArgs('Profile 4', true), windowsLaunchArgs('Default', false)], MADE)
+  // The command lines, exactly: the profile folder quoted, the start's own flags after it.
+  expect(alsoArgumentsOf(also)).toEqual([`--profile-directory="Profile 4" --restore-last-session ${FLAG}`, '--profile-directory="Default" --restore-last-session'])
+  expect(also).toContain(`$chrome = '${CHROME}'`)
+  expect(also.match(/^\$launch\.FileName = \$chrome\r?$/gm)).toHaveLength(2)
+  expect(also.match(/^\$launch\.WorkingDirectory = \[IO\.Path\]::GetDirectoryName\(\$chrome\)\r?$/gm)).toHaveLength(2)
+  expect(also.match(/^\$launch\.UseShellExecute = \$true\r?$/gm)).toHaveLength(2)
+  const at = (needle: string) => {
+    const i = also.indexOf(needle)
+    expect(i).toBeGreaterThan(-1)
+    return i
+  }
+  const compile = at("Add-Type -ErrorAction Stop -TypeDefinition '")
+  const loginRead = at('$login = [SelfChromeLoginEnv]::Login()')
+  const made = at('$launch = New-Object System.Diagnostics.ProcessStartInfo')
+  const swap = at('[SelfChromeLoginEnv]::Swap($login)')
+  const check = at(`if (-not [SelfChromeLoginEnv]::Same($login)) { [Console]::Out.WriteLine('{"v":1,"mismatch":true}'); return }`)
+  // The browser, each time: a process of its id that started when the start's answer said, and hasn't ended. A process
+  // Windows has since given that id started at another time, so it isn't taken for the browser.
+  const there = `try { $browser = [System.Diagnostics.Process]::GetProcessById(4321); $there = (-not $browser.HasExited) -and ([DateTimeOffset]::new($browser.StartTime).ToUnixTimeMilliseconds() -eq ${STARTED_AT}) } catch { $there = $false }`
+  expect(also.split(there)).toHaveLength(3)
+  const browserRead = at(there)
+  const gone = at(`if (-not $there) { [Console]::Out.WriteLine('{"v":1,"gone":true}'); return }`)
+  const shown = at('try { $shown = $browser.MainWindowHandle -ne [IntPtr]::Zero } catch { $shown = $false }')
+  const windowless = at(`if ([DateTime]::UtcNow -ge $until) { [Console]::Out.WriteLine('{"v":1,"windowless":true}'); return }`)
+  // Before each launch, the browser checked again; gone, that launch and the rest aren't made.
+  const recheck = also.lastIndexOf(there)
+  const stop = at('if (-not $there) { $gone = $true; break }')
+  const launch = at('[void][System.Diagnostics.Process]::Start($launch)')
+  const answered = at(
+    `if (-not $gone) { [Console]::Out.WriteLine('{"v":1,"launched":"' + $marks + '"}') } elseif ($marks -eq '') { [Console]::Out.WriteLine('{"v":1,"gone":true}') } else { [Console]::Out.WriteLine('{"v":1,"launched":"' + $marks + '","gone":true}') }`,
+  )
+  expect([compile, loginRead, made, swap, check, browserRead, gone, shown, windowless, recheck, stop, launch, answered].every((i, n, all) => n === 0 || (all[n - 1] ?? 0) < i)).toBe(true)
+  expect(also).toContain(`$until = [DateTime]::UtcNow.AddMilliseconds(${ALSO_WINDOW_WAIT_MS})`)
+  expect(also).toMatch(/^foreach \(\$launch in \$launches\) \{\r?$/m)
+  // After the swap: no cmdlet, no pipeline, no compile, as at the start.
+  expect(also.slice(swap)).not.toMatch(/Add-Type|Get-CimInstance|ConvertTo-Json|Start-Process|Start-Sleep|New-Object|Write-Output|\|/)
+  // No lock of its own: the start's is held while it runs, and the release lets it go.
+  expect(also).not.toMatch(/Take-Lock|Free-Lock|chrome-start\.lock/)
+  expect(also).not.toMatch(/CLAUDE/)
+  expect(also.match(/\$env:/g)).toEqual(['$env:'])
+  expect(killsAnything([also], [])).toBe(false)
+  // Refused: no launch, too many, a launch naming no profile folder, a switch with more in it, a bad id, a bad start
+  // time, another program.
+  const one = windowsLaunchArgs('Profile 4', false)
+  expect(() => windowsAlsoOpenScript(CHROME, [], MADE)).toThrow()
+  expect(() => windowsAlsoOpenScript(CHROME, Array.from({ length: ALSO_OPEN_MAX + 1 }, () => one), MADE)).toThrow()
+  expect(() => windowsAlsoOpenScript(CHROME, Array.from({ length: ALSO_OPEN_MAX }, () => one), MADE)).not.toThrow()
+  expect(() => windowsAlsoOpenScript(CHROME, [windowsLaunchArgs(undefined, true)], MADE)).toThrow()
+  expect(() => windowsAlsoOpenScript(CHROME, [['--profile-directory="a"; calc"']], MADE)).toThrow()
+  for (const pid of [0, -1, 1.5, 2 ** 33]) expect(() => windowsAlsoOpenScript(CHROME, [one], { pid, at: STARTED_AT })).toThrow()
+  for (const time of [0, -1, 1.5, 2 ** 60, Number.NaN]) expect(() => windowsAlsoOpenScript(CHROME, [one], { pid: 4321, at: time })).toThrow()
+  expect(() => windowsAlsoOpenScript('C:\\Windows\\notepad.exe', [one], MADE)).toThrow()
+  // Its answer.
+  const parsed: [string, [string, number], ReturnType<typeof parseWindowsAlsoOpen>][] = [
+    ['each launch', ['{"v":1,"launched":"10"}\r\n', 2], { kind: 'launched', marks: [true, false] }],
+    ['gone after one of two', ['{"v":1,"launched":"1","gone":true}\r\n', 2], { kind: 'launched', marks: [true], gone: true }],
+    ['gone, though every launch was made', ['{"v":1,"launched":"11","gone":true}', 2], "the alsoOpen launches' answer isn't the line they write"],
+    ['gone, with an empty mark', ['{"v":1,"launched":"","gone":true}', 2], "the alsoOpen launches' answer isn't the line they write"],
+    ['gone', ['{"v":1,"gone":true}', 2], { kind: 'gone' }],
+    ['windowless', ['{"v":1,"windowless":true}', 2], { kind: 'windowless' }],
+    ['mismatch', ['{"v":1,"mismatch":true}', 2], { kind: 'mismatch' }],
+    ['a mark short', ['{"v":1,"launched":"1"}', 2], "the alsoOpen launches' answer isn't the line they write"],
+    ['a mark that is no mark', ['{"v":1,"launched":"1x"}', 2], "the alsoOpen launches' answer isn't the line they write"],
+    ['nothing', ['', 1], "the alsoOpen launches' answer isn't the line they write"],
+  ]
+  expect(differing(parsed, ([stdout, count]) => parseWindowsAlsoOpen(stdout, count))).toEqual([])
+})
+
+// ---------------------------------------------------------------------------------------------
 // macOS.
 
 test("macOS argument building: open -a with the .app, the arguments after --args; pgrep by the binary and this user's uid; ps of those alone", () => {
@@ -1664,8 +2112,12 @@ test("Windows' start: Add-Type and the login read first; then the lock; then the
   const swap = at('[SelfChromeLoginEnv]::Swap($login)')
   const check = at('if (-not [SelfChromeLoginEnv]::Same($login)) { Free-Lock;')
   const launch = at('$started = [System.Diagnostics.Process]::Start($launch)')
+  // After the launch, its answer: the process's id and when it started, which together name it to the alsoOpen launches.
+  const timeRead = at("try { $at = [string]([DateTimeOffset]::new($started.StartTime).ToUnixTimeMilliseconds()) } catch { $at = 'null' }")
+  const said = at(`[Console]::Out.WriteLine('{"v":1,"started":' + [string][long]$started.Id + ',"at":' + $at + '}')`)
+  expect(start).toContain(`if ($null -eq $started) { [Console]::Out.WriteLine('{"v":1,"started":null}'); return }`)
   // N3: what takes time first; then the lock; then the last look, the swap, the check and the launch, in that order.
-  expect(compile < loginRead && loginRead < take && take < held && held < lastLook && lastLook < swap && swap < check && check < launch).toBe(true)
+  expect(compile < loginRead && loginRead < take && take < held && held < lastLook && lastLook < swap && swap < check && check < launch && launch < timeRead && timeRead < said).toBe(true)
   // Between the last look and the launch: no cmdlet, no pipeline, no compile.
   expect(start.slice(swap)).not.toMatch(/Add-Type|Get-CimInstance|ConvertTo-Json|Start-Process|New-Object|Write-Output|\|/)
   // N1: the swap and the check are Windows' own calls, in C#: no variable is set through .NET or PowerShell, so no
@@ -1705,6 +2157,15 @@ test("Windows' start: Add-Type and the login read first; then the lock; then the
   expect(() => windowsReleaseScript('not-a-claim')).toThrow()
   expect(parseWindowsStart('{"v":1,"started":4321}\r\n')).toEqual({ kind: 'launched', pid: 4321 })
   expect(parseWindowsStart('{"v":1,"started":null}')).toEqual({ kind: 'launched' })
+  // The start time, taken only as the whole, positive number of milliseconds the script writes.
+  const timed: [string, string, ReturnType<typeof parseWindowsStart>][] = [
+    ['a start time', `{"v":1,"started":4321,"at":${STARTED_AT}}\r\n`, { kind: 'launched', pid: 4321, at: STARTED_AT }],
+    ['none read', '{"v":1,"started":4321,"at":null}', { kind: 'launched', pid: 4321 }],
+    ['not whole', '{"v":1,"started":4321,"at":1.5}', { kind: 'launched', pid: 4321 }],
+    ['text', `{"v":1,"started":4321,"at":"${STARTED_AT}"}`, { kind: 'launched', pid: 4321 }],
+    ['not positive', '{"v":1,"started":4321,"at":0}', { kind: 'launched', pid: 4321 }],
+  ]
+  expect(differing(timed, stdout => parseWindowsStart(stdout))).toEqual([])
   expect(parseWindowsStart('{"v":1,"running":12}')).toEqual({ kind: 'running', pid: 12 })
   expect(parseWindowsStart('{"v":1,"held":true}')).toEqual({ kind: 'held' })
   expect(parseWindowsStart('{"v":1,"mismatch":true}')).toEqual({ kind: 'mismatch' })

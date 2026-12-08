@@ -15,11 +15,15 @@
 //   plain id, and compared with that `accountId`; neither id is kept); of Chrome's Local State, each profile folder's
 //   `profile.info_cache.<folder>.user_name`, and no other key; and whether each folder that matches is a profile folder,
 //   as a named one is checked. Each file only once its stat shows a plain file, no link, of at most 4 MiB.
+// - When the alsoOpen setting lists profile folders and a start runs: whether each of the first ALSO_OPEN_MAX, with its
+//   Preferences file, is in Chrome's user data folder, as a named one is checked.
 // It prints profile folder names only, never a path, an account, an email or a command line.
-// It writes only the start's lock, which names a fresh UUID and when, and lets it go after the start's wait.
+// It writes only the start's lock, which names a fresh UUID and when, and lets it go after the start's wait and its
+// alsoOpen launches.
 //
 // What it never does: quit, kill or restart Chrome (that closes every session's tabs and tab groups), open a profile in
-// a Chrome that runs, sign in, or type anything into Chrome.
+// a Chrome it didn't just start (the alsoOpen windows go only to the browser process the start's own launch made, as
+// Windows named it, by its id and its start time, once it shows a window), sign in, or type anything into Chrome.
 import { GO_IDLE, WHY_IDLE } from './at-idle'
 import { isSafeFolder, PSMODULEPATH_RESET, psQuote } from './machine'
 
@@ -45,10 +49,11 @@ export const RECONNECT_CAP = 3
 export const RECONNECT_WINDOW_MS = 10 * 60 * 1000
 
 /**
- * How long a start's lock holds other starts off, at most: the start's own run (30 s), its wait (START_WAIT_S) and one
- * more look (30 s), with room to spare. A lock older than this is taken over: its start ended without letting it go.
+ * How long a start's lock holds other starts off, at most: the start's own run (30 s), its wait (START_WAIT_S), one
+ * more look (30 s) and the alsoOpen launches' run (30 s), with room to spare. A lock older than this is taken over: its
+ * start ended without letting it go.
  */
-export const START_LOCK_MS = 90_000
+export const START_LOCK_MS = 120_000
 
 /** The operating systems the plugin looks after Chrome on. */
 export type Platform = 'windows' | 'macos'
@@ -594,6 +599,85 @@ export const RMDIR = '/bin/rmdir'
 export const isStaleLock = (mtimeMs: number, now: number): boolean => now - mtimeMs > START_LOCK_MS
 
 // ---------------------------------------------------------------------------------------------
+// The alsoOpen setting: a window of each of other profile folders, opened right after a start, in the Chrome it
+// started. A window of a profile is what keeps a tool that runs only while that profile is open (a local bridge, say)
+// running across a restart of Chrome onto another profile.
+
+/**
+ * The most profile folders' names of the alsoOpen setting one start checks and opens: the first ALSO_OPEN_MAX, each
+ * once, other than the folder it started on. The entries past them are skipped unchecked, and said.
+ */
+export const ALSO_OPEN_MAX = 8
+
+/** The alsoOpen setting's entries as the plugin takes them: a list as given (it is `multiple`), one text as a list of it, else none. */
+export function alsoOpenEntries(raw: unknown): readonly unknown[] {
+  if (Array.isArray(raw)) return raw
+  return typeof raw === 'string' ? [raw] : []
+}
+
+/**
+ * The entries a start on `started` checks as a named profile is checked: each a profile folder's name once trimmed, each
+ * once, in order, other than `started`, and only the first ALSO_OPEN_MAX of them (alsoOpenPlan skips the rest unchecked).
+ */
+export function alsoOpenNames(entries: readonly unknown[], started: string): string[] {
+  const names: string[] = []
+  for (const entry of entries) {
+    const name = typeof entry === 'string' ? entry.trim() : undefined
+    if (names.length < ALSO_OPEN_MAX && isProfileName(name) && name !== started && !names.includes(name)) names.push(name)
+  }
+  return names
+}
+
+/**
+ * An entry of alsoOpen a start doesn't open, and why. One that isn't one of Chrome's profile folders is named by its
+ * place in the setting (`entry`, 1 first), never by what it says, which may be an account's, as the profile setting is
+ * never repeated. One that isn't a folder's name is said with its length when it is text, and without one when it
+ * isn't (a number, say). The folder the start opened is named.
+ */
+export type AlsoSkip =
+  | { readonly entry: number; readonly why: 'not-a-name'; readonly length?: number }
+  | { readonly entry: number; readonly why: 'no-folder' }
+  | { readonly entry: number; readonly why: 'past-max' }
+  | { readonly folder: string; readonly why: 'started' }
+
+/** What a start does with alsoOpen: the profile folders it opens, in the setting's order, and the entries it skips. */
+export type AlsoPlan = { readonly open: readonly string[]; readonly skipped: readonly AlsoSkip[] }
+
+/**
+ * Which of alsoOpen's `entries` a start on `started` opens, given `present`: those of alsoOpenNames that register.ts
+ * found to be profile folders (isProfileFolder, as a named profile is checked). A blank entry is passed over, and a name
+ * listed again too; the folder the start opened is never opened again. Past the first ALSO_OPEN_MAX names other than
+ * it, each is skipped as past-max, by its place alone, whether or not it is a profile folder: it was never checked.
+ */
+export function alsoOpenPlan(entries: readonly unknown[], started: string, present: readonly string[]): AlsoPlan {
+  const open: string[] = []
+  const skipped: AlsoSkip[] = []
+  const seen = new Set<string>()
+  /** The names other than `started` met so far, each once: alsoOpenNames' count. */
+  let names = 0
+  entries.forEach((raw, i) => {
+    const entry = i + 1
+    const name = typeof raw === 'string' ? raw.trim() : undefined
+    if (name === '') return
+    if (name === undefined || !PROFILE_NAME.test(name)) {
+      skipped.push({ entry, why: 'not-a-name', ...(name === undefined ? {} : { length: name.length }) })
+      return
+    }
+    if (seen.has(name)) return
+    seen.add(name)
+    if (name === started) {
+      skipped.push({ folder: name, why: 'started' })
+      return
+    }
+    names += 1
+    if (names > ALSO_OPEN_MAX) skipped.push({ entry, why: 'past-max' })
+    else if (!present.includes(name)) skipped.push({ entry, why: 'no-folder' })
+    else open.push(name)
+  })
+  return { open, skipped }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Starting Chrome: the arguments, macOS's argv, Windows' scripts.
 
 /** Chrome's arguments for a start: the profile folder when one is named, the last session restored, the flag when on. */
@@ -766,6 +850,15 @@ const LOCK_PATH = [
   `$lock = $lockDir + '\\${LOCK_NAME}'`,
 ]
 
+/** An argument a Windows launch passes Chrome: a switch, or a switch with a profile folder's name, quoted. */
+const LAUNCH_ARG = /^--[a-z-]+(?:="[A-Za-z0-9 _-]{1,64}")?$/
+
+/**
+ * When the process a variable of the script's holds started, in Unix milliseconds, as a PowerShell expression: the start
+ * script and the alsoOpen launches read it the same way, so the same process reads the same number in each.
+ */
+const startedAtMs = (variable: string): string => `[DateTimeOffset]::new(${variable}.StartTime).ToUnixTimeMilliseconds()`
+
 /** Free-Lock: deletes the lock when it is this start's own (it names `$claim`), and only then. */
 const FREE_LOCK = [
   'function Free-Lock {',
@@ -799,14 +892,16 @@ const TAKE_LOCK = [
  * call Start-Process -PassThru makes, made directly, so no cmdlet is looked up once the environment is the login one,
  * and neither path is read as a wildcard), in Chrome's own folder, never the session's, which Chrome would hold for its
  * whole life. ShellExecute hands Chrome none of this script's pipes, and the login environment, so Chrome and every
- * process it starts for as long as it runs get the person's environment and none of the session's. `{ v, started }`,
- * the id, or null when Windows names no process. The lock stays for the plugin's wait, and the release script lets it
- * go; a start that found Chrome running, or refused, lets it go itself.
+ * process it starts for as long as it runs get the person's environment and none of the session's. `{ v, started, at }`:
+ * the id, or `{ v, started }` with null when Windows names no process; `at`, when the launched process started, in Unix
+ * milliseconds as Windows keeps it (startedAtMs), or null when that can't be read. The id and `at` together name that
+ * process, as an id alone can't once it ends and Windows gives its id to another. The lock stays for the plugin's wait,
+ * and the release script lets it go; a start that found Chrome running, or refused, lets it go itself.
  * It quits, kills and restarts nothing.
  */
 export function windowsStartScript(chrome: string, args: readonly string[], claim: string): string {
   if (windowsChromeFault(chrome) !== undefined) throw new Error(`Chrome's path ${windowsChromeFault(chrome)}`)
-  if (args.some(arg => !/^--[a-z-]+(?:="[A-Za-z0-9 _-]{1,64}")?$/.test(arg))) throw new Error("a start takes only switches, and a profile folder's name")
+  if (args.some(arg => !LAUNCH_ARG.test(arg))) throw new Error("a start takes only switches, and a profile folder's name")
   if (!START_CLAIM.test(claim)) throw new Error("a start's claim is a UUID")
   if (LOGIN_ENV_CS.includes("'")) throw new Error('the login environment helper holds a single quote')
   return [
@@ -840,7 +935,10 @@ export function windowsStartScript(chrome: string, args: readonly string[], clai
     '[SelfChromeLoginEnv]::Swap($login)',
     `if (-not [SelfChromeLoginEnv]::Same($login)) { Free-Lock; [Console]::Out.WriteLine('{"v":1,"mismatch":true}'); return }`,
     '$started = [System.Diagnostics.Process]::Start($launch)',
-    `if ($null -eq $started) { [Console]::Out.WriteLine('{"v":1,"started":null}') } else { [Console]::Out.WriteLine('{"v":1,"started":' + [string][long]$started.Id + '}') }`,
+    `if ($null -eq $started) { [Console]::Out.WriteLine('{"v":1,"started":null}'); return }`,
+    "$at = 'null'",
+    `try { $at = [string](${startedAtMs('$started')}) } catch { $at = 'null' }`,
+    `[Console]::Out.WriteLine('{"v":1,"started":' + [string][long]$started.Id + ',"at":' + $at + '}')`,
   ].join('\r\n')
 }
 
@@ -848,6 +946,89 @@ export function windowsStartScript(chrome: string, args: readonly string[], clai
 export function windowsReleaseScript(claim: string): string {
   if (!START_CLAIM.test(claim)) throw new Error("a start's claim is a UUID")
   return [...PREAMBLE, `$claim = '${claim}'`, ...LOCK_PATH, ...FREE_LOCK, 'Free-Lock'].join('\r\n')
+}
+
+/** How long the alsoOpen launches wait at most for the Chrome a start made to show a window. */
+export const ALSO_WINDOW_WAIT_MS = 10_000
+
+/**
+ * The browser process a start's own launch made, as the start script named it: the id Windows gave it, and when it
+ * started (`at`, Unix milliseconds, startedAtMs). The two together name that one process.
+ */
+export type Launched = { readonly pid: number; readonly at: number }
+
+/** Whether `at` is a start time as the start script writes one: a whole, positive number of milliseconds, held exactly. */
+const isStartedAt = (at: unknown): at is number => typeof at === 'number' && Number.isSafeInteger(at) && at > 0
+
+/**
+ * The alsoOpen launches on Windows, right after a start whose own launch made the browser process that showed
+ * (`browser`), while the start's lock is still held: one launch of `chrome` with each of `launches` (windowsLaunchArgs of
+ * a profile folder, the start's own flags). Chrome running, a launch hands its command line to the running browser and
+ * ends: the browser opens a window of that profile, and the flags it started with (the silent-debugger flag among them)
+ * hold for it. The browser is known by its id and its start time together, each time it is checked: a process of that
+ * id that started at another time is another process, and the browser is gone. In order:
+ * 1. What takes time: Add-Type's compile (LOGIN_ENV_CS), the login environment's read, and each launch's
+ *    ProcessStartInfo (New-Object, a cmdlet, made before the swap).
+ * 2. The swap to the login environment, and the check that the environment is the login's exactly, else nothing is
+ *    launched (`{ v, mismatch }`), as at the start.
+ * 3. The browser the start made: gone, nothing is launched (`{ v, gone }`), so no launch ever starts a Chrome of its
+ *    own; with no window showing within ALSO_WINDOW_WAIT_MS, nothing is launched (`{ v, windowless }`). From
+ *    Chromium's process_singleton_win.cc: a launch waits up to 20 s for the running browser to take its command line;
+ *    one that doesn't is taken for hung, and the launch ends it, asking the person first only when it shows a window.
+ * 4. The launches, through ShellExecute in Chrome's own folder, as the start's, the browser checked again right before
+ *    each; `{ v, launched }`, a 1 or a 0 for each, in order: whether Windows took it. The browser gone before one, that
+ *    launch and the rest aren't made: `{ v, launched, gone }`, the marks of those made, or `{ v, gone }` for none.
+ * Nothing in it quits, kills or restarts a process.
+ */
+export function windowsAlsoOpenScript(chrome: string, launches: readonly (readonly string[])[], browser: Launched): string {
+  if (windowsChromeFault(chrome) !== undefined) throw new Error(`Chrome's path ${windowsChromeFault(chrome)}`)
+  if (launches.length === 0 || launches.length > ALSO_OPEN_MAX) throw new Error(`alsoOpen launches 1 to ${ALSO_OPEN_MAX} profile folders`)
+  if (launches.some(args => !(args[0] ?? '').startsWith('--profile-directory="') || args.some(arg => !LAUNCH_ARG.test(arg)))) {
+    throw new Error("each alsoOpen launch names a profile folder, and takes only switches")
+  }
+  if (!Number.isInteger(browser.pid) || browser.pid <= 0 || browser.pid > 0xffffffff) throw new Error("the browser's id is a process id")
+  if (!isStartedAt(browser.at)) throw new Error("the browser's start time is a whole number of milliseconds")
+  if (LOGIN_ENV_CS.includes("'")) throw new Error('the login environment helper holds a single quote')
+  /** Whether the browser the start made is there: a process of its id, that started when it did, and hasn't ended. */
+  const there = `try { $browser = [System.Diagnostics.Process]::GetProcessById(${browser.pid}); $there = (-not $browser.HasExited) -and (${startedAtMs('$browser')} -eq ${browser.at}) } catch { $there = $false }`
+  return [
+    ...PREAMBLE,
+    // 1. What takes time.
+    `Add-Type -ErrorAction Stop -TypeDefinition '${LOGIN_ENV_CS}'`,
+    '$login = [SelfChromeLoginEnv]::Login()',
+    `$chrome = ${literal(chrome)}`,
+    '$launches = New-Object System.Collections.ArrayList',
+    ...launches.flatMap(args => [
+      '$launch = New-Object System.Diagnostics.ProcessStartInfo',
+      '$launch.FileName = $chrome',
+      `$launch.Arguments = ${literal(args.join(' '))}`,
+      '$launch.WorkingDirectory = [IO.Path]::GetDirectoryName($chrome)',
+      '$launch.UseShellExecute = $true',
+      '[void]$launches.Add($launch)',
+    ]),
+    // 2. From here on, .NET calls and plain statements only: no cmdlet is looked up in the login environment.
+    '[SelfChromeLoginEnv]::Swap($login)',
+    `if (-not [SelfChromeLoginEnv]::Same($login)) { [Console]::Out.WriteLine('{"v":1,"mismatch":true}'); return }`,
+    // 3. The browser the start made, there, with a window showing.
+    `$until = [DateTime]::UtcNow.AddMilliseconds(${ALSO_WINDOW_WAIT_MS})`,
+    'while ($true) {',
+    `  ${there}`,
+    `  if (-not $there) { [Console]::Out.WriteLine('{"v":1,"gone":true}'); return }`,
+    '  try { $shown = $browser.MainWindowHandle -ne [IntPtr]::Zero } catch { $shown = $false }',
+    '  if ($shown) { break }',
+    `  if ([DateTime]::UtcNow -ge $until) { [Console]::Out.WriteLine('{"v":1,"windowless":true}'); return }`,
+    '  [Threading.Thread]::Sleep(250)',
+    '}',
+    // 4. The launches, each only while the browser is still there.
+    "$marks = ''",
+    '$gone = $false',
+    'foreach ($launch in $launches) {',
+    `  ${there}`,
+    '  if (-not $there) { $gone = $true; break }',
+    "  try { [void][System.Diagnostics.Process]::Start($launch); $marks += '1' } catch { $marks += '0' }",
+    '}',
+    `if (-not $gone) { [Console]::Out.WriteLine('{"v":1,"launched":"' + $marks + '"}') } elseif ($marks -eq '') { [Console]::Out.WriteLine('{"v":1,"gone":true}') } else { [Console]::Out.WriteLine('{"v":1,"launched":"' + $marks + '","gone":true}') }`,
+  ].join('\r\n')
 }
 
 /** A script's JSON line: the last line of its output that reads as an object. */
@@ -889,11 +1070,12 @@ export function parseWindowsLook(stdout: string): WindowsLook | string {
 }
 
 /**
- * What a start's run came to: launched (with the id Windows gave, when it gave one); a Chrome found running by its last
- * look; the lock held by another start; or an environment that wasn't the login's exactly, so nothing launched.
+ * What a start's run came to: launched (with the id Windows gave, when it gave one, and when that process started, when
+ * that could be read); a Chrome found running by its last look; the lock held by another start; or an environment that
+ * wasn't the login's exactly, so nothing launched.
  */
 export type StartAnswer =
-  | { readonly kind: 'launched'; readonly pid?: number }
+  | { readonly kind: 'launched'; readonly pid?: number; readonly at?: number }
   | { readonly kind: 'running'; readonly pid: number }
   | { readonly kind: 'held' }
   | { readonly kind: 'mismatch' }
@@ -905,9 +1087,36 @@ export function parseWindowsStart(stdout: string): StartAnswer | string {
   if (line.held === true) return { kind: 'held' }
   if (line.mismatch === true) return { kind: 'mismatch' }
   if (typeof line.running === 'number' && Number.isInteger(line.running)) return { kind: 'running', pid: line.running }
-  if (typeof line.started === 'number' && Number.isInteger(line.started)) return { kind: 'launched', pid: line.started }
+  if (typeof line.started === 'number' && Number.isInteger(line.started)) return { kind: 'launched', pid: line.started, ...(isStartedAt(line.at) ? { at: line.at } : {}) }
   if (line.started === null) return { kind: 'launched' }
   return "the start's answer isn't the line it writes"
+}
+
+/**
+ * What the alsoOpen launches came to: launched (for each made, whether Windows took it; `gone`, the browser gone before
+ * the next, so it and the rest weren't made); or nothing launched, for the browser gone, no window of it showing, or an
+ * environment that wasn't the login's exactly.
+ */
+export type AlsoAnswer =
+  | { readonly kind: 'launched'; readonly marks: readonly boolean[]; readonly gone?: true }
+  | { readonly kind: 'gone' | 'windowless' | 'mismatch' }
+
+/** The alsoOpen script's line for `count` launches, checked; a string says what is wrong with it. */
+export function parseWindowsAlsoOpen(stdout: string, count: number): AlsoAnswer | string {
+  const line = jsonLine(stdout)
+  const wrong = "the alsoOpen launches' answer isn't the line they write"
+  if (line === undefined || line.v !== 1) return wrong
+  if (line.mismatch === true) return { kind: 'mismatch' }
+  if (line.windowless === true) return { kind: 'windowless' }
+  const marks = line.launched
+  if (line.gone === true) {
+    if (marks === undefined) return { kind: 'gone' }
+    // Gone partway: at least one launch made, and at least one not.
+    if (typeof marks === 'string' && marks.length < count && /^[01]+$/.test(marks)) return { kind: 'launched', marks: [...marks].map(mark => mark === '1'), gone: true }
+    return wrong
+  }
+  if (typeof marks === 'string' && marks.length === count && /^[01]+$/.test(marks)) return { kind: 'launched', marks: [...marks].map(mark => mark === '1') }
+  return wrong
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -928,6 +1137,43 @@ export type StartProfile =
  */
 export const FILE_ONLY = "Claude Code's account was taken from .claude.json alone: Claude Code didn't answer for this session's own sign-in"
 
+/** Why the alsoOpen launches launched nothing, for sure. */
+export type AlsoNone =
+  /** Every entry was skipped: nothing to open. */
+  | 'empty'
+  /** No browser process of the start showed. */
+  | 'no-browser'
+  /**
+   * The start's own answer didn't name the process it launched and when that process started (it failed, never came,
+   * or Windows named no process), so the browser that showed can't be told for the one it started.
+   */
+  | 'unconfirmed'
+  /** The launch handed off to a Chrome that was starting already, which this tool didn't start. */
+  | 'handed-off'
+  /** The browser process the start made was gone by the launches. */
+  | 'gone'
+  /** It showed no window within ALSO_WINDOW_WAIT_MS. */
+  | 'windowless'
+  /** The environment the launches would have had wasn't the login environment exactly. */
+  | 'mismatch'
+  /** On macOS, where it opens no other profile. */
+  | 'macos'
+
+/** What a start did with the alsoOpen setting: the folders it was to open, the entries it skipped, and what the launches came to. */
+export type AlsoOpen = {
+  readonly folders: readonly string[]
+  readonly skipped: readonly AlsoSkip[]
+  readonly run:
+    /**
+     * For each of `folders` whose launch was made, in order, whether it went; `gone`, the browser process the start made
+     * was gone before the next, so the folders past `marks` weren't launched. Without `gone`, one mark for each folder.
+     */
+    | { readonly kind: 'launched'; readonly marks: readonly boolean[]; readonly gone?: true }
+    | { readonly kind: 'none'; readonly why: AlsoNone }
+    /** The launches' run failed or never answered, so some may have gone. */
+    | { readonly kind: 'unknown'; readonly why: string }
+}
+
 /** What the tool did about starting Chrome. */
 export type Start =
   /** Chrome runs, or the look couldn't tell: nothing started. */
@@ -942,7 +1188,8 @@ export type Start =
   | { readonly kind: 'late'; readonly browser?: Browser }
   /**
    * The start ran: with that profile and flag; the browser process that showed, if one did within START_WAIT_S;
-   * `launched`, the id Windows gave the launched process; `unknown`, why the start's own answer didn't come.
+   * `launched`, the id Windows gave the launched process; `unknown`, why the start's own answer didn't come; `also`,
+   * what it did with the alsoOpen setting, when that lists anything.
    */
   | {
       readonly kind: 'started'
@@ -951,6 +1198,7 @@ export type Start =
       readonly browser?: Browser
       readonly launched?: number
       readonly unknown?: string
+      readonly also?: AlsoOpen
     }
 
 /** What became of the reconnect. */
@@ -1054,6 +1302,76 @@ function argsSaid(profile: StartProfile, flag: boolean): string {
 /** Whether a browser has the flag a start asked for, as the end of a sentence. */
 const flagSaid = (browser: Browser, wanted: boolean): string => (wanted ? (browser.flag ? ', and the flag took' : ', but without the flag') : '')
 
+/** Items as a sentence lists them: A; A and B; A, B and C. */
+function listed(items: readonly string[]): string {
+  return items.length <= 1 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items.at(-1) ?? ''}`
+}
+
+/** Profile folders as a sentence lists them, each quoted. */
+const quoted = (folders: readonly string[]): string => listed(folders.map(folder => JSON.stringify(folder)))
+
+/** An entry alsoOpen skipped, as a phrase: by its place in the setting, or, for the folder the start opened, by its name. */
+function skipSaid(skip: AlsoSkip): string {
+  switch (skip.why) {
+    case 'started':
+      return `${JSON.stringify(skip.folder)}, the profile Chrome was started on`
+    case 'not-a-name':
+      return `alsoOpen's entry ${skip.entry}, which isn't a profile folder's name${skip.length === undefined ? '' : ` (it is ${skip.length} character${skip.length === 1 ? '' : 's'} long)`}`
+    case 'no-folder':
+      return `alsoOpen's entry ${skip.entry}, which names no profile folder in Chrome's user data folder (Chrome would make a new, empty profile of that name)`
+    case 'past-max':
+      return `alsoOpen's entry ${skip.entry}, past the first ${ALSO_OPEN_MAX} folders it checks`
+  }
+}
+
+/** Why the alsoOpen launches launched nothing, as the end of a sentence. */
+const ALSO_NONE: Readonly<Record<Exclude<AlsoNone, 'empty'>, string>> = {
+  'no-browser': 'no browser process of the start showed, so there was none to hand them to',
+  unconfirmed:
+    "the start's own answer didn't name the process it launched and when that process started, so it can't tell that the browser that showed is the Chrome it started, and it opens no profile in a Chrome it didn't start",
+  'handed-off': "the launch handed off to a Chrome that was starting already, which this tool didn't start, and it opens no profile in a Chrome it didn't start",
+  gone: 'the browser process the start made was gone by then, and a launch now would start a Chrome of its own',
+  windowless: `the Chrome it started showed no window within ${ALSO_WINDOW_WAIT_MS / 1000} s, and Chrome ends a browser with no window that doesn't take a launch in time, without asking`,
+  mismatch: "the environment it would have launched them with wasn't the login environment exactly (it never hands Chrome the session's)",
+  macos: "on macOS it opens no other profile: an open of a running Chrome passes it no arguments",
+}
+
+/**
+ * The Also open line, for a start while the alsoOpen setting lists anything: the folders launched, those whose launch
+ * didn't go or wasn't made and why, and the entries skipped; and what is left for the person.
+ */
+export function alsoSaid(also: AlsoOpen): { readonly line: string; readonly left: readonly string[] } {
+  const skips = also.skipped.length === 0 ? '' : ` Skipped: ${also.skipped.map(skipSaid).join('; ')}.`
+  const left: string[] = []
+  const byHand = (folders: readonly string[]): string => `open ${quoted(folders)} from Chrome's profile menu, if ${folders.length === 1 ? "it isn't" : "they aren't"} open already.`
+  const r = also.run
+  let line: string
+  if (r.kind === 'launched') {
+    // The browser gone partway: the folders past the marks weren't launched.
+    const tried = r.gone === true ? also.folders.slice(0, r.marks.length) : also.folders
+    const stopped = r.gone === true ? also.folders.slice(r.marks.length) : []
+    const went = tried.filter((_, i) => r.marks[i] === true)
+    const missed = tried.filter((_, i) => r.marks[i] !== true)
+    const parts: string[] = []
+    if (went.length > 0) parts.push(`launched Chrome on ${quoted(went)}, ${went.length === 1 ? '' : 'each '}handed off to the Chrome it started to open a window of that profile`)
+    if (missed.length > 0) parts.push(`Windows didn't take the launch on ${quoted(missed)}`)
+    if (stopped.length > 0) parts.push(`launched nothing for ${quoted(stopped)}: ${ALSO_NONE.gone}`)
+    if (missed.length + stopped.length > 0) left.push(byHand([...missed, ...stopped]))
+    line = `Also open: ${parts.join('; ')}.${skips}`
+  } else if (r.kind === 'unknown') {
+    line = `Also open: the launches on ${quoted(also.folders)} didn't answer as they should (${r.why}), so some may have gone.${skips}`
+    left.push(`check whether windows of ${quoted(also.folders)} opened, and open any that didn't from Chrome's profile menu.`)
+  } else if (r.why === 'empty') line = `Also open: nothing to open.${skips}`
+  else {
+    line = `Also open: launched nothing for ${quoted(also.folders)}: ${ALSO_NONE[r.why]}.${skips}`
+    left.push(byHand(also.folders))
+  }
+  const toFix = also.skipped.flatMap(skip => (skip.why === 'not-a-name' || skip.why === 'no-folder' ? [skip.entry] : []))
+  if (toFix.length === 1) left.push(`set alsoOpen's entry ${toFix[0]} to one of Chrome's profile folders, by its folder's name (Default, Profile 2), or remove it.`)
+  else if (toFix.length > 1) left.push(`set alsoOpen's entries ${listed(toFix.map(String))} to Chrome's profile folders, by their folders' names (Default, Profile 2), or remove them.`)
+  return { line, left }
+}
+
 /** The tool's answer, one line each: what it found, the flag, what it did, the reconnect, and what is left for the person. */
 export function answer(o: Outcome): string {
   const lines: string[] = []
@@ -1118,6 +1436,12 @@ export function answer(o: Outcome): string {
       lines.push(`Did: started Chrome, with ${args}${unknown}. It runs as PID ${shown.pid}, but without the flag: a Chrome already starting may have taken the launch.`)
       left.push(addFlagByHand(o.platform))
     } else lines.push(`Did: started Chrome, with ${args}${unknown}. It runs as PID ${shown.pid}${flagSaid(shown, s.flag)}.`)
+    // The alsoOpen setting, when it lists anything: a line of its own.
+    if (s.also !== undefined && (s.also.folders.length > 0 || s.also.skipped.length > 0)) {
+      const said = alsoSaid(s.also)
+      lines.push(said.line)
+      left.push(...said.left)
+    }
   }
   // The reconnect.
   const r = o.reconnect
