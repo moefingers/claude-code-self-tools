@@ -206,15 +206,16 @@ export async function holder({ stub, work, env, args = [], ms = 60_000 }) {
  * Runs a script under the stub, as Claude Code runs a plugin's: the stub, started with `env`, runs
  * Windows PowerShell (powershellCall's argv) as its child, the script on standard input. `script` is
  * text, or a function of the stub's `{ pid, created }`, called once the stub is running (a launch that
- * waits for its caller names that process). Its answer: the child's standard output and error, and the
+ * waits for its caller names that process). `args`: the stub's own arguments, its command line as a script
+ * that reads it finds it (none when not given). Its answer: the child's standard output and error, and the
  * stub's own pid and creation time.
  */
-export async function underStub({ stub, work, env, script }) {
+export async function underStub({ stub, work, env, script, args = [] }) {
   fence(env, work)
   const dir = mkdtempSync(join(work, 'under-'))
   const files = { self: join(dir, 'self.json'), stdin: join(dir, 'stdin.ps1'), out: join(dir, 'out.txt'), err: join(dir, 'err.txt') }
   const call = machine.powershellCall(WINDOWS_POWERSHELL, '')
-  const child = spawn(stub, [], {
+  const child = spawn(stub, args, {
     env: { ...env, STUB_SELF: files.self, STUB_LOG: join(dir, 'log.jsonl'), STUB_CHILD_EXE: call.argv[0], STUB_CHILD_ARGS: call.argv.slice(1).join(' '), STUB_CHILD_STDIN: files.stdin, STUB_CHILD_OUT: files.out, STUB_CHILD_ERR: files.err },
     windowsHide: true,
     stdio: 'ignore',
