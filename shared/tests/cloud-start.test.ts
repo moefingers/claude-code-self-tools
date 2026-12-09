@@ -73,12 +73,21 @@ function clockOf(start = 1_000_000) {
 /**
  * A stand-in for the engine: SystemRoot as given, and a run that answers as given (rejects, or never settles). With
  * `id`, the session's id; with `pid`, the claude process's id as `$.process.hookEnv()` gives it (CLAUDE_PID); with
- * `env`, a process environment the stand-in reads and writes; with `clock`, a clock.
+ * `env`, a process environment the stand-in reads and writes (`set`: each write of it refused with `{ deny }`, or
+ * failing; `afterSet`: what happens right after each write, as another plugin's write landing then); with `clock`, a
+ * clock.
  */
 function stand(
   systemRoot: string | undefined,
   answer: Answer,
-  more: { id?: string; pid?: string; env?: Map<string, string>; clock?: ReturnType<typeof clockOf>['clock'] } = {},
+  more: {
+    id?: string
+    pid?: string
+    env?: Map<string, string>
+    set?: 'denies' | 'throws'
+    afterSet?: () => void
+    clock?: ReturnType<typeof clockOf>['clock']
+  } = {},
 ) {
   const runs: Run[] = []
   const env = more.env ?? new Map<string, string>()
@@ -90,9 +99,11 @@ function stand(
         return env.get(name)
       },
       set: async (name: string, value: string | undefined) => {
-        if (more.env === undefined) throw new Error('no environment to write in this test')
+        if (more.env === undefined || more.set === 'throws') throw new Error('no environment to write in this test')
+        if (more.set === 'denies') return { deny: 'a policy holds this variable' }
         if (value === undefined) env.delete(name)
         else env.set(name, value)
+        more.afterSet?.()
         return {}
       },
     },
@@ -243,6 +254,48 @@ test("a load that finds another plugin's pending check waits for its word, read 
   await time.advance(SHARED_POLL_MS)
   expect(answered).toBe('cloud')
   expect(runs).toEqual([])
+})
+
+test("two claims at once: the last one written stands; the load whose claim was written over waits for the other's word, and runs nothing", async () => {
+  configureCloudStart()
+  const time = clockOf()
+  const env = new Map<string, string>()
+  let isRaced = false
+  const { $, runs } = stand('C:\\Windows', ran('session\r\n'), {
+    id: ID,
+    pid: PID,
+    env,
+    clock: time.clock,
+    // Another plugin's claim lands right after this load's, before this load reads its own back.
+    afterSet: () => {
+      if (isRaced) return
+      isRaced = true
+      env.set(SHARED, pendingValue(ID, PID, time.now(), 'winner'))
+    },
+  })
+  let answered: string | undefined
+  void cloudStart($).then(word => (answered = word))
+  await time.advance(SHARED_POLL_MS)
+  expect(isRaced).toBe(true)
+  expect(answered).toBeUndefined()
+  expect(readShared(env.get(SHARED), ID, PID)).toEqual({ at: 1_000_000, token: 'winner' })
+  // The winner's word lands; the waiting load takes it at its next read.
+  env.set(SHARED, wordValue(ID, PID, 'cloud'))
+  await time.advance(SHARED_POLL_MS)
+  expect(answered).toBe('cloud')
+  expect(runs).toEqual([])
+})
+
+test('an environment that refuses the write, or fails it, with the session id and the process id read: the load runs its own check, and nothing is written', async () => {
+  const got: string[] = []
+  for (const set of ['denies', 'throws'] as const) {
+    configureCloudStart()
+    const time = clockOf()
+    const env = new Map<string, string>()
+    const { $, runs } = stand('C:\\Windows', ran('cloud\r\n'), { id: ID, pid: PID, env, set, clock: time.clock })
+    got.push(`${set}: ${await cloudStart($)}, ${runs.length} run, ${env.has(SHARED) ? 'written' : 'nothing written'}`)
+  }
+  expect(got).toEqual(['denies: cloud, 1 run, nothing written', 'throws: cloud, 1 run, nothing written'])
 })
 
 test('a pending check whose word never comes reads unknown CLOUD_START_MS later; one CLOUD_START_MS old already is taken over', async () => {
