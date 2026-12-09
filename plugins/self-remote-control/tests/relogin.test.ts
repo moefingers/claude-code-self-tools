@@ -6,6 +6,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import { CLAIM_SCRIPT } from '../hooks/claim-script'
+import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { RELEASE_SCRIPT, TAKE_SCRIPT } from '../hooks/rc-lock'
 import { AFTER_PAUSE, CHROME_LOOK_MS, fingerprintOf, IDLE_FIRST, IDLE_MARK, IDLE_STEP, isCutOff, jitterOf, PAUSE_LOOK_MS, PAUSE_MS, RC_WAIT_MS, resumedSaid, RUN_WAIT_MS } from '../hooks/relogin'
 
@@ -76,6 +77,8 @@ type Options = {
   conflictOn?: string
   /** A key on which a compare-and-set of null loses, as when another writer got there first. */
   losesNullOn?: string
+  /** #126: what the `claude --cloud` start check's run answers (cloud-start.ts); left out, its run is refused, which reads unknown. */
+  cloud?: 'cloud' | 'session' | 'unknown'
 }
 
 /**
@@ -85,7 +88,9 @@ type Options = {
  * the account-switch tool does; Remote Control then stops `stopsAfterMs` later, as Claude Code's
  * own owner check does. `refresh` rewrites the login alone, as a token refresh does.
  */
-function machine(on: On, { description = CONNECTED, remoteControl = 'false', stopsAfterMs = 12_000, record, runTakesMs = 0, chrome = false, coordinator = false, reloadedAfter, mcp = 'answers', drops, claimTakesMs = 0, submitTakesMs = 0, submitThrows = false, offWindows = false, state, conflictOn, losesNullOn }: Options = {}) {
+function machine(on: On, { description = CONNECTED, remoteControl = 'false', stopsAfterMs = 12_000, record, runTakesMs = 0, chrome = false, coordinator = false, reloadedAfter, mcp = 'answers', drops, claimTakesMs = 0, submitTakesMs = 0, submitThrows = false, offWindows = false, state, conflictOn, losesNullOn, cloud }: Options = {}) {
+  /** #126: each answer the `claude --cloud` start check got. */
+  const checks: string[] = []
   if (state !== undefined) {
     on('state.get', (_, e) => ({ value: state.get(`${e.plugin}/${e.key}`) ?? { value: undefined, version: 0 } }))
     on('state.set', (_, e) => {
@@ -200,6 +205,11 @@ function machine(on: On, { description = CONNECTED, remoteControl = 'false', sto
   // 90 s old or 90 s ahead, by its `at` else its time), never deleting; RELEASE deletes only its own text.
   on('process.run', async (_, e) => {
     const script = e.init?.stdin ?? ''
+    // #126: the `claude --cloud` start check (cloud-start.ts), answered apart: its command line's word.
+    if (script === CLOUD_START_SCRIPT && cloud !== undefined) {
+      checks.push(cloud)
+      return { value: { exitCode: 0, stdout: `${cloud}\r\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     const op = script === TAKE_SCRIPT ? 'take' : script === RELEASE_SCRIPT ? 'release' : script === CLAIM_SCRIPT ? 'claim' : undefined
     if (op === undefined || !/powershell\.exe$/i.test(e.argv[0] ?? '')) return { deny: 'not a canonical lock script' }
     scriptCalls.push({ stdin: script, env: { ...(e.init?.env ?? {}) } })
@@ -271,6 +281,7 @@ function machine(on: On, { description = CONNECTED, remoteControl = 'false', sto
     return { value: JSON.stringify({ numStartups: 7, ...held }) }
   })
   return {
+    checks,
     clock,
     commands,
     prompts,
@@ -381,6 +392,34 @@ test('a switch after the limit: Remote Control reconnects under the title, then,
   expect(machineReads(w).every(path => path === CLAIM)).toBe(true)
   expect(w.files.has(LOCK)).toBe(false)
 })
+
+test('#126: a login change in a `claude --cloud` start runs no Remote Control command, takes no lock and resumes nothing', async ($, on) => {
+  const w = machine(on, { cloud: 'cloud' })
+  await begin($, w)
+  await cutOff($, w)
+
+  w.switchTo('account-b')
+  await w.clock.advance(FLOW + 10 * 60_000)
+  expect(w.commands).toEqual([])
+  expect(w.lockOps).toEqual([])
+  expect(w.prompts).toEqual([])
+  expect(w.toasts).toEqual([])
+  expect(w.checks).toEqual(['cloud'])
+})
+
+for (const cloud of ['session', 'unknown'] as const) {
+  test(`#126: a login change where the check answers ${cloud} reconnects and resumes as ever`, async ($, on) => {
+    const w = machine(on, { cloud })
+    await begin($, w)
+    await cutOff($, w)
+
+    w.switchTo('account-b')
+    await w.clock.advance(FLOW)
+    expect(w.commands).toEqual([`remote-control ${TITLE}`])
+    expect(w.prompts).toEqual([RESUME])
+    expect(w.checks).toEqual([cloud])
+  })
+}
 
 test("the resume waits for the session's own delay after the reconnect", async ($, on) => {
   expect(DELAY).toBeGreaterThan(10_000)
@@ -1984,3 +2023,15 @@ test('#67: a reload in the pause arms its timer again for the time left, and AFT
   await w.clock.advance(30 * 60_000)
   expect(w.prompts).toEqual([RESUME, AFTER_PAUSE])
 })
+
+for (const cloud of ['cloud', 'session'] as const) {
+  test(`#126: a pause a module before left in session state, at a start where the check answers ${cloud}: ${cloud === 'cloud' ? 'no message goes' : 'its message goes once, as ever'}`, async ($, on) => {
+    const now = 100 * HOUR
+    const state = new Map<string, { value: unknown; version: number }>([['self-remote-control/pause', { value: { sentAt: now - 60_000, turnId: T1, endedAt: now - 30_000 }, version: 1 }]])
+    const w = machine(on, { state, cloud })
+    await $.session.start(start)
+    await w.clock.advance(PAUSE_MS + 60_000)
+    expect(w.prompts).toEqual(cloud === 'cloud' ? [] : [AFTER_PAUSE])
+    expect(w.checks).toEqual([cloud])
+  })
+}

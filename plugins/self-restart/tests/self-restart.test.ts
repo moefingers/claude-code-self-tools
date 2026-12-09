@@ -1,6 +1,7 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { AgentInfo, AgentStatus, On } from 'claude-code'
 import { GO_IDLE, idleWords, WHY_IDLE } from '../hooks/at-idle'
+import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { encodeCommand, launchScriptText, SESSION_MARKERS } from '../hooks/launcher'
 import { LAUNCH_ENV_CLEAR, LAUNCH_SCRIPT_SHA256, type LaunchInput, STDIN_BOOTSTRAP } from '../hooks/machine'
 
@@ -171,6 +172,8 @@ function engine(on: On, { env = WINDOWS, id = ID, launcher = 'opens', exit = 'ex
     // which are the launcher's: git finds no repository, and the probe finds nothing under the session.
     if (e.argv[0] === 'git') return { value: { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository (or any of the parent directories): .git', isStdoutTruncated: false, isStderrTruncated: false } }
     if (String(e.init?.stdin ?? '').includes('$ids = @(')) return { value: { exitCode: 0, stdout: AT_REST, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    // #126: the `claude --cloud` start check (cloud-start.ts), answered apart and kept out of `runs`: an ordinary session.
+    if (e.init?.stdin === CLOUD_START_SCRIPT) return { value: { exitCode: 0, stdout: 'session\r\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     runs.push({ argv: [...e.argv], init: e.init === undefined ? undefined : { ...e.init } })
     if (launchMs > 0) await clock.sleep(launchMs)
     if (launcher === 'throws') return { deny: 'spawn EPERM' }

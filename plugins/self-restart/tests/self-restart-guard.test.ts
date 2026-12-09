@@ -5,6 +5,7 @@
 // SessionStart does run, it does the work as before, and the partner nothing: once, either way.
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
+import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 
 const TOOL = 'mcp__self-restart__restart_after_turn'
 /** The conversation the restart resumes, and another the process held before an in-process /resume. */
@@ -32,10 +33,14 @@ type Options = {
   id?: string
   /** A user input of the process came before this load (a reload, a plugin enabled partway): its prompt's id. */
   promptId?: string
+  /** #126: what the `claude --cloud` start check's run answers (cloud-start.ts); `session` by default. */
+  cloud?: 'cloud' | 'session' | 'unknown'
 }
 
 /** The engine beneath the plugin: its store, its session state (which a test empties as Claude Code does), and what it was asked. */
-function engine(on: On, { restarts = { [ID]: RESTART }, state: kept = {}, id = ID, promptId }: Options = {}) {
+function engine(on: On, { restarts = { [ID]: RESTART }, state: kept = {}, id = ID, promptId, cloud = 'session' }: Options = {}) {
+  /** #126: each answer the `claude --cloud` start check got. */
+  const checks: string[] = []
   const store = new Map<string, unknown>([['restarts', restarts]])
   const state = new Map<string, unknown>(Object.entries(kept))
   const world: { id: string; reads?: () => string; promptId?: string } = { id, ...(promptId === undefined ? {} : { promptId }) }
@@ -78,10 +83,15 @@ function engine(on: On, { restarts = { [ID]: RESTART }, state: kept = {}, id = I
   })
   on('process.run', (_, e) => {
     const script = String(e.init?.stdin ?? '')
+    // #126: the `claude --cloud` start check (cloud-start.ts), answered apart: its command line's word.
+    if (script === CLOUD_START_SCRIPT) {
+      checks.push(cloud)
+      return { value: { exitCode: 0, stdout: `${cloud}\r\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     if (script.includes("'not-ours'")) releases.push(script)
     return { value: { exitCode: 0, stdout: 'released\r\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  return { store, state, world, prompts, toasts, releases, clock, session }
+  return { store, state, world, prompts, toasts, releases, clock, session, checks }
 }
 
 const start = { cwd: 'C:\\work\\repo', surface: 'terminal', isInteractive: true } as const
@@ -121,6 +131,32 @@ test('unguarded: the classic SessionStart of the resume sends the first prompt a
   expect(w.state.get('self-restart/classic')).toBe(true)
   expect(w.state.get('self-restart/started')).toBe(ID)
 })
+
+for (const guarded of [false, true]) {
+  test(`#126: a \`claude --cloud\` start takes no restart up, by ${guarded ? 'its partner (guarded)' : 'its SessionStart'}: no prompt, no toast, no release, and the record stays`, async ($, on) => {
+    const w = engine(on, { cloud: 'cloud' })
+    await $.session.start(start)
+    if (!guarded) await $.classic.SessionStart({ source: 'resume', session_id: ID })
+    await w.clock.advance(START + SETTLE + 60_000)
+    expect(w.prompts).toEqual([])
+    expect(w.toasts.filter(t => t.startsWith('Restarted:'))).toEqual([])
+    expect(w.releases).toEqual([])
+    expect(w.store.get('restarts')).toEqual({ [ID]: RESTART })
+    expect(w.checks).toEqual(['cloud'])
+  })
+}
+
+for (const cloud of ['session', 'unknown'] as const) {
+  test(`#126: where the check answers ${cloud}, the resume's SessionStart takes the restart up as ever`, async ($, on) => {
+    const w = engine(on, { cloud })
+    await $.session.start(start)
+    await $.classic.SessionStart({ source: 'resume', session_id: ID })
+    await w.clock.advance(SETTLE)
+    expect(w.prompts).toEqual([PROMPT])
+    expect(w.releases).toHaveLength(1)
+    expect(w.checks).toEqual([cloud])
+  })
+}
 
 test('unguarded, the classic SessionStart late (after the grace): the partner took it up, and the classic SessionStart finds it gone: once', async ($, on) => {
   const w = engine(on)

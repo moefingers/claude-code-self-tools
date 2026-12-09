@@ -3,6 +3,7 @@
 // machine: a wake-up pending, and the turn's in-flight tasks. No script runs here.
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
+import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { go } from '../hooks/go'
 import { goAnswer, GO_NOTHING, GO_VIA, placementPath, wakeMarker, wakePath } from '../hooks/machine'
 
@@ -106,6 +107,8 @@ function engine(on: On, { env = {}, placement, refuses = () => undefined, wake, 
     const argv = e.argv as readonly string[]
     if (argv[0] === 'git') return { value: { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository', isStdoutTruncated: false, isStderrTruncated: false } }
     const script = String(e.init?.stdin ?? '')
+    // #126: the `claude --cloud` start check (cloud-start.ts), answered apart and kept out of `scripts`: an ordinary session.
+    if (script === CLOUD_START_SCRIPT) return ok('session\r\n')
     if (script.includes('$ids = @(')) {
       probeCount += 1
       if (busyFrom === undefined || probeCount < busyFrom) return ok(PROBE)

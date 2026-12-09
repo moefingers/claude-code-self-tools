@@ -6,6 +6,7 @@
 // `$.session.id()` lags a move is refused too. Nothing here touches a real file: the disk is the test's.
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
+import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 
 const TOOL = 'mcp__self-restart__restart_after_turn'
 const ID = '00000000-0000-0000-0000-00000000000a'
@@ -142,6 +143,8 @@ function engine(on: On, { root = REPO, cwd = REPO, disk = [TRANSCRIPT], projects
   on('turn.complete', () => ({ text: 'done' }))
   on('process.run', (_, e) => {
     if (e.argv[0] === 'git') return { value: { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository', isStdoutTruncated: false, isStderrTruncated: false } }
+    // #126: the `claude --cloud` start check (cloud-start.ts), answered apart: an ordinary session.
+    if (e.init?.stdin === CLOUD_START_SCRIPT) return { value: { exitCode: 0, stdout: 'session\r\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     if (String(e.init?.stdin ?? '').includes('$ids = @(')) return { value: { exitCode: 0, stdout: AT_REST, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     launched.push(String(e.init?.cwd ?? ''))
     const by = /^\$by = '(launch:[0-9a-f-]{36})'$/m.exec(String(e.init?.stdin ?? ''))?.[1] ?? 'none'

@@ -22,10 +22,12 @@
 // that hear it ..., the permission check, then the tool. The check opens no dialog and asks no classifier: every ask
 // becomes an allow, whoever raised it", and "A script run through the `REPL` tool, where a session has one, is this
 // call too: it runs with no rules". That the rules hold for the model's own calls is documented for MCP tools, not seen
-// for these tools. The cleaning runs at session.start too.
+// for these tools. The cleaning runs at session.start too, but in a `claude --cloud` start process (#126), which creates
+// a cloud session and exits without a turn here (cloud-start.ts).
 // No lease in this step, decided on principle: two readers can't clobber each other; one comes with the first step that
 // acts. Nothing here hooks an event Claude Code's built-in guard passes over.
 import type { EngineInterface, FsEntry, Register } from 'claude-code'
+import { configureCloudStart, isCloudStart } from './cloud-start'
 import {
   argumentsOf,
   captureAnswer,
@@ -208,6 +210,9 @@ async function cleanCaptures($: EngineInterface): Promise<void> {
     }
     const stale = staleCaptures(entries, await $.clock.now())
     if (stale.length === 0) return
+    // #126: a `claude --cloud` start process exits without a turn here: it runs no deletion (cloud-start.ts). Asked
+    // only once there is one to run.
+    if (await isCloudStart($)) return
     await runScript($, m.powershell, deleteScript(data, stale), CLEAN_MS)
   } catch {
     // The next call or start tries again.
@@ -303,6 +308,8 @@ async function captureOwn($: EngineInterface): Promise<string> {
 
 export const register: Register = (on, options) => {
   configureUpdateCheck('self-desktop', options)
+  // #126: whether this process is a `claude --cloud` start, asked again by this load (cloud-start.ts).
+  configureCloudStart()
   enabled = options.enabled === 'on'
 
   on('session.start', async ($, e, next) => {

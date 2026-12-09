@@ -56,6 +56,7 @@
 // and runs nothing more in this session. A command that couldn't be started is a failure like any other, tried again at
 // the next look.
 import type { EngineInterface, Timer } from 'claude-code'
+import { isCloudStart } from './cloud-start'
 import { COMMAND_MS, isSafeFolder, pendingPath, powershellCall, powershellPath, readPending, RELEASE_SCRIPT, RENEW_AFTER_MS, RUN_GRACE_MS, stateFolder, SYSTEM_ROOT, TAKE_SCRIPT, UPDATE_SCRIPT } from './scripts'
 import {
   configFolderOf,
@@ -368,6 +369,9 @@ async function look($: EngineInterface, names: readonly string[], how: LookWith)
     $.ui.log('self-update: no look now: an exit or a restart is pending in this session.', { to: 'debug' })
     return
   }
+  // #126: a `claude --cloud` start process creates a cloud session and exits without a turn here: it takes no lock and
+  // runs no command (cloud-start.ts). Asked only once a look is due.
+  if (await isCloudStart($)) return
   // This process's own floor from here on, whatever happens to the files: never a fast loop.
   nextAt = now + lookEveryMs(last?.unreached ?? 0)
   const first = lockText(now)

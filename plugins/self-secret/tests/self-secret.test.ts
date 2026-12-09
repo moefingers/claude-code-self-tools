@@ -94,6 +94,19 @@ test("a session from a copy that isn't an installed one (a --plugin-dir folder, 
   expect(root()).toMatch(/[\\/]self-secret$/)
 })
 
+// #126: the `claude --cloud` start gate sits right before the shim's write (placeShim), which only an installed copy
+// makes. The kit loads this plugin from its folder, never an installed copy, so no test here reaches that write, and the
+// skip itself goes untested; the shared check is tested in tests/cloud-start.test.ts. What is tested: a start with no
+// write due never asks.
+test('#126: a start with no shim to write asks nothing of its command line: no process started, and no Windows folder read', OFF, async ($, on) => {
+  const { writes, processes, asked } = engine(on, { env: { ...WINDOWS, SystemRoot: 'C:\\Windows' } })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, mode: 'list' })
+  expect(writes).toEqual([])
+  expect(processes).toEqual([])
+  expect(asked).not.toContain('SystemRoot')
+})
+
 test('once: the exact Bash and PowerShell lines, on the copy this session loaded and never the shim, and what happens', OFF, async ($, on) => {
   const { root } = engine(on)
   await $.session.start(start)

@@ -97,6 +97,8 @@ Nothing in the plugin makes input, focuses, activates, moves, resizes, minimizes
 
 **No lease in this step.** Decided on principle: two readers can't clobber each other. A lease comes with the first step that acts.
 
+**It does nothing in a `claude --cloud` start process.** That process creates a cloud session and exits without running a turn here, so its start deletes no old capture. It is known by its own command line (`--cloud` among its arguments), read by one fixed Windows PowerShell script only once there are old captures to delete; where that can't be read, they are deleted as ever.
+
 ## Known limits
 
 - **The ancestor check accepts any ancestor.** The process Claude Code names must be one the script runs under, anywhere up its chain, not only its direct parent. Another installed plugin could hook `$.process.hookEnv` and rewrite `CLAUDE_PID` to an ancestor further up, such as another session's process this one was started from. The sharing check then still refuses a console that holds another Claude Code process. What would tighten it: a call through the installed plugin showing that the script is Claude Code's direct child, after which only the direct parent would be accepted. One run did show the check refusing: a script started under a job runner whose own parent process had exited, so that Windows' record of parents no longer led to the session, found no window of the session's own and read nothing.

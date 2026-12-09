@@ -22,6 +22,7 @@ Lets a session reload its own plugins once the current turn ends, as `/reload-pl
 - **A refused or skipped reload is reported.** If Claude Code refuses to run `/reload-plugins` for a plugin, or the command skips the reload (it does when the reload would change which MCP tools are loaded, until it is run with `--force`, which this plugin leaves to you), a toast says so, and the resume, if there is one, is sent saying the reload didn't happen. Without a resume, Claude is told on its next turn.
 - **An interrupted turn cancels it**, with a notice.
 - **Subagents can't use it.** A subagent that calls the tool is told to finish its piece and say a reload is needed.
+- **It does nothing in a `claude --cloud` start process.** That process creates a cloud session and exits without running a turn here, so its start sends no resume and takes no pending reload up. It is known by its own command line (`--cloud` among its arguments), read by one fixed Windows PowerShell script only when a reload left a resume; where that can't be read, the resume goes as above.
 
 ## Under Claude Code's built-in guard
 

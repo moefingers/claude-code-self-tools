@@ -18,6 +18,7 @@
 // are matched by their ends, so the file reads the same on any host.
 import { describe, expect, mock, test, type Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
+import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { ENDED, INSIDE, NO_CLAUDE, RELEASE_SCRIPT, TAKE_SCRIPT, UPDATE_SCRIPT } from '../hooks/scripts'
 import { RELOAD_LINE, RESTART_LINE, SECRET } from '../hooks/update-logic'
 
@@ -50,7 +51,9 @@ const PENDING_FILE = /claude-self-tools[\\/]pending[\\/][0-9a-f-]{36}\.json$/
 const LOCK_FILE = /auto-update[\\/][0-9a-f]{8}\.lock$/
 const rec = (plugin: string, marketplace: string, version: string, extra: Partial<Rec> = {}): Rec => ({ scope: 'user', installPath: `${CACHE}\\${marketplace}\\${plugin}\\${version}`, version, ...extra })
 
-function world(on: On, how: { windows?: boolean } = {}) {
+function world(on: On, how: { windows?: boolean; cloud?: 'cloud' | 'session' | 'unknown' } = {}) {
+  /** #126: each answer the `claude --cloud` start check (cloud-start.ts) got: `session` unless the test says. */
+  const checks: string[] = []
   const state = {
     /** installed_plugins.json's `plugins`: a plugin in the user's scope and two local ones (one whose project is gone), two self tools, and plugins of two marketplaces the setting doesn't name. */
     records: {
@@ -152,6 +155,12 @@ function world(on: On, how: { windows?: boolean } = {}) {
   on('process.run', async (_, e) => {
     const script = typeof e.init?.stdin === 'string' ? e.init.stdin : ''
     const env: Record<string, string | undefined> = e.init?.env ?? {}
+    // #126: the `claude --cloud` start check, answered apart and kept out of `others`: its command line's word.
+    if (script === CLOUD_START_SCRIPT) {
+      const word = how.cloud ?? 'session'
+      checks.push(word)
+      return ran(0, `${word}\r\n`)
+    }
     if (!String(e.argv[0]).toLowerCase().endsWith('\\system32\\windowspowershell\\v1.0\\powershell.exe') || (script !== TAKE_SCRIPT && script !== RELEASE_SCRIPT && script !== UPDATE_SCRIPT)) {
       others.push(e.argv.map(String))
       return ran(1, '')
@@ -276,6 +285,7 @@ function world(on: On, how: { windows?: boolean } = {}) {
     if (!cond()) throw new Error(`${what} didn't come within ten seconds of the clock`)
   }
   return {
+    checks,
     state,
     clock,
     locks,
@@ -403,6 +413,30 @@ describe('off by default', () => {
     expect(w.writes).toEqual([])
     expect(touched(w.reads)).toEqual([])
     expect(w.logs.filter(l => l.includes('autoUpdate is off'))).toEqual([`self-update: autoUpdate is off: "--force" is not a marketplace's name (letters, digits, dots, dashes and underscores, a letter or a digit first, 64 at most).`])
+  })
+})
+
+describe('#126: a `claude --cloud` start process takes no look', () => {
+  test('its start takes no lock, runs no command and writes nothing, though a look is due', { options: { autoUpdate: BOTH, reloadAfterUpdate: 'off' } }, async ($, on) => {
+    const w = world(on, { cloud: 'cloud' })
+    w.state.available = { [`widget@${MINE}`]: '1.5.0', [`self-wake@${TOOLS}`]: '0.4.1' }
+    await begin($, w)
+    await w.quiet()
+    expect(w.lockRuns).toEqual([])
+    expect(w.runs).toEqual([])
+    expect(w.others.filter(updaterLike)).toEqual([])
+    expect(w.writes).toEqual([])
+    expect(w.state.records[`widget@${MINE}`]!.map(r => r.version)).toEqual(['1.4.0', '1.4.0', '1.4.0'])
+    expect(w.checks).toEqual(['cloud'])
+  })
+
+  test('a start whose check answers unknown looks as ever', { options: { autoUpdate: BOTH, reloadAfterUpdate: 'off' } }, async ($, on) => {
+    const w = world(on, { cloud: 'unknown' })
+    w.state.available = { [`widget@${MINE}`]: '1.5.0', [`self-wake@${TOOLS}`]: '0.4.1' }
+    await begin($, w)
+    await look(w, 1)
+    expect(w.said()).toEqual(ONE_LOOK)
+    expect(w.checks).toEqual(['unknown'])
   })
 })
 

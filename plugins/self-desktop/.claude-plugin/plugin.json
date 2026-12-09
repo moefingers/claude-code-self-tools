@@ -1,6 +1,6 @@
 {
   "name": "self-desktop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Lets a session read its own machine's desktop on Windows, read only: it lists the windows a person could see (program, rectangle, monitor, state, which is in front; a title only for Windows Terminal windows and the session's own), reads the session's own terminal window (its controls, and the text showing in its own pane, whoever wrote it; never from a console shared by a program that is not the session's own, not its shell above it nor its children below it), and captures a classic console window of the session's own to a local PNG (a picture of a Windows Terminal window isn't built). It never clicks, types, focuses, moves or closes anything. Off until you turn it on.",
   "author": { "name": "moefingers", "url": "https://github.com/moefingers" },
   "homepage": "https://github.com/moefingers/claude-code-self-tools/tree/main/plugins/self-desktop#readme",

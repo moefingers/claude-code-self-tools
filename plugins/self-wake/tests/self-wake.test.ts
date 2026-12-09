@@ -1,7 +1,11 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import { GO_IDLE, idleWords, WHY_IDLE } from '../hooks/at-idle'
+import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { readWakeMarker, WAKE_REMOVED, wakeMarker, wakePath, wakeRemoveScript } from '../hooks/machine'
+
+/** #126: what the `claude --cloud` start check's run answers in a test: its word, or a refused run. */
+type CloudAnswer = 'cloud' | 'session' | 'unknown' | 'fails'
 
 const WAKE = 'mcp__self-wake__wake_after'
 const CANCEL = 'mcp__self-wake__cancel_wake'
@@ -224,12 +228,16 @@ describe("the wake marker (S10w's read): wake\\<conversation>.json, { v: 1, arme
    * `removal`: what the removal script answers, `removed` or `kept`; `removalMs`, how long on the
    * engine's clock it takes to answer; `scripts`, each script it was run with.
    */
-  function marked(on: On, { failArmed = 0, removal = 'removed', removalMs = 0 }: { failArmed?: number; removal?: 'removed' | 'kept'; removalMs?: number } = {}) {
+  function marked(
+    on: On,
+    { failArmed = 0, removal = 'removed', removalMs = 0, cloud = 'session' }: { failArmed?: number; removal?: 'removed' | 'kept'; removalMs?: number; cloud?: CloudAnswer } = {},
+  ) {
     const base = engine(on)
     const writes: { path: string; text: string }[] = []
     const failed: string[] = []
     const scripts: string[] = []
     const logs: string[] = []
+    const checks: string[] = []
     const world = { id: W, failArmed }
     mock.env(on, { LOCALAPPDATA: LOCAL, SystemRoot: 'C:\\Windows', OS: 'Windows_NT' })
     on('session.id', () => ({ value: world.id }))
@@ -250,13 +258,41 @@ describe("the wake marker (S10w's read): wake\\<conversation>.json, { v: 1, arme
       return { value: undefined }
     })
     on('process.run', async (_, e) => {
+      // #126: the `claude --cloud` start check (cloud-start.ts), answered apart: its command line's word.
+      if (e.init?.stdin === CLOUD_START_SCRIPT) {
+        checks.push(cloud)
+        if (cloud === 'fails') return { deny: 'the command was refused' }
+        return { value: { exitCode: 0, stdout: `${cloud}\r\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+      }
       scripts.push(String(e.init?.stdin ?? ''))
       if (removalMs > 0) await base.clock.sleep(removalMs)
       return { value: { exitCode: 0, stdout: removal === 'removed' ? 'removed\r\n' : 'kept The process cannot access the file\r\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     })
     /** The markers written for `id`, parsed, oldest first. */
     const markers = (id: string) => writes.filter(w => w.path === wakePath(STATE, id)).map(w => readWakeMarker(w.text))
-    return { ...base, writes, failed, scripts, logs, world, markers }
+    return { ...base, writes, failed, scripts, logs, checks, world, markers }
+  }
+
+  test('#126: a `claude --cloud` start writes no marker, at its session.start or its SessionStart; an ordinary start, and one whose command line can\'t be read, write it as ever', async ($, on) => {
+    const { writes, checks, clock } = marked(on, { cloud: 'cloud' })
+    await $.session.start(start)
+    await $.classic.SessionStart({ source: 'startup', session_id: W })
+    await clock.settle()
+    await clock.advance(10_000)
+    expect(writes).toEqual([])
+    // Asked once for the load, whichever start-time step asked first.
+    expect(checks).toEqual(['cloud'])
+  })
+
+  for (const cloud of ['session', 'unknown', 'fails'] as const) {
+    test(`#126: a start whose check answers ${cloud} writes its marker, at its session.start and its SessionStart, as ever`, async ($, on) => {
+      const { markers, checks, clock } = marked(on, { cloud })
+      await $.session.start(start)
+      await $.classic.SessionStart({ source: 'startup', session_id: W })
+      await clock.settle()
+      expect(markers(W).map(m => m?.armed)).toEqual([false, false])
+      expect(checks).toEqual([cloud])
+    })
   }
 
   test('at the start: not armed; armed: armed, with when it is due; fired: not armed', async ($, on) => {

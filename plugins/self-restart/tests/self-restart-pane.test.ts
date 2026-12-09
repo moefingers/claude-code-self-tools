@@ -5,6 +5,7 @@
 // shared launcher (launch). The scripts answer from fixtures: nothing here starts a process.
 import { expect, mock, test } from 'claude-code/testing'
 import type { AgentInfo, AgentStatus, On } from 'claude-code'
+import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { launchScriptText } from '../hooks/launcher'
 import { checkPaneTicket, type LaunchInput, panePath, paneTicketPath, placementPath, quoted, SLOT_SCRIPT_SHA256, slotRecordPath } from '../hooks/machine'
 
@@ -201,6 +202,8 @@ function engine(on: On, { token = TOKEN, pane = PANE, probe = probeOf(), paneScr
   on('process.run', (_, e) => {
     if (e.argv[0] === 'git') return { value: { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository', isStdoutTruncated: false, isStderrTruncated: false } }
     const script = String(e.init?.stdin ?? '')
+    // #126: the `claude --cloud` start check (cloud-start.ts), answered apart: an ordinary session.
+    if (script === CLOUD_START_SCRIPT) return ok('session\r\n')
     if (script.includes('$ids = @(')) return ok(world.probe)
     // The shared launcher's script: for this tab when it places a ticket ({ pane }), else 'auto'.
     const kind = script.includes("$placed = 'pane ") ? 'pane' : script.includes("'not-ours'") ? 'release' : 'launcher'

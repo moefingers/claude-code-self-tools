@@ -10,7 +10,11 @@
 //
 // One tool, update_status, read-only: what self-update does on this machine and in this session. It is also the tool
 // the update check rides on, as every self tool's does (update-check.ts).
+//
+// #126: a `claude --cloud` start process creates a cloud session and exits without a turn here: its start takes no
+// look (update.ts, cloud-start.ts).
 import type { EngineInterface, Register } from 'claude-code'
+import { configureCloudStart } from './cloud-start'
 import { reloadCheck, reloadLoaded, reloadOn, reloadRunning, reloadSeen, reloadStatusRead, reloadTurn, setReloadConf, setReloadInteractive } from './reload'
 import { setUpdateConf, updateConf, updateLook, updateStatusRead } from './update'
 import { autoUpdateOf, reloadAfterUpdateOf, statusText } from './update-logic'
@@ -45,6 +49,8 @@ export const register: Register = (on, options) => {
   configureUpdateCheck('self-update', options)
   setUpdateConf(autoUpdateOf(options.autoUpdate))
   setReloadConf(reloadAfterUpdateOf(options.reloadAfterUpdate))
+  // #126: whether this process is a `claude --cloud` start, asked again by this load (cloud-start.ts).
+  configureCloudStart()
 
   // First, so it is outermost on this plugin's tools: it sees each answer, and adds the update
   // notice when one is due. It never waits on the check; see update-check.ts.

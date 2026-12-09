@@ -51,10 +51,15 @@
 // drop the wake-up. Failing twice, it is removed (a fixed script: a plugin can't delete a file), which
 // reads as unknown and holds, and a toast says so; if it can't be removed either, the toast says a
 // switch may not see the wake-up.
+//
+// #126: a `claude --cloud` start process creates a cloud session and exits without a turn here: the markers its
+// session.start and its classic SessionStart would write are skipped there (cloud-start.ts), since no session of this
+// machine holds that conversation.
 import type { EngineInterface, Register, Timer } from 'claude-code'
 import type { QueuedWake, Wake } from '../types'
 import { idleWords } from './at-idle'
 import { type ClassicIo, classicSeen, configureClassic, keepClassic, type Move, moveBegins, moveLook, movePending, startPartner, takeOwedStart } from './classic'
+import { configureCloudStart, startCloudStart, unlessCloudStart } from './cloud-start'
 import { ID_LAG_MS, idLag, isSafeFolder, movesConversation, powershellPath, removeWakeMarker, SESSION_ID, stateFolder, SYSTEM_ROOT, wakeMarker, wakePath } from './machine'
 import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './update-check'
 
@@ -192,6 +197,14 @@ async function mark($: EngineInterface, id: string | undefined): Promise<boolean
     }
     return false
   }
+}
+
+/**
+ * #126: a marker a start writes (session.start's, and the classic SessionStart's), unless this process is a
+ * `claude --cloud` start (cloud-start.ts), which holds no conversation of this machine. Never throws.
+ */
+async function markAtStart($: EngineInterface, id: string | undefined): Promise<void> {
+  await unlessCloudStart($, () => mark($, id))
 }
 
 /**
@@ -456,12 +469,17 @@ export const register: Register = (on, options) => {
   configureUpdateCheck('self-wake', options)
   // #53: the classic SessionStart's partners, which act only where no classic hook reaches this process (classic.ts).
   configureClassic()
+  // #126: whether this process is a `claude --cloud` start, asked again by this load (cloud-start.ts).
+  configureCloudStart()
 
   // First, so it is outermost on this plugin's tools: it sees each answer, and adds the update
   // notice when one is due. It never waits on the check; see update-check.ts.
   on('tool.call', { tool: /^mcp__self-wake__/ }, async ($, e, next) => withUpdateNotice($, e, await next(e))).catch(($, e, next) => next(e))
 
   on('session.start', async ($, e, next) => {
+    // #126: the `claude --cloud` start check begins now, before the plugins beneath (claimed for the process, or the
+    // shared one taken up): only its claim is awaited, so it is usually settled before the start's marker asks.
+    await startCloudStart($)
     const started = await next(e)
     await $.tool.register({
       name: 'wake_after',
@@ -495,8 +513,9 @@ export const register: Register = (on, options) => {
     const { value } = await armedWake($)
     const here = await conversation($)
     if (value) await arm($, value, await $.clock.now(), ownerOf(value, here))
-    // The marker of the conversation this process starts in: armed or not, as its timer says.
-    else void mark($, here)
+    // The marker of the conversation this process starts in: armed or not, as its timer says. #126: none in a
+    // `claude --cloud` start, which never holds a wake-up (one is armed only at a turn's end).
+    else void markAtStart($, here)
     loadUpdateCheck($)
     // #53: where the classic SessionStart doesn't reach this plugin, its partner takes this process's start up.
     // Awaited for its bounded reads (whether this is the first start), which must come before turn one.
@@ -522,14 +541,15 @@ export const register: Register = (on, options) => {
   // fork's marker and moves nothing: the foreground stays where it was, and a wake-up set there is
   // that conversation's, or a switch from it would read none and drop the wake-up.
   // It answers what the chain beneath answered, always, and quickly (the markers are written after,
-  // unawaited); a failure here passes the start through unchanged (the .catch).
+  // unawaited); a failure here passes the start through unchanged (the .catch). #126: no marker in a `claude --cloud`
+  // start (markAtStart).
   // #53: first, before anything is awaited, it says classic hooks reach this process, and the partners stand down.
   on('classic.SessionStart', async ($, e, next) => {
     void classicSeen($, classicIo($), e)
     const done = await next(e)
     if (e.agent_id !== undefined || typeof e.session_id !== 'string' || !SESSION_ID.test(e.session_id)) return done
     if (!movesConversation(e.source)) {
-      void mark($, e.session_id)
+      void markAtStart($, e.session_id)
       // A fork's start: if it was a /branch, `$.session.id()` reads the fork once past its lag, and the
       // wake-up goes with it (conversation). Looked at then, and at each main-loop turn's end.
       if (e.source === 'fork' && held !== undefined) $.clock.after(ID_LAG_MS + 1000, () => void conversation($).catch(() => undefined))
@@ -551,8 +571,8 @@ export const register: Register = (on, options) => {
       held.conversation = current
       if (kept !== undefined && kept !== null && kept.id === held.id && kept.conversation === undefined) kept = { ...kept, conversation: current }
     }
-    void mark($, current)
-    if (previous !== undefined && previous !== current) void mark($, previous)
+    void markAtStart($, current)
+    if (previous !== undefined && previous !== current) void markAtStart($, previous)
     return done
   }).catch(($, e, next) => next(e))
 

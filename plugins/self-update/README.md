@@ -61,6 +61,7 @@ Another plugin can keep plugins current the same way, with its own setting. On a
 
 - **Windows only**: the lock's scripts and the command's script are Windows PowerShell's. Elsewhere, or where the machine's folders can't be placed, it does nothing and says so once in the debug log.
 - **Headless sessions** (`claude -p`, SDK hosts) don't look and don't reload.
+- **A `claude --cloud` start process** doesn't look: it creates a cloud session and exits without running a turn here. It is known by its own command line (`--cloud` among its arguments), read by one fixed Windows PowerShell script only once a look is due; where that can't be read, the look goes as ever.
 - **While a look runs**, its PowerShell (and the claude and git under it) are processes of this session: self-switch, or an exit or a restart asked for while the look was already under way, checking the session in those seconds, can see a running shell or a git operation and refuse, naming a background job with no task to stop. It passes once the look ends; each command is bounded at 80 s.
 
 ## Known limits

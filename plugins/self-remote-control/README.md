@@ -31,6 +31,7 @@ Lets a session report on its own [Remote Control](https://code.claude.com/docs/e
 - **Unavailable sessions are refused.** Without a claude.ai subscription, or where a policy turns Remote Control off, there is no command to run, and `connect` says so. `rename` still renames the session.
 - **An interrupted turn cancels what it queued**, its resume included, with a notice.
 - **Subagents can't use it.**
+- **It does nothing in a `claude --cloud` start process.** That process creates a cloud session and exits without running a turn here: it connects nothing, and a login change seen while it runs reconnects nothing, takes no lock and resumes nothing. It is known by its own command line (`--cloud` among its arguments), read by one fixed Windows PowerShell script only once there is something to do; where that can't be read, the plugin acts as below.
 
 ## After a login change
 

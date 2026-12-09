@@ -3,6 +3,7 @@
 // session resumed. The tests in self-restart.test.ts are the rest.
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
+import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { launchScriptText, SESSION_MARKERS } from '../hooks/launcher'
 import { type LaunchInput, leftScript, RECHECK, SLOT_SCRIPT_SHA256 } from '../hooks/machine'
 
@@ -166,6 +167,8 @@ function engine(
         : { value: { exitCode: 128, stdout: '', stderr: 'fatal: detected dubious ownership in repository', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     const script = String(e.init?.stdin ?? '')
+    // #126: the `claude --cloud` start check (cloud-start.ts), answered apart and kept out of `scripts`: an ordinary session.
+    if (script === CLOUD_START_SCRIPT) return { value: { exitCode: 0, stdout: 'session\r\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     if (script.includes('$ids = @(')) {
       probes.push(script)
       return world.probe === 'fails'

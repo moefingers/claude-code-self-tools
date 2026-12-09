@@ -95,9 +95,13 @@
 // saying why (nothing known; folders known, none holding the transcript; or the check couldn't run) and
 // what to tell the person, who restarts by hand. Every refusal of what the launch needs comes at the call,
 // and so does one while `$.session.id()` lags the move a SessionStart named (the id would be the left one's).
+//
+// #126: a `claude --cloud` start process creates a cloud session and exits without a turn here: a restart's welcome
+// (its toast, its claim's release, its first prompt) is never taken up there (cloud-start.ts).
 import type { EngineInterface, Register } from 'claude-code'
 import type { Queued, Restart } from '../types'
 import { idleWords } from './at-idle'
+import { configureCloudStart, isCloudStart } from './cloud-start'
 import { go } from './go'
 import { launch as buildLaunch, parseLaunch, powershellPath, RELEASED, releaseScript, SESSION_ID, stateFolder, SYSTEM_ROOT } from './launcher'
 import type { AgentLike, LaunchInput, LaunchWhere, Pane, PendingKind, Placement, Probe } from './machine'
@@ -1020,6 +1024,8 @@ async function welcome($: EngineInterface, id: unknown): Promise<void> {
   try {
     const stored = await $.store.get(RESTARTS)
     if (!isRecord(stored) || !(id in stored)) return
+    // #126: a `claude --cloud` start takes no restart up: its record stays for the process that resumes the conversation.
+    if (await isCloudStart($)) return
     const now = await $.clock.now()
     const all = await restarts($, now)
     const found = all[id]
@@ -1109,6 +1115,8 @@ export const register: Register = (on, options) => {
   configureUpdateCheck('self-restart', options)
   // #53: the classic SessionStart's partners, which act only where no classic hook reaches this process (classic.ts).
   configureClassic()
+  // #126: whether this process is a `claude --cloud` start, asked again by this load (cloud-start.ts).
+  configureCloudStart()
 
   // First, so it is outermost on this plugin's tools: it sees each answer, and adds the update
   // notice when one is due. It never waits on the check; see update-check.ts.

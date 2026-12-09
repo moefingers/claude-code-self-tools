@@ -1,6 +1,6 @@
 {
   "name": "self-update",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Keeps the plugins this machine already has from the marketplaces you name current, with Claude Code's own claude plugin commands, one look at a time, and reloads each session behind an update at its next idle moment. Off until you name a marketplace. Windows only.",
   "author": { "name": "moefingers", "url": "https://github.com/moefingers" },
   "homepage": "https://github.com/moefingers/claude-code-self-tools/tree/main/plugins/self-update#readme",
