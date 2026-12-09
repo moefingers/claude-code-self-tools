@@ -66,7 +66,39 @@ const LINES = [
   [String.raw`claude "" x "a""b" --cloud`, ['', 'x', 'a"b', '--cloud'], true],
   [String.raw`claude "a""b --cloud"`, ['a"b --cloud'], false],
   [String.raw`claude`, [], false],
+  // The known limit: an option whose value is exactly `--cloud` reads as the flag (the split knows no option's arity).
+  [String.raw`claude --append-system-prompt --cloud`, ['--append-system-prompt', '--cloud'], true],
 ]
+
+/** The nearest claude.exe's command line and the top of its run's, and the word for them. */
+const PAIRS = [
+  ['claude --resume x', 'claude --resume x', 'session'],
+  ['claude --cloud', 'claude --resume x', 'cloud'],
+  ['claude -p x', 'claude --cloud "a brief"', 'cloud'],
+  ['', 'claude --resume x', 'unknown'],
+  ['claude --resume x', '', 'unknown'],
+  ['', 'claude --cloud', 'cloud'],
+  ['', '', 'unknown'],
+]
+
+test('Windows PowerShell 5.1 answers cloud when either the nearest claude.exe or the top of its run carries --cloud; unknown when either reads empty; else session', { skip: !isWindows && 'Windows PowerShell runs on Windows only' }, () => {
+  const pairs = Buffer.from(JSON.stringify(PAIRS.map(([near, top]) => [near, top])), 'utf8').toString('base64')
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    ...cloud.GET_WORDS,
+    ...cloud.TEST_CLOUD,
+    ...cloud.GET_CLOUD_WORD,
+    `$pairs = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${pairs}')) | ConvertFrom-Json`,
+    'foreach ($p in $pairs) { [Console]::Out.WriteLine((Get-CloudWord ([string]$p[0]) ([string]$p[1]))) }',
+  ].join('\r\n')
+  const ran = spawnSync(WINDOWS_POWERSHELL, ['-NoProfile', '-NonInteractive', '-EncodedCommand', machine.encodeCommand(script)], { encoding: 'utf8', windowsHide: true, timeout: 120_000 })
+  assert.equal(ran.status, 0, ran.stderr)
+  const got = ran.stdout.split(/\r?\n/).filter(line => line.trim() !== '')
+  assert.deepEqual(
+    got.map((word, i) => [PAIRS[i]?.[0], PAIRS[i]?.[1], word]),
+    PAIRS,
+  )
+})
 
 test('Windows PowerShell 5.1 splits each command line into its arguments, and finds --cloud only as an argument before --', { skip: !isWindows && 'Windows PowerShell runs on Windows only' }, () => {
   const lines = Buffer.from(JSON.stringify(LINES.map(([line]) => line)), 'utf8').toString('base64')

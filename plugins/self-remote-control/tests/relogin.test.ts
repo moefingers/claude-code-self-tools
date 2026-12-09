@@ -2023,3 +2023,15 @@ test('#67: a reload in the pause arms its timer again for the time left, and AFT
   await w.clock.advance(30 * 60_000)
   expect(w.prompts).toEqual([RESUME, AFTER_PAUSE])
 })
+
+for (const cloud of ['cloud', 'session'] as const) {
+  test(`#126: a pause a module before left in session state, at a start where the check answers ${cloud}: ${cloud === 'cloud' ? 'no message goes' : 'its message goes once, as ever'}`, async ($, on) => {
+    const now = 100 * HOUR
+    const state = new Map<string, { value: unknown; version: number }>([['self-remote-control/pause', { value: { sentAt: now - 60_000, turnId: T1, endedAt: now - 30_000 }, version: 1 }]])
+    const w = machine(on, { state, cloud })
+    await $.session.start(start)
+    await w.clock.advance(PAUSE_MS + 60_000)
+    expect(w.prompts).toEqual(cloud === 'cloud' ? [] : [AFTER_PAUSE])
+    expect(w.checks).toEqual([cloud])
+  })
+}

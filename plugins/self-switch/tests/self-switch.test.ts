@@ -3261,6 +3261,55 @@ describe('#53: under the guard', () => {
     expect(Object.keys(tickets())).toEqual([T])
   })
 
+  test("#126: guarded, a `claude --cloud` start: its partner takes no arrival up and keeps no baseline; the ticket stays for the process it is for", async ($, on) => {
+    const { prompts, kinds, tickets, held, runs, checks, clock } = engine(on, { id: T, store: { switches: { [T]: ticket } }, turns: 0, git: { dirty: 2 }, cloud: 'cloud' })
+    await $.session.start(start)
+    await clock.advance(LAG + SETTLE * 2)
+    expect(prompts).toEqual([])
+    expect(kinds()).toEqual([])
+    expect(Object.keys(tickets())).toEqual([T])
+    expect(held.get(`baseline:${T}`)).toBeUndefined()
+    expect(runs.filter(r => r.kind === 'git')).toEqual([])
+    expect(checks).toEqual(['cloud'])
+  })
+
+  /** A baseline of T's, of the start folder, which a /clear from T carries on. */
+  const kept = { folder: REPO, fingerprint: 'e'.repeat(64), at: NOW - HOUR, usedAt: NOW - HOUR }
+
+  test('#126: a `claude --cloud` start whose classic SessionStart says resume, then clear: no left record, no heartbeat, no arrival, no baseline carried', async ($, on) => {
+    const { held, lefts, prompts, tickets, world, checks, clock } = engine(on, { store: { switches: { [T]: ticket }, [`baseline:${T}`]: kept }, cloud: 'cloud' })
+    await $.session.start(start)
+    await $.classic.SessionStart({ source: 'startup', session_id: W })
+    await $.classic.SessionStart({ source: 'resume', session_id: T })
+    world.id = T
+    await clock.advance(10_000)
+    await $.classic.SessionStart({ source: 'clear', session_id: X })
+    world.id = X
+    await clock.advance(10_000)
+    expect(lefts()).toEqual([])
+    expect(prompts).toEqual([])
+    expect(Object.keys(tickets())).toEqual([T])
+    expect([...held.keys()].filter(k => k.startsWith('alive:'))).toEqual([])
+    expect(held.get(`baseline:${X}`)).toBeUndefined()
+    expect(checks).toEqual(['cloud'])
+  })
+
+  test('#126: the same moves where the check answers session: the left records, the heartbeat and the carried baseline, as ever', async ($, on) => {
+    const { held, lefts, world, checks, clock } = engine(on, { store: { [`baseline:${T}`]: kept }, cloud: 'session' })
+    await $.session.start(start)
+    await $.classic.SessionStart({ source: 'startup', session_id: W })
+    await $.classic.SessionStart({ source: 'resume', session_id: T })
+    world.id = T
+    await clock.advance(10_000)
+    expect(held.get(`alive:${T}`)).toBeDefined()
+    await $.classic.SessionStart({ source: 'clear', session_id: X })
+    world.id = X
+    await clock.advance(10_000)
+    expect(lefts().map(r => /^\$id = '([0-9a-f-]{36})'$/m.exec(r.script ?? '')?.[1])).toEqual([W, T])
+    expect(held.get(`baseline:${X}`)).toMatchObject({ folder: REPO, fingerprint: kept.fingerprint, at: kept.at })
+    expect(checks).toEqual(['session'])
+  })
+
   test('unguarded: a session end leaves the move to the classic SessionStart; no move is looked for, and no left record is written twice', async ($, on) => {
     const { lefts, world, clock } = engine(on, { turns: 0 })
     await $.session.start(start)

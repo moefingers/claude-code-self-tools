@@ -59,7 +59,7 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 import type { QueuedWake, Wake } from '../types'
 import { idleWords } from './at-idle'
 import { type ClassicIo, classicSeen, configureClassic, keepClassic, type Move, moveBegins, moveLook, movePending, startPartner, takeOwedStart } from './classic'
-import { configureCloudStart, unlessCloudStart } from './cloud-start'
+import { configureCloudStart, startCloudStart, unlessCloudStart } from './cloud-start'
 import { ID_LAG_MS, idLag, isSafeFolder, movesConversation, powershellPath, removeWakeMarker, SESSION_ID, stateFolder, SYSTEM_ROOT, wakeMarker, wakePath } from './machine'
 import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './update-check'
 
@@ -477,6 +477,9 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: /^mcp__self-wake__/ }, async ($, e, next) => withUpdateNotice($, e, await next(e))).catch(($, e, next) => next(e))
 
   on('session.start', async ($, e, next) => {
+    // #126: the `claude --cloud` start check begins now, before the plugins beneath (claimed for the process, or the
+    // shared one taken up): only its claim is awaited, so it is usually settled before the start's marker asks.
+    await startCloudStart($)
     const started = await next(e)
     await $.tool.register({
       name: 'wake_after',

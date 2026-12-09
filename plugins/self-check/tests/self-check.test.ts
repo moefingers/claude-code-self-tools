@@ -7,6 +7,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
+import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 
 const TOOL = 'mcp__self-check__tools_check'
 const HOUR = 60 * 60 * 1000
@@ -47,13 +48,28 @@ type Options = {
   turns?: number
   /** A user input of the process came before this load (a reload, a plugin enabled partway): its prompt's id. */
   promptId?: string
+  /**
+   * #126: what the `claude --cloud` start check's run answers (cloud-start.ts). With it, the Windows folder is set, so the
+   * check runs; without, there is none, and the check reads unknown.
+   */
+  cloud?: 'cloud' | 'session' | 'unknown'
 }
 
 const TOOLS = ['Bash', 'PowerShell', 'Read', 'mcp__linear__whoami', 'mcp__linear__list_issues', 'mcp__coordinator__lanes_list']
 
 /** The engine beneath the plugin, and what the plugin asked of it. */
-function engine(on: On, { bash = 'echoes', powershell = 'echoes', verdicts = {}, tools = TOOLS, probes = {}, env = { LOCALAPPDATA: LOCAL }, text, turns = 0, promptId }: Options = {}) {
+function engine(on: On, { bash = 'echoes', powershell = 'echoes', verdicts = {}, tools = TOOLS, probes = {}, env = { LOCALAPPDATA: LOCAL }, text, turns = 0, promptId, cloud }: Options = {}) {
   const world = { bash, powershell, verdicts, tools, probes, id: ID, turns }
+  /** #126: each answer the `claude --cloud` start check got. */
+  const checks: string[] = []
+  if (cloud !== undefined) {
+    env = { ...env, SystemRoot: 'C:\\Windows' }
+    on('process.run', (_, e) => {
+      if (e.init?.stdin !== CLOUD_START_SCRIPT) return { deny: 'no other process in this test' }
+      checks.push(cloud)
+      return { value: { exitCode: 0, stdout: `${cloud}\r\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    })
+  }
   const commands: { tool: string; command: string }[] = []
   const checked: string[] = []
   /** Each permission check and each call, in order (the kit may check again inside a call). */
@@ -131,7 +147,7 @@ function engine(on: On, { bash = 'echoes', powershell = 'echoes', verdicts = {},
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: 'done' }))
   on('classic.SessionStart', () => ({}))
-  return { world, commands, checked, events, checkInputs, callShapes, probed, writes, toasts, prompts, clock, session }
+  return { world, commands, checked, events, checkInputs, callShapes, probed, writes, toasts, prompts, clock, session, checks }
 }
 
 const start = { cwd: 'C:\\work\\repo', surface: 'terminal', isInteractive: true } as const
@@ -380,6 +396,30 @@ test('at resume, a passing check says nothing: no toast, no row, no turn; its re
   expect(prompts).toEqual([])
   expect(writes).toEqual([{ path: RECORD, text: '{"v":1,"at":1010000,"failed":[]}' }])
 })
+
+test('#126: at resume, a `claude --cloud` start runs no quiet check: no tool called, no record, nothing said', async ($, on) => {
+  const { commands, toasts, writes, session, checks, clock } = engine(on, { cloud: 'cloud' })
+  await $.session.start(start)
+  await $.classic.SessionStart({ source: 'resume', session_id: ID })
+  await clock.advance(HOUR)
+  expect(commands).toEqual([])
+  expect(writes).toEqual([])
+  expect(toasts).toEqual([])
+  expect(session.appended()).toEqual([])
+  expect(checks).toEqual(['cloud'])
+})
+
+for (const cloud of ['session', 'unknown'] as const) {
+  test(`#126: at resume, where the check answers ${cloud}, the quiet check runs as ever`, async ($, on) => {
+    const { commands, writes, checks, clock } = engine(on, { cloud })
+    await $.session.start(start)
+    await $.classic.SessionStart({ source: 'resume', session_id: ID })
+    await clock.advance(10_000)
+    expect(commands.map(c => c.tool)).toEqual(['Bash', 'PowerShell'])
+    expect(writes).toEqual([{ path: RECORD, text: '{"v":1,"at":1010000,"failed":[]}' }])
+    expect(checks).toEqual([cloud])
+  })
+}
 
 test('at resume, a failure is said: one toast and one row read with the next message, never a turn', async ($, on) => {
   const { toasts, prompts, session, writes, clock } = engine(on, { bash: 'empty' })

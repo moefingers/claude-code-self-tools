@@ -12,25 +12,48 @@
 // the way the shared machine code finds the session's claude.exe: one fixed Windows PowerShell script
 // (CLOUD_START_SCRIPT), run as the machine code runs its scripts (Windows PowerShell by its known path, no profile,
 // the fixed bootstrap, the script on standard input), walks up from itself to the nearest claude.exe, then to the top
-// of its unbroken run of claude.exe parents, reads that process's command line, splits it into arguments by Windows'
-// rules (GET_WORDS), and answers one word: `cloud` when an argument before any bare `--` is `--cloud` or
-// `--cloud=<value>`, `session` when none is, `unknown` when no claude.exe is above it or its command line reads empty.
-// Only the word leaves the script, never the command line: another plugin's process.run hook sees a run's output.
+// of its unbroken run of claude.exe parents, splits each one's command line into arguments by Windows' rules
+// (GET_WORDS), and answers one word (GET_CLOUD_WORD): `cloud` when either holds an argument `--cloud` or
+// `--cloud=<value>` before any bare `--`; else `unknown` when no claude.exe is above it or either command line reads
+// empty; else `session`. Only the word leaves the script, never a command line: another plugin's process.run hook sees
+// a run's output. An option whose value is exactly `--cloud` reads as the flag: the script knows no option's arity.
 //
 // It fails safe: only `cloud` skips anything. No Windows folder (off Windows), a run that is refused, fails, exits
-// other than 0, outlasts CLOUD_START_MS or answers anything but one of the words reads `unknown`, and the plugin acts
-// as it always has.
+// other than 0 or answers anything but one of the words reads `unknown`; so does a check that hasn't settled
+// CLOUD_START_MS after it began, by the engine's clock (bounded), whatever the run does after. Then the plugin acts as
+// it always has.
 //
-// Read once per load of the plugin (configureCloudStart forgets it, at register), and only when a start-time step
-// that would reach outside the process comes up: a start with none starts no check. Imports nothing but the engine's
-// types, so scripts/*.test.mjs load it in Node.
-import type { EngineInterface } from 'claude-code'
+// One answer per process, shared by every plugin that carries this file: the process environment, which all of them
+// read and write ($.env; a plugin's $.store is its own alone, and a file on disk), holds it in CLAUDE_SELF_TOOLS_CLOUD_START as
+// `<session id> <word>`, or `<session id> pending:<when>.<token>` while the check runs. The session id ties it to this
+// process: a process this one starts inherits the variable, and its own session id differs, so it reads none and asks
+// for itself. The first plugin to ask, in the order Claude Code runs session.start's chain, claims it (pending, read
+// back to see whose claim stands) and starts the run; the others read the word, or wait for the pending one (read
+// every SHARED_POLL_MS, within CLOUD_START_MS). A claim CLOUD_START_MS old with no word (its plugin was unloaded
+// mid-check) is taken over. Where the environment can't be read or written, the clock or the session id read, a plugin
+// asks for itself, as if alone.
+//
+// self-wake and self-switch, whose start always needs the answer, start it at session.start before their `next`
+// (startCloudStart), awaiting only the claim's reads and writes, never the run; so it is usually settled before any
+// gate asks. The other plugins ask only when a start-time step that reaches outside the process comes up. Read once
+// per load of a plugin (configureCloudStart forgets it, at register). Imports nothing but the engine's types, so
+// scripts/*.test.mjs load it in Node.
+import type { EngineInterface, Timer } from 'claude-code'
 
 /** What the check found: a `claude --cloud` start, an ordinary session, or nothing it can tell. */
 export type CloudStart = 'cloud' | 'session' | 'unknown'
 
-/** How long the check's run may take; past it, the engine ends it, and the check reads `unknown`. */
+/**
+ * How long a check may take, its run and a wait for another plugin's alike; past it, the check reads `unknown`. The
+ * run is also given it as its timeout, so the engine ends it then.
+ */
 export const CLOUD_START_MS = 15_000
+
+/** How often a plugin waiting on another's pending check reads the process environment again. */
+export const SHARED_POLL_MS = 100
+
+/** How long startCloudStart waits on the claim's reads and writes before it lets the start go on. */
+export const CLAIM_MS = 2000
 
 /** The Windows folder as SystemRoot names it: a drive and one plain folder, such as C:\Windows. */
 const SYSTEM_ROOT = /^[A-Za-z]:\\[A-Za-z0-9_ -]{1,64}$/
@@ -154,7 +177,20 @@ export const TEST_CLOUD = [
   '}',
 ]
 
-/** The check's script: the walk to this session's claude.exe, then its command line's one word. */
+/**
+ * Get-CloudWord: the word for two command lines, the nearest claude.exe's and the top of its run's (the same line twice
+ * when they are one process): `cloud` when either holds the flag; else `unknown` when either reads empty (a claude.exe
+ * in its last moments reads so); else `session`.
+ */
+export const GET_CLOUD_WORD = [
+  'function Get-CloudWord([string]$near, [string]$top) {',
+  "  if ((Test-Cloud $near) -or (Test-Cloud $top)) { return 'cloud' }",
+  "  if ($near.Trim() -eq '' -or $top.Trim() -eq '') { return 'unknown' }",
+  "  return 'session'",
+  '}',
+]
+
+/** The check's script: the walk to this session's claude.exe, then the one word for its command lines. */
 export const CLOUD_START_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   "$ProgressPreference = 'SilentlyContinue'",
@@ -162,25 +198,24 @@ export const CLOUD_START_SCRIPT = [
   ...GET_PROCESS,
   ...GET_WORDS,
   ...TEST_CLOUD,
+  ...GET_CLOUD_WORD,
   'try {',
   // The nearest claude.exe above this script, then the top of its unbroken run of claude.exe parents, so a helper
-  // process of the session's own is never taken for the session (the machine code's walk).
-  '  $session = $null',
+  // process of the session's own is never taken for the session (the machine code's walk); both are read.
+  '  $near = $null',
   '  $at = Get-Proc $PID',
   '  for ($i = 0; $i -lt 8 -and $null -ne $at; $i++) {',
   '    $at = Get-Up $at',
-  "    if ($null -ne $at -and \"$($at.Name)\" -eq 'claude.exe') { $session = $at; break }",
+  "    if ($null -ne $at -and \"$($at.Name)\" -eq 'claude.exe') { $near = $at; break }",
   '  }',
-  "  if ($null -eq $session) { [Console]::Out.WriteLine('unknown'); exit 0 }",
+  "  if ($null -eq $near) { [Console]::Out.WriteLine('unknown'); exit 0 }",
+  '  $top = $near',
   '  for ($i = 0; $i -lt 8; $i++) {',
-  '    $up = Get-Up $session',
+  '    $up = Get-Up $top',
   "    if ($null -eq $up -or \"$($up.Name)\" -ne 'claude.exe') { break }",
-  '    $session = $up',
+  '    $top = $up',
   '  }',
-  '  $line = "$($session.CommandLine)"',
-  // A claude.exe in its last moments reads an empty command line: nothing to tell by.
-  "  if ($line.Trim() -eq '') { [Console]::Out.WriteLine('unknown'); exit 0 }",
-  "  if (Test-Cloud $line) { [Console]::Out.WriteLine('cloud') } else { [Console]::Out.WriteLine('session') }",
+  '  [Console]::Out.WriteLine((Get-CloudWord "$($near.CommandLine)" "$($top.CommandLine)"))',
   "} catch { [Console]::Out.WriteLine('unknown') }",
 ].join('\r\n')
 
@@ -194,6 +229,29 @@ export function readCloudStart(stdout: unknown): CloudStart {
   const only = lines.length === 1 ? lines[0] : undefined
   return only === 'cloud' || only === 'session' ? only : 'unknown'
 }
+
+/** A session id, as `claude --resume` takes it. */
+const SESSION = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+/**
+ * The shared answer as the process environment holds it: a session id, then a word, or a pending claim: when it was
+ * made (the engine's clock, base 36) and its token.
+ */
+const SHARED = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) (?:(cloud|session|unknown)|pending:([0-9a-z]{1,12})\.([0-9a-z]{1,16}))$/
+
+/** What the process environment says for session `id`: its word, a pending claim (when made, and its token), or nothing. */
+export type Shared = CloudStart | { readonly at: number; readonly token: string } | undefined
+
+/** The shared value read for session `id`: a word, a pending claim, or nothing (absent, another session's, malformed). */
+export function readShared(value: unknown, id: string): Shared {
+  const found = typeof value === 'string' ? SHARED.exec(value) : null
+  if (found === null || found[1] !== id) return undefined
+  if (found[2] !== undefined) return found[2] as CloudStart
+  return { at: Number.parseInt(found[3] ?? '', 36), token: found[4] ?? '' }
+}
+
+/** The shared value of a pending claim made at `at` with `token`. */
+export const pendingValue = (id: string, at: number, token: string): string => `${id} pending:${Math.max(0, Math.floor(at)).toString(36)}.${token}`
 
 /** This load's check: undefined until a start-time step first asks. */
 let reading: Promise<CloudStart> | undefined
@@ -218,10 +276,143 @@ async function check($: EngineInterface): Promise<CloudStart> {
   }
 }
 
-/** Whether this process is a `claude --cloud` start, as far as can be told: read once per load. Never rejects. */
+/** `work`'s answer, or `or` once `ms` have passed by the engine's clock (where there is one) without it. Never rejects. */
+function within<T>($: EngineInterface, work: Promise<T>, ms: number, or: T): Promise<T> {
+  return new Promise(resolve => {
+    let timer: Timer | undefined
+    try {
+      timer = $.clock.after(ms, () => resolve(or))
+    } catch {
+      timer = undefined
+    }
+    work.then(
+      value => {
+        timer?.cancel()
+        resolve(value)
+      },
+      () => {
+        timer?.cancel()
+        resolve(or)
+      },
+    )
+  })
+}
+
+/** The session's id, when it reads as one; undefined otherwise. Never throws. */
+async function sessionOf($: EngineInterface): Promise<string | undefined> {
+  try {
+    const id = await $.session.id()
+    return typeof id === 'string' && SESSION.test(id) ? id : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** The shared value for session `id`. Never throws: unread is nothing. */
+async function sharedOf($: EngineInterface, id: string): Promise<Shared> {
+  try {
+    return readShared(await $.env.get('CLAUDE_SELF_TOOLS_CLOUD_START'), id)
+  } catch {
+    return undefined
+  }
+}
+
+/** Writes the shared value; whether it was set. Never throws. */
+async function share($: EngineInterface, value: string): Promise<boolean> {
+  try {
+    const done = await $.env.set('CLAUDE_SELF_TOOLS_CLOUD_START', value)
+    return done.deny === undefined
+  } catch {
+    return false
+  }
+}
+
+/** A wait of `ms` on the engine's clock; false when there is no clock to wait on. */
+function pause($: EngineInterface, ms: number): Promise<boolean> {
+  return new Promise(resolve => {
+    try {
+      $.clock.after(ms, () => resolve(true))
+    } catch {
+      resolve(false)
+    }
+  })
+}
+
+/** The engine's clock now, or undefined where there is none. Never throws. */
+async function nowOf($: EngineInterface): Promise<number | undefined> {
+  try {
+    return await $.clock.now()
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Another plugin's pending check for session `id`, waited for from `begun`: its word once the environment holds it,
+ * read every SHARED_POLL_MS. `unknown` once CLOUD_START_MS have passed (the wait ends there, as the caller's bound
+ * does). This load's own check instead when the claim is gone with no word, or there is no clock to wait on.
+ */
+async function waitShared($: EngineInterface, id: string, begun: number): Promise<CloudStart> {
+  for (;;) {
+    if (!(await pause($, SHARED_POLL_MS))) return check($)
+    const known = await sharedOf($, id)
+    if (typeof known === 'string') return known
+    if (known === undefined) return check($)
+    const now = await nowOf($)
+    if (now === undefined || now - begun >= CLOUD_START_MS) return 'unknown'
+  }
+}
+
+/**
+ * This load's answer: the process's shared one when another plugin has it or is getting it, else this load's own check,
+ * claimed and shared. `claimed` is called once the claim's reads and writes are done, before the run or the wait.
+ */
+async function settle($: EngineInterface, claimed: () => void): Promise<CloudStart> {
+  const id = await sessionOf($)
+  const now = id === undefined ? undefined : await nowOf($)
+  if (id === undefined || now === undefined) {
+    claimed()
+    return check($)
+  }
+  const known = await sharedOf($, id)
+  if (typeof known === 'string') {
+    claimed()
+    return known
+  }
+  if (known !== undefined && now - known.at < CLOUD_START_MS) {
+    claimed()
+    return waitShared($, id, now)
+  }
+  // None, or a claim a load left unfinished: this load's claim, written, then read back. The last claim written
+  // stands, and only its owner runs the check; the others wait for its word.
+  const token = Math.random().toString(36).slice(2, 12) || 'x'
+  const back = (await share($, pendingValue(id, now, token))) ? await sharedOf($, id) : undefined
+  claimed()
+  if (typeof back === 'string') return back
+  if (back !== undefined && back.token !== token) return waitShared($, id, now)
+  const word = await check($)
+  // Shared only where the claim was: an environment that took no write keeps nothing.
+  if (back !== undefined) await share($, `${id} ${word}`)
+  return word
+}
+
+/** Whether this process is a `claude --cloud` start, as far as can be told: read once per load, bounded. Never rejects. */
 export function cloudStart($: EngineInterface): Promise<CloudStart> {
-  reading ??= check($)
+  reading ??= within<CloudStart>($, settle($, () => undefined), CLOUD_START_MS, 'unknown')
   return reading
+}
+
+/**
+ * At session.start, awaited before `next(e)`, in a plugin whose start always needs the answer: this load's check begins
+ * now (claimed for the process, or the shared one taken up), and this waits only for the claim's reads and writes, at
+ * most CLAIM_MS, never for the run. Never rejects.
+ */
+export async function startCloudStart($: EngineInterface): Promise<void> {
+  if (reading !== undefined) return
+  let claimed: () => void = () => undefined
+  const isClaimed = new Promise<void>(resolve => (claimed = resolve))
+  reading = within<CloudStart>($, settle($, () => claimed()), CLOUD_START_MS, 'unknown')
+  await within<void>($, isClaimed, CLAIM_MS, undefined)
 }
 
 /** True only when this process is known to be a `claude --cloud` start; an ordinary session, or one it can't tell, is false. */
