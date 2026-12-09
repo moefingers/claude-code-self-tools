@@ -22,11 +22,15 @@ import {
   SHARED_POLL_MS,
   startCloudStart,
   unlessCloudStart,
+  wordValue,
 } from '../hooks/cloud-start'
 
 /** This process's session id, and another's (a process that started this one, whose variable was inherited). */
 const ID = '00000000-0000-4000-a000-0000000000c1'
 const OTHER = '00000000-0000-4000-a000-0000000000c2'
+/** This claude process's id (CLAUDE_PID), and another process's. */
+const PID = '4242'
+const OTHER_PID = '4343'
 const SHARED = 'CLAUDE_SELF_TOOLS_CLOUD_START'
 
 type Run = { argv: readonly string[]; stdin: unknown; timeoutMs: unknown }
@@ -68,9 +72,14 @@ function clockOf(start = 1_000_000) {
 
 /**
  * A stand-in for the engine: SystemRoot as given, and a run that answers as given (rejects, or never settles). With
- * `id`, the session's id; with `env`, a process environment the stand-in reads and writes; with `clock`, a clock.
+ * `id`, the session's id; with `pid`, the claude process's id as `$.process.hookEnv()` gives it (CLAUDE_PID); with
+ * `env`, a process environment the stand-in reads and writes; with `clock`, a clock.
  */
-function stand(systemRoot: string | undefined, answer: Answer, more: { id?: string; env?: Map<string, string>; clock?: ReturnType<typeof clockOf>['clock'] } = {}) {
+function stand(
+  systemRoot: string | undefined,
+  answer: Answer,
+  more: { id?: string; pid?: string; env?: Map<string, string>; clock?: ReturnType<typeof clockOf>['clock'] } = {},
+) {
   const runs: Run[] = []
   const env = more.env ?? new Map<string, string>()
   if (systemRoot !== undefined) env.set('SystemRoot', systemRoot)
@@ -93,6 +102,10 @@ function stand(systemRoot: string | undefined, answer: Answer, more: { id?: stri
         if (answer === 'hangs') return new Promise<never>(() => undefined)
         if (answer === 'rejects' || answer === 'refused-env') throw new Error('the command was refused')
         return { ...answer, stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
+      },
+      hookEnv: async () => {
+        if (more.pid === undefined) throw new Error("the plugin's data folder couldn't be made")
+        return { CLAUDE_PID: more.pid }
       },
     },
     ...(more.id === undefined ? {} : { session: { id: async () => more.id } }),
@@ -170,41 +183,63 @@ test('its own bound: a run that never settles reads unknown CLOUD_START_MS later
   expect(runs).toHaveLength(1)
 })
 
-test('one answer per process: the first load claims and runs it, and shares it under the session id; the next load reads it and runs nothing', async () => {
+test('one answer per process: the first load claims and runs it, and shares it under the session id and the claude process id; the next load reads it and runs nothing', async () => {
   configureCloudStart()
   const time = clockOf()
   const env = new Map<string, string>()
-  const first = stand('C:\\Windows', ran('cloud\r\n'), { id: ID, env, clock: time.clock })
+  const first = stand('C:\\Windows', ran('cloud\r\n'), { id: ID, pid: PID, env, clock: time.clock })
   expect(await cloudStart(first.$)).toBe('cloud')
   expect(first.runs).toHaveLength(1)
-  expect(env.get(SHARED)).toBe(`${ID} cloud`)
-  // Another plugin's load in the same process: the same environment.
+  expect(env.get(SHARED)).toBe(wordValue(ID, PID, 'cloud'))
+  expect(env.get(SHARED)).toBe(`${ID} ${PID} cloud`)
+  // Another plugin's load in the same process: the same environment, the same session and process.
   configureCloudStart()
-  const second = stand('C:\\Windows', ran('session\r\n'), { id: ID, env, clock: time.clock })
+  const second = stand('C:\\Windows', ran('session\r\n'), { id: ID, pid: PID, env, clock: time.clock })
   expect(await cloudStart(second.$)).toBe('cloud')
   expect(second.runs).toEqual([])
 })
 
-test('a value another process left (an inherited variable, another session id) is no answer: this process asks for itself', async () => {
+test('a value whoever started the process set is no answer: the right session id under another process id, one with no process id, another session id; each ignored, and the check runs', async () => {
+  const seeded = [
+    ['the session id named ahead of time, another process id', wordValue(ID, OTHER_PID, 'cloud')],
+    ['the session id, no process id', `${ID} cloud`],
+    ['another session id (an inherited variable)', wordValue(OTHER, PID, 'cloud')],
+    ['a pending claim of another process', pendingValue(ID, OTHER_PID, 1_000_000, 'other')],
+  ] as const
+  const got: string[] = []
+  for (const [name, value] of seeded) {
+    configureCloudStart()
+    const time = clockOf()
+    const env = new Map<string, string>([[SHARED, value]])
+    const { $, runs } = stand('C:\\Windows', ran('session\r\n'), { id: ID, pid: PID, env, clock: time.clock })
+    got.push(`${name}: ${await cloudStart($)}, ${runs.length} run, left ${env.get(SHARED) === wordValue(ID, PID, 'session') ? 'its own' : 'another'}`)
+  }
+  expect(got).toEqual(seeded.map(([name]) => `${name}: session, 1 run, left its own`))
+})
+
+test("where the claude process's id can't be read, nothing is shared: each load asks for itself and writes nothing", async () => {
   configureCloudStart()
   const time = clockOf()
-  const env = new Map<string, string>([[SHARED, `${OTHER} cloud`]])
-  const { $, runs } = stand('C:\\Windows', ran('session\r\n'), { id: ID, env, clock: time.clock })
-  expect(await cloudStart($)).toBe('session')
-  expect(runs).toHaveLength(1)
-  expect(env.get(SHARED)).toBe(`${ID} session`)
+  const env = new Map<string, string>([[SHARED, `${ID} cloud`]])
+  const first = stand('C:\\Windows', ran('session\r\n'), { id: ID, env, clock: time.clock })
+  expect(await cloudStart(first.$)).toBe('session')
+  configureCloudStart()
+  const second = stand('C:\\Windows', ran('session\r\n'), { id: ID, env, clock: time.clock })
+  expect(await cloudStart(second.$)).toBe('session')
+  expect([first.runs.length, second.runs.length]).toEqual([1, 1])
+  expect(env.get(SHARED)).toBe(`${ID} cloud`)
 })
 
 test("a load that finds another plugin's pending check waits for its word, read every SHARED_POLL_MS, and runs nothing", async () => {
   configureCloudStart()
   const time = clockOf()
-  const env = new Map<string, string>([[SHARED, pendingValue(ID, time.now(), 'owner')]])
-  const { $, runs } = stand('C:\\Windows', ran('session\r\n'), { id: ID, env, clock: time.clock })
+  const env = new Map<string, string>([[SHARED, pendingValue(ID, PID, time.now(), 'owner')]])
+  const { $, runs } = stand('C:\\Windows', ran('session\r\n'), { id: ID, pid: PID, env, clock: time.clock })
   let answered: string | undefined
   void cloudStart($).then(word => (answered = word))
   await time.advance(SHARED_POLL_MS)
   expect(answered).toBeUndefined()
-  env.set(SHARED, `${ID} cloud`)
+  env.set(SHARED, wordValue(ID, PID, 'cloud'))
   await time.advance(SHARED_POLL_MS)
   expect(answered).toBe('cloud')
   expect(runs).toEqual([])
@@ -213,8 +248,8 @@ test("a load that finds another plugin's pending check waits for its word, read 
 test('a pending check whose word never comes reads unknown CLOUD_START_MS later; one CLOUD_START_MS old already is taken over', async () => {
   configureCloudStart()
   const time = clockOf()
-  const env = new Map<string, string>([[SHARED, pendingValue(ID, time.now(), 'owner')]])
-  const waiting = stand('C:\\Windows', ran('session\r\n'), { id: ID, env, clock: time.clock })
+  const env = new Map<string, string>([[SHARED, pendingValue(ID, PID, time.now(), 'owner')]])
+  const waiting = stand('C:\\Windows', ran('session\r\n'), { id: ID, pid: PID, env, clock: time.clock })
   let answered: string | undefined
   void cloudStart(waiting.$).then(word => (answered = word))
   await time.advance(CLOUD_START_MS)
@@ -222,37 +257,40 @@ test('a pending check whose word never comes reads unknown CLOUD_START_MS later;
   expect(waiting.runs).toEqual([])
   // The next load: the claim is that old now, its plugin gone mid-check; this load claims it and asks.
   configureCloudStart()
-  const next = stand('C:\\Windows', ran('session\r\n'), { id: ID, env, clock: time.clock })
+  const next = stand('C:\\Windows', ran('session\r\n'), { id: ID, pid: PID, env, clock: time.clock })
   expect(await cloudStart(next.$)).toBe('session')
   expect(next.runs).toHaveLength(1)
-  expect(env.get(SHARED)).toBe(`${ID} session`)
+  expect(env.get(SHARED)).toBe(wordValue(ID, PID, 'session'))
 })
 
 test('startCloudStart waits for the claim alone, never the run: the pending claim is the process\'s at once, and its word lands later', async () => {
   configureCloudStart()
   const time = clockOf()
   const env = new Map<string, string>()
-  const { $, runs } = stand('C:\\Windows', 'hangs', { id: ID, env, clock: time.clock })
+  const { $, runs } = stand('C:\\Windows', 'hangs', { id: ID, pid: PID, env, clock: time.clock })
   let started = false
   void startCloudStart($).then(() => (started = true))
   await time.advance(0)
   expect(started).toBe(true)
   expect(runs).toHaveLength(1)
-  expect(readShared(env.get(SHARED), ID)).toEqual({ at: time.now(), token: expect.stringMatching(/^[0-9a-z]+$/) })
+  expect(readShared(env.get(SHARED), ID, PID)).toEqual({ at: time.now(), token: expect.stringMatching(/^[0-9a-z]+$/) })
   expect(CLAIM_MS).toBeLessThan(CLOUD_START_MS)
 })
 
-test('the shared value: a word or a pending claim under this session id; anything else is none', () => {
+test("the shared value: a word or a pending claim under this session id and this claude process's id; anything else is none", () => {
   expect([
-    readShared(`${ID} cloud`, ID),
-    readShared(`${ID} session`, ID),
-    readShared(`${ID} unknown`, ID),
-    readShared(pendingValue(ID, 36, 'abc'), ID),
-    readShared(`${OTHER} cloud`, ID),
-    readShared(`${ID} Cloud`, ID),
-    readShared(`${ID} cloud extra`, ID),
-    readShared(undefined, ID),
-  ]).toEqual(['cloud', 'session', 'unknown', { at: 36, token: 'abc' }, undefined, undefined, undefined, undefined])
+    readShared(`${ID} ${PID} cloud`, ID, PID),
+    readShared(`${ID} ${PID} session`, ID, PID),
+    readShared(`${ID} ${PID} unknown`, ID, PID),
+    readShared(pendingValue(ID, PID, 36, 'abc'), ID, PID),
+    readShared(`${ID} ${OTHER_PID} cloud`, ID, PID),
+    readShared(`${ID} cloud`, ID, PID),
+    readShared(`${OTHER} ${PID} cloud`, ID, PID),
+    readShared(`${ID} ${PID} Cloud`, ID, PID),
+    readShared(`${ID} ${PID} cloud extra`, ID, PID),
+    readShared(`${ID} 0${PID} cloud`, ID, PID),
+    readShared(undefined, ID, PID),
+  ]).toEqual(['cloud', 'session', 'unknown', { at: 36, token: 'abc' }, undefined, undefined, undefined, undefined, undefined, undefined, undefined])
 })
 
 test('the script answers one word and never writes a command line out', () => {

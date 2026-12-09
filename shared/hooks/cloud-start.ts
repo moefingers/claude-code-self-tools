@@ -24,14 +24,18 @@
 // it always has.
 //
 // One answer per process, shared by every plugin that carries this file: the process environment, which all of them
-// read and write ($.env; a plugin's $.store is its own alone, and a file on disk), holds it in CLAUDE_SELF_TOOLS_CLOUD_START as
-// `<session id> <word>`, or `<session id> pending:<when>.<token>` while the check runs. The session id ties it to this
-// process: a process this one starts inherits the variable, and its own session id differs, so it reads none and asks
-// for itself. The first plugin to ask, in the order Claude Code runs session.start's chain, claims it (pending, read
-// back to see whose claim stands) and starts the run; the others read the word, or wait for the pending one (read
-// every SHARED_POLL_MS, within CLOUD_START_MS). A claim CLOUD_START_MS old with no word (its plugin was unloaded
-// mid-check) is taken over. Where the environment can't be read or written, the clock or the session id read, a plugin
-// asks for itself, as if alone.
+// read and write ($.env; a plugin's $.store is its own alone, and a file on disk), holds it in
+// CLAUDE_SELF_TOOLS_CLOUD_START as `<session id> <pid> <word>`, or `<session id> <pid> pending:<when>.<token>` while
+// the check runs. The pid is the claude process's own (CLAUDE_PID, as `$.process.hookEnv()` gives it), which no one
+// can know before the process exists: whoever starts the process sets its environment before that, so a value it puts
+// there (`claude --resume <id>` names the session id ahead of time) never carries this process's pid, and is ignored,
+// whatever it says, as is one with no pid or another session id (a process this one starts inherits the variable).
+// Only a value this process wrote is read. Where CLAUDE_PID can't be read, nothing is shared: the plugin asks for
+// itself. The first plugin to ask, in the order Claude Code runs session.start's chain, claims it (pending, read back
+// to see whose claim stands) and starts the run; the others read the word, or wait for the pending one (read every
+// SHARED_POLL_MS, within CLOUD_START_MS). A claim CLOUD_START_MS old with no word (its plugin was unloaded mid-check) is
+// taken over. Where the environment can't be read or written, the clock or the session id read, a plugin asks for
+// itself, as if alone.
 //
 // self-wake and self-switch, whose start always needs the answer, start it at session.start before their `next`
 // (startCloudStart), awaiting only the claim's reads and writes, never the run; so it is usually settled before any
@@ -233,25 +237,34 @@ export function readCloudStart(stdout: unknown): CloudStart {
 /** A session id, as `claude --resume` takes it. */
 const SESSION = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
-/**
- * The shared answer as the process environment holds it: a session id, then a word, or a pending claim: when it was
- * made (the engine's clock, base 36) and its token.
- */
-const SHARED = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) (?:(cloud|session|unknown)|pending:([0-9a-z]{1,12})\.([0-9a-z]{1,16}))$/
+/** A process id, as CLAUDE_PID gives one. */
+const PID = /^[1-9]\d{0,9}$/
 
-/** What the process environment says for session `id`: its word, a pending claim (when made, and its token), or nothing. */
+/**
+ * The shared answer as the process environment holds it: a session id and the claude process's id, then a word, or a
+ * pending claim: when it was made (the engine's clock, base 36) and its token.
+ */
+const SHARED = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) ([1-9]\d{0,9}) (?:(cloud|session|unknown)|pending:([0-9a-z]{1,12})\.([0-9a-z]{1,16}))$/
+
+/** What the process environment says for this process: its word, a pending claim (when made, and its token), or nothing. */
 export type Shared = CloudStart | { readonly at: number; readonly token: string } | undefined
 
-/** The shared value read for session `id`: a word, a pending claim, or nothing (absent, another session's, malformed). */
-export function readShared(value: unknown, id: string): Shared {
+/**
+ * The shared value read for session `id` in the claude process `pid`: a word, a pending claim, or nothing (absent,
+ * another session's or another process's, one with no pid, malformed).
+ */
+export function readShared(value: unknown, id: string, pid: string): Shared {
   const found = typeof value === 'string' ? SHARED.exec(value) : null
-  if (found === null || found[1] !== id) return undefined
-  if (found[2] !== undefined) return found[2] as CloudStart
-  return { at: Number.parseInt(found[3] ?? '', 36), token: found[4] ?? '' }
+  if (found === null || found[1] !== id || found[2] !== pid) return undefined
+  if (found[3] !== undefined) return found[3] as CloudStart
+  return { at: Number.parseInt(found[4] ?? '', 36), token: found[5] ?? '' }
 }
 
+/** The shared value of a word. */
+export const wordValue = (id: string, pid: string, word: CloudStart): string => `${id} ${pid} ${word}`
+
 /** The shared value of a pending claim made at `at` with `token`. */
-export const pendingValue = (id: string, at: number, token: string): string => `${id} pending:${Math.max(0, Math.floor(at)).toString(36)}.${token}`
+export const pendingValue = (id: string, pid: string, at: number, token: string): string => `${id} ${pid} pending:${Math.max(0, Math.floor(at)).toString(36)}.${token}`
 
 /** This load's check: undefined until a start-time step first asks. */
 let reading: Promise<CloudStart> | undefined
@@ -308,10 +321,26 @@ async function sessionOf($: EngineInterface): Promise<string | undefined> {
   }
 }
 
-/** The shared value for session `id`. Never throws: unread is nothing. */
-async function sharedOf($: EngineInterface, id: string): Promise<Shared> {
+/**
+ * The claude process's own id (CLAUDE_PID, from `$.process.hookEnv()`, which also makes the plugin's data folder when it
+ * isn't there), when it reads as one; undefined otherwise. Never throws.
+ */
+async function pidOf($: EngineInterface): Promise<string | undefined> {
   try {
-    return readShared(await $.env.get('CLAUDE_SELF_TOOLS_CLOUD_START'), id)
+    const pid = (await $.process.hookEnv()).CLAUDE_PID
+    return typeof pid === 'string' && PID.test(pid) ? pid : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** This process, as the shared value names it: its session id and the claude process's id. */
+type Self = { readonly id: string; readonly pid: string }
+
+/** The shared value for this process. Never throws: unread is nothing. */
+async function sharedOf($: EngineInterface, self: Self): Promise<Shared> {
+  try {
+    return readShared(await $.env.get('CLAUDE_SELF_TOOLS_CLOUD_START'), self.id, self.pid)
   } catch {
     return undefined
   }
@@ -348,14 +377,14 @@ async function nowOf($: EngineInterface): Promise<number | undefined> {
 }
 
 /**
- * Another plugin's pending check for session `id`, waited for from `begun`: its word once the environment holds it,
+ * Another plugin's pending check in this process, waited for from `begun`: its word once the environment holds it,
  * read every SHARED_POLL_MS. `unknown` once CLOUD_START_MS have passed (the wait ends there, as the caller's bound
  * does). This load's own check instead when the claim is gone with no word, or there is no clock to wait on.
  */
-async function waitShared($: EngineInterface, id: string, begun: number): Promise<CloudStart> {
+async function waitShared($: EngineInterface, self: Self, begun: number): Promise<CloudStart> {
   for (;;) {
     if (!(await pause($, SHARED_POLL_MS))) return check($)
-    const known = await sharedOf($, id)
+    const known = await sharedOf($, self)
     if (typeof known === 'string') return known
     if (known === undefined) return check($)
     const now = await nowOf($)
@@ -364,35 +393,38 @@ async function waitShared($: EngineInterface, id: string, begun: number): Promis
 }
 
 /**
- * This load's answer: the process's shared one when another plugin has it or is getting it, else this load's own check,
- * claimed and shared. `claimed` is called once the claim's reads and writes are done, before the run or the wait.
+ * This load's answer: the process's shared one when another plugin of this process has it or is getting it, else this
+ * load's own check, claimed and shared. `claimed` is called once the claim's reads and writes are done, before the run
+ * or the wait. Without the session id, the claude process's id or the clock, nothing is shared: its own check alone.
  */
 async function settle($: EngineInterface, claimed: () => void): Promise<CloudStart> {
   const id = await sessionOf($)
-  const now = id === undefined ? undefined : await nowOf($)
-  if (id === undefined || now === undefined) {
+  const pid = id === undefined ? undefined : await pidOf($)
+  const now = pid === undefined ? undefined : await nowOf($)
+  if (id === undefined || pid === undefined || now === undefined) {
     claimed()
     return check($)
   }
-  const known = await sharedOf($, id)
+  const self: Self = { id, pid }
+  const known = await sharedOf($, self)
   if (typeof known === 'string') {
     claimed()
     return known
   }
   if (known !== undefined && now - known.at < CLOUD_START_MS) {
     claimed()
-    return waitShared($, id, now)
+    return waitShared($, self, now)
   }
-  // None, or a claim a load left unfinished: this load's claim, written, then read back. The last claim written
-  // stands, and only its owner runs the check; the others wait for its word.
+  // None of this process's, or a claim a load left unfinished: this load's claim, written, then read back. The last
+  // claim written stands, and only its owner runs the check; the others wait for its word.
   const token = Math.random().toString(36).slice(2, 12) || 'x'
-  const back = (await share($, pendingValue(id, now, token))) ? await sharedOf($, id) : undefined
+  const back = (await share($, pendingValue(id, pid, now, token))) ? await sharedOf($, self) : undefined
   claimed()
   if (typeof back === 'string') return back
-  if (back !== undefined && back.token !== token) return waitShared($, id, now)
+  if (back !== undefined && back.token !== token) return waitShared($, self, now)
   const word = await check($)
   // Shared only where the claim was: an environment that took no write keeps nothing.
-  if (back !== undefined) await share($, `${id} ${word}`)
+  if (back !== undefined) await share($, wordValue(id, pid, word))
   return word
 }
 
