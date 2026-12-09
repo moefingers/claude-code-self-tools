@@ -94,6 +94,15 @@ test("a session from a copy that isn't an installed one (a --plugin-dir folder, 
   expect(root()).toMatch(/[\\/]self-secret$/)
 })
 
+test('#126: a start with no shim to write asks nothing of its command line: no process started, and no Windows folder read', OFF, async ($, on) => {
+  const { writes, processes, asked } = engine(on, { env: { ...WINDOWS, SystemRoot: 'C:\\Windows' } })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, mode: 'list' })
+  expect(writes).toEqual([])
+  expect(processes).toEqual([])
+  expect(asked).not.toContain('SystemRoot')
+})
+
 test('once: the exact Bash and PowerShell lines, on the copy this session loaded and never the shim, and what happens', OFF, async ($, on) => {
   const { root } = engine(on)
   await $.session.start(start)

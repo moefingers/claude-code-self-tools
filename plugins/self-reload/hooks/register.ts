@@ -22,10 +22,14 @@
 // reload can run. The module's copy loses it at once; the record in $.state after the engine's end step, marked
 // `dropped`, so whichever module reports the reload tells the model why no resume came (the note goes to the
 // conversation arrived at, never the one ending). When the move's wipe came first, the record goes back without it.
+//
+// #126: a `claude --cloud` start process creates a cloud session and exits without a turn here: its start sends no
+// resume, toast or note (cloud-start.ts).
 import type { EngineInterface, Register } from 'claude-code'
 import type { Pending, Queued } from '../types'
 import { idleWords } from './at-idle'
 import { type ClassicIo, classicSeen, configureClassic, keepClassic, moveBegins } from './classic'
+import { configureCloudStart, isCloudStart } from './cloud-start'
 import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './update-check'
 
 const queued = { plugin: 'self-reload', key: 'queued' } as const
@@ -352,8 +356,12 @@ async function reloadNow($: EngineInterface): Promise<void> {
   await resumeOrNote($, 'Plugins reloaded.', value)
 }
 
-/** At a module's start: after a reload this session asked for, send its resume, once. */
+/**
+ * At a module's start: after a reload this session asked for, send its resume, once. #126: not in a `claude --cloud`
+ * start, which takes no record up (cloud-start.ts); asked only when a reload left one.
+ */
 async function resumeAfterReload($: EngineInterface): Promise<void> {
+  if ((await $.state.get(pending)).value && (await isCloudStart($))) return
   const value = await claim($)
   if (value === undefined) return
   $.ui.status(undefined)
@@ -384,6 +392,8 @@ export const register: Register = (on, options) => {
   configureUpdateCheck('self-reload', options)
   // #53: the classic SessionStart's partner, which acts only where no classic hook reaches this process (classic.ts).
   configureClassic()
+  // #126: whether this process is a `claude --cloud` start, asked again by this load (cloud-start.ts).
+  configureCloudStart()
 
   // First, so it is outermost on this plugin's tools: it sees each answer, and adds the update
   // notice when one is due. It never waits on the check; see update-check.ts.

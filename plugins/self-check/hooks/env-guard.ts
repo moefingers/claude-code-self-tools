@@ -166,6 +166,12 @@ async function dedupeFile($: EngineInterface, file: HookFile, stop: Stop): Promi
   return left('restore-failed', { why: `${why}, and putting it back didn't read back either`, ...(error === undefined ? {} : { error }) })
 }
 
+/** Whether a dedupe of `folder` would rewrite anything: its setup and sessionstart files total over `over` bytes. Reads sizes only. */
+export async function isDedupeDue($: EngineInterface, folder: string, over: number = DEDUPE_OVER): Promise<boolean> {
+  const files = (await hookFiles($, folder)).filter(f => DEDUPED_FILE.test(f.name))
+  return files.reduce((sum, f) => sum + f.bytes, 0) > over
+}
+
 /**
  * Dedupes the setup and sessionstart files of `folder` when they total over `over` bytes. `stop` is
  * checked before every write: once it says so, the files not yet written are left as `stopped`.

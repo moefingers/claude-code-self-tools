@@ -46,9 +46,14 @@
 // at a main-loop turn's death on an API error while a rate-limit window of the account reads used up, the error kind
 // `rate_limit`, which a login change may resume. What the guard can't give them: a title set any other way (`--name`, a
 // hook, the app) or carried by a resumed conversation, an error kind other than a used-up window's, and a fork's start.
+//
+// #126: a `claude --cloud` start process creates a cloud session and exits without a turn here. Its start connects
+// nothing; and a login change seen while it runs reconnects nothing, takes no lock and resumes nothing (relogin.ts,
+// cloud-start.ts).
 import type { EngineInterface, Register, RenderSurface } from 'claude-code'
 import type { Held, Queued } from '../types'
 import { idleWords } from './at-idle'
+import { configureCloudStart } from './cloud-start'
 import { AREA_NAME, read, readNow, runRemoteControl, sessionTitle, why, type Reading } from './connection'
 import { LOCK_HOLD_MS, releaseLock, takeLock } from './rc-lock'
 import { aroundLogin, cancelPause, configureRelogin, forgetTurn, noteFailure, notePersonPrompt, noteServers, noteTurnEnd, noteTurnStart, openPause, rearmPause, restoreAfterMove, settlePause, startWatch } from './relogin'
@@ -580,6 +585,8 @@ function classicIo($: EngineInterface): ClassicIo {
 export const register: Register = (on, options) => {
   configureUpdateCheck('self-remote-control', options)
   configureRelogin(options)
+  // #126: whether this process is a `claude --cloud` start, asked again by this load (cloud-start.ts).
+  configureCloudStart()
   // #53: the classic hooks' partners, which act only where no classic hook reaches this process (classic.ts).
   configureClassic()
 

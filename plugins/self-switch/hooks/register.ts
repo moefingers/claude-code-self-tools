@@ -113,6 +113,11 @@
 // give it: the move at once (the id is read), and a startup's own word that the folder it found is where it started
 // (the folder is taken once the conversation's transcript is there, at its first prompt).
 //
+// #126: a `claude --cloud` start process creates a cloud session and exits without a turn here. Its start beats no
+// heartbeat (the tick, and its releases and prunes, never start), keeps no S11 baseline (no git run, no
+// `baseline:<id>`) and takes up no arrival, from session.start, the classic SessionStart or its partner alike
+// (cloud-start.ts).
+//
 // A second tool, launch_sessions (#91): it opens a list of sessions the caller passes, each in a tab of a named Windows
 // Terminal window where placement.json's grid puts it, one launch at a time, and answers in the call with each one's
 // outcome; `plan: true` opens nothing. Launches the input check refused get one go the person gives in a prompt of
@@ -122,6 +127,7 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 import type { Heartbeat, Queued, Ticket } from '../types'
 import { idleWords } from './at-idle'
 import { type ClassicIo, classicRuns, classicSeen, configureClassic, keepClassic, type Move, moveBegins, moveLook, movePending, startPartner, type StartSource, takeOwedStart } from './classic'
+import { configureCloudStart, unlessCloudStart } from './cloud-start'
 import { go } from './go'
 import { runGridSteps, type RunStep, type StepOutcome } from './grid-run'
 import { GO_CODE, GO_ORIGINS, givenBy, goCode, goGivenLine, goRefusalLine, goUsedWords, goVerdict, type InputGo, issueGo, usedFor, waiverLabel } from './input-go'
@@ -1773,9 +1779,9 @@ async function ticketWaits($: EngineInterface, id: string): Promise<boolean> {
 async function guardedStart($: EngineInterface, id: string, source: StartSource): Promise<void> {
   if (source === 'startup') {
     const folder = startFolder !== undefined && startFolder !== '' ? startFolder : provisional
-    if (folder !== undefined && isSafeFolder(folder)) $.clock.after(SETTLE_MS, () => void keepBaseline($, id, folder))
+    if (folder !== undefined && isSafeFolder(folder)) $.clock.after(SETTLE_MS, () => void unlessCloudStart($, () => keepBaseline($, id, folder)))
   }
-  $.clock.after(SETTLE_MS, () => void arrive($, id))
+  $.clock.after(SETTLE_MS, () => void unlessCloudStart($, () => arrive($, id)))
 }
 
 /**
@@ -2089,6 +2095,8 @@ export const register: Register = (on, options) => {
   configureUpdateCheck('self-switch', options)
   // #53: the classic SessionStart's partners, which act only where no classic hook reaches this process (classic.ts).
   configureClassic()
+  // #126: whether this process is a `claude --cloud` start, asked again by this load (cloud-start.ts).
+  configureCloudStart()
   const dirs = options.configDirs
   settings = {
     requireCoordinator: options.requireCoordinator === 'on',
@@ -2190,7 +2198,8 @@ export const register: Register = (on, options) => {
       $.ui.log(`self-switch's step command wasn't registered (${why(err)}); a switch through the trampoline then says so and doesn't run.`)
     }
     loadUpdateCheck($)
-    startBeat($)
+    // #126: no heartbeat, and none of the tick's releases and prunes, in a `claude --cloud` start.
+    void unlessCloudStart($, async () => startBeat($))
     // #53: where the classic SessionStart doesn't reach this plugin, its partner takes this process's start up: only on
     // the process's first start, never a reload or an enable partway through a session. Awaited for its bounded reads
     // (whether this is the first start), which must come before turn one; its timers then wait START_GRACE_MS for a
@@ -2270,14 +2279,15 @@ export const register: Register = (on, options) => {
     }
     // The heartbeat now; the tick's pruning waits for the next beat, after the arrival took its ticket.
     if (e.source === 'resume') startBeat($, id)
-    // A clear starts a new conversation with nothing to deliver: its baseline only.
-    if (e.source !== 'clear') $.clock.after(SETTLE_MS, () => void arrive($, id))
+    // A clear starts a new conversation with nothing to deliver: its baseline only. #126: neither in a `claude --cloud`
+    // start, which delivers nothing here and keeps no baseline (unlessCloudStart).
+    if (e.source !== 'clear') $.clock.after(SETTLE_MS, () => void unlessCloudStart($, () => arrive($, id)))
     // S11's baseline, by the event's id: a startup fingerprints the start folder's dirty state; a /clear
     // carries the baseline of the conversation it ends (the folder holds that one's changes by now: a
     // fresh fingerprint would let them through), or takes none. A resume takes none, nor a fork (its
     // source is `fork`, filtered out above), for the same reason: without one, the dirt holds.
     const folder = startFolder ?? (typeof e.cwd === 'string' && isSafeFolder(e.cwd) ? e.cwd : undefined)
-    if (folder !== undefined && e.source === 'startup') $.clock.after(SETTLE_MS, () => void keepBaseline($, id, folder))
+    if (folder !== undefined && e.source === 'startup') $.clock.after(SETTLE_MS, () => void unlessCloudStart($, () => keepBaseline($, id, folder)))
     if (folder !== undefined && e.source === 'clear') await carryBaseline($, previous, id, folder)
     return done
   })

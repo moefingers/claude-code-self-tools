@@ -80,6 +80,7 @@
 // is keyed by it, never by `$.session.id()` read when the claim is made.
 import type { EngineInterface, PluginOptions, Timer } from 'claude-code'
 import type { Login, Pause, Pending, Resumes, Servers, Turn } from '../types'
+import { isCloudStart } from './cloud-start'
 import { readNow, runRemoteControl, sessionTitle, why } from './connection'
 import { LOCK_HOLD_MS, releaseLock, SESSION_ID, takeLock } from './rc-lock'
 import { claimResume } from './resume-claim'
@@ -974,6 +975,11 @@ export async function move($: EngineInterface): Promise<void> {
       stopMoving()
       return
     }
+    // #126: a `claude --cloud` start process exits without a turn here: no lock, no reconnect, no resume (cloud-start.ts).
+    if (await isCloudStart($)) {
+      stopMoving()
+      return
+    }
     const now = await $.clock.now()
     const stored: Login = held
     let p = pending
@@ -1233,6 +1239,8 @@ export async function rearmPause($: EngineInterface): Promise<void> {
     if (!settings.resume) return
     const endedAt = (await readPause($)).value?.endedAt
     if (endedAt === undefined) return
+    // #126: no message after a pause in a `claude --cloud` start (cloud-start.ts).
+    if (await isCloudStart($)) return
     armPause($, endedAt + PAUSE_MS - (await $.clock.now()))
   } catch {
     // Nothing is armed: the session waits for the next message.

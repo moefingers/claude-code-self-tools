@@ -47,9 +47,13 @@
 // Each check writes one record, %LOCALAPPDATA%\claude-self-tools\selfcheck\<conversation>.json:
 // `{ v: 1, at, failed }`, the failed tools by name only, which the coordinator's lane report carries.
 // Besides that record, the plugin writes only the deduped env files and their backups (.orig, once; .bak).
+//
+// #126: a `claude --cloud` start process creates a cloud session and exits without a turn here: a start's dedupe, when
+// one is due, and the quiet check at resume are skipped there (cloud-start.ts). A dedupe that isn't due asks nothing.
 import type { EngineInterface, Register, ToolInfo } from 'claude-code'
 import type { CheckLine, EnvVerdict } from '../types'
-import { dedupeFolder, envFolder, outcomeLine, readEnv, refusedFiles, rewritten } from './env-guard'
+import { configureCloudStart, isCloudStart } from './cloud-start'
+import { dedupeFolder, envFolder, isDedupeDue, outcomeLine, readEnv, refusedFiles, rewritten } from './env-guard'
 import type { DedupeOutcome, EnvReading } from './env-guard'
 import { DEDUPE_OVER, dedupe, GIT_BASH_LIMIT, grouped, roomPhrase, verdictOf } from './env-rules'
 import { isSafeFolder, oneLine, quoted, selfcheckPath, selfcheckRecord, stateFolder, within } from './machine'
@@ -429,11 +433,17 @@ function answer({ lines, env }: Checked): string {
   return [head, ...said, ...hints].join('\n')
 }
 
-/** The env guard at a session start: dedupes session `id`'s setup and sessionstart files once they total over 2 KB. Never throws. */
+/**
+ * The env guard at a session start: dedupes session `id`'s setup and sessionstart files once they total over 2 KB, and
+ * not in a `claude --cloud` start (#126), asked only once one is due. Never throws.
+ */
 async function guardAtStart($: EngineInterface, id: string | undefined): Promise<void> {
   try {
     const folder = await envFolder($, id)
     if (folder === undefined) return
+    // Not due: the dedupe would leave every file as it is, and say nothing.
+    if (!(await isDedupeDue($, folder))) return
+    if (await isCloudStart($)) return
     const outcome = await boundedDedupe($, folder)
     if (outcome === undefined) $.ui.log(`session env: the dedupe didn't finish within ${(ENV_MS + ENV_GRACE_MS) / 1000} s; it starts no write after ${ENV_MS / 1000} s`, { to: 'debug' })
     else if (outcome.kind === 'done') {
@@ -481,6 +491,8 @@ async function atIdle($: EngineInterface, id: string, retry = false): Promise<vo
   // A /clear or a switch since the resume: this process runs another conversation now, and the check
   // (its env folder above all) is not this one's to make.
   if ((await sessionId($)) !== id) return
+  // #126: no check, and no record, in a `claude --cloud` start (cloud-start.ts).
+  if (await isCloudStart($)) return
   const checked = await check($, id)
   const failed = checked.lines.filter(l => l.status === 'failed')
   const names = failed.map(l => l.name).join(', ')
@@ -553,6 +565,8 @@ export const register: Register = (on, options) => {
   configureUpdateCheck('self-check', options)
   // #53: the classic SessionStart's partners, which act only where no classic hook reaches this process (classic.ts).
   configureClassic()
+  // #126: whether this process is a `claude --cloud` start, asked again by this load (cloud-start.ts).
+  configureCloudStart()
   partnerChecked.clear()
   checkAtResume = options.checkAtResume !== 'off'
   envDedupe = options.envDedupe !== 'off'

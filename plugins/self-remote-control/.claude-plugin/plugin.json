@@ -1,6 +1,6 @@
 {
   "name": "self-remote-control",
-  "version": "0.4.8",
+  "version": "0.4.9",
   "description": "Lets a session report on its own Remote Control, turn it on under a title, reconnect it under the right title, and rename itself. After a login change it reconnects Remote Control and resumes a turn the change cut off. It connects only while the session reads as not connected; only a reconnect opens the Remote Control panel, for the person to choose Disconnect this session there.",
   "author": { "name": "moefingers", "url": "https://github.com/moefingers" },
   "homepage": "https://github.com/moefingers/claude-code-self-tools/tree/main/plugins/self-remote-control#readme",

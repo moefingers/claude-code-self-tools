@@ -7,6 +7,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
+import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { AT_RISK_BELOW, byLoadOrder, dedupe, DEDUPE_OVER, GIT_BASH_LIMIT, grouped, inlinedLength, PLAIN, roomLeft, roomPhrase, verdictOf, WRAPPER_CHARS } from '../hooks/env-rules'
 
 const TOOL = 'mcp__self-check__tools_check'
@@ -111,11 +112,17 @@ type World = {
   garbledWrite?: string
   /** A file whose first rewrite is followed at once by another writer's whole line. */
   appendAfterWrite?: string
+  /**
+   * #126: what the `claude --cloud` start check's run answers (cloud-start.ts): its word, or a refused run. With it, the
+   * Windows folder is set, so the check runs. Without it, no Windows folder: the check reads unknown, and the guard acts.
+   */
+  cloud?: 'cloud' | 'session' | 'unknown' | 'fails'
 }
 
 /** The engine beneath the plugin, a fake file system under ROOT, and what the plugin did. */
 function engine(on: On, world: World = {}) {
   const env: Record<string, string> = world.isOffWindows ? { LOCALAPPDATA: LOCAL } : { USERPROFILE: PROFILE, LOCALAPPDATA: LOCAL }
+  if (world.cloud !== undefined) env.SystemRoot = 'C:\\Windows'
   Object.assign(env, world.env ?? {})
   // The harness refuses a profile or local app data outside a Temp folder.
   for (const name of ['USERPROFILE', 'LOCALAPPDATA']) {
@@ -228,6 +235,16 @@ function engine(on: On, world: World = {}) {
     }
     return { value: undefined }
   })
+  /** #126: each answer the `claude --cloud` start check got. */
+  const checks: string[] = []
+  const cloud = world.cloud
+  if (cloud !== undefined) {
+    on('process.run', (_, e) => {
+      if (e.init?.stdin !== CLOUD_START_SCRIPT) return { deny: 'no other process in this test' }
+      checks.push(cloud)
+      return cloud === 'fails' ? { deny: 'the command was refused' } : { value: { exitCode: 0, stdout: `${cloud}\r\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    })
+  }
   on('prompt.submit', (_, e) => ({ text: e.text }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: 'done' }))
@@ -252,7 +269,7 @@ function engine(on: On, world: World = {}) {
   const switchTo = (id: string) => {
     session = id
   }
-  return { disk, file, names, writes, outside, logs, toasts, fsCalls, calls, said, clock, rows, switchTo }
+  return { disk, file, names, writes, outside, logs, toasts, fsCalls, calls, said, clock, rows, switchTo, checks }
 }
 
 const start = { cwd: 'C:\\work\\repo', surface: 'terminal', isInteractive: true } as const
@@ -610,6 +627,36 @@ test('with envDedupe off, a start rewrites nothing', { options: { envDedupe: 'of
   expect(writes).toEqual([])
   expect(fsCalls).toEqual([])
 })
+
+test('#126: a `claude --cloud` start dedupes nothing, though one is due; asked only once one is due', async ($, on) => {
+  const before = rounds(12)
+  const { file, writes, checks, clock } = engine(on, { files: { 'sessionstart-hook-1.sh': before }, cloud: 'cloud' })
+  await $.session.start(start)
+  await $.classic.SessionStart({ source: 'startup', session_id: ID })
+  await clock.advance(10_000)
+  expect(writes).toEqual([])
+  expect(file('sessionstart-hook-1.sh')).toBe(before)
+  expect(checks).toEqual(['cloud'])
+})
+
+test('#126: a start with no dedupe due asks nothing of its command line', async ($, on) => {
+  const { writes, checks } = engine(on, { files: { 'sessionstart-hook-1.sh': rounds(3) }, cloud: 'cloud' })
+  await $.session.start(start)
+  await $.classic.SessionStart({ source: 'startup', session_id: ID })
+  expect(writes).toEqual([])
+  expect(checks).toEqual([])
+})
+
+for (const cloud of ['session', 'unknown', 'fails'] as const) {
+  test(`#126: a start whose check answers ${cloud} dedupes as ever`, async ($, on) => {
+    const { file, writes, checks } = engine(on, { files: { 'sessionstart-hook-1.sh': rounds(12) }, cloud })
+    await $.session.start(start)
+    await $.classic.SessionStart({ source: 'startup', session_id: ID })
+    expect(writes).toEqual(firstDedupe('sessionstart-hook-1.sh'))
+    expect(file('sessionstart-hook-1.sh')).toBe(round(51))
+    expect(checks).toEqual([cloud])
+  })
+}
 
 test("a subagent's start, or an id that isn't a session id: nothing is read or written", async ($, on) => {
   const { fsCalls } = engine(on, { files: { 'sessionstart-hook-1.sh': rounds(30) } })

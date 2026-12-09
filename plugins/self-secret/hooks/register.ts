@@ -8,9 +8,12 @@
 // loaded, so a session runs the version it has. For use by hand it keeps a stable copy in the state
 // folder (the shim, secret-run.mjs), written at a session's start only from an installed copy and only
 // over one of a lower version (shim.ts, shimWrite). No value passes through the plugin: it reads no
-// secret and no variable but the five that place the state folder (and the update check's own), starts
-// no process, and its answers hold only paths, the words the session gave, and fixed text.
+// secret and no variable but the five that place the state folder (and the update check's own), and its
+// answers hold only paths, the words the session gave, and fixed text. It starts one process only: when the
+// shim is due to be written at a start, the shared check of whether this is a `claude --cloud` start process
+// (cloud-start.ts, #126: SystemRoot read, one fixed Windows PowerShell script run), which writes no shim.
 import type { EngineInterface, Register } from 'claude-code'
+import { configureCloudStart, isCloudStart } from './cloud-start'
 import { askedOf, BASH_TIMEOUT_MS, bashLine, inFolder, installedVersion, powershellLine, PROFILES_NAME, SHIM_NAME, shimText, shimWrite, stateFolder } from './shim'
 import type { Asked } from './shim'
 import { configureUpdateCheck, isVersion, loadUpdateCheck, withUpdateNotice } from './update-check'
@@ -74,6 +77,8 @@ async function placeShim($: EngineInterface, at: Where): Promise<string | undefi
   const now = manifest === undefined ? undefined : await $.fs.read(at.shim).catch(() => undefined)
   const decided = shimWrite(root, NAME, manifest, now)
   if (!decided.write) return `self-secret: the stable command at ${at.shim} is left as it is: ${decided.why}.`
+  // #126: a `claude --cloud` start process exits without a turn here: it writes no shim (cloud-start.ts).
+  if (await isCloudStart($)) return `self-secret: the stable command at ${at.shim} is left as it is: this is a claude --cloud start process.`
   try {
     await $.fs.write(at.shim, shimText(at.target, manifest ?? ''))
     return undefined
@@ -126,6 +131,8 @@ function answer(asked: Asked, at: Where): string {
 
 export const register: Register = (on, options) => {
   configureUpdateCheck('self-secret', options)
+  // #126: whether this process is a `claude --cloud` start, asked again by this load (cloud-start.ts).
+  configureCloudStart()
 
   // First, so it is outermost on this plugin's tools: it sees each answer, and adds the update
   // notice when one is due. It never waits on the check; see update-check.ts.

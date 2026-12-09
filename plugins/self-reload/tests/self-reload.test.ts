@@ -1,6 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import { GO_IDLE, idleWords, WHY_IDLE } from '../hooks/at-idle'
+import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 
 const TOOL = 'mcp__self-reload__reload_plugins_after_turn'
 const HOUR = 60 * 60 * 1000
@@ -10,7 +11,18 @@ const HOUR = 60 * 60 * 1000
  * module in place), hang (it replaced this module, whose continuation never comes back in time), or
  * be refused.
  */
-function engine(on: On, { reload = 'returns' }: { reload?: 'returns' | 'hangs' | 'refused' | 'skips' } = {}) {
+function engine(on: On, { reload = 'returns', cloud }: { reload?: 'returns' | 'hangs' | 'refused' | 'skips'; cloud?: 'cloud' | 'session' } = {}) {
+  // #126: the `claude --cloud` start check (cloud-start.ts): with `cloud`, the Windows folder is set and its run answers
+  // that word; without, there is no Windows folder, so it reads unknown and the plugin acts as ever.
+  const checks: string[] = []
+  if (cloud !== undefined) {
+    mock.env(on, { SystemRoot: 'C:\\Windows' })
+    on('process.run', (_, e) => {
+      if (e.init?.stdin !== CLOUD_START_SCRIPT) return { deny: 'no other process in this test' }
+      checks.push(cloud)
+      return { value: { exitCode: 0, stdout: `${cloud}\r\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    })
+  }
   const commands: string[] = []
   const prompts: string[] = []
   const toasts: string[] = []
@@ -71,6 +83,7 @@ function engine(on: On, { reload = 'returns' }: { reload?: 'returns' | 'hangs' |
     held.delete(text)
   }
   return {
+    checks,
     commands,
     prompts,
     toasts,
@@ -139,6 +152,23 @@ test('a module the reload started sends the resume from its start, and only once
   await clock.advance(HOUR)
   expect(prompts).toHaveLength(1)
 })
+
+for (const cloud of ['cloud', 'session'] as const) {
+  test(`#126: a start that finds a reload's record, where the check answers ${cloud}: ${cloud === 'cloud' ? 'nothing is sent, said or taken' : 'its resume is sent, as ever'}`, async ($, on) => {
+    const { prompts, toasts, checks, clock } = engine(on, { reload: 'hangs', cloud })
+    await $.session.start(start)
+    // No record at the first start: nothing to ask.
+    expect(checks).toEqual([])
+    await $.tool.call({ tool: TOOL, resume: 'Run the new tool once.' })
+    await $.turn.complete(answered)
+    await clock.advance(1000)
+    await $.session.start(start)
+    await clock.settle()
+    expect(prompts).toEqual(cloud === 'cloud' ? [] : ['Plugins reloaded. Resume: Run the new tool once.'])
+    expect(toasts.includes('Plugins reloaded.')).toBe(cloud !== 'cloud')
+    expect(checks).toEqual([cloud])
+  })
+}
 
 test('without resume, a reload sends nothing and the session waits', async ($, on) => {
   const { commands, prompts, toasts, clock } = engine(on)

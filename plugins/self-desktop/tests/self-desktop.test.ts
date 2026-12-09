@@ -5,6 +5,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
+import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import {
   argumentsOf,
   CAPTURE_LIFETIME,
@@ -139,6 +140,8 @@ type World = {
   removal?: 'deleted' | 'absent' | 'kept' | 'fails'
   /** Claude Code's own permission check answers this for the plugin's tools. */
   permission?: 'deny'
+  /** #126: what the `claude --cloud` start check's run answers (cloud-start.ts); `session` by default. */
+  cloud?: 'cloud' | 'session' | 'unknown'
 }
 
 /**
@@ -152,6 +155,8 @@ function engine(on: On, world: World = {}) {
   const toasts: string[] = []
   const registered: { name: string; description: string; inputSchema: unknown; isDeferred: unknown }[] = []
   const asked = { hookEnv: 0, list: 0 }
+  /** #126: each answer the `claude --cloud` start check got. */
+  const checks: string[] = []
   mock.env(on, { OS: 'Windows_NT', SystemRoot: 'C:\\Windows' })
   mock.clock(on, { now: NOW })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -182,6 +187,12 @@ function engine(on: On, world: World = {}) {
     return { value: world.captures }
   })
   on('process.run', (_, e) => {
+    // #126: the `claude --cloud` start check (cloud-start.ts), answered apart and kept out of `argvs` and `scripts`.
+    if (e.init?.stdin === CLOUD_START_SCRIPT) {
+      const word = world.cloud ?? 'session'
+      checks.push(word)
+      return { value: { exitCode: 0, stdout: `${word}\r\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     argvs.push([...e.argv])
     const script = String(e.init?.stdin ?? '')
     if (script.includes('[IO.File]::Delete($path)')) {
@@ -208,7 +219,7 @@ function engine(on: On, world: World = {}) {
     }
     return { value: { exitCode: 1, stdout: '', stderr: 'no such script', isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  return { scripts, deletions, argvs, toasts, registered, asked }
+  return { scripts, deletions, argvs, toasts, registered, asked, checks }
 }
 
 /** A call's answer as text; it must not be refused. */
@@ -467,6 +478,24 @@ test("a session's start deletes the old captures too; with none, nothing runs", 
   await $.session.start(START)
   expect(deletions).toEqual([deleteScript(DATA, [old])])
   expect(argvs).toHaveLength(1)
+})
+
+test('#126: a `claude --cloud` start deletes nothing and runs no script, though old captures are there', async ($, on) => {
+  const old = captureName(4)
+  const { deletions, argvs, checks } = engine(on, { captures: [entry(old, 'file', 60)], cloud: 'cloud' })
+  await $.session.start(START)
+  expect(deletions).toEqual([])
+  expect(argvs).toEqual([])
+  expect(checks).toEqual(['cloud'])
+})
+
+test('#126: a start whose check answers unknown deletes the old captures as ever', async ($, on) => {
+  const old = captureName(4)
+  const world: World = { captures: [entry(old, 'file', 60)], cloud: 'unknown' }
+  const { deletions, checks } = engine(on, world)
+  await $.session.start(START)
+  expect(deletions).toEqual([deleteScript(DATA, [old])])
+  expect(checks).toEqual(['unknown'])
 })
 
 test("the captures that are old: files named as the plugin names them, 10 minutes old or more, never a link; the deletion builds the plugin's own captures folder from its data folder, and takes those names alone", () => {

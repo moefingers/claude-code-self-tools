@@ -106,6 +106,8 @@ secret-run generic --prompt <text> (--check-url <url> [--check-header "Name: {va
 - `generic`: `--prompt` and exactly one of `--check-url` (with `--check-header` and `--check-status` as it needs; 200 by default), `--check-cmd` (a shell command that reads the value on its stdin and exits 0 when it is right) or `--no-check`. The value is in `SECRET` unless `--env-var` names another variable. It runs once and is never held.
 - Exit codes: the command's own; 1 nothing was run (cancelled, timed out, no hold), or, as its words then say, a hold took the command or stopped answering and it may be running; 4 the form couldn't listen; 64 a usage mistake, said on stderr, and nothing run; 127 the command couldn't start; 128 a signal ended it, its output couldn't be read, or its output couldn't be shown safely, which its words then say (with a hold, that ends the hold, as does masking that can't be set up for a command).
 
+The plugin does nothing in a `claude --cloud` start process, which creates a cloud session and exits without running a turn here: its start writes no stable command. It is known by its own command line (`--cloud` among its arguments), read by one fixed Windows PowerShell script only when the stable command is due to be written, the one process the plugin starts; where that can't be read, it is written as above.
+
 ## Profiles
 
 A profile names what a secret is for. Your profiles are your own: they live in `secret-profiles.json` in the state folder, never in the plugin, and nothing ships but `generic` and an example ([`tools/secret-run/profiles.example.json`](tools/secret-run/profiles.example.json)). `secret-run --list` lists them and names the file. Without a file you have `generic` alone.

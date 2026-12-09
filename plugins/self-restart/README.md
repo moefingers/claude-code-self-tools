@@ -48,6 +48,7 @@ Lets a session restart itself on Windows. Once the current turn ends, it opens a
 - **An interrupted turn cancels it**, with a notice.
 - **A cancel is never lost.** When a new turn (a message, a watch event) takes a queued restart back, that turn reads a row: *self-restart: your queued restart was cancelled because a new turn started; queue it again at the next finished break.* Cancels are counted while they come in a row; from the third, the row adds that the session is busy: queue it again when it's idle, or ask the merger or the owner. A restart whose run begins ends the count.
 - **Subagents can't use it.** A subagent is told to finish its piece and return its result.
+- **It does nothing in a `claude --cloud` start process.** That process creates a cloud session and exits without running a turn here, so it takes no restart up: no toast, no release, no first prompt; the restart's record stays for the process that resumes the conversation. It is known by its own command line (`--cloud` among its arguments), read by one fixed Windows PowerShell script only when a restart waits for the conversation; where that can't be read, the restart is taken up as above.
 
 To end the session without a restart, see [self-exit](../self-exit). To pick up a plugin change without a restart, see [self-reload](../self-reload).
 

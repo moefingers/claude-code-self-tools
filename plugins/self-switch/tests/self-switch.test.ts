@@ -4,6 +4,7 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import { GO_IDLE, idleWords, WHY_IDLE } from '../hooks/at-idle'
 import { go } from '../hooks/go'
 import type { AgentInfo, AgentStatus, On, PromptOrigin } from 'claude-code'
+import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, launchScriptText, placementPath, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
 import { decode, ELSEWHERE, elsewhere, entry, ft, inSlot, LAUNCH, leftExit, machine, NOW, OTHER, PERMISSION_FLAGS, PROJECT, type RawProbe, REPO, T, under, W, X } from './fixtures'
 
@@ -156,6 +157,8 @@ type Options = {
   titleFails?: string
   /** This session's Remote Control, by the remote-control command's description, and the setting for all sessions; left out, neither is listed here. */
   rc?: { readonly state: 'connected' | 'not connected'; readonly forAll?: boolean }
+  /** #126: what the `claude --cloud` start check's run answers (cloud-start.ts): its word, or a refused run; `session` by default. */
+  cloud?: 'cloud' | 'session' | 'unknown' | 'fails'
 }
 
 /**
@@ -216,9 +219,12 @@ function engine(
     title,
     titleFails,
     rc,
+    cloud = 'session',
   }: Options = {},
 ) {
   const runs: Run[] = []
+  /** #126: each answer the `claude --cloud` start check got, in order. */
+  const checks: string[] = []
   /** The commands the plugin registered. */
   const registered: string[] = []
   const commands: { command: string; args?: string }[] = []
@@ -413,6 +419,11 @@ function engine(
   on('fs.list', () => answer({ value: [...(git.names ?? []), 'HEAD', 'config'].map(name => ({ name, kind: 'file', size: 1, mtimeMs: NOW, isLink: false })) }))
   const ok = (stdout: string, exitCode = 0) => ({ value: { exitCode, stdout, stderr: exitCode === 0 ? '' : 'failed', isStdoutTruncated: false, isStderrTruncated: false } })
   on('process.run', (_, e) => {
+    // #126: the `claude --cloud` start check (cloud-start.ts), answered apart and never among `runs`: its command line's word.
+    if (e.init?.stdin === CLOUD_START_SCRIPT) {
+      checks.push(cloud)
+      return cloud === 'fails' ? { deny: 'the command was refused' } : { value: { exitCode: 0, stdout: `${cloud}\r\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     hashOut = false
     const argv = [...e.argv]
     const init = e.init === undefined ? undefined : { ...e.init }
@@ -551,7 +562,7 @@ function engine(
   // The left record's runs are their own: lefts() (and the tests of the left record) read them.
   const kinds = () => runs.map(r => r.kind).filter(k => k !== 'git' && k !== 'left')
   const lefts = () => runs.filter(r => r.kind === 'left')
-  return { runs, commands, prompts, toasts, logs, screen, writes, files, described, tools, clock, session, world, held, tickets, kinds, lefts, registered, queuedGo, foreignReads, settingReads }
+  return { runs, commands, prompts, toasts, logs, screen, writes, files, described, tools, clock, session, world, held, tickets, kinds, lefts, registered, queuedGo, foreignReads, settingReads, checks }
 }
 
 /** A session id's shape, for the fake's own parsing. */
@@ -1535,6 +1546,33 @@ describe('refusals, before and at the run', () => {
     await switchNow($, clock)
     expect(commands).toEqual([{ command: 'resume', args: T }])
   })
+
+  /** The store keys a start left: its heartbeat and its baseline. */
+  const startKeys = (held: Map<string, unknown>): string[] => [...held.keys()].filter(k => k.startsWith('alive:') || k.startsWith('baseline:')).sort()
+
+  test('#126: a `claude --cloud` start beats no heartbeat, keeps no baseline and runs no git, at its session.start, its SessionStart or after', async ($, on) => {
+    const { held, runs, checks, clock } = engine(on, { git: { dirty: 14 }, cloud: 'cloud' })
+    await $.session.start(start)
+    await $.classic.SessionStart({ source: 'startup', session_id: W })
+    await clock.advance(1000)
+    await clock.advance(5 * MINUTE)
+    expect(startKeys(held)).toEqual([])
+    expect(runs.filter(r => r.kind === 'git')).toEqual([])
+    // Asked once for the load, whichever start-time step asked first.
+    expect(checks).toEqual(['cloud'])
+  })
+
+  for (const cloud of ['session', 'unknown', 'fails'] as const) {
+    test(`#126: a start whose check answers ${cloud} beats its heartbeat and keeps its baseline, as ever`, async ($, on) => {
+      const { held, runs, checks, clock } = engine(on, { git: { dirty: 14 }, cloud })
+      await $.session.start(start)
+      await $.classic.SessionStart({ source: 'startup', session_id: W })
+      await clock.advance(1000)
+      expect(startKeys(held)).toEqual([`alive:${W}`, `baseline:${W}`])
+      expect(runs.some(r => r.kind === 'git')).toBe(true)
+      expect(checks).toEqual([cloud])
+    })
+  }
 
   test('a dirty file edited further since the baseline holds: dirty since this conversation started', async ($, on) => {
     const { commands, session, world, clock } = engine(on, { git: { dirty: 14 } })
