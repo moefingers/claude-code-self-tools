@@ -297,7 +297,9 @@ function engine(
   mock.env(on, env)
   on('store.get', (_, e) => answer({ value: held.get(e.key) }))
   on('store.set', (_, e) => {
-    if (storeFails?.(e.key) === true) throw new Error('the store could not be written')
+    // A refused write, as the kit fails a call: a hook's `{ deny }` (a hook that throws is skipped, and the write then
+    // fails only as "no implementation for store.set").
+    if (storeFails?.(e.key) === true) return { deny: 'the store could not be written' }
     held.set(e.key, JSON.parse(JSON.stringify(e.value)))
     return answer({ value: undefined })
   })
@@ -695,9 +697,12 @@ describe('transports', () => {
     expect(commands).toEqual([])
     // The claim is released, as any switch taken back releases it.
     expect(kinds()).toContain('release')
-    expect(submitted(prompts)).toEqual([
-      `${notSwitched()}its ticket couldn't be kept (the store could not be written), so the row above that says it switched doesn't stand). ${MAY_CONTINUE}`,
-    ])
+    // One line, naming the store's refusal (the kit's words around a refused call's reason are its own).
+    expect(submitted(prompts)).toHaveLength(1)
+    const line = submitted(prompts)[0] ?? ''
+    expect(line.startsWith(`${notSwitched()}its ticket couldn't be kept (`)).toBe(true)
+    expect(line).toContain('the store could not be written')
+    expect(line.endsWith(`), so the row above that says it switched doesn't stand). ${MAY_CONTINUE}`)).toBe(true)
   })
 
   test('M4: a plugin reload between the arm and the run: the new module\'s start sends the not-done line, and the old run stands down silently', async ($, on) => {
@@ -741,7 +746,10 @@ describe('transports', () => {
     expect(texts(session).some(t => t.startsWith(switched()))).toBe(true)
     expect(commands).toEqual([])
     expect(submitted(prompts)).toHaveLength(1)
-    expect(submitted(prompts)[0]).toContain(`${notSwitched()}its ticket couldn't be kept (the store could not be written), so the row above that says it switched doesn't stand)`)
+    const line = submitted(prompts)[0] ?? ''
+    expect(line.startsWith(`${notSwitched()}its ticket couldn't be kept (`)).toBe(true)
+    expect(line).toContain('the store could not be written')
+    expect(line).toContain("), so the row above that says it switched doesn't stand)")
   })
 
   test("in this pane's slot, only when its script has the shipped hash: a record, then /exit", async ($, on) => {

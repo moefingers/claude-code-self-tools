@@ -30,7 +30,8 @@ function engine(on: On, { reconnect = 'silent' }: { reconnect?: 'silent' | 'repo
   const session = mock.session(on)
   on('state.set', (_, e, next) => (seen.push(JSON.stringify(e)), next(e)))
   on('state.get', async (_, e, next) => {
-    if (owedFails.value && (e as { key?: unknown }).key === 'owed') throw new Error('the store is unreadable')
+    // A refused read, as the kit fails a call: a hook's `{ deny }` (a hook that throws is skipped, never reaching the plugin).
+    if (owedFails.value && (e as { key?: unknown }).key === 'owed') return { deny: 'the store is unreadable' }
     return next(e)
   })
   on('ui.log', (_, e) => (seen.push(JSON.stringify(e)), { value: undefined }))

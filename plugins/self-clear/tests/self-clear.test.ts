@@ -57,7 +57,8 @@ function engine(on: On, { clear = 'clears', agents = [], dropped, turnOf, owedRe
   const clock = mock.clock(on)
   const session = mock.session(on)
   on('state.get', async (_, e, next) => {
-    if (owedReadFails && (e as { key?: unknown }).key === 'owed') throw new Error('the store is unreadable')
+    // A refused read, as the kit fails a call: a hook's `{ deny }` (a hook that throws is skipped, never reaching the plugin).
+    if (owedReadFails && (e as { key?: unknown }).key === 'owed') return { deny: 'the store is unreadable' }
     return next(e)
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
