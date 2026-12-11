@@ -47,10 +47,14 @@ function engine(on: On, { description = NOT_CONNECTED, remoteControl = 'false', 
   const held = new Map<string, (drop: string | undefined) => void>()
   const rc: { description: string | null; title?: string } = { description }
   const local: { title?: string } = {}
-  /** Reads the engine refuses, with why, while the test sets them: the attached surfaces, the command list. */
-  const fails: { surfaces?: string; list?: string } = {}
+  /**
+   * Reads the engine refuses, with why, while the test sets them: the attached surfaces, the command list, and the
+   * session title kept in state (a step that throws).
+   */
+  const fails: { surfaces?: string; list?: string; title?: string } = {}
   const clock = mock.clock(on)
   const session = mock.session(on)
+  on('state.get', (_, e, next) => (e.key === 'title' && fails.title !== undefined ? { deny: fails.title } : next(e)))
   on('state.set', (_, e, next) => (seen.push(JSON.stringify(e)), next(e)))
   on('ui.log', (_, e) => (seen.push(JSON.stringify(e)), { value: undefined }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -863,6 +867,72 @@ test('an interrupted turn cancels a queued reconnect, and its not-done line goes
   expect(toasts).toContain("Remote Control reconnect cancelled: the turn didn't finish.")
   expect(prompts).toEqual([])
   expect(JSON.stringify(session.appended())).toContain(JSON.stringify(notDone('not reconnected', CANCELLED)))
+})
+
+test('L1: a step that throws before its report sends the not-done line, the resume after it, and nothing more runs', async ($, on) => {
+  const w = engine(on)
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, action: 'connect', resume: 'Tell the owner.' })
+  // The connect reads the session's title as it starts: that read now fails, and the step throws.
+  w.fails.title = 'the store is unavailable'
+  await $.turn.complete({ ...answered, turnId: 't1' })
+  await w.clock.advance(10_000)
+  expect(w.commands).toEqual([])
+  expect(w.prompts).toHaveLength(1)
+  expect(w.prompts[0]).toMatch(/^self-remote-control: not connected \(it failed: .*the store is unavailable.*\)\. You may continue\. Resume: Tell the owner\.$/)
+  expect(w.toasts.some(t => t.startsWith('Remote Control connect failed:'))).toBe(true)
+})
+
+test('M4: a plugin reload between the arm and the run loses the action: the next start sends its not-done line, and the old timer runs nothing', async ($, on) => {
+  const w = engine(on)
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, action: 'rename', name: 'billing export', resume: 'Go on.' })
+  await $.turn.complete({ ...answered, turnId: 't1' })
+  // The module the reload starts: its start finds the owed line, and sends it.
+  await $.session.start(start)
+  await w.clock.settle()
+  await w.clock.advance(10_000)
+  expect(w.commands).toEqual([])
+  expect(w.prompts).toEqual([notDone('not renamed', 'the plugins reloaded before it ran')])
+  // Sent once: a later start finds nothing owed.
+  await $.session.start(start)
+  await w.clock.settle()
+  await w.clock.advance(10_000)
+  expect(w.prompts).toHaveLength(1)
+})
+
+test('M4: a plugin reload while a reconnect waits for the panel: the next start says so, and the old looks stop and give the lock back', async ($, on) => {
+  const w = engine(on, { description: CONNECTED })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, action: 'reconnect', name: 'lane-x', resume: 'Tell the owner.' })
+  await $.turn.complete({ ...answered, turnId: 't1' })
+  await w.clock.advance(1)
+  expect(w.commands).toEqual(['remote-control'])
+  await $.session.start(start)
+  await w.clock.settle()
+  await w.clock.advance(70_000)
+  expect(w.prompts).toEqual([
+    notDone('not reconnected', "the plugins reloaded while it waited for Disconnect this session in the Remote Control panel, so it won't connect again on its own; check with remote_control status"),
+  ])
+  // The lock went back: a connect queued later takes it.
+  w.rc.description = NOT_CONNECTED
+  await $.tool.call({ tool: TOOL, action: 'connect', name: 'lane-x' })
+  await $.turn.complete({ ...answered, turnId: 't2' })
+  await w.clock.advance(5000)
+  expect(w.commands).toEqual(['remote-control', 'remote-control lane-x'])
+})
+
+test('M4: an action that reports before any reload leaves nothing owed: a later start sends nothing', async ($, on) => {
+  const w = engine(on)
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, action: 'rename', name: 'billing export' })
+  await $.turn.complete({ ...answered, turnId: 't1' })
+  await w.clock.advance(1000)
+  expect(w.prompts).toEqual([done('renamed to "billing export"')])
+  await $.session.start(start)
+  await w.clock.settle()
+  await w.clock.advance(1000)
+  expect(w.prompts).toHaveLength(1)
 })
 
 test('connect still never runs the command while connected, and the description says reconnect alone opens the panel', async ($, on) => {

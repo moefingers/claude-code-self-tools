@@ -607,9 +607,10 @@ test('a message that starts a turn while the window opens stops the exit, and th
   expect(rows).toMatch(/window opened, but this session didn't exit: a new turn started/)
   expect(rows).not.toMatch(/restarted at its own request/)
   // The first prompt is taken back: the window may still resume the session if the person exits, and
-  // the record keeps only the claim the window holds, for the process that resumes it to release.
+  // the record keeps only the claim the window holds, for the process that resumes it to release, marked
+  // stood down, so that process says the confirmation as a note.
   const LAUNCH = claimOf(String(runs[0]?.init?.stdin))
-  expect(held.get('restarts')).toEqual({ [ID]: { at: 1_000_500, reason: 'Switched accounts.', claim: LAUNCH } })
+  expect(held.get('restarts')).toEqual({ [ID]: { at: 1_000_500, reason: 'Switched accounts.', claim: LAUNCH, stood: true } })
 })
 
 test('a subagent that starts while the window opens stops the exit, and the not-done line says the window waits', async ($, on) => {
@@ -644,6 +645,37 @@ test("a subagent's turn, starting or ending, leaves the queued restart alone", a
   expect(runs).toHaveLength(1)
   expect(commands).toEqual(['exit'])
   expect(toasts.some(t => /cancelled|stopped/.test(t))).toBe(false)
+})
+
+test("M4: a plugin reload between the arm and the run: the new module's start sends the not-done line, and the old run takes back what it placed and never exits", async ($, on) => {
+  const { commands, prompts, toasts, held, session, clock } = engine(on)
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, reason: 'Switched accounts.', resume: 'Go on.' })
+  await $.turn.complete(answered)
+  // The reload's new module starts before the half-second beat: it finds the restart's owed line, and sends it.
+  await $.session.start(start)
+  await clock.advance(100)
+  expect(prompts).toEqual(['self-restart: not restarted (the plugins reloaded before it ran). You may continue.'])
+  expect(toasts).toContain("Restart didn't run: the plugins reloaded before it ran.")
+  // The old run (alive here, as no reload kills it in the kit) finds its line taken right before its row: what it
+  // placed is taken back, and it says nothing more, writes no row and runs no exit.
+  await clock.advance(60_000)
+  expect(commands).toEqual([])
+  expect(prompts).toHaveLength(1)
+  expect(JSON.stringify(session.appended())).not.toMatch(/restarted at its own request/)
+  expect(held.get('restarts')).toEqual({})
+})
+
+test('M4: a restart past its row owes nothing: a later start sends no line', async ($, on) => {
+  const { commands, prompts, clock } = engine(on, { exit: 'stays' })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(commands).toEqual(['exit'])
+  await $.session.start(start)
+  await clock.advance(100)
+  expect(prompts.some(p => p.includes('the plugins reloaded before it ran'))).toBe(false)
 })
 
 test('an interrupted turn cancels the restart: its not-done line goes as a note, never a message that would start the model again', async ($, on) => {

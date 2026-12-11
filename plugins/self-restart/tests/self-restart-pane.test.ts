@@ -601,7 +601,7 @@ for (const [where, options, toast, left] of [
   ['a new window', { token: '' }, 'Its window keeps waiting for this session to exit, and resumes it there when it does: exit (/exit) to resume there, or close the window to give up.', "The restart's window opened, and keeps waiting for this process to exit, then resumes the session there; the person can close it to give up."],
 ] as const) {
   test(`a restart stopped right before its exit, ${where} already holding the claim: the record keeps the claim, and the session resumed there releases it`, async ($, on) => {
-    const { scripts, kinds, commands, toasts, held, prompts, clock } = engine(on, { ...options, agentDuring: true })
+    const { scripts, kinds, commands, toasts, held, prompts, rows, clock } = engine(on, { ...options, agentDuring: true })
     await $.session.start(start)
     await $.tool.call({ tool: TOOL, reason: 'Switched accounts.', resume: 'Go on.' })
     await $.turn.complete(answered)
@@ -610,19 +610,22 @@ for (const [where, options, toast, left] of [
     expect(toasts).toContain(`Restart stopped before the exit: a subagent is still running (Lint), and its work would end with this process. ${toast}`)
     // The claim the ticket, the slot's record or the window holds.
     const claim = where === "this pane's slot" ? `slot:${SLOT}` : claimOf(scripts[0])
-    // Kept, with the claim, but not the first prompt: the session went on.
-    expect((held.get('restarts') as Record<string, unknown>)[ID]).toEqual({ at: 1_000_500, reason: 'Switched accounts.', claim })
+    // Kept, with the claim and marked stood down, but not the first prompt: the session went on.
+    expect((held.get('restarts') as Record<string, unknown>)[ID]).toEqual({ at: 1_000_500, reason: 'Switched accounts.', claim, stood: true })
     // The not-done line, with what the place left waits for.
     const stopped = `self-restart: not restarted (a subagent is still running (Lint), and its work would end with this process). You may continue. ${left}`
     expect(prompts).toEqual([stopped])
 
-    // The person exits within 2 minutes, and the tab, the slot or the window resumes the session: its
-    // copy of the plugin releases that claim, once, and sends the confirmation alone, never the old resume.
+    // L2: the person exits within 2 minutes, and the tab, the slot or the window resumes the session: its copy of the
+    // plugin releases that claim, once, and leaves the confirmation as a note, never a turn of its own (nothing waits
+    // for it: the session had its not-done line), and never the old resume.
     await $.classic.SessionStart({ source: 'resume', session_id: ID })
     await clock.advance(1000)
     expect(kinds.at(-1)).toBe('release')
     expect(scripts.at(-1)).toContain(`$lock.by -cne '${claim}'`)
-    expect(prompts).toEqual([stopped, 'self-restart: restarted. You may continue.'])
+    expect(prompts).toEqual([stopped])
+    expect(rows()).toContain('self-restart: restarted. You may continue. The restart had stood down before its exit; the session exited later, and resumed here.')
+    expect(rows().some(r => r.includes('Go on.'))).toBe(false)
     expect(held.get('restarts')).toEqual({})
   })
 }

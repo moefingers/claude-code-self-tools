@@ -3,14 +3,17 @@
 // turn that goes on working after the call holds the step back, and with it whatever waits on it (a reconnect, a
 // reload, the resume after it). So each such tool's description ends with one instruction: go idle and end every turn
 // until its confirmation comes. And every path of the step ends with a message the session can match exactly: the
-// confirmation once the step has run, or the not-done line when it can't run, both ending "You may continue.". The
-// words live here, once, and scripts/at-idle.test.mjs holds every tool's description to them, a new tool's too.
+// confirmation once the step has run, or the not-done line when it can't run. Each starts with the plugin's name and
+// has "You may continue." at the end of its fixed part; the session's own text (a resume) may follow in the same
+// message. A wake-up is its own class: it runs on a timer that later turns don't hold back, so self-wake's words
+// (wakeWords) say to end this turn only, and its wake-up message, `Wake-up: <note>`, is what comes. The words live
+// here, once, and scripts/at-idle.test.mjs holds every tool's description to them, a new tool's too.
 //
 // Canonical copy: shared/hooks/at-idle.ts. Each plugin named below carries an identical copy at
 // plugins/<name>/hooks/at-idle.ts, written by `node scripts/sync-shared.mjs`; edit the canonical copy only.
 // Copies: self-chrome, self-clear, self-color, self-compact, self-exit, self-mcp, self-reload, self-remote-control, self-restart, self-switch, self-wake
 
-/** What every confirmation and not-done line ends with: the session's word that its wait is over. */
+/** The end of every confirmation's and not-done line's fixed part: the session's word that its wait is over. */
 export const MAY_CONTINUE = 'You may continue.'
 
 /** The instruction's opening words, before the confirmation it names. */
@@ -41,6 +44,23 @@ export const queuedLine = (what: string, confirmed: string): string => `Queued: 
 
 /** A confirmation or not-done line, then the session's own text under its label (`Resume: <text>`), as one message. */
 export const followedBy = (line: string, label: string, text: string | undefined): string => (text === undefined ? line : `${line} ${label}: ${text}`)
+
+/**
+ * The reason in a not-done line when a plugin reload came between a step's arming and its run: the reload replaced the
+ * module that held the step and its timer, so the new module says the step didn't run rather than leave the wait open.
+ */
+export const RELOADED_FIRST = 'the plugins reloaded before it ran'
+
+/**
+ * The words a wake-up's description ends with (self-wake), in place of idleWords: its action arms at the turn's end and
+ * then runs on a timer, so later turns don't delay it, and a wait may be a day long. So the session ends this turn only,
+ * and handles whatever arrives meanwhile; it is never told to end every turn while a wake-up waits.
+ */
+export const wakeWords = (arrives: string): string =>
+  `End this turn now: the wait starts when it ends. The wake-up arrives as «${arrives}»; handle anything that arrives meanwhile, and call cancel_wake if the answer comes first.`
+
+/** What a wake-up's call answers: what is armed, and the message that will come. */
+export const wakeQueuedLine = (what: string, arrives: string): string => `Queued: ${what}. End this turn now; it arrives as «${arrives}».`
 
 /** Why: the one rule behind every such tool. */
 export const WHY_IDLE = 'What it queues runs only once your turn has ended and the session is idle, so anything done meanwhile pushes it back.'

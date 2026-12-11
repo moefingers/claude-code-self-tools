@@ -126,7 +126,7 @@
 // section is above `register`.
 import type { EngineInterface, Register, Timer } from 'claude-code'
 import type { Heartbeat, Queued, Ticket } from '../types'
-import { confirmation, idleWords, notDoneLine, queuedLine } from './at-idle'
+import { confirmation, idleWords, notDoneLine, queuedLine, RELOADED_FIRST } from './at-idle'
 import { type ClassicIo, classicRuns, classicSeen, configureClassic, keepClassic, type Move, moveBegins, moveLook, movePending, startPartner, type StartSource, takeOwedStart } from './classic'
 import { configureCloudStart, isCloudStart, startCloudStart, unlessCloudStart } from './cloud-start'
 import { go } from './go'
@@ -222,6 +222,8 @@ const TOOL = 'mcp__self-switch__switch_after_turn'
 const queued = { plugin: 'self-switch', key: 'queued' } as const
 const folderKey = { plugin: 'self-switch', key: 'folder' } as const
 const cancelsKey = { plugin: 'self-switch', key: 'cancels' } as const
+/** The not-done line a switch armed in memory owes while its run is under way (types: OwedLine). */
+const owedLineKey = { plugin: 'self-switch', key: 'owedLine' } as const
 /** launch_sessions' go, while one waits for the person or lasts (input-go.ts). */
 const inputGoKey = { plugin: 'self-switch', key: 'inputGo' } as const
 /** The session's kept custom title: self-remote-control's own value, read here and never written (any plugin reads any value). */
@@ -431,16 +433,64 @@ async function sendLine($: EngineInterface, line: string): Promise<void> {
 /** The switches whose not-done line has gone: one each, though a turn's start and the run's own look may both see it go. */
 const toldNotDone = new WeakSet<Queued>()
 
-/** The switches past their leaving row: the command is on its way, and its own steps say how it went. */
+/** The switches past their leaving row and their kept ticket: the command is on its way, and its own steps say how it went. */
 const committed = new WeakSet<Queued>()
+
+/** The switches this module armed with an owed line written for them (owedLineKey). */
+const owedWritten = new WeakSet<Queued>()
+
+/** The switches whose owed line this module took: their own lines, the not-done ones and the run's, are theirs to say. */
+const owedTaken = new WeakSet<Queued>()
+
+/** Takes the owed line's record, if it is still there (compare-and-set): its line when this call took it. */
+async function takeOwed($: EngineInterface): Promise<string | undefined> {
+  const held = await $.state.get(owedLineKey)
+  if (!held.value) return undefined
+  return (await $.state.set(owedLineKey, null, { ifVersion: held.version })).isSet ? held.value.line : undefined
+}
+
+/**
+ * Whether this module still speaks for `value`: true when it wrote no owed line for it (nothing to take), when it took
+ * that line already, or when it takes it now. False when the line is gone: the module a plugin reload started took it,
+ * and said the switch didn't run, so this one says nothing more and goes no further. A record that can't be read or
+ * taken counts as this module's: a line said twice beats one never said.
+ */
+async function speaksFor($: EngineInterface, value: Queued): Promise<boolean> {
+  if (!owedWritten.has(value) || owedTaken.has(value)) return true
+  try {
+    if ((await takeOwed($)) === undefined) return false
+  } catch {
+    // Unreadable: this module goes on, and says its own lines.
+  }
+  owedTaken.add(value)
+  return true
+}
+
+/**
+ * At a module's start: a switch the module before it armed and never finished (a plugin reload ended its run, with its
+ * timer) owes its not-done line, which goes now, not awaited: a submitted prompt starts its turn only once the start is done.
+ */
+async function sayOwedAtStart($: EngineInterface): Promise<void> {
+  let line: string | undefined
+  try {
+    line = await takeOwed($)
+  } catch {
+    return
+  }
+  if (line === undefined) return
+  $.ui.toast("Switch didn't run: the plugins reloaded before it ran.")
+  void sendLine($, line)
+}
 
 /**
  * A queued switch that didn't run: the toast (when one is given), and its not-done line sent (sendLine), so the session
- * that waits for the confirmation goes on; `after` follows the line in the same message. Once per switch.
+ * that waits for the confirmation goes on; `after` follows the line in the same message. Once per switch, and only
+ * while this module speaks for it (speaksFor): after a plugin reload the new module's start has said it.
  */
 async function notSwitched($: EngineInterface, value: Queued, toast: string | undefined, said: string, after = ''): Promise<void> {
   if (toldNotDone.has(value)) return
   toldNotDone.add(value)
+  if (!(await speaksFor($, value))) return
   if (toast !== undefined) $.ui.toast(toast)
   await sendLine($, `${notSwitchedLine(value.to, said)}${after}`)
 }
@@ -1400,6 +1450,8 @@ function movedOn(value: Queued, own: string | undefined): string | undefined {
  */
 async function movedAway($: EngineInterface, value: Queued, said: string): Promise<void> {
   if (armed === value) armed = undefined
+  // Its owed line was the conversation's that queued it, which isn't here: no later start sends it here.
+  await takeOwed($).catch(() => undefined)
   $.ui.toast("Switch didn't run: this session became another conversation after it was queued.")
   await tellModel($, `self-switch: a switch to ${quoted(value.to)}, queued in conversation ${quoted(value.from ?? '')}, didn't run: ${said}. Nothing moved.`)
 }
@@ -1470,7 +1522,8 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
     try {
       await $.clock.sleep(wait)
     } catch {
-      // The plugin unloaded meanwhile: nothing more runs, and the claim is given back already.
+      // The plugin unloaded meanwhile (a plugin reload): nothing more runs, and the claim is given back already. The
+      // module the reload started sends the switch's owed line at its start (sayOwedAtStart).
       if (armed === value) armed = undefined
       return
     }
@@ -1581,12 +1634,20 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
    * a switch refused at the last look says nothing was switched and leaves no ticket for a process
    * that resumes `to` by hand to take (M27d). The ticket is bound to the process it is for (arrive): this
    * very process for an in-place move; for a move that places another process, one started after the ticket.
+   * The switch counts as committed (its command on its way, its own steps saying how it went) only once the ticket
+   * is kept: a ticket the store refuses answers why the row it already wrote doesn't stand, and the caller takes the
+   * switch back (undo), so its not-done line follows that row. Nothing runs between a kept ticket and the command.
    */
-  const commit = async (): Promise<void> => {
-    committed.add(value)
+  const commit = async (): Promise<string | undefined> => {
     await tellModel($, leaving(ctx.own, value, at, fallback))
     ownTickets.set(to, ticket.at)
-    await keepTicket($, to, ticket)
+    try {
+      await keepTicket($, to, ticket)
+    } catch (err) {
+      return `its ticket couldn't be kept (${why(err)}), so the row above that says it switched doesn't stand`
+    }
+    committed.add(value)
+    return undefined
   }
   /**
    * The ticket or the slot's record written over as withdrawn, only while it is this switch's: a ticket
@@ -1604,20 +1665,25 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
    */
   const undo = async (said: string, record?: string, again = false): Promise<void> => {
     if (armed === value) armed = undefined
-    await withdraw(record)
-    if (wroteLeft && own !== undefined) await withdrawLeft($, ctx.state, ctx.own, own)
-    await free()
-    ownTickets.delete(to)
-    await keepTicket($, to, null)
-    if (again) {
-      $.clock.after(LAUNCH_RETRY_MS, () => {
-        void (async () => {
-          await withdraw(record)
-          if (named.startsWith('launch:')) await release($, ctx.powershell, ctx.state, to, named)
-        })()
-      })
+    // The not-done line goes however the taking back ends: a step of it that throws (the store that refused the
+    // ticket may refuse its removal too) still leaves the session its line, then reaches runSwitch's log.
+    try {
+      await withdraw(record)
+      if (wroteLeft && own !== undefined) await withdrawLeft($, ctx.state, ctx.own, own)
+      await free()
+      ownTickets.delete(to)
+      await keepTicket($, to, null)
+      if (again) {
+        $.clock.after(LAUNCH_RETRY_MS, () => {
+          void (async () => {
+            await withdraw(record)
+            if (named.startsWith('launch:')) await release($, ctx.powershell, ctx.state, to, named)
+          })()
+        })
+      }
+    } finally {
+      await notSwitched($, value, `Switch didn't run: ${said}.`, said)
     }
-    await notSwitched($, value, `Switch didn't run: ${said}.`, said)
   }
 
   if (pick.transport === 'in-place') {
@@ -1636,7 +1702,10 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
     // Taken back right before the command, after the last wait: a turn that starts up to here stops it.
     if (armed !== value) return undo('a new turn started')
     armed = undefined
-    await commit()
+    // Its owed line taken, or this run ended at a plugin reload, which said so: taken back, saying nothing more.
+    if (!(await speaksFor($, value))) return undo(RELOADED_FIRST)
+    const unkept = await commit()
+    if (unkept !== undefined) return undo(unkept)
     await goRun($, go, {
       command: 'resume',
       args: to,
@@ -1762,11 +1831,15 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
   // Taken back right before the command, after the last wait: a turn that starts up to here stops it.
   if (armed !== value) return undo('a new turn started', record)
   armed = undefined
-  await commit()
   $.ui.log(`Switching to ${to}: ${value.reason}`)
   if (fallback !== undefined) $.ui.log(`this pane's slot runner isn't used: ${fallback}. A new window resumes ${to}.`)
   if (placedFallback !== undefined) $.ui.log(`the placed window isn't used: ${oneLine(placedFallback, 300)}.`)
   if (tabPassed !== undefined) $.ui.log(`this tab's claude wrapper isn't used: ${oneLine(tabPassed, 300)}. A new window resumes ${to}.`)
+  // Its owed line taken, or this run ended at a plugin reload, which said so: taken back, saying nothing more.
+  if (!(await speaksFor($, value))) return undo(RELOADED_FIRST, record)
+  // The row and the ticket last, right before the command (commit): nothing between them can leave the row standing alone.
+  const unkept = await commit()
+  if (unkept !== undefined) return undo(unkept, record)
   $.ui.toast(`Switching to ${to}: this session exits, and ${where} once this process has gone.`)
   await goRun($, go, {
     command: 'exit',
@@ -1815,7 +1888,7 @@ async function runSwitch($: EngineInterface, value: Queued): Promise<void> {
   } catch (err) {
     if (armed === value) armed = undefined
     $.ui.log(`the switch to ${value.to} stopped: ${why(err)}`)
-    // Past its leaving row the switch's command was on its way, and its own steps say how it went.
+    // Committed (its row written and its ticket kept), the switch's command was on its way, and its own steps say how it went.
     if (!committed.has(value)) await notSwitched($, value, `Switch stopped: ${why(err)}`, `it stopped: ${why(err)}`).catch(() => undefined)
   }
 }
@@ -2257,6 +2330,8 @@ export const register: Register = (on, options) => {
       $.ui.log(`self-switch's step command wasn't registered (${why(err)}); a switch through the trampoline then says so and doesn't run.`)
     }
     loadUpdateCheck($)
+    // A switch the module before this one armed, which a plugin reload ended: its not-done line goes now.
+    await sayOwedAtStart($)
     // #126: no heartbeat, and none of the tick's releases and prunes, in a `claude --cloud` start.
     void unlessCloudStart($, async () => startBeat($))
     // #53: where the classic SessionStart doesn't reach this plugin, its partner takes this process's start up: only on
@@ -2448,6 +2523,15 @@ export const register: Register = (on, options) => {
       return done
     }
     armed = value
+    // The line this switch owes while it lives in this module alone: a plugin reload before it ends sends it (sayOwedAtStart).
+    try {
+      await $.state.set(owedLineKey, { line: notSwitchedLine(value.to, RELOADED_FIRST), at: await $.clock.now() })
+      if (armed === value) owedWritten.add(value)
+      // A turn that took it back while the line was written has said its own: the record goes.
+      else await takeOwed($)
+    } catch {
+      // Unwritten, a reload leaves no line for it; the run's own lines still go.
+    }
     $.clock.after(SETTLE_MS, () => void runSwitch($, value))
     return done
   })

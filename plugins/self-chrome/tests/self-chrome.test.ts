@@ -1520,6 +1520,37 @@ test('an interrupted turn cancels the reconnect, and its not-done line goes as a
   expect(JSON.stringify(session.appended())).not.toContain('Go on.')
 })
 
+test('M4: a plugin reload between the arm and the run loses the reconnect: the next start sends its not-done line, and the old timer runs nothing', async ($, on) => {
+  const { commands, prompts, clock } = engine(on, { running: [{ pid: 777, cmd: `"${CHROME}"` }] })
+  await $.session.start(START)
+  await ensure($, { resume: 'Try the tab again.' })
+  await $.turn.complete(ANSWERED)
+  // The module the reload starts: its start finds the owed line, and sends it.
+  await $.session.start(START)
+  await clock.settle()
+  await clock.advance(1000)
+  expect(commands).toEqual([])
+  expect(prompts).toEqual(['self-chrome: /mcp reconnect claude-in-chrome not run (the plugins reloaded before it ran). You may continue.'])
+  // Sent once: a later start finds nothing owed.
+  await $.session.start(START)
+  await clock.settle()
+  await clock.advance(1000)
+  expect(prompts).toHaveLength(1)
+})
+
+test('M4: a reconnect that reports before any reload leaves nothing owed: a later start sends nothing', async ($, on) => {
+  const { prompts, clock } = engine(on, { running: [{ pid: 777, cmd: `"${CHROME}"` }] })
+  await $.session.start(START)
+  await ensure($)
+  await $.turn.complete(ANSWERED)
+  await clock.advance(1000)
+  expect(prompts).toEqual([RAN])
+  await $.session.start(START)
+  await clock.settle()
+  await clock.advance(1000)
+  expect(prompts).toEqual([RAN])
+})
+
 test('a subagent is refused, and nothing runs', async ($, on) => {
   const { scripts, commands, clock } = engine(on)
   await $.session.start(START)

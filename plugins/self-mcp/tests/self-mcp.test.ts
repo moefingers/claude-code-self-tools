@@ -6,9 +6,13 @@ const TOOL = 'mcp__self-mcp__reconnect_mcp_after_turn'
 
 /**
  * The engine beneath the plugin. `reconnect` is what /mcp reconnect does: show its outcome as its own
- * transcript line and hand back no text (`silent`, as Claude Code does), hand back text, or be refused.
+ * transcript line and hand back no text (`silent`, as Claude Code does), hand back text, be refused, or wait in
+ * Claude Code's queue until the test lets it run (`held`, then `run()`). `owedFails`: set true, and the store's
+ * read of the owed lines throws.
  */
-function engine(on: On, { reconnect = 'silent' }: { reconnect?: 'silent' | 'reports' | 'refused' } = {}) {
+function engine(on: On, { reconnect = 'silent' }: { reconnect?: 'silent' | 'reports' | 'refused' | 'held' } = {}) {
+  const owedFails = { value: false }
+  let letRun: (() => void) | undefined
   const commands: string[] = []
   const prompts: string[] = []
   const toasts: string[] = []
@@ -25,6 +29,10 @@ function engine(on: On, { reconnect = 'silent' }: { reconnect?: 'silent' | 'repo
   const clock = mock.clock(on)
   const session = mock.session(on)
   on('state.set', (_, e, next) => (seen.push(JSON.stringify(e)), next(e)))
+  on('state.get', async (_, e, next) => {
+    if (owedFails.value && (e as { key?: unknown }).key === 'owed') throw new Error('the store is unreadable')
+    return next(e)
+  })
   on('ui.log', (_, e) => (seen.push(JSON.stringify(e)), { value: undefined }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('tool.register', (_, e) => (registeredDescriptions.push(String(e.description)), { value: { tool: TOOL } }))
@@ -54,6 +62,10 @@ function engine(on: On, { reconnect = 'silent' }: { reconnect?: 'silent' | 'repo
     commands.push(`${e.command} ${e.args}`)
     if (reconnect === 'refused') return next(e)
     if (reconnect === 'silent') return {}
+    if (reconnect === 'held') {
+      await new Promise<void>(resolve => (letRun = resolve))
+      return {}
+    }
     return { text: `Reconnected to ${e.args.replace(/^reconnect /, '')}.\n` }
   })
   /** Lets a held prompt enter, or drops it with `why`; the test then awaits its submit, the clock still. */
@@ -68,6 +80,9 @@ function engine(on: On, { reconnect = 'silent' }: { reconnect?: 'silent' | 'repo
     session,
     clock,
     seen,
+    owedFails,
+    /** Lets a `held` command run and return. */
+    run: () => letRun?.(),
     hold: (text: string) => void plan.set(text, 'hold'),
     block: (text: string, why: string) => void plan.set(text, { drop: why }),
     refuse: (text: string, why: string) => void refused.set(text, why),
@@ -163,6 +178,85 @@ test("an interrupted turn cancels the reconnect, and leaves the not-done line as
   expect(prompts).toEqual([])
   expect(toasts.some(t => /cancelled/.test(t))).toBe(true)
   expect(JSON.stringify(session.appended())).toContain("self-mcp: /mcp reconnect chrome-1 not run (the turn didn't finish). You may continue.")
+})
+
+test('M4: a plugin reload between the arm and the reconnect: the new load says it did not run, once, and the replaced step stands down', async ($, on) => {
+  const { commands, prompts, clock } = engine(on)
+  await $.session.start(start)
+
+  await $.tool.call({ tool: TOOL, server: 'claude-in-chrome', resume: 'Go on.' })
+  await $.turn.complete(answered)
+  // The reload: the new load's start, before the timer fires (the replaced module's timer stands for the step it held).
+  await $.session.start(start)
+  await clock.settle()
+  await clock.advance(1000)
+  expect(commands).toEqual([])
+  expect(prompts).toEqual(['self-mcp: /mcp reconnect claude-in-chrome not run (the plugins reloaded before it ran). You may continue.'])
+})
+
+test('M4: a plugin reload while the command waits in the queue: the new load says it ran unreported, once, and the replaced step stands down', async ($, on) => {
+  const w = engine(on, { reconnect: 'held' })
+  await $.session.start(start)
+
+  await $.tool.call({ tool: TOOL, server: 'claude-in-chrome', resume: 'Go on.' })
+  await $.turn.complete(answered)
+  await w.clock.advance(1)
+  await w.clock.settle()
+  expect(w.commands).toEqual(['mcp reconnect claude-in-chrome'])
+  // The reload, while /mcp reconnect waits behind it in Claude Code's queue.
+  await $.session.start(start)
+  await w.clock.settle()
+  w.run()
+  await w.clock.advance(1000)
+  expect(w.prompts).toEqual([
+    "self-mcp: /mcp reconnect claude-in-chrome not reported (the plugins reloaded while it ran; Claude Code's own line says whether it reconnected). You may continue.",
+  ])
+})
+
+test('M4: two reconnects armed at once each owe their own line, and a reload before either ran says both', async ($, on) => {
+  const { commands, prompts, clock } = engine(on)
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, server: 'one' })
+  await $.turn.complete(answered)
+  await $.turn.start({ text: 'next', turnId: 't2' })
+  await $.tool.call({ tool: TOOL, server: 'two' })
+  await $.turn.complete({ ...answered, turnId: 't2' })
+  await $.session.start(start)
+  await clock.settle()
+  await clock.advance(1000)
+  expect(commands).toEqual([])
+  expect(prompts).toEqual([
+    'self-mcp: /mcp reconnect one not run (the plugins reloaded before it ran). You may continue.',
+    'self-mcp: /mcp reconnect two not run (the plugins reloaded before it ran). You may continue.',
+  ])
+})
+
+test('M4: a start with nothing owed says nothing, and a reconnect that reported leaves nothing owed for a later start', async ($, on) => {
+  const { commands, prompts, clock } = engine(on)
+  await $.session.start(start)
+  await $.session.start(start)
+  await clock.settle()
+  expect(prompts).toEqual([])
+
+  await $.tool.call({ tool: TOOL, server: 'claude-in-chrome' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(commands).toEqual(['mcp reconnect claude-in-chrome'])
+  await $.session.start(start)
+  await clock.settle()
+  expect(prompts).toEqual([RAN('claude-in-chrome')])
+})
+
+test('a throw before the command runs (the store unreadable) still ends with the not-done line', async ($, on) => {
+  const w = engine(on)
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, server: 'claude-in-chrome', resume: 'Go on.' })
+  await $.turn.complete(answered)
+  w.owedFails.value = true
+  await w.clock.advance(1000)
+  expect(w.commands).toEqual([])
+  expect(w.prompts).toHaveLength(1)
+  expect(w.prompts[0]).toMatch(/^self-mcp: \/mcp reconnect claude-in-chrome not run \(the reconnect failed: .*unreadable.*\)\. You may continue\.$/)
 })
 
 test('a server name must be given, on one line', async ($, on) => {

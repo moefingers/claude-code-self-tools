@@ -1,7 +1,8 @@
 // Every self tool that queues work for the session's idle moment says so in the same words (#67): the description of
 // every tool any mod registers ends with the one instruction of shared/hooks/at-idle.ts, to go idle and end every turn
 // until its confirmation comes (idleWords, given the tool's confirmation), but for the tools that queue nothing (each
-// named here, with why) and the one nothing waits on, which ends with shared words of its own. The shapes of the
+// named here, with why), the one nothing waits on, which ends with shared words of its own, and the wake-up, whose
+// timer later turns don't hold back, which ends with its own (wakeWords) and never says to end every turn. The shapes of the
 // instruction, the confirmation, the not-done line and the queued answer are pinned here word for word. The rule is
 // written once more where every session reads it: the repository's README and the self-hierarchy skill. Run with
 // `node --test "scripts/*.test.mjs"`.
@@ -11,8 +12,9 @@
 // registration, comment or not, and each must be in the house form, or the test fails, naming the file:
 //   $.tool.register({ name: '<the tool>', description: <NAME>, ...
 // with `const <NAME> = [ ... ].join(' ')` in the same file. Of that declaration, with its comment lines left out, the
-// last part must be idleWords(<one name, no call inside>) (a tool that queues), or WHY_IDLE then NO_WAIT (one nothing
-// waits on). So a tool written any other way, or in any other file of the plugin, fails here rather than slip past.
+// last part must be idleWords(<one name, no call inside>) (a tool that queues), WHY_IDLE then NO_WAIT (one nothing
+// waits on), or wakeWords(<one name>) with no idleWords, GO_IDLE or "end every turn" anywhere (one on a timer). So a
+// tool written any other way, or in any other file of the plugin, fails here rather than slip past.
 //
 // What it can't see, so a registration written so goes uncounted: one not spelled `tool.register(` (as
 // `$.tool['register'](`, a destructured `register(`, `tool.register?.(` or `tool.register.call(`); one in a file that
@@ -50,6 +52,14 @@ const QUEUES_NOTHING = new Map([
  * nothing to bring it back. Each ends with WHY_IDLE, then NO_WAIT, and never says GO_IDLE.
  */
 const NOTHING_WAITS = new Map([['color_after_turn', 'a prompt bar color, which nothing waits on, and which has no resume']])
+
+/**
+ * The tools whose action arms at the turn's end and then runs on a timer that later turns don't hold back, for up to a
+ * day (self-wake): a session told to end every turn until it comes could sit through a day, and a wake-up dropped with
+ * no message (a closed terminal, a /resume elsewhere) would leave it waiting forever. Each ends with wakeWords(...),
+ * and never tells the session to end every turn (no idleWords, no GO_IDLE, no "end every turn").
+ */
+const ON_A_TIMER = new Map([['wake_after', 'a wake-up, sent by a timer that later turns do not delay']])
 
 /** Every tool the mods register today. A new one changes this list, and is then held to the words below. */
 const TOOLS = [
@@ -140,6 +150,10 @@ function unsaid(root) {
         const isSaid = /\bWHY_IDLE,\s*NO_WAIT,?\s*\]\.join\(' '\)$/.test(declared) && !/\bidleWords\(|\bGO_IDLE\b/.test(declared)
         return isSaid ? [] : [`${plugin} ${name}: nothing waits on it, so its description ends with WHY_IDLE, then NO_WAIT, from hooks/at-idle.ts, and never says GO_IDLE`]
       }
+      if (ON_A_TIMER.has(name)) {
+        const isSaid = /\bwakeWords\([^()]*\),?\s*\]\.join\(' '\)$/.test(declared) && !/\bidleWords\(|\bGO_IDLE\b|end every turn/i.test(declared)
+        return isSaid ? [] : [`${plugin} ${name}: it runs on a timer later turns don't hold back, so its description ends with wakeWords(...) from hooks/at-idle.ts, and never tells the session to end every turn`]
+      }
       return /\bidleWords\([^()]*\),?\s*\]\.join\(' '\)$/.test(declared) ? [] : [`${plugin} ${name}: it queues for the session's idle moment, so its description ends with idleWords(...) from hooks/at-idle.ts`]
     }),
   ]
@@ -160,6 +174,14 @@ test('the shared words, word for word', () => {
   assert.equal(words.notDoneLine('self-clear', 'not cleared', '  '), 'self-clear: not cleared (no reason given). You may continue.')
   assert.equal(words.WHY_IDLE, 'What it queues runs only once your turn has ended and the session is idle, so anything done meanwhile pushes it back.')
   assert.equal(words.NO_WAIT, 'Nothing waits on it, though, and nothing resumes the session after it: you need not end your turn for it; it runs at the next idle moment.')
+  assert.equal(words.RELOADED_FIRST, 'the plugins reloaded before it ran')
+  // A wake-up's own words: this turn only, never every turn.
+  assert.equal(
+    words.wakeWords('Wake-up: <note>'),
+    'End this turn now: the wait starts when it ends. The wake-up arrives as «Wake-up: <note>»; handle anything that arrives meanwhile, and call cancel_wake if the answer comes first.',
+  )
+  assert.equal(words.wakeQueuedLine('a wake-up 5 minutes after this turn ends', 'Wake-up: x'), 'Queued: a wake-up 5 minutes after this turn ends. End this turn now; it arrives as «Wake-up: x».')
+  assert.ok(!/end every turn|go idle/i.test(words.wakeWords('x') + words.wakeQueuedLine('y', 'x')), 'a wake-up never tells the session to idle every turn')
 })
 
 test('every registration in the mods is read, and every tool found is one this test knows', () => {
@@ -170,7 +192,7 @@ test('every registration in the mods is read, and every tool found is one this t
     TOOLS,
     'a tool was added or removed: name it in TOOLS, and in QUEUES_NOTHING (with why) only if it answers at once',
   )
-  for (const name of [...QUEUES_NOTHING.keys(), ...NOTHING_WAITS.keys()]) assert.ok(TOOLS.includes(name), `${name} is no tool any more`)
+  for (const name of [...QUEUES_NOTHING.keys(), ...NOTHING_WAITS.keys(), ...ON_A_TIMER.keys()]) assert.ok(TOOLS.includes(name), `${name} is no tool any more`)
 })
 
 test('every tool that queues for the idle moment ends its description with the shared words', () => {
@@ -210,6 +232,16 @@ test("a new tool fails unless its description ends with the words, and a registr
     // Named as queuing nothing, a tool needs no words; but no _after_turn tool can be named so.
     put('plugins/self-new/hooks/register.ts', plugin(["'Answers at once.'"], 'tools_check'))
     assert.deepEqual(unsaid(root), [])
+    // H1: a wake-up ends with wakeWords; told to end every turn, by idleWords or in its own words, it fails.
+    const timer = "self-new wake_after: it runs on a timer later turns don't hold back, so its description ends with wakeWords(...) from hooks/at-idle.ts, and never tells the session to end every turn"
+    put('plugins/self-new/hooks/register.ts', plugin(['wakeWords(ARRIVES)'], 'wake_after'))
+    assert.deepEqual(unsaid(root), [])
+    put('plugins/self-new/hooks/register.ts', plugin(['idleWords(ARRIVES)'], 'wake_after'))
+    assert.deepEqual(unsaid(root), [timer])
+    put('plugins/self-new/hooks/register.ts', plugin(["'Then end every turn until it comes.'", 'wakeWords(ARRIVES)'], 'wake_after'))
+    assert.deepEqual(unsaid(root), [timer])
+    put('plugins/self-new/hooks/register.ts', plugin(['GO_IDLE', 'wakeWords(ARRIVES)'], 'wake_after'))
+    assert.deepEqual(unsaid(root), [timer])
     // A registration in any other form is not read, so it fails: a literal description, the name after the
     // description, a spec held in a name, and one in a file of its own under the plugin.
     const form = "not in the house form, so not read: plugins/self-new/hooks/register.ts: 1 tool.register( and 0 in the house form"
@@ -245,5 +277,9 @@ test('the rule is written where every session reads it: the README and the self-
     assert.ok(text.includes(notDone), `${path} says the not-done line in the shared words`)
     assert.ok(!text.includes('go idle at once'), `${path} no longer says the old words`)
     assert.ok(text.includes(words.NO_WAIT), `${path} says why color_after_turn is the exception, in its shared words`)
+    // H1: the wake-up's own rule, in its shared words, and never the idle instruction for it.
+    assert.ok(text.includes(words.wakeWords('Wake-up: <note>')), `${path} says the wake-up's own rule in its shared words`)
+    assert.ok(!text.includes(words.idleWords('Wake-up: <note>')), `${path} never tells a session to end every turn while a wake-up waits`)
+    assert.ok(!/until (you see |its )?`?«?Wake-up/.test(text), `${path} never says to idle until a wake-up`)
   }
 })

@@ -9,9 +9,9 @@ const HOUR = 60 * 60 * 1000
 /**
  * The engine beneath the plugin. `reload` is what the reload command does: return (it left this
  * module in place), hang (it replaced this module, whose continuation never comes back in time), or
- * be refused.
+ * be refused. `refuse`: why the engine drops a prompt the plugin submits; left out, it enters.
  */
-function engine(on: On, { reload = 'returns', cloud }: { reload?: 'returns' | 'hangs' | 'refused' | 'skips'; cloud?: 'cloud' | 'session' } = {}) {
+function engine(on: On, { reload = 'returns', cloud, refuse }: { reload?: 'returns' | 'hangs' | 'refused' | 'skips'; cloud?: 'cloud' | 'session'; refuse?: string } = {}) {
   // #126: the `claude --cloud` start check (cloud-start.ts): with `cloud`, the Windows folder is set and its run answers
   // that word; without, there is no Windows folder, so it reads unknown and the plugin acts as ever.
   const checks: string[] = []
@@ -60,6 +60,7 @@ function engine(on: On, { reload = 'returns', cloud }: { reload?: 'returns' | 'h
       const drop = await new Promise<string | undefined>(resolve => held.set(e.text, resolve))
       if (drop !== undefined) return { drop }
     } else if (planned !== undefined) return { drop: planned.drop }
+    if (!isPerson && refuse !== undefined) return { drop: refuse }
     prompts.push(e.text)
     return { text: e.text }
   })
@@ -244,8 +245,7 @@ test('an interrupted turn cancels the reload and its resume; the not-done line i
 })
 
 test("a report the engine won't take as a prompt goes to the model as a note, word for word", async ($, on) => {
-  const { prompts, toasts, clock, session } = engine(on)
-  on('prompt.submit', (_, e, next) => (e.text.startsWith('self-reload:') ? { drop: 'the session is closing' } : next(e)))
+  const { prompts, toasts, clock, session } = engine(on, { refuse: 'the session is closing' })
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, resume: 'Try the edited tool.' })
@@ -267,22 +267,38 @@ test('a subagent is refused, and nothing is queued', async ($, on) => {
   expect(commands).toEqual([])
 })
 
-test('a resume left pending too long is dropped, not sent: the not-done line is a note for the next message', async ($, on) => {
+test('L3: a reload whose report comes over 10 minutes late says it reloaded, as a note, the resume only as what was asked', async ($, on) => {
   const { prompts, toasts, clock, session } = engine(on, { reload: 'hangs' })
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, resume: 'Go on.' })
   await $.turn.complete(answered)
   await clock.advance(11 * 60 * 1000)
+  // The module the reload started takes the record up: the plugins did reload.
   await $.session.start(start)
   await clock.settle()
   expect(prompts).toEqual([])
-  expect(toasts.some(t => /dropped/.test(t))).toBe(true)
-  expect(JSON.stringify(session.appended())).toContain(
-    'self-reload: not reloaded (its reload never reported back within 10 minutes, so its resume is dropped). You may continue.',
+  expect(toasts).toContain('Plugins reloaded, over 10 minutes after the reload was queued: its resume is not sent as a turn.')
+  const notes = JSON.stringify(session.appended())
+  expect(notes).toContain(
+    `${CONFIRMED} Its report came over 10 minutes after the reload was queued, so it is a note, not a turn of its own, and the resume isn't sent as the next step. The resume you gave was: Go on.`,
   )
+  expect(notes).not.toContain('not reloaded')
   await clock.advance(HOUR)
   expect(prompts).toEqual([])
+})
+
+test('L3: with no resume, the late report is the confirmation as a note, saying why it is not a turn', async ($, on) => {
+  const { prompts, clock, session } = engine(on, { reload: 'hangs' })
+  await $.session.start(start)
+
+  await $.tool.call({ tool: TOOL })
+  await $.turn.complete(answered)
+  await clock.advance(11 * 60 * 1000)
+  await $.session.start(start)
+  await clock.settle()
+  expect(prompts).toEqual([])
+  expect(JSON.stringify(session.appended())).toContain(`${CONFIRMED} Its report came over 10 minutes after the reload was queued, so it is a note, not a turn of its own.`)
 })
 
 test("the owner's design: the description says the tool runs only when the session is idle, behind anything waiting", async ($, on) => {

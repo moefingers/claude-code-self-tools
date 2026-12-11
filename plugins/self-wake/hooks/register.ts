@@ -5,10 +5,12 @@
 // so. cancel_wake takes it back at once. Only the main conversation wakes this way, never a
 // subagent.
 //
-// "Wake-up: <note>" is the tool's confirmation (at-idle.ts): its description tells the session to go idle until it
-// comes. Every path that ends the wait otherwise sends the not-done line, `self-wake: not woken (<why>). You may
-// continue.`: a wake-up that can't be taken from session state, as a prompt; an interrupted turn's, as a note the
-// person's next message carries. A wake-up the engine won't take as a prompt goes to the model as a note, word for word.
+// "Wake-up: <note>" is what the wait ends with. The wake-up arms at the turn's end and then runs on a timer that later
+// turns don't hold back, so its description (wakeWords, at-idle.ts) says to end this turn only, and to handle anything
+// that arrives meanwhile: it never tells the session to end every turn while a wake-up waits, which could be a day.
+// Where the wake-up can't come, the not-done line, `self-wake: not woken (<why>). You may continue.`, says so: a
+// wake-up that can't be taken from session state, as a prompt; an interrupted turn's, as a note the person's next
+// message carries. A wake-up the engine won't take as a prompt goes to the model as a note, word for word.
 // A replaced or cancelled wake-up sends nothing: the session's own call did it, and its answer says so. A /resume or a
 // switch to another conversation drops it with a note in the conversation arrived at (follow): the one that set it is
 // no longer held, so nothing of this process can write to it.
@@ -65,7 +67,7 @@
 // machine holds that conversation.
 import type { EngineInterface, Register, Timer } from 'claude-code'
 import type { QueuedWake, Wake } from '../types'
-import { idleWords, notDoneLine, queuedLine } from './at-idle'
+import { notDoneLine, wakeQueuedLine, wakeWords } from './at-idle'
 import { type ClassicIo, classicSeen, configureClassic, keepClassic, type Move, moveBegins, moveLook, movePending, startPartner, takeOwedStart } from './classic'
 import { configureCloudStart, startCloudStart, unlessCloudStart } from './cloud-start'
 import { ID_LAG_MS, idLag, isSafeFolder, movesConversation, powershellPath, removeWakeMarker, SESSION_ID, stateFolder, SYSTEM_ROOT, wakeMarker, wakePath } from './machine'
@@ -87,8 +89,8 @@ const MAX_MINUTES = 1440
 const MIN_SECONDS = 30
 const MAX_SECONDS = 86_400
 
-/** The tool's confirmation: the wake-up's own message, as the session sends it itself, `<note>` standing for its note. */
-const CONFIRMED = 'Wake-up: <note>'
+/** The message the wake-up arrives as, as the session sends it itself, `<note>` standing for its note. */
+const ARRIVES = 'Wake-up: <note>'
 
 /** The plugin, as its not-done line names it. */
 const PLUGIN = 'self-wake'
@@ -100,8 +102,7 @@ const WAKE_DESCRIPTION = [
   `Give one of \`minutes\` (${MIN_MINUTES} to ${MAX_MINUTES}) or \`seconds\` (${MIN_SECONDS} to ${MAX_SECONDS}, for a wait of under a few minutes).`,
   '`note` is what to check or do on waking, with where its details are.',
   'One at a time: a new one replaces the one before. A /clear carries it into the new conversation; a /resume or a switch to another conversation drops it, and says so.',
-  'The wait starts once your answer is shown.',
-  idleWords(CONFIRMED),
+  wakeWords(ARRIVES),
 ].join(' ')
 
 const CANCEL_DESCRIPTION = [
@@ -377,7 +378,7 @@ async function fire($: EngineInterface, id: string, tries = 1): Promise<void> {
   kept = null
   await letGo($, id)
   $.ui.status(undefined)
-  // The confirmation the session waits for (CONFIRMED).
+  // The message the wake-up arrives as (ARRIVES).
   await sendLine($, `Wake-up: ${wake.note}`, 'Wake-up not sent')
 }
 
@@ -631,7 +632,7 @@ export const register: Register = (on, options) => {
       : earlier.value
         ? ` It replaces the wake-up due in ${dueIn(earlier.value.dueAt, now)} ("${earlier.value.note}").`
         : ''
-    return { result: `${queuedLine(`a wake-up ${plural(amount, unit)} after this turn ends${clamped}`, `Wake-up: ${note}`)}${replaces}` }
+    return { result: `${wakeQueuedLine(`a wake-up ${plural(amount, unit)} after this turn ends${clamped}`, `Wake-up: ${note}`)}${replaces}` }
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'self-wake: queuing the wake-up failed; nothing is queued.' }))
 
   on('tool.call', { tool: 'mcp__self-wake__cancel_wake' }, async ($, e) => {

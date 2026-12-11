@@ -8,12 +8,22 @@
 // unattended. Its outcome (reconnected, failed, no such server) is its own transcript line, as if
 // typed. Once it has run, the session gets its confirmation as a new turn, with the resume after it;
 // when it can't run, the not-done line (at-idle.ts).
+//
+// The owed line: once armed, the reconnect lives only in this module's memory, its timer and its wait
+// on the queued command, and a plugin reload (/reload-plugins, run by reload_plugins_after_turn or an
+// update) replaces them. So from the turn's end until it reports, $.state holds the not-done line each
+// armed reconnect owes (`owed`, one per arm, by its id). Before the command runs, the step changes it,
+// by compare-and-set, to the line for a reconnect that ran unreported; before it reports, it takes it
+// back. The new module's session.start takes every line it finds and sends each, so the session that
+// waits hears how far the reconnect got. Whichever takes a line speaks; the other stands down. The new
+// module never runs the reconnect itself: the session simply calls again.
 import type { EngineInterface, Register } from 'claude-code'
-import type { Queued } from '../types'
-import { confirmation, followedBy, idleWords, notDoneLine, queuedLine } from './at-idle'
+import type { Owed, Queued } from '../types'
+import { confirmation, followedBy, idleWords, notDoneLine, queuedLine, RELOADED_FIRST } from './at-idle'
 import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './update-check'
 
 const queued = { plugin: 'self-mcp', key: 'queued' } as const
+const owed = { plugin: 'self-mcp', key: 'owed' } as const
 
 const PLUGIN = 'self-mcp'
 
@@ -22,6 +32,10 @@ const ran = (server: string): string => confirmation(PLUGIN, `/mcp reconnect ${s
 
 /** The not-done line for a server. */
 const notRun = (server: string, reason: string): string => notDoneLine(PLUGIN, `/mcp reconnect ${server} not run`, reason)
+
+/** The line owed once the command has run, when a reload replaced the module before it could report. */
+const notReported = (server: string): string =>
+  notDoneLine(PLUGIN, `/mcp reconnect ${server} not reported`, "the plugins reloaded while it ran; Claude Code's own line says whether it reconnected")
 
 /** The confirmation as the description names it. */
 const CONFIRMED = ran('<server>')
@@ -167,34 +181,124 @@ async function sendLine($: EngineInterface, line: string): Promise<void> {
 /** The toast when the person's message came after the arm: the confirmation's turn answers that message first. */
 const STALE_TOAST = 'Your message came after the reconnect was queued: the model answers it first, before the resume.'
 
-/** Runs the reconnect, then tells the person and the model what it said. Its arm is closed however it ends. */
-async function reconnectNow($: EngineInterface, value: Queued, arm: Arm): Promise<void> {
+/** How many owed lines this load has named; with the arm's time, each arm's own id. */
+let owedCount = 0
+
+/** Adds a reconnect's owed line as it is armed: its id, or undefined when the store refused it, and then nothing is owed. */
+async function oweLine($: EngineInterface, line: string): Promise<string | undefined> {
   try {
-    $.ui.status(undefined)
-    let said: string
-    let line: string
-    try {
-      const output = text((await $.command.run({ command: 'mcp', args: `reconnect ${value.server}` })).text)
-      // /mcp shows its outcome as its own transcript line, which the person and the model both read,
-      // and hands the caller no text; a version that hands one back has it passed on.
-      said =
-        output === undefined
-          ? `MCP reconnect of ${value.server} ran: Claude Code's own line above says whether it reconnected.`
-          : `MCP reconnect of ${value.server}: ${oneLine(output)}`
-      line = output === undefined ? ran(value.server) : `${ran(value.server)} It said: ${oneLine(output)}`
-    } catch (err) {
-      said = `MCP reconnect of ${value.server} didn't run: ${why(err)}.`
-      line = notRun(value.server, why(err))
+    const at = await $.clock.now()
+    owedCount += 1
+    const id = `${at}-${owedCount}`
+    for (let tries = 0; tries < 3; tries += 1) {
+      const held = await $.state.get(owed)
+      if ((await $.state.set(owed, [...(held.value ?? []), { id, line, at }], { ifVersion: held.version })).isSet) return id
     }
-    $.ui.toast(said)
-    // The person's message after the arm came after the model asked to resume, and is answered first.
-    if (value.resume === undefined || !isStale(arm)) await sendLine($, followedBy(line, 'Resume', value.resume))
-    else {
-      $.ui.toast(STALE_TOAST)
-      await sendLine($, `${line} The person's message came after the reconnect was queued: answer it first. The resume you gave was: ${value.resume}`)
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Changes one arm's owed line by compare-and-set: `line` in its place, or out of the list (null). False when it isn't
+ * there: a new load of the plugin took it, and spoke for it. Throws when the store can't be read.
+ */
+async function changeOwed($: EngineInterface, id: string, line: string | null): Promise<boolean> {
+  for (let tries = 0; tries < 3; tries += 1) {
+    const held = await $.state.get(owed)
+    const list = held.value ?? []
+    if (!list.some(item => item.id === id)) return false
+    const rest = line === null ? list.filter(item => item.id !== id) : list.map(item => (item.id === id ? { ...item, line } : item))
+    if ((await $.state.set(owed, rest.length === 0 ? null : rest, { ifVersion: held.version })).isSet) return true
+  }
+  // Others kept writing it: this arm's line still stands, so the step speaks for it.
+  return true
+}
+
+/** Takes every owed line by compare-and-set, so one load alone speaks for them. Throws when the store can't be read. */
+async function takeAllOwed($: EngineInterface): Promise<Owed[]> {
+  for (let tries = 0; tries < 3; tries += 1) {
+    const held = await $.state.get(owed)
+    const list = held.value ?? []
+    if (list.length === 0) return []
+    if ((await $.state.set(owed, null, { ifVersion: held.version })).isSet) return list
+  }
+  return []
+}
+
+/** At a load's start: each reconnect an earlier load armed and never reported, since a reload replaced it first, says so. */
+async function sayOwed($: EngineInterface): Promise<void> {
+  let lines: Owed[]
+  try {
+    lines = await takeAllOwed($)
+  } catch {
+    return
+  }
+  for (const { line } of lines) {
+    $.ui.toast('MCP reconnect: the plugins reloaded before it reported.')
+    await sendLine($, line)
+  }
+}
+
+/** One armed reconnect: what it is, its arm, its owed line's id, and whether its command has run. */
+type Step = { value: Queued; arm: Arm; id: string | undefined; hasRun: boolean }
+
+/** Runs the reconnect, then tells the person and the model what it said. */
+async function reconnectNow($: EngineInterface, step: Step): Promise<void> {
+  const { value, arm, id } = step
+  // Before it runs: the owed line becomes the one for a reconnect that ran unreported. Gone means a new load of the
+  // plugin took it first, and said the reconnect didn't run: the step stands down.
+  if (id !== undefined && !(await changeOwed($, id, notReported(value.server)))) return
+  $.ui.status(undefined)
+  let said: string
+  let line: string
+  step.hasRun = true
+  try {
+    const output = text((await $.command.run({ command: 'mcp', args: `reconnect ${value.server}` })).text)
+    // /mcp shows its outcome as its own transcript line, which the person and the model both read,
+    // and hands the caller no text; a version that hands one back has it passed on.
+    said =
+      output === undefined
+        ? `MCP reconnect of ${value.server} ran: Claude Code's own line above says whether it reconnected.`
+        : `MCP reconnect of ${value.server}: ${oneLine(output)}`
+    line = output === undefined ? ran(value.server) : `${ran(value.server)} It said: ${oneLine(output)}`
+  } catch (err) {
+    said = `MCP reconnect of ${value.server} didn't run: ${why(err)}.`
+    line = notRun(value.server, why(err))
+  }
+  // Before it reports: the owed line taken back. Gone means a new load took it meanwhile, and said so.
+  if (id !== undefined) {
+    try {
+      if (!(await changeOwed($, id, null))) return
+    } catch {
+      // The store can't be read: this report goes all the same.
+    }
+  }
+  $.ui.toast(said)
+  // The person's message after the arm came after the model asked to resume, and is answered first.
+  if (value.resume === undefined || !isStale(arm)) await sendLine($, followedBy(line, 'Resume', value.resume))
+  else {
+    $.ui.toast(STALE_TOAST)
+    await sendLine($, `${line} The person's message came after the reconnect was queued: answer it first. The resume you gave was: ${value.resume}`)
+  }
+}
+
+/**
+ * Runs an armed reconnect, so that no run ends without a line: a throw before the command ran (the store unreadable,
+ * say) sends the not-done line. Its arm is closed however it ends.
+ */
+async function reconnectOrSay($: EngineInterface, step: Step): Promise<void> {
+  try {
+    await reconnectNow($, step)
+  } catch (err) {
+    // After the command ran, its report never throws (sendLine catches): only a throw before it lands here.
+    if (!step.hasRun) {
+      $.ui.toast(`MCP reconnect of ${step.value.server} didn't run: ${why(err)}.`)
+      await sendLine($, notRun(step.value.server, `the reconnect failed: ${why(err)}`))
     }
   } finally {
-    closeArm(arm)
+    closeArm(step.arm)
   }
 }
 
@@ -229,6 +333,9 @@ export const register: Register = (on, options) => {
       isDeferred: false,
     })
     loadUpdateCheck($)
+    // Reconnects an earlier load of this plugin armed, and a reload replaced before they reported. Not awaited: a
+    // submitted prompt starts its turn only once this start has finished.
+    void sayOwed($)
     return started
   })
 
@@ -267,8 +374,10 @@ export const register: Register = (on, options) => {
         await tellModel($, notRun(value.server, "the turn didn't finish"))
         return done
       }
+      // The owed line first, then the timer: a reload from here on leaves the line for the new load to send.
+      const id = await oweLine($, notRun(value.server, RELOADED_FIRST))
       isArmed = true
-      $.clock.after(TURN_END_MS, () => void reconnectNow($, value, arm))
+      $.clock.after(TURN_END_MS, () => void reconnectOrSay($, { value, arm, id, hasRun: false }))
       return done
     } finally {
       if (!isArmed) closeArm(arm)

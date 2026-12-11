@@ -10,8 +10,15 @@ export type Why = 'complete' | 'contaminated'
  */
 export type Queued = { why: Why; handoff: string }
 
+/**
+ * The line a clear owes while it is armed in this module's memory, after its turn ended and before its command starts:
+ * the not-done line a new load of the plugin sends when a reload replaced the module, and its timer, first. `at`: when
+ * it was armed, by the engine's clock.
+ */
+export type Owed = { line: string; at: number }
+
 declare module 'claude-code' {
   interface PluginState {
-    'self-clear': { queued: Queued | null }
+    'self-clear': { queued: Queued | null; owed: Owed | null }
   }
 }

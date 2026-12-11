@@ -53,8 +53,8 @@
 // nothing; and a login change seen while it runs reconnects nothing, takes no lock and resumes nothing (relogin.ts,
 // cloud-start.ts).
 import type { EngineInterface, Register, RenderSurface } from 'claude-code'
-import type { Held, Queued } from '../types'
-import { confirmation, followedBy, idleWords, notDoneLine, queuedLine } from './at-idle'
+import type { Held, Owed, Queued } from '../types'
+import { confirmation, followedBy, idleWords, notDoneLine, queuedLine, RELOADED_FIRST } from './at-idle'
 import { configureCloudStart } from './cloud-start'
 import { AREA_NAME, read, readNow, runRemoteControl, sessionTitle, why, type Reading } from './connection'
 import { LOCK_HOLD_MS, releaseLock, takeLock } from './rc-lock'
@@ -64,6 +64,7 @@ import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './updat
 
 const queued = { plugin: 'self-remote-control', key: 'queued' } as const
 const title = { plugin: 'self-remote-control', key: 'title' } as const
+const owedRef = { plugin: 'self-remote-control', key: 'owed' } as const
 
 /**
  * When the connect or rename starts after the turn's end: at once, the moment the turn's end returns (the owner's A).
@@ -92,8 +93,11 @@ const TURN_END_MS = 0
  * toast.
  */
 type Typed = { entered: boolean; arms: Set<Arm> }
-/** One connect or rename armed at a turn's end: stale once a person's prompt that marked it entered, or while one in flight holds it. */
-type Arm = { sure: boolean; marks: Set<Typed> }
+/**
+ * One connect or rename armed at a turn's end: stale once a person's prompt that marked it entered, or while one in
+ * flight holds it. `owed`: the id of its owed line in session state (see Owed), once that is written.
+ */
+type Arm = { sure: boolean; marks: Set<Typed>; owed?: string }
 /** The actions armed and not yet reported. */
 const openArms = new Set<Arm>()
 /** The main-loop turns a person's prompt was typed over, each with those prompts. Emptied at each main-loop turn's end, once its arm is made. */
@@ -265,6 +269,8 @@ const firstStep = (value: Queued): Step => (value.rename ? 'rename' : reconnects
  */
 async function report($: EngineInterface, { toast, line }: Outcome, resume: string | undefined, arm?: Arm): Promise<void> {
   try {
+    // Its owed line, taken to speak for the action here: gone, a newer module's start spoke for it (sayOwed).
+    if (arm?.owed !== undefined && !(await takeOwed($, arm.owed))) return
     $.ui.toast(toast)
     const isAfterPerson = arm !== undefined && isStale(arm)
     if (isAfterPerson && resume !== undefined) $.ui.toast(STALE_TOAST)
@@ -272,6 +278,125 @@ async function report($: EngineInterface, { toast, line }: Outcome, resume: stri
     if (!(await submit($, said))) await tellModel($, said)
   } finally {
     if (arm !== undefined) closeArm(arm)
+  }
+}
+
+/**
+ * The owed lines (Owed): while a queued action is in this module's hands, from its arm at the turn's end until its
+ * report, its not-done line waits in session state, which a plugin reload keeps and module memory, the action's timers
+ * included, doesn't. The line says where the action stands: written at the arm (RELOADED_FIRST), and again as it reaches
+ * each wait. A newer module's start sends each line it finds and marks it `said` (sayOwed). The module holding the
+ * action takes its line back as it reports (report), and stops, without a word, at a line marked `said`: the session
+ * has its not-done line already. A line that is gone was wiped by a /clear or a /resume (classic.ts): the action goes on
+ * and reports as it would have.
+ */
+
+/** This module's own count of the actions it armed, for each owed line's id. */
+let armedCount = 0
+
+/**
+ * Changes the owed lines with a compare-and-set, three tries: `change` answers the list as it should be, the same list
+ * when nothing changes. Answers the list as it was before the change, or undefined when every try lost to another write.
+ */
+async function changeOwed($: EngineInterface, change: (list: readonly Owed[]) => readonly Owed[]): Promise<readonly Owed[] | undefined> {
+  for (let tries = 0; tries < 3; tries += 1) {
+    const held = await $.state.get(owedRef)
+    const before = held.value ?? []
+    const after = change(before)
+    if (after === before) return before
+    if ((await $.state.set(owedRef, after.length === 0 ? null : [...after], { ifVersion: held.version })).isSet) return before
+  }
+  return undefined
+}
+
+/** Writes an armed action's owed line; whether it was written. */
+async function owe($: EngineInterface, id: string, line: string): Promise<boolean> {
+  try {
+    const at = await $.clock.now()
+    return (await changeOwed($, list => [...list.filter(o => o.id !== id), { id, line, at }])) !== undefined
+  } catch {
+    return false
+  }
+}
+
+/** Whether the owed lines mark an action's line `said`: a newer module's start sent it, so the action is no longer this module's. */
+const isSaid = (list: readonly Owed[], id: string): boolean => list.some(o => o.id === id && o.said === true)
+
+/**
+ * Says where an action stands now, in its owed line; false when its line is marked `said`, so the action stops here.
+ * A line that is gone (wiped by a /clear or a /resume) isn't written again, and a write that can't be made keeps the
+ * line as it was: the action goes on either way.
+ */
+async function reowe($: EngineInterface, arm: Arm | undefined, line: string): Promise<boolean> {
+  const id = arm?.owed
+  if (id === undefined) return true
+  try {
+    const at = await $.clock.now()
+    const before = await changeOwed($, list => (list.some(o => o.id === id && o.said !== true) ? list.map(o => (o.id === id ? { id, line, at } : o)) : list))
+    return before === undefined || !isSaid(before, id)
+  } catch {
+    return true
+  }
+}
+
+/** Whether an action is still this module's to run and report: false once a newer module's start sent its line. */
+async function stillOwed($: EngineInterface, arm: Arm | undefined): Promise<boolean> {
+  const id = arm?.owed
+  if (id === undefined) return true
+  try {
+    return !isSaid((await $.state.get(owedRef)).value ?? [], id)
+  } catch {
+    return true
+  }
+}
+
+/**
+ * Takes an action's owed line out, to report here, or as the action stops; false when it was marked `said` (a newer
+ * module's start sent it, so this module says nothing more).
+ */
+async function takeOwed($: EngineInterface, id: string): Promise<boolean> {
+  try {
+    const before = await changeOwed($, list => (list.some(o => o.id === id) ? list.filter(o => o.id !== id) : list))
+    return before === undefined || !isSaid(before, id)
+  } catch {
+    return true
+  }
+}
+
+/** An action this module stops, its line sent by a newer module's start: its arm closed, its line taken out. */
+async function standDown($: EngineInterface, arm: Arm): Promise<void> {
+  closeArm(arm)
+  if (arm.owed !== undefined) await takeOwed($, arm.owed)
+}
+
+/**
+ * At a module's start: the owed lines a module before it left, the actions it held lost with it (a plugin reload). Each
+ * is sent as a turn of its own, so the session waiting for the action's confirmation goes on; one that can't be sent is
+ * left as a note. No resume follows: the action it was for didn't finish. Each is kept, marked `said`, until a module
+ * still holding it stops (standDown) or the next start; lines an earlier start marked are dropped.
+ */
+async function sayOwed($: EngineInterface): Promise<void> {
+  const before = await changeOwed($, list => (list.length === 0 ? list : list.filter(o => o.said !== true).map(o => ({ ...o, said: true as const }))))
+  for (const owed of before ?? []) {
+    if (owed.said === true) continue
+    $.ui.toast(`Remote Control: a queued action was lost to a plugin reload. ${owed.line}`)
+    if (!(await submit($, owed.line))) await tellModel($, owed.line)
+  }
+}
+
+/**
+ * Runs a step of a queued action; one that throws before the action reported sends its not-done line (`it failed:
+ * <why>`) for the step it was on (`step`), so the waiting session isn't left without one. The lock goes back first when
+ * the step held it.
+ */
+async function orSay($: EngineInterface, value: Queued, arm: Arm, step: () => Step, run: () => Promise<void>, held?: Held): Promise<void> {
+  try {
+    await run()
+  } catch (err) {
+    if (held !== undefined) await releaseLock($, held)
+    if (!openArms.has(arm)) return
+    const at = step()
+    await report($, { toast: `Remote Control ${at} failed: ${why(err)}`, line: notDone(value, at, `it failed: ${why(err)}`) }, value.resume, arm).catch(() => closeArm(arm))
   }
 }
 
@@ -422,8 +547,24 @@ async function guardedFailure($: EngineInterface): Promise<string | undefined> {
  */
 type Job = { value: Queued; name: string | undefined; step: 'connect' | 'reconnect'; detail?: string; arm?: Arm }
 
-/** At the turn's end: the rename, then the connect or the reconnect if one is queued, then the report. */
-async function runQueued($: EngineInterface, value: Queued, arm: Arm): Promise<void> {
+/**
+ * At the turn's end, once the timer fires: the action runs only while its owed line is still this module's (gone, a
+ * newer module's start sent it, and nothing runs), and a step that throws says so (orSay).
+ */
+async function startQueued($: EngineInterface, value: Queued, arm: Arm): Promise<void> {
+  if (!(await stillOwed($, arm))) {
+    await standDown($, arm)
+    return
+  }
+  const progress: { step: Step } = { step: firstStep(value) }
+  await orSay($, value, arm, () => progress.step, () => runQueued($, value, arm, progress))
+}
+
+/**
+ * The rename, then the connect or the reconnect if one is queued, then the report. `progress` names the step it is on,
+ * for the not-done line of a step that throws.
+ */
+async function runQueued($: EngineInterface, value: Queued, arm: Arm, progress: { step: Step }): Promise<void> {
   $.ui.status(undefined)
   const reconnect = reconnects(value)
   if (value.rename) {
@@ -433,6 +574,14 @@ async function runQueued($: EngineInterface, value: Queued, arm: Arm): Promise<v
       const rest = value.connect ? '; nothing else ran, the Remote Control connect included' : reconnect ? '; nothing else ran, the Remote Control reconnect included' : ''
       await report($, { toast: `Session not renamed: ${why(err)}`, line: notDone(value, 'rename', `${why(err)}${rest}`) }, value.resume, arm)
       return
+    }
+    if (value.connect || reconnect) {
+      // The rename ran: a step that fails from here is the connect's or the reconnect's, and so is the owed line.
+      progress.step = reconnect ? 'reconnect' : 'connect'
+      if (!(await reowe($, arm, notDone(value, progress.step, RELOADED_FIRST)))) {
+        await standDown($, arm)
+        return
+      }
     }
     // #53: where no UserPromptSubmit reaches this plugin to carry the title, the rename it ran is the title (this
     // plugin's own command passes none of its own hooks).
@@ -454,9 +603,6 @@ async function runQueued($: EngineInterface, value: Queued, arm: Arm): Promise<v
 function reportJob($: EngineInterface, job: Job, toast: string, line: string): Promise<void> {
   return report($, { toast, line }, job.value.resume, job.arm)
 }
-
-/** A job's arm closed, for a step that threw before its report. */
-const closeJob = (job: Job): void => (job.arm === undefined ? undefined : closeArm(job.arm))
 
 /**
  * Connects under the Remote Control lock (rc-lock.ts), only on a "not connected" reading taken once
@@ -494,7 +640,33 @@ async function connectHeld($: EngineInterface, held: Held, job: Job, lead: strin
     await reportJob($, job, `${lead}Remote Control didn't connect: ${why(err)}`, notDone(job.value, job.step, why(err)))
     return
   }
-  $.clock.after(CHECK_MS, () => void checkConnected($, job, lead, taken.held).catch(() => closeJob(job)))
+  // The wait for the check: a reload in it loses the check, and the owed line says the command ran.
+  const waiting = notDone(job.value, job.step, 'the remote-control command ran, and the plugins reloaded before it checked whether this session connected; check with remote_control status')
+  if (!(await reowe($, job.arm, waiting))) {
+    await releaseLock($, taken.held)
+    if (job.arm !== undefined) await standDown($, job.arm)
+    return
+  }
+  $.clock.after(CHECK_MS, () => void checkJob($, job, () => checkConnected($, job, lead, taken.held), taken.held))
+}
+
+/**
+ * A job's step on a timer: it runs only while the job is still this module's (once a newer module's start sent its
+ * line, the lock goes back and nothing more runs), and one that throws sends its not-done line (orSay). A job with no
+ * arm only closes on a throw.
+ */
+async function checkJob($: EngineInterface, job: Job, run: () => Promise<void>, held: Held): Promise<void> {
+  const arm = job.arm
+  if (arm === undefined) {
+    await run().catch(() => undefined)
+    return
+  }
+  if (!(await stillOwed($, arm))) {
+    await releaseLock($, held)
+    await standDown($, arm)
+    return
+  }
+  await orSay($, job.value, arm, () => job.step, run, held)
 }
 
 /** Gives the lock back once the session reads connected, or once it has been held LOCK_HOLD_MS. */
@@ -563,6 +735,17 @@ async function reconnectNow($: EngineInterface, job: Job, lead: string): Promise
     await reportJob($, job, `${lead}Remote Control not reconnected: ${notTerminal}`, notDone(job.value, 'reconnect', notTerminal))
     return
   }
+  // The wait for the person's choice in the panel: a reload in it loses the looks, so nothing connects again on its own.
+  const waiting = notDone(
+    job.value,
+    'reconnect',
+    "the plugins reloaded while it waited for Disconnect this session in the Remote Control panel, so it won't connect again on its own; check with remote_control status",
+  )
+  if (!(await reowe($, job.arm, waiting))) {
+    await releaseLock($, held)
+    if (job.arm !== undefined) await standDown($, job.arm)
+    return
+  }
   // The disconnect: the panel opens, and the person chooses. The command's own answer comes when the panel
   // closes, so the looks below never wait on it; a refusal of it is kept for the next look.
   let refused: string | undefined
@@ -592,9 +775,9 @@ async function reconnectNow($: EngineInterface, job: Job, lead: string): Promise
       )
       return
     }
-    $.clock.after(DISCONNECT_LOOK_MS, () => void look().catch(() => closeJob(job)))
+    $.clock.after(DISCONNECT_LOOK_MS, () => void checkJob($, job, look, held))
   }
-  $.clock.after(DISCONNECT_LOOK_MS, () => void look().catch(() => closeJob(job)))
+  $.clock.after(DISCONNECT_LOOK_MS, () => void checkJob($, job, look, held))
 }
 
 /** #53: the shared partner code's two keys (classic.ts), in this plugin's own $.state, read and written here by name. */
@@ -655,6 +838,9 @@ export const register: Register = (on, options) => {
     // #67: the pause an idle step left running before a reload, its timer armed again for the time left.
     void rearmPause($)
     void noteServers($)
+    // The owed lines of actions a module before this one held when a plugin reload replaced it. Not awaited: a
+    // submitted prompt's turn starts only once this start has finished.
+    void sayOwed($).catch(() => undefined)
     return started
   })
 
@@ -807,8 +993,12 @@ export const register: Register = (on, options) => {
         return done
       }
       isArmed = true
-      // A step that throws before its report still closes its arm.
-      $.clock.after(TURN_END_MS, () => void runQueued($, value, arm).catch(() => closeArm(arm)))
+      // Its owed line, kept while the action is in this module's hands: a plugin reload before it reports loses the
+      // timer, and the next module's start sends the line (sayOwed). Not written: the action runs all the same.
+      armedCount += 1
+      const id = `${await $.clock.now()}-${armedCount}`
+      if (await owe($, id, notDone(value, firstStep(value), RELOADED_FIRST))) arm.owed = id
+      $.clock.after(TURN_END_MS, () => void startQueued($, value, arm))
       return done
     } finally {
       if (!isArmed) closeArm(arm)

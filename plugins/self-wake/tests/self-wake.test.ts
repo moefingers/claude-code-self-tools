@@ -1,11 +1,11 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { GO_IDLE, idleWords, WHY_IDLE } from '../hooks/at-idle'
-
-/** The paragraph every queuing tool's description ended with before the confirmation, which no description says now. */
-const OLD_IDLE = 'go idle at once: end your turn, and do nothing more until it has run'
+import { GO_IDLE, wakeWords, WHY_IDLE } from '../hooks/at-idle'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { readWakeMarker, WAKE_REMOVED, wakeMarker, wakePath, wakeRemoveScript } from '../hooks/machine'
+
+/** The paragraph every queuing tool's description once ended with, which no description says now. */
+const OLD_IDLE = 'go idle at once: end your turn, and do nothing more until it has run'
 
 /** #126: what the `claude --cloud` start check's run answers in a test: its word, or a refused run. */
 type CloudAnswer = 'cloud' | 'session' | 'unknown' | 'fails'
@@ -60,8 +60,9 @@ test('a wake-up fires its minutes after the turn ends, once', async ($, on) => {
   await $.session.start(start)
 
   const queued = await $.tool.call({ tool: WAKE, minutes: 1, note: 'check the deploy' })
-  // One line: what is queued, and the exact message to go idle until.
-  expect(queued.result).toBe('Queued: a wake-up 1 minute after this turn ends. Go idle until «Wake-up: check the deploy».')
+  // One line: what is armed, to end this turn now, and the exact message that will come; never to end every turn.
+  expect(queued.result).toBe('Queued: a wake-up 1 minute after this turn ends. End this turn now; it arrives as «Wake-up: check the deploy».')
+  expect(queued.result).not.toContain('Go idle')
   // Not armed until the turn ends.
   await clock.advance(2 * MINUTE)
   expect(prompts).toEqual([])
@@ -79,7 +80,7 @@ test('minutes are brought within 1 to 1440, and a wake-up needs a number and a n
   engine(on)
   await $.session.start(start)
 
-  expect((await $.tool.call({ tool: WAKE, minutes: 0, note: 'a' })).result).toMatch(/^Queued: a wake-up 1 minute after this turn ends \(0 is outside 1 to 1440\)\. Go idle until «Wake-up: a»\./)
+  expect((await $.tool.call({ tool: WAKE, minutes: 0, note: 'a' })).result).toMatch(/^Queued: a wake-up 1 minute after this turn ends \(0 is outside 1 to 1440\)\. End this turn now; it arrives as «Wake-up: a»\./)
   expect((await $.tool.call({ tool: WAKE, minutes: 5000, note: 'a' })).result).toMatch(/^Queued: a wake-up 1440 minutes after this turn ends \(5000 is outside/)
   expect((await $.tool.call({ tool: WAKE, minutes: 'soon', note: 'a' })).deny).toMatch(/minutes/)
   expect((await $.tool.call({ tool: WAKE, minutes: 5, note: '  ' })).deny).toMatch(/note/)
@@ -90,7 +91,7 @@ test('#67: a wake-up in seconds fires that many seconds after the turn ends, onc
   await $.session.start(start)
 
   const queued = await $.tool.call({ tool: WAKE, seconds: 100, note: 'resume from your last turn' })
-  expect(queued.result).toBe('Queued: a wake-up 100 seconds after this turn ends. Go idle until «Wake-up: resume from your last turn».')
+  expect(queued.result).toBe('Queued: a wake-up 100 seconds after this turn ends. End this turn now; it arrives as «Wake-up: resume from your last turn».')
   await $.turn.complete({ ...answered, turnId: 't1' })
   await clock.advance(99 * 1000)
   expect(prompts).toEqual([])
@@ -115,16 +116,20 @@ test('#67: seconds are brought within 30 to 86400; minutes and seconds together 
   expect((await $.tool.call({ tool: WAKE, minutes: null, seconds: null, note: 'a' })).deny).toBe('`minutes` is a number from 1 to 1440, or give `seconds` (30 to 86400).')
 })
 
-test("wake_after's description says how to give seconds, and ends with the one instruction: go idle until its own wake-up message", async ($, on) => {
+test("H1: wake_after's description ends with words of its own: end this turn only, the wake-up arrives as its own message, handle what comes meanwhile; never end every turn", async ($, on) => {
   const { described } = engine(on)
   await $.session.start(start)
   const said = described.get('wake_after') ?? ''
   expect(said).toContain('`seconds` (30 to 86400, for a wait of under a few minutes)')
   // Never a second timer beside the one a plugin keeps after an interruption (#67).
   expect(said).toContain('not when a message says another plugin keeps the timer for you')
-  // Its confirmation is the message it sends itself, named exactly.
-  expect(said.endsWith(idleWords('Wake-up: <note>'))).toBe(true)
-  expect(said.endsWith('Go idle and end every turn until you see «Wake-up: <note>» confirming it.')).toBe(true)
+  // A timer later turns don't hold back, for up to a day: the session ends this turn only, and handles what comes.
+  expect(said.endsWith(wakeWords('Wake-up: <note>'))).toBe(true)
+  expect(said.endsWith(
+    'End this turn now: the wait starts when it ends. The wake-up arrives as «Wake-up: <note>»; handle anything that arrives meanwhile, and call cancel_wake if the answer comes first.',
+  )).toBe(true)
+  expect(said).not.toContain(GO_IDLE)
+  expect(said).not.toContain('end every turn')
   expect(said).not.toContain(OLD_IDLE)
   expect(said).not.toContain(WHY_IDLE)
   // cancel_wake queues nothing: it takes the wake-up back at once.

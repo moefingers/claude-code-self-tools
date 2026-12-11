@@ -1,13 +1,13 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { AgentInfo, AgentStatus, On } from 'claude-code'
 import { idleWords } from '../hooks/at-idle'
+import { wakeMarker } from '../hooks/machine'
 
 /** The confirmation, word for word: the start of the row a resumed session reads. */
 const EXITED = 'self-exit: exited. You may continue.'
 
 /** The not-done line when a turn started before the exit ran, as a turn of its own. */
 const TURN_FIRST = 'self-exit: not exited (a new turn started before it ran). You may continue. The session goes on; call exit_after_turn again when the work is done.'
-import { wakeMarker } from '../hooks/machine'
 
 const TOOL = 'mcp__self-exit__exit_after_turn'
 const HOUR = 60 * 60 * 1000
@@ -78,6 +78,13 @@ type Options = {
   cronList?: 'answers' | 'fails' | 'garbled'
   /** What the probe prints, or that it fails. */
   probe?: string | 'fails'
+  /**
+   * A plugin's prompt starts its own turn, as Claude Code's does once it enters: the test hands the kit's turn start
+   * (the kit doesn't start one on its own). Not awaited, as the engine runs that turn after the submit returns.
+   */
+  turnOf?: (text: string) => Promise<unknown>
+  /** The store can't read the owed line: its read throws. */
+  owedReadFails?: boolean
 }
 
 /**
@@ -101,7 +108,10 @@ const listed = (a: { description: string; status: AgentStatus }, i: number): Age
 })
 
 /** The engine beneath the plugin: its agents, crons and machine, and the commands, rows, lines and files it was asked for. */
-function engine(on: On, { exit = 'exits', agents = [], env = {}, id = ID, crons = [], cronCheck = 'allow', cronList = 'answers', probe = probeOf() }: Options = {}) {
+function engine(
+  on: On,
+  { exit = 'exits', agents = [], env = {}, id = ID, crons = [], cronCheck = 'allow', cronList = 'answers', probe = probeOf(), turnOf, owedReadFails = false }: Options = {},
+) {
   const commands: string[] = []
   const prompts: string[] = []
   const toasts: string[] = []
@@ -118,6 +128,10 @@ function engine(on: On, { exit = 'exits', agents = [], env = {}, id = ID, crons 
   const clock = mock.clock(on, { now: 1_000_000 })
   const session = mock.session(on)
   mock.env(on, env)
+  on('state.get', async (_, e, next) => {
+    if (owedReadFails && (e as { key?: unknown }).key === 'owed') throw new Error('the store is unreadable')
+    return next(e)
+  })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: id }))
   on('tool.list', () => ({ value: world.wake === undefined ? [] : [{ name: 'mcp__self-wake__wake_after', description: 'Wakes this session later.', mcp: true }] }))
@@ -165,6 +179,7 @@ function engine(on: On, { exit = 'exits', agents = [], env = {}, id = ID, crons 
   })
   on('prompt.submit', (_, e) => {
     prompts.push(e.text)
+    if (turnOf !== undefined) void turnOf(e.text)
     return { text: e.text }
   })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
@@ -295,6 +310,66 @@ test('a message that starts a turn before the exit has run cancels it, and the n
   expect(toasts.some(t => /Exit cancelled: a new turn started/.test(t))).toBe(true)
   expect(prompts).toEqual([TURN_FIRST])
   expect(JSON.stringify(session.appended())).not.toMatch(/asked to end here/)
+})
+
+test("M1: a blocker that stops the exit sends one line: that line's own turn finds nothing armed, and says nothing more", async ($, on) => {
+  const { commands, prompts, toasts, world, clock } = engine(on, { env: ELSEWHERE, turnOf: text => $.turn.start({ text, turnId: 't-line' }) })
+  await $.session.start(start)
+
+  expect((await $.tool.call({ tool: TOOL, reason: 'Done.' })).deny).toBeUndefined()
+  world.crons = [CRON]
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  await clock.settle()
+  expect(commands).toEqual([])
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-exit: not exited \(cron 7f3a9c21 /)
+  expect(toasts.some(t => /a new turn started/.test(t))).toBe(false)
+})
+
+test('M4: a plugin reload between the arm and the exit: the new load says it did not run, once, writes the marker done, and the replaced step stands down', async ($, on) => {
+  const { commands, prompts, session, writes, clock } = engine(on, { env: ELSEWHERE })
+  await $.session.start(start)
+
+  await $.tool.call({ tool: TOOL, reason: 'Done.' })
+  await $.turn.complete(answered)
+  // The reload: the new load's start, before the half second is up (the replaced module's timer stands for the step it held).
+  await $.session.start(start)
+  await clock.settle()
+  await clock.advance(1000)
+  expect(commands).toEqual([])
+  expect(prompts).toEqual(['self-exit: not exited (the plugins reloaded before it ran). You may continue. The session goes on; call exit_after_turn again when the work is done.'])
+  expect(marks(writes)).toEqual(['exit', 'exit', 'done'])
+  expect(JSON.stringify(session.appended())).not.toMatch(/asked to end here/)
+})
+
+test('M4: a start with nothing owed says nothing, and an exit that ran leaves nothing owed for a later start', async ($, on) => {
+  const { commands, prompts, clock } = engine(on)
+  await $.session.start(start)
+  await $.session.start(start)
+  await clock.settle()
+  expect(prompts).toEqual([])
+
+  await $.tool.call({ tool: TOOL, reason: 'Done.' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(commands).toEqual(['exit'])
+  await $.session.start(start)
+  await clock.settle()
+  expect(prompts).toEqual([])
+})
+
+test('M3: a throw before /exit runs (the store unreadable) still ends with the not-done line, and the marker says done', async ($, on) => {
+  const { commands, prompts, writes, clock } = engine(on, { env: ELSEWHERE, owedReadFails: true })
+  await $.session.start(start)
+
+  await $.tool.call({ tool: TOOL, reason: 'Done.' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(commands).toEqual([])
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-exit: not exited \(the exit failed: .*unreadable.*\)\. You may continue\. The session goes on\.$/)
+  expect(marks(writes)).toEqual(['exit', 'exit', 'done'])
 })
 
 test("a subagent's turn, starting or ending, leaves the queued exit alone", async ($, on) => {

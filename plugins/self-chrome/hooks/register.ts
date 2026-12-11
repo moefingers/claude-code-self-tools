@@ -27,8 +27,8 @@
 //    confirmation (RECONNECTED), `resume` after it, or its not-done line when it can't run.
 // The rules are in chrome.ts, pure; this file runs them. It hooks no event Claude Code's built-in guard passes over.
 import type { EngineInterface, Register } from 'claude-code'
-import type { Queued } from '../types'
-import { followedBy, idleWords } from './at-idle'
+import type { Owed, Queued } from '../types'
+import { followedBy, idleWords, RELOADED_FIRST } from './at-idle'
 import {
   accountFolders,
   accountMatch,
@@ -107,6 +107,7 @@ import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './updat
 const TOOL = 'mcp__self-chrome__chrome_ensure'
 const queued = { plugin: 'self-chrome', key: 'queued' } as const
 const reconnects = { plugin: 'self-chrome', key: 'reconnects' } as const
+const owedRef = { plugin: 'self-chrome', key: 'owed' } as const
 
 /** How long a look's script may take on Windows: Get-CimInstance can be slow on a loaded machine. */
 const LOOK_MS = 30_000
@@ -137,8 +138,11 @@ let alsoOpenSetting: readonly unknown[] = []
 // is held or logged.
 
 type Typed = { entered: boolean; arms: Set<Arm> }
-/** One reconnect armed at a turn's end: stale once a person's prompt that marked it entered, or while one in flight holds it. */
-type Arm = { sure: boolean; marks: Set<Typed> }
+/**
+ * One reconnect armed at a turn's end: stale once a person's prompt that marked it entered, or while one in flight holds
+ * it. `owed`: the id of its owed line in session state (see Owed), once that is written.
+ */
+type Arm = { sure: boolean; marks: Set<Typed>; owed?: string }
 /** The reconnects armed and not yet reported. */
 const openArms = new Set<Arm>()
 /** The main-loop turns a person's prompt was typed over, each with those prompts. Emptied at each main-loop turn's end. */
@@ -863,6 +867,106 @@ async function send($: EngineInterface, said: string): Promise<void> {
   await tellModel($, said)
 }
 
+/**
+ * The owed lines (Owed): from a reconnect's arm at the turn's end until its report, it lives in this module's memory,
+ * its timer with it, which a plugin reload replaces. So its not-done line waits in session state meanwhile, and a newer
+ * module's start sends each line it finds, marking it `said` (sayOwed). The module holding the reconnect takes its line
+ * back as it reports, and runs nothing, says nothing, at a line marked `said`. A line that is gone was wiped by a /clear
+ * or a /resume: the reconnect goes on and reports as it would have.
+ */
+
+/** This module's own count of the reconnects it armed, for each owed line's id. */
+let armedCount = 0
+
+/**
+ * Changes the owed lines with a compare-and-set, three tries: `change` answers the list as it should be, the same list
+ * when nothing changes. Answers the list as it was before the change, or undefined when every try lost to another write.
+ */
+async function changeOwed($: EngineInterface, change: (list: readonly Owed[]) => readonly Owed[]): Promise<readonly Owed[] | undefined> {
+  for (let tries = 0; tries < 3; tries += 1) {
+    const held = await $.state.get(owedRef)
+    const before = held.value ?? []
+    const after = change(before)
+    if (after === before) return before
+    if ((await $.state.set(owedRef, after.length === 0 ? null : [...after], { ifVersion: held.version })).isSet) return before
+  }
+  return undefined
+}
+
+/** Whether the owed lines mark a reconnect's line `said`: a newer module's start sent it. */
+const isSaid = (list: readonly Owed[], id: string): boolean => list.some(o => o.id === id && o.said === true)
+
+/** Writes an armed reconnect's owed line; whether it was written. */
+async function owe($: EngineInterface, id: string, line: string): Promise<boolean> {
+  try {
+    const at = await $.clock.now()
+    return (await changeOwed($, list => [...list.filter(o => o.id !== id), { id, line, at }])) !== undefined
+  } catch {
+    return false
+  }
+}
+
+/** Whether a reconnect is still this module's to run and report: false once a newer module's start sent its line. */
+async function stillOwed($: EngineInterface, arm: Arm): Promise<boolean> {
+  const id = arm.owed
+  if (id === undefined) return true
+  try {
+    return !isSaid((await $.state.get(owedRef)).value ?? [], id)
+  } catch {
+    return true
+  }
+}
+
+/** Takes a reconnect's owed line out, to report here or as it stops; false when it was marked `said`. */
+async function takeOwed($: EngineInterface, id: string): Promise<boolean> {
+  try {
+    const before = await changeOwed($, list => (list.some(o => o.id === id) ? list.filter(o => o.id !== id) : list))
+    return before === undefined || !isSaid(before, id)
+  } catch {
+    return true
+  }
+}
+
+/**
+ * At a module's start: the owed lines a module before it left, the reconnects it held lost with it (a plugin reload).
+ * Each is sent as a turn of its own, so the session waiting for the reconnect's confirmation goes on; one that can't be
+ * sent is left as a note. No resume follows: the reconnect didn't run. Each is kept, marked `said`, until a module still
+ * holding it stops or the next start; lines an earlier start marked are dropped.
+ */
+async function sayOwed($: EngineInterface): Promise<void> {
+  const before = await changeOwed($, list => (list.length === 0 ? list : list.filter(o => o.said !== true).map(o => ({ ...o, said: true as const }))))
+  for (const owed of before ?? []) {
+    if (owed.said === true) continue
+    $.ui.toast(`Claude in Chrome: a queued reconnect was lost to a plugin reload. ${owed.line}`)
+    await send($, owed.line)
+  }
+}
+
+/**
+ * At the turn's end, once the timer fires: the reconnect runs only while its owed line is still this module's (marked
+ * `said`, a newer module's start sent it, and nothing runs). One that throws before its report sends its not-done line.
+ */
+async function startReconnect($: EngineInterface, value: Queued, arm: Arm): Promise<void> {
+  if (!(await stillOwed($, arm))) {
+    closeArm(arm)
+    if (arm.owed !== undefined) await takeOwed($, arm.owed)
+    return
+  }
+  try {
+    await reconnectNow($, value, arm)
+  } catch (err) {
+    if (!openArms.has(arm)) return
+    try {
+      if (arm.owed === undefined || (await takeOwed($, arm.owed))) {
+        $.ui.toast(`Claude in Chrome reconnect failed: ${why(err)}`)
+        await send($, followedBy(notReconnected(`it failed: ${why(err)}`), 'Resume', value.resume))
+      }
+    } finally {
+      closeArm(arm)
+    }
+  }
+}
+
 /** What the person's message after the arm makes the confirmation's turn say: that message comes first. */
 const STALE = "The person's message came after the reconnect was queued: answer it first."
 /** The person's toast for it, when there is a resume, which follows only as what was asked. */
@@ -900,6 +1004,8 @@ async function reconnectNow($: EngineInterface, value: Queued, arm: Arm): Promis
       toast = `Claude in Chrome reconnect didn't run: ${why(err)}.`
       line = notReconnected(why(err))
     }
+    // Its owed line, taken to speak for the reconnect here: marked `said`, a newer module's start spoke for it.
+    if (arm.owed !== undefined && !(await takeOwed($, arm.owed))) return
     $.ui.toast(toast)
     const isAfterPerson = isStale(arm)
     if (isAfterPerson && value.resume !== undefined) $.ui.toast(STALE_TOAST)
@@ -947,6 +1053,9 @@ export const register: Register = (on, options) => {
       isDeferred: false,
     })
     loadUpdateCheck($)
+    // The owed lines of reconnects a module before this one held when a plugin reload replaced it. Not awaited: a
+    // submitted prompt's turn starts only once this start has finished.
+    void sayOwed($).catch(() => undefined)
     return started
   })
 
@@ -988,7 +1097,12 @@ export const register: Register = (on, options) => {
         return done
       }
       isArmed = true
-      $.clock.after(TURN_END_MS, () => void reconnectNow($, value, arm))
+      // Its owed line, kept while the reconnect is in this module's hands: a plugin reload before it reports loses the
+      // timer, and the next module's start sends the line (sayOwed). Not written: the reconnect runs all the same.
+      armedCount += 1
+      const id = `${await $.clock.now()}-${armedCount}`
+      if (await owe($, id, notReconnected(RELOADED_FIRST))) arm.owed = id
+      $.clock.after(TURN_END_MS, () => void startReconnect($, value, arm))
       return done
     } finally {
       if (!isArmed) closeArm(arm)

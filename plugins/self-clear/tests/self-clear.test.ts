@@ -18,6 +18,13 @@ type Options = {
   agents?: { description: string; status: AgentStatus }[]
   /** Why the engine drops a prompt a plugin submits; left out, it enters. */
   dropped?: string
+  /**
+   * A plugin's prompt starts its own turn, as Claude Code's does once it enters: the test hands the kit's turn start
+   * (the kit doesn't start one on its own). Not awaited, as the engine runs that turn after the submit returns.
+   */
+  turnOf?: (text: string) => Promise<unknown>
+  /** The store can't read the owed line: its read throws. */
+  owedReadFails?: boolean
 }
 
 /**
@@ -41,7 +48,7 @@ const listed = (a: { description: string; status: AgentStatus }, i: number): Age
 })
 
 /** The engine beneath the plugin: its session id, its agents, and the commands and prompts it was asked for. */
-function engine(on: On, { clear = 'clears', agents = [], dropped }: Options = {}) {
+function engine(on: On, { clear = 'clears', agents = [], dropped, turnOf, owedReadFails = false }: Options = {}) {
   const commands: string[] = []
   const prompts: string[] = []
   const toasts: string[] = []
@@ -49,6 +56,10 @@ function engine(on: On, { clear = 'clears', agents = [], dropped }: Options = {}
   const world = { id: 'session-1', agents }
   const clock = mock.clock(on)
   const session = mock.session(on)
+  on('state.get', async (_, e, next) => {
+    if (owedReadFails && (e as { key?: unknown }).key === 'owed') throw new Error('the store is unreadable')
+    return next(e)
+  })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: world.id }))
   on('tool.register', (_, e) => {
@@ -66,6 +77,7 @@ function engine(on: On, { clear = 'clears', agents = [], dropped }: Options = {}
   on('prompt.submit', (_, e) => {
     if (dropped !== undefined) return { drop: dropped }
     prompts.push(e.text)
+    if (turnOf !== undefined) void turnOf(e.text)
     return { text: e.text }
   })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
@@ -244,6 +256,66 @@ test('a message that starts a turn before the clear has run cancels it, and the 
   expect(commands).toEqual([])
   expect(toasts.some(t => /Clear cancelled: a new turn started/.test(t))).toBe(true)
   expect(prompts).toEqual([TURN_FIRST])
+})
+
+test("M1: a subagent that stops the clear sends one line: that line's own turn finds nothing armed, and says nothing more", async ($, on) => {
+  const { commands, prompts, toasts, world, clock } = engine(on, { turnOf: text => $.turn.start({ text, turnId: 't-line' }) })
+  await $.session.start(start)
+
+  await $.tool.call({ tool: TOOL, why: 'complete', handoff: 'Go on.' })
+  // A subagent starts before the clear runs: its stop sends the not-done line, whose prompt starts a turn.
+  world.agents = [{ description: 'Lint', status: 'pending' }]
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  await clock.settle()
+  expect(commands).toEqual([])
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-clear: not cleared \(a subagent is still running \(Lint\), .+\)\. You may continue\./)
+  expect(toasts.some(t => /a new turn started/.test(t))).toBe(false)
+})
+
+test('M4: a plugin reload between the arm and the clear: the new load says it did not run, once, and the replaced step stands down', async ($, on) => {
+  const { commands, prompts, clock } = engine(on)
+  await $.session.start(start)
+
+  await $.tool.call({ tool: TOOL, why: 'complete', handoff: 'Go on.' })
+  await $.turn.complete(answered)
+  // The reload: the new load's start, before the half second is up (the replaced module's timer stands for the step it held).
+  await $.session.start(start)
+  await clock.settle()
+  await clock.advance(1000)
+  expect(commands).toEqual([])
+  expect(prompts).toEqual([
+    'self-clear: not cleared (the plugins reloaded before it ran). You may continue. The conversation is as it was; call clear_after_turn again at the next break.',
+  ])
+})
+
+test('M4: a start with nothing owed says nothing, and a clear that ran leaves nothing owed for a later start', async ($, on) => {
+  const { commands, prompts, clock } = engine(on)
+  await $.session.start(start)
+  await $.session.start(start)
+  await clock.settle()
+  expect(prompts).toEqual([])
+
+  await $.tool.call({ tool: TOOL, why: 'complete', handoff: 'Go on.' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(commands).toEqual(['clear'])
+  await $.session.start(start)
+  await clock.settle()
+  expect(prompts).toEqual([`${CLEARED} Handoff: Go on.`])
+})
+
+test('a throw before /clear runs (the store unreadable) still ends with the not-done line', async ($, on) => {
+  const { commands, prompts, clock } = engine(on, { owedReadFails: true })
+  await $.session.start(start)
+
+  await $.tool.call({ tool: TOOL, why: 'complete', handoff: 'Go on.' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(commands).toEqual([])
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-clear: not cleared \(the clear failed: .*unreadable.*\)\. You may continue\. The conversation is as it was\.$/)
 })
 
 test("a subagent's turn, starting or ending, leaves the queued clear alone", async ($, on) => {

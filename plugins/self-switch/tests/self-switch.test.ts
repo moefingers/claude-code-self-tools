@@ -685,6 +685,65 @@ describe('transports', () => {
     expect(runs.some(r => r.kind === 'git' && r.argv.includes('status'))).toBe(false)
   })
 
+  test("M3: in place, a ticket the store refuses takes the switch back: no /resume, and one not-done line says the row above doesn't stand", async ($, on) => {
+    const { commands, prompts, session, kinds, clock } = engine(on, { storeFails: key => key === 'switches' })
+    await $.session.start(start)
+    await switchNow($, clock)
+    await clock.advance(10_000)
+    // The row was written before the ticket; the command never ran.
+    expect(texts(session).some(t => t.startsWith(switched()))).toBe(true)
+    expect(commands).toEqual([])
+    // The claim is released, as any switch taken back releases it.
+    expect(kinds()).toContain('release')
+    expect(submitted(prompts)).toEqual([
+      `${notSwitched()}its ticket couldn't be kept (the store could not be written), so the row above that says it switched doesn't stand). ${MAY_CONTINUE}`,
+    ])
+  })
+
+  test('M4: a plugin reload between the arm and the run: the new module\'s start sends the not-done line, and the old run stands down silently', async ($, on) => {
+    const { commands, prompts, session, toasts, kinds, clock } = engine(on)
+    await $.session.start(start)
+    const queued = await $.tool.call(call)
+    expect(queued.deny).toBeUndefined()
+    await $.turn.complete(answered)
+    // The reload's new module starts before the half-second beat: it finds the switch's owed line, and sends it.
+    await $.session.start(start)
+    await clock.settle()
+    expect(submitted(prompts)).toEqual([`${notSwitched()}the plugins reloaded before it ran). ${MAY_CONTINUE}`])
+    expect(toasts).toContain("Switch didn't run: the plugins reloaded before it ran.")
+    // The old run (alive here, as no reload kills it in the kit) finds its line taken: it takes the switch back, saying nothing more.
+    await clock.advance(10_000)
+    expect(commands).toEqual([])
+    expect(texts(session).some(t => t.startsWith(switched()))).toBe(false)
+    expect(kinds()).toContain('release')
+    expect(submitted(prompts)).toHaveLength(1)
+  })
+
+  test('M4: a switch that runs owes nothing after: a later start sends no line', async ($, on) => {
+    const { prompts, commands, clock } = engine(on)
+    await $.session.start(start)
+    await switchNow($, clock)
+    expect(commands).toEqual([{ command: 'resume', args: T }])
+    await $.session.start(start)
+    await clock.advance(1000)
+    expect(submitted(prompts).some(p => p.includes('the plugins reloaded before it ran'))).toBe(false)
+  })
+
+  test('M3: across projects, a ticket the store refuses takes the switch back: no /exit, and one not-done line after the row', async ($, on) => {
+    const { commands, prompts, session, clock } = engine(on, {
+      probe: machine(elsewhere),
+      store: { [`alive:${T}`]: { at: NOW - HOUR, folder: ELSEWHERE, project: 'C--work-other' } },
+      storeFails: key => key === 'switches',
+    })
+    await $.session.start(start)
+    await switchNow($, clock)
+    await clock.advance(10_000)
+    expect(texts(session).some(t => t.startsWith(switched()))).toBe(true)
+    expect(commands).toEqual([])
+    expect(submitted(prompts)).toHaveLength(1)
+    expect(submitted(prompts)[0]).toContain(`${notSwitched()}its ticket couldn't be kept (the store could not be written), so the row above that says it switched doesn't stand)`)
+  })
+
   test("in this pane's slot, only when its script has the shipped hash: a record, then /exit", async ($, on) => {
     const { runs, commands, writes, kinds, clock } = engine(on, {
       probe: machine(p => (elsewhere(p), inSlot(p))),

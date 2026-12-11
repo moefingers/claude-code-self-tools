@@ -10,8 +10,15 @@ const CONFIRMED = 'self-compact: compacted. You may continue.'
 /** What the summarizer is asked for `keep`: those words, then to end the summary with the wait for the confirmation. */
 const kept = (keep: string) => `${keep}\n\nEnd the summary with this line, word for word: Go idle and end every turn until you see «${CONFIRMED}» confirming it.`
 
-/** The engine beneath the plugin: what it answers, and the compactions, prompts and notes it was asked for. */
-function engine(on: On, { skip, rejectFirst = false, refuse }: { skip?: string; rejectFirst?: boolean; refuse?: string } = {}) {
+/**
+ * The engine beneath the plugin: what it answers, and the compactions, prompts and notes it was asked for. `rejects`:
+ * how many compactions it refuses first, as it does while it still counts a turn as running (`rejectFirst`: one).
+ * `refuse`: it drops the plugin's prompts; `dropPerson`: the person's, as a UserPromptSubmit hook may.
+ */
+function engine(
+  on: On,
+  { skip, rejectFirst = false, rejects = rejectFirst ? 1 : 0, refuse, dropPerson }: { skip?: string; rejectFirst?: boolean; rejects?: number; refuse?: string; dropPerson?: string } = {},
+) {
   const compactions: (string | undefined)[] = []
   const described: string[] = []
   const prompts: string[] = []
@@ -24,19 +31,21 @@ function engine(on: On, { skip, rejectFirst = false, refuse }: { skip?: string; 
     toasts.push(String(e.text))
     return { value: undefined }
   })
-  let rejected = !rejectFirst
+  let toReject = rejects
   on('session.compact', (_, e) => {
     // As the engine does while it still counts a turn as running.
-    if (!rejected) {
-      rejected = true
+    if (toReject > 0) {
+      toReject -= 1
       throw new Error('a turn is running; the conversation compacts between turns')
     }
     compactions.push(e.instructions)
     return skip === undefined ? { messages: [{ role: 'user', text: 'The summary.', toolUses: [] }] } : { skip }
   })
   on('prompt.submit', (_, e) => {
-    // `refuse`: the engine drops the plugin's prompt, as a hook above may.
-    if (refuse !== undefined) return { drop: refuse }
+    const isPerson = e.origin?.kind === 'composer' || e.origin?.kind === 'bridge'
+    // `dropPerson`: the person's prompt, dropped beneath; `refuse`: the plugin's own, as a hook above may.
+    if (isPerson && dropPerson !== undefined) return { drop: dropPerson }
+    if (!isPerson && refuse !== undefined) return { drop: refuse }
     prompts.push(e.text)
     return { text: e.text }
   })
@@ -206,4 +215,113 @@ test("the owner's ask: the description ends with one instruction, to go idle unt
   expect(said.endsWith(idleWords(CONFIRMED))).toBe(true)
   expect(said.endsWith('Go idle and end every turn until you see «self-compact: compacted. You may continue.» confirming it.')).toBe(true)
   expect(said).not.toContain('go idle at once')
+})
+
+const start = { cwd: '/', surface: 'terminal', isInteractive: true } as const
+const answered = { ...ended, isAborted: false, reason: 'answer' } as const
+
+/** A prompt the person typed at the terminal (or, `bridge`, from the app): over the running turn `over`, else while idle. */
+const typed = (text: string, over?: string, kind: 'composer' | 'bridge' = 'composer') => ({ text, wait: false, origin: { kind }, ...(over === undefined ? {} : { turnId: over }) })
+
+/** The confirmation's turn when the person's message came after the call: that message first, the resume only as what was asked. */
+const personFirst = (resume?: string) =>
+  `${CONFIRMED} The person's message came after the compaction was queued: answer it first.${resume === undefined ? '' : ` The resume you gave was: ${resume}`}`
+
+test("M2: a message the person typed during the turn runs on the compacted conversation first; the confirmation's turn says to answer it first, the resume never as `Resume:`", async ($, on) => {
+  const { compactions, prompts, clock } = engine(on)
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, keep: 'the PR queue', resume: 'Go on with X.' })
+  await $.prompt.submit(typed("stop, don't do X", 't1'))
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(compactions).toEqual([kept('the PR queue')])
+  expect(prompts).toEqual(["stop, don't do X", personFirst('Go on with X.')])
+  expect(prompts.some(p => p.includes('Resume: Go on with X.'))).toBe(false)
+})
+
+test("M2: with 'idle', the person's message after the turn's end, before the compaction ran, is answered first too, from the app as from the terminal; with no resume, the line still says so", async ($, on) => {
+  const { prompts, clock } = engine(on)
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, keep: 'the PR queue', when: 'idle' })
+  await $.turn.complete(answered)
+  await $.prompt.submit(typed('wait', undefined, 'bridge'))
+  await clock.advance(1000)
+  expect(prompts).toEqual(['wait', personFirst()])
+})
+
+test("M2: a task's notification first, not the person's message: the resume goes as `Resume:`", async ($, on) => {
+  const { prompts, clock } = engine(on)
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, keep: 'the PR queue', resume: 'Run the tests.', when: 'idle' })
+  await $.turn.complete(answered)
+  await $.prompt.submit({ text: '<task-notification>done</task-notification>', wait: false, origin: { kind: 'task-notification' } })
+  await clock.advance(1000)
+  expect(prompts.at(-1)).toBe(`${CONFIRMED} Resume: Run the tests.`)
+})
+
+test("M2: a person's prompt a hook drops leaves no mark", async ($, on) => {
+  // The engine drops the person's prompt, as a UserPromptSubmit hook may.
+  const { prompts, clock } = engine(on, { dropPerson: 'blocked' })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, keep: 'the PR queue', resume: 'Go on with X.' })
+  expect((await $.prompt.submit(typed('blocked one', 't1'))).drop).toBe('blocked')
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(prompts).toEqual([`${CONFIRMED} Resume: Go on with X.`])
+})
+
+test("M2: a compaction put off to a later turn's end by the person's message keeps the mark: that turn's confirmation answers it first", async ($, on) => {
+  // Both attempts at the first turn's end are refused: the person's message took the session.
+  const { compactions, prompts, clock } = engine(on, { rejects: 2 })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, keep: 'the PR queue', resume: 'Go on with X.' })
+  await $.turn.complete(answered)
+  await $.prompt.submit(typed('one more thing'))
+  await clock.advance(1000)
+  expect(compactions).toEqual([])
+  // The person's turn ends: the compaction runs, and its line answers that message first.
+  await $.turn.complete({ ...answered, turnId: 't2' })
+  await clock.advance(1000)
+  expect(compactions).toEqual([kept('the PR queue')])
+  expect(prompts).toEqual(['one more thing', personFirst('Go on with X.')])
+})
+
+test('M4: a plugin reload while an idle compaction waits on the timer: the module it starts sends the not-done line, once, and the old timer stands down', async ($, on) => {
+  const { compactions, prompts, clock } = engine(on)
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, keep: 'the PR queue', resume: 'Go on.', when: 'idle' })
+  await $.turn.complete(answered)
+  // The session.start of the module the reload starts, before the old one's timer fires.
+  await $.session.start(start)
+  await clock.advance(1000)
+  expect(prompts).toEqual(['self-compact: not compacted (the plugins reloaded before it ran). You may continue.'])
+  expect(compactions).toEqual([])
+  // Said once: a later start finds nothing owed.
+  await $.session.start(start)
+  await clock.advance(1000)
+  expect(prompts).toHaveLength(1)
+})
+
+test('M4: a reload during the retry beat between turns: the not-done line, once, and no compaction', async ($, on) => {
+  const { compactions, prompts, clock } = engine(on, { rejectFirst: true })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, keep: 'the PR queue' })
+  await $.turn.complete(answered)
+  await clock.advance(0)
+  await $.session.start(start)
+  await clock.advance(1000)
+  expect(prompts).toEqual(['self-compact: not compacted (the plugins reloaded before it ran). You may continue.'])
+  expect(compactions).toEqual([])
+})
+
+test('M4: an idle compaction that runs takes its owed line, so no later start sends one', async ($, on) => {
+  const { compactions, prompts, clock } = engine(on)
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, keep: 'the PR queue', when: 'idle' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(compactions).toEqual([kept('the PR queue')])
+  await $.session.start(start)
+  await clock.advance(1000)
+  expect(prompts).toEqual([CONFIRMED])
 })

@@ -106,7 +106,7 @@
 // (its toast, its claim's release, its first prompt) is never taken up there (cloud-start.ts).
 import type { EngineInterface, Register } from 'claude-code'
 import type { Queued, Restart } from '../types'
-import { confirmation, followedBy, idleWords, notDoneLine, queuedLine } from './at-idle'
+import { confirmation, followedBy, idleWords, notDoneLine, queuedLine, RELOADED_FIRST } from './at-idle'
 import { configureCloudStart, isCloudStart } from './cloud-start'
 import { go } from './go'
 import { launch as buildLaunch, parseLaunch, powershellPath, RELEASED, releaseScript, SESSION_ID, stateFolder, SYSTEM_ROOT } from './launcher'
@@ -119,6 +119,8 @@ import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './updat
 const queued = { plugin: 'self-restart', key: 'queued' } as const
 const folder = { plugin: 'self-restart', key: 'folder' } as const
 const cancelsKey = { plugin: 'self-restart', key: 'cancels' } as const
+/** The not-done line a restart armed in memory owes while its run is under way (types: OwedLine). */
+const owedKey = { plugin: 'self-restart', key: 'owedLine' } as const
 /** The session's kept custom title: self-remote-control's own value, read here and never written (any plugin reads any value). */
 const keptTitle = { plugin: 'self-remote-control', key: 'title' } as const
 
@@ -616,6 +618,7 @@ async function restarts($: EngineInterface, now: number): Promise<Record<string,
       reason: value.reason,
       ...(typeof value.resume === 'string' ? { resume: value.resume } : {}),
       ...(typeof value.claim === 'string' ? { claim: value.claim } : {}),
+      ...(value.stood === true ? { stood: true as const } : {}),
     }
   }
   return kept
@@ -660,13 +663,63 @@ async function loop($: EngineInterface, at: number): Promise<string> {
   return `this session restarted ${secondsText(seconds)} ago, and a second restart within 2 minutes is refused, so that restarts can't loop unattended`
 }
 
+/** The restarts this module armed with an owed line written for them (owedKey). */
+const owedWritten = new WeakSet<Queued>()
+
+/** The restarts whose owed line this module took: their own lines, the not-done ones and the run's, are theirs to say. */
+const owedTaken = new WeakSet<Queued>()
+
+/** Takes the owed line's record, if it is still there (compare-and-set): its line when this call took it. */
+async function takeOwed($: EngineInterface): Promise<string | undefined> {
+  const held = await $.state.get(owedKey)
+  if (!held.value) return undefined
+  return (await $.state.set(owedKey, null, { ifVersion: held.version })).isSet ? held.value.line : undefined
+}
+
+/**
+ * Whether this module still speaks for `value`: true when it wrote no owed line for it (nothing to take), when it took
+ * that line already, or when it takes it now. False when the line is gone: the module a plugin reload started took it,
+ * and said the restart didn't run, so this one says nothing more and goes no further. A record that can't be read or
+ * taken counts as this module's: a line said twice beats one never said.
+ */
+async function speaksFor($: EngineInterface, value: Queued): Promise<boolean> {
+  if (!owedWritten.has(value) || owedTaken.has(value)) return true
+  try {
+    if ((await takeOwed($)) === undefined) return false
+  } catch {
+    // Unreadable: this module goes on, and says its own lines.
+  }
+  owedTaken.add(value)
+  return true
+}
+
+/**
+ * At a module's start: a restart the module before it armed and never finished (a plugin reload ended its run, with its
+ * timer) owes its not-done line, which goes now, not awaited: a submitted prompt starts its turn only once the start is
+ * done. The pending marker goes to done with it.
+ */
+async function sayOwedAtStart($: EngineInterface): Promise<void> {
+  let line: string | undefined
+  try {
+    line = await takeOwed($)
+  } catch {
+    return
+  }
+  if (line === undefined) return
+  await mark($, null)
+  $.ui.toast("Restart didn't run: the plugins reloaded before it ran.")
+  void sendLine($, line)
+}
+
 /**
  * Says an armed restart didn't go ahead: the pending marker done, a toast for the person, and for the model `line`, its
  * not-done line, sent as a message (sendLine); or, `asNote`, as a note, when a new turn took the restart back and that
- * turn's not-done line went already (cancelled).
+ * turn's not-done line went already (cancelled). Only while this module speaks for it (speaksFor): after a plugin
+ * reload the new module's start has said it.
  */
-async function refuse($: EngineInterface, toast: string, line: string, asNote = false): Promise<void> {
+async function refuse($: EngineInterface, value: Queued, toast: string, line: string, asNote = false): Promise<void> {
   await mark($, null)
+  if (!(await speaksFor($, value))) return
   $.ui.toast(toast)
   if (asNote) await tellModel($, line)
   else await sendLine($, line)
@@ -685,7 +738,9 @@ const record = ({ reason }: Queued, fallback?: string, tab?: string): string =>
  * Cancels are counted while they come in a row; from the third, the line says the session is busy: queue it again
  * when it is idle, or ask the merger or the owner.
  */
-async function cancelled($: EngineInterface): Promise<void> {
+async function cancelled($: EngineInterface, value: Queued): Promise<void> {
+  // After a plugin reload, the new module's start said it already.
+  if (!(await speaksFor($, value))) return
   let count = 1
   try {
     const { value: last } = await $.state.get(cancelsKey)
@@ -712,7 +767,7 @@ async function restartOrSay($: EngineInterface, value: Queued): Promise<void> {
     }
     armed = undefined
     try {
-      await refuse($, `Restart failed: ${why(err)}`, notRestarted(`the restart failed: ${why(err)}`))
+      await refuse($, value, `Restart failed: ${why(err)}`, notRestarted(`the restart failed: ${why(err)}`))
     } catch {
       // Nothing more reaches the session.
     }
@@ -735,20 +790,20 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
   if (stop !== undefined) {
     armed = undefined
     const once = busy !== undefined && agentsWayOut(busy) !== undefined ? 'they have ended' : 'they have reported'
-    await refuse($, `Restart cancelled: ${stop}.`, `${notRestarted(stop)} Call restart_after_turn again once ${once}.`)
+    await refuse($, value, `Restart cancelled: ${stop}.`, `${notRestarted(stop)} Call restart_after_turn again once ${once}.`)
     return
   }
   const launch = await plan($)
   if ('refusal' in launch) {
     armed = undefined
-    await refuse($, `Restart didn't run: ${launch.refusal}.`, notRestarted(launch.refusal))
+    await refuse($, value, `Restart didn't run: ${launch.refusal}.`, notRestarted(launch.refusal))
     return
   }
   const lately = await lastRestart($, launch.id)
   if (lately !== undefined) {
     armed = undefined
     const said = await loop($, lately)
-    await refuse($, `Restart didn't run: ${said}.`, `${notRestarted(said)} If a restart is still the fix, tell the person, who can restart by hand.`)
+    await refuse($, value, `Restart didn't run: ${said}.`, `${notRestarted(said)} If a restart is still the fix, tell the person, who can restart by hand.`)
     return
   }
   // The pre-check again, and the safe point (S1-S6), as a switch's: nothing may still run under this
@@ -756,7 +811,7 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
   const judged = await notSafe($, launch)
   if ('unsafe' in judged) {
     armed = undefined
-    await refuse($, `Restart didn't run: ${judged.unsafe}.`, `${notRestarted(judged.unsafe)} Call restart_after_turn again once they are done.`)
+    await refuse($, value, `Restart didn't run: ${judged.unsafe}.`, `${notRestarted(judged.unsafe)} Call restart_after_turn again once they are done.`)
     return
   }
   // A turn that started while the checks above ran has taken it back, and said so.
@@ -916,7 +971,7 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
     if (armed === value) armed = undefined
     await keep($, launch.id, null)
     const nothing = triedTab ? 'nothing was left for this tab' : 'no window opened'
-    await refuse($, `Restart didn't run: ${opened}`, notRestarted(`${nothing}: ${opened}`))
+    await refuse($, value, `Restart didn't run: ${opened}`, notRestarted(`${nothing}: ${opened}`))
     return
   }
   /** Where the session resumes when it isn't a new window: this pane's slot, or this tab's claude wrapper. */
@@ -935,11 +990,14 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
     armed = undefined
     // The ticket, the slot's record or the waiting window still resumes the session if it exits in
     // time, and holds the claim meanwhile: the record stays, with the claim, so that whichever process
-    // resumes it releases it. Not the first prompt: the session went on, and it may be out of date.
-    await keep($, launch.id, claimed === undefined ? null : { at: kept.at, reason: kept.reason, claim: claimed })
+    // resumes it releases it. Not the first prompt: the session went on, and it may be out of date. Marked `stood`: the
+    // session already had its not-done line and went on, so a process that resumes it later reads the confirmation as a
+    // note, never a turn of its own (welcome).
+    await keep($, launch.id, claimed === undefined ? null : { at: kept.at, reason: kept.reason, claim: claimed, stood: true })
     if (spot !== undefined) {
       await refuse(
         $,
+        value,
         `Restart stopped before the exit: ${stopped}. ${spot.Name} resumes the session if it exits (/exit) within ${SLOT_SECONDS / 60} minutes.`,
         byTurn
           ? `The restart ${spot.left}, but this session didn't exit: ${stopped}. The session goes on. If it exits within ${SLOT_SECONDS / 60} minutes, ${spot.it}; after that ${spot.kept} is ignored.`
@@ -950,6 +1008,7 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
     }
     await refuse(
       $,
+      value,
       `Restart stopped before the exit: ${stopped}. Its window keeps waiting for this session to exit, and resumes it there when it does: exit (/exit) to resume there, or close the window to give up.`,
       byTurn
         ? `The restart's window opened, but this session didn't exit: ${stopped}. The session goes on. The window keeps waiting for this process to exit, and resumes the session there when it does; the person can close it to give up.`
@@ -959,6 +1018,23 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
     return
   }
   armed = undefined
+  const siteState = 'refusal' in site ? undefined : site.state
+  /** What the launch placed, taken back: this tab's ticket or the slot's record while still this launch's, then the claim, whose release turns away a waiting tab or window, then the record. */
+  const takePlacedBack = async (): Promise<void> => {
+    if (tab && siteState !== undefined) {
+      const token = await env($, () => $.env.get('CLAUDE_PANE_TOKEN'))
+      await withdrawIfOurs($, token === undefined ? undefined : paneTicketPath(siteState, token), raw => raw.by === claimed)
+    }
+    if (slot !== undefined && siteState !== undefined) await withdrawIfOurs($, idPathOrNone(siteState, 'slotRecord', slot), raw => raw.resume === launch.id)
+    if (claimed !== undefined) await release($, launch.id, claimed)
+    await keep($, launch.id, null)
+  }
+  // Its owed line taken, or this run ended at a plugin reload, which said so: what it placed is taken back, saying nothing more.
+  if (!(await speaksFor($, value))) {
+    await takePlacedBack()
+    await mark($, null)
+    return
+  }
   // A tab with a token that couldn't be used is said only when a new window opened instead.
   const passedTab = spot === undefined ? tabFallback : undefined
   await tellModel($, record(value, fallback, passedTab))
@@ -969,7 +1045,6 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
   $.ui.toast(`Restarting: ${where} resumes this session once it has exited${fallback === undefined ? '' : `, not this pane's slot (${fallback})`}. ${value.reason}`)
   // Done as the exit runs: the coordinator delivers again, to the resumed session.
   await mark($, null)
-  const siteState = 'refusal' in site ? undefined : site.state
   await goRun($, go, {
     command: 'exit',
     conversation: launch.id,
@@ -986,14 +1061,8 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
     // Stood down at dequeue (only through the trampoline): what was placed is taken back, and the
     // released claim turns away a waiting tab or window.
     withdraw: async said => {
-      if (tab && siteState !== undefined) {
-        const token = await env($, () => $.env.get('CLAUDE_PANE_TOKEN'))
-        await withdrawIfOurs($, token === undefined ? undefined : paneTicketPath(siteState, token), raw => raw.by === claimed)
-      }
-      if (slot !== undefined && siteState !== undefined) await withdrawIfOurs($, idPathOrNone(siteState, 'slotRecord', slot), raw => raw.resume === launch.id)
-      if (claimed !== undefined) await release($, launch.id, claimed)
-      await keep($, launch.id, null)
-      await refuse($, `Restart stood down: ${said}.`, `${notRestarted(`it stood down when its exit came up: ${said}`)} What it had placed was taken back.`)
+      await takePlacedBack()
+      await refuse($, value, `Restart stood down: ${said}.`, `${notRestarted(`it stood down when its exit came up: ${said}`)} What it had placed was taken back.`)
     },
     failed: async err => {
       if (spot !== undefined) {
@@ -1094,6 +1163,13 @@ async function welcome($: EngineInterface, id: unknown): Promise<void> {
     // The claim lock the launcher took on this conversation: this process holds it now.
     const claim = found.claim
     if (claim !== undefined) $.clock.after(SETTLE_MS, () => void release($, id, claim))
+    // A restart that stood down before its exit, which the person's own /exit then completed: the session had its
+    // not-done line and went on, so nothing waits for this. The confirmation goes as a note, read with the next
+    // message, never a turn of its own.
+    if (found.stood === true) {
+      await tellModel($, `${CONFIRMED} The restart had stood down before its exit; the session exited later, and resumed here.`)
+      return
+    }
     // The confirmation, always, the resume after it. Later, not awaited: a prompt submitted from the start's hook would
     // wait on that hook.
     const first = followedBy(CONFIRMED, 'Resume', found.resume)
@@ -1217,6 +1293,8 @@ export const register: Register = (on, options) => {
       isDeferred: false,
     })
     loadUpdateCheck($)
+    // A restart the module before this one armed, which a plugin reload ended: its not-done line goes now.
+    await sayOwedAtStart($)
     // #52, #53: where the classic SessionStart doesn't reach this plugin, its partner takes this process's start up (a
     // restart's first prompt among it): only on the process's first start, never a reload or an enable partway through
     // a session. Awaited for its bounded reads (whether this is the first start), which must come before turn one; its
@@ -1317,6 +1395,15 @@ export const register: Register = (on, options) => {
     }
     armed = value
     await mark($, 'restart')
+    // The line this restart owes while it lives in this module alone: a plugin reload before it ends sends it (sayOwedAtStart).
+    try {
+      await $.state.set(owedKey, { line: notRestarted(RELOADED_FIRST), at: await $.clock.now() })
+      if (armed === value) owedWritten.add(value)
+      // A turn that took it back while the line was written has said its own: the record goes.
+      else await takeOwed($)
+    } catch {
+      // Unwritten, a reload leaves no line for it; the run's own lines still go.
+    }
     $.clock.after(SETTLE_MS, () => void restartOrSay($, value))
     return done
   })
@@ -1328,11 +1415,12 @@ export const register: Register = (on, options) => {
     // #52, #53: a start whose id never settled (classic.ts): its restart is taken up now, its first prompt after this turn.
     if (e.agentId === undefined) void takeOwedStart($, classicIo($))
     if (e.agentId !== undefined || armed === undefined) return started
+    const value = armed
     armed = undefined
     $.ui.status(undefined)
     $.ui.toast('Restart cancelled: a new turn started before this session exited.')
     void mark($, null)
-    void cancelled($)
+    void cancelled($, value)
     return started
   })
 }

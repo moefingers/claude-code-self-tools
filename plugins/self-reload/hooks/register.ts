@@ -30,8 +30,9 @@
 // (at-idle.ts), with the resume after it, as a prompt: resume or not, since the session idles until it comes. A reload
 // that didn't run, or that /reload-plugins skipped, sends the not-done line, `self-reload: not reloaded (<why>). You
 // may continue.`, the same way. An interrupted turn's not-done line goes as a note, never a prompt: the interrupt is the
-// person's stop. A record no module reported within STALE_MS is dropped at the next start with the not-done line as a
-// note: the turn that asked is long gone. After a /clear or a /resume before the report, the conversation arrived at
+// person's stop. A record no module reported within STALE_MS is taken by the next module start, so the plugins did
+// reload: that start leaves the confirmation as a note, saying the report came too late for a turn of its own, the resume
+// only as what was asked. After a /clear or a /resume before the report, the conversation arrived at
 // never asked for the reload: the record is marked `moved`, and the report starts no turn there; that conversation
 // hears only why the resume was dropped, and a reload that didn't run, in notes.
 import type { EngineInterface, Register } from 'claude-code'
@@ -397,6 +398,13 @@ async function reloadNow($: EngineInterface): Promise<void> {
 }
 
 /**
+ * What a module start says of a reload whose record is over STALE_MS old: the plugins reloaded, and the report came too
+ * late for the resume to start a turn, so the resume is given only as what was asked.
+ */
+const lateReport = (resume: string | undefined): string =>
+  `${CONFIRMED} Its report came over 10 minutes after the reload was queued, so it is a note, not a turn of its own${resume === undefined ? '.' : `, and the resume isn't sent as the next step. The resume you gave was: ${resume}`}`
+
+/**
  * At a module's start: after a reload this session asked for, send its resume, once. #126: not in a `claude --cloud`
  * start, which takes no record up (cloud-start.ts); asked only when a reload left one.
  */
@@ -406,11 +414,11 @@ async function resumeAfterReload($: EngineInterface): Promise<void> {
   if (value === undefined) return
   $.ui.status(undefined)
   if ((await $.clock.now()) - value.at > STALE_MS) {
-    $.ui.toast('A queued resume was dropped: its plugin reload never reported back.')
-    // A note, read with the next message: the turn that asked is long gone, and this start may be a new process's.
-    if (value.moved !== true && value.dropped === undefined) {
-      await tellModel($, notDoneLine(PLUGIN, 'not reloaded', 'its reload never reported back within 10 minutes, so its resume is dropped'))
-    }
+    // A module start found the record, so the plugins did load afresh after the reload was queued; only the report came
+    // late. The confirmation goes as a note, read with the next message, and the resume only as what was asked: a turn of
+    // its own this late could cut across whatever the session has done since.
+    $.ui.toast('Plugins reloaded, over 10 minutes after the reload was queued: its resume is not sent as a turn.')
+    if (value.moved !== true && value.dropped === undefined) await tellModel($, lateReport(value.resume))
     return
   }
   $.ui.toast('Plugins reloaded.')
