@@ -23,9 +23,12 @@ import {
   FORM_POLICY,
   SANDBOX_POLICY,
   captureSecret,
+  NO_MAC_BROWSER,
   formName,
   listenOnLoopback,
+  openBrowser,
   sameToken,
+  unopenedWords,
 } from "./form.mjs";
 import {
   FAKE,
@@ -889,4 +892,43 @@ test("a form whose address no browser opened says so at its time, and is never s
     assert.ok(!`${stdout}${stderr}`.includes(labelOf(address)), `${what}: no name`);
     assert.equal(existsSync(ran), false, `${what}: nothing ran`);
   }
+});
+
+test("on macOS before 26 with none of Chrome, Edge or Firefox, the form ends at once with the opener's hint, and nothing listens after", async () => {
+  // secret-run's own steps (formOpened, then the abort), with the platform, the release and the lookup
+  // stood in for: nothing is started.
+  const unopened = new AbortController();
+  const looked = [];
+  let address = null;
+  const started = Date.now();
+  const result = await captureSecret({
+    title: "Made-up form",
+    prompt: "Paste a made-up key",
+    timeoutSec: 30,
+    signal: unopened.signal,
+    onListening: async (url) => {
+      address = url;
+      const { opened, why } = await openBrowser(url, {
+        valueVars: [],
+        callerEnv: {},
+        ownEnv: { HOME: "/Users/u" },
+        host: { platform: "darwin", release: "24.6.0" },
+        exists: (path) => {
+          looked.push(path);
+          return false;
+        },
+      });
+      if (!opened) unopened.abort(why);
+    },
+  });
+  assert.deepEqual(result, { status: "no-browser", message: NO_MAC_BROWSER });
+  assert.ok(Date.now() - started < 10_000, "it ended at once, not at its time");
+  assert.equal(looked.length, 6, "Chrome, Edge and Firefox, each in both folders");
+  const words = unopenedWords(result.message);
+  assert.match(words, /macOS before 26/);
+  assert.match(words, /set SECRET_PASTE_OPENER to a Node\.js script of yours/);
+  assert.ok(!words.includes(new URL(address).hostname.split(".")[0]), "never the name");
+  const { port } = new URL(address);
+  assert.equal(await answers("127.0.0.1", port), false, "nothing listens on 127.0.0.1 after");
+  assert.equal(await answers("::1", port), false, "nor on ::1");
 });

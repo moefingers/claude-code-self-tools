@@ -129,7 +129,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { statSync } from "node:fs";
 import { createServer } from "node:http";
-import { platform } from "node:os";
+import { platform, release } from "node:os";
 import { valueVarsOf, withoutValues } from "./env.mjs";
 import { system32 } from "./where.mjs";
 
@@ -397,8 +397,27 @@ const page = (title, inner) =>
 
 // How the form opens. On Windows, when the person's default browser for http is Chrome or Edge, it
 // opens as that browser's app window, small and with no tabs or address bar; anything else (another
-// default, none found, a read that fails, macOS, Linux) opens it as before: cmd's start, open or
-// xdg-open, a tab in the default browser.
+// default, none found, a read that fails) opens it with cmd's start, a tab in the default browser. On
+// macOS 26 or later, open, the default browser; before 26, Chrome, Edge or Firefox (below); on Linux,
+// xdg-open.
+//
+// The form's address names this machine by a .localhost name (formName), and the browser must resolve
+// that name to this machine without asking the network's DNS: a DNS server that answers any name (a
+// hostile network, or a router or ISP that does) would send the window, at the form's exact address, to
+// another host, where a look-alike page could take the paste. Chromium (Chrome, Edge) and Firefox 84 or
+// later resolve a .localhost name to the loopback addresses themselves. So:
+//   Windows: the app window is Chrome's or Edge's. cmd's start opens the default browser, which can't
+//     be known here: Chrome, Edge and Firefox resolve the name themselves; another browser that asks the
+//     system resolver is a limit stated in the README.
+//   macOS: Safari before macOS 26 (Darwin 25) asks the system resolver, which asks the network's DNS
+//     (WebKit bug 160504, reported through macOS 15; macOS 26's resolves it). So before 26 the form never
+//     goes to the default browser: it opens, by open -a, in the first of MAC_BROWSERS installed in
+//     /Applications or ~/Applications, and with none of them it isn't opened at all, and ends at once,
+//     saying why (as with SECRET_PASTE_NO_BROWSER). A release that can't be read counts as before 26.
+//   Linux: xdg-open's browser can't be known here. Chrome and Firefox resolve the name themselves; for a
+//     browser that asks the system resolver, systemd-resolved and nss-myhostname answer a .localhost name
+//     with the loopback addresses without asking the network. A browser that asks the network's DNS on a
+//     system with neither is a limit stated in the README.
 //
 // The default is read from HTTP_DEFAULT_KEY by one reg.exe query with fixed words, which changes nothing
 // (Microsoft's reg query reference: /s queries "all subkeys and value names recursively", /v names the
@@ -435,7 +454,8 @@ const page = (title, inner) =>
 // SECRET_PASTE_OPENER names a Node.js script that opens the address in place of the platform's own open:
 // it is run by this Node, with the address as its one argument, and the same environment a browser gets.
 // It is for a person whose browser the platform's open can't reach, and for the tests. SECRET_PASTE_NO_BROWSER
-// opens nothing. When nothing opens the form (that variable, or a program that couldn't start), no one can
+// opens nothing. When nothing opens the form (that variable, a program that couldn't start, or, on macOS
+// before 26, none of MAC_BROWSERS), no one can
 // open it, so the form ends at once and says so: the address goes to no output a session reads, and a
 // terminal, a file or the clipboard would be readable by any process of the same user, so none of them is
 // a way to hand it to the person alone.
@@ -514,22 +534,77 @@ export function appBrowserPath(progId, env, exists) {
   return null;
 }
 
+/** The Darwin release of macOS 26, the first whose Safari resolves a .localhost name itself. */
+export const DARWIN_RESOLVES_LOCALHOST = 25;
+
+/**
+ * Whether a Darwin release (os.release(): "24.6.0") is one whose Safari asks
+ * the system resolver, and so the network's DNS, for a .localhost name:
+ * before 25 (macOS 26), or one that can't be read. Pure.
+ */
+export function darwinAsksDns(release) {
+  const major = Number(/^(\d+)\./.exec(String(release ?? ""))?.[1]);
+  return !(major >= DARWIN_RESOLVES_LOCALHOST);
+}
+
+/** The macOS browsers that resolve a .localhost name themselves, in the order they are looked for: each one's app bundle. */
+export const MAC_BROWSERS = [
+  "Google Chrome.app",
+  "Microsoft Edge.app",
+  "Firefox.app",
+];
+
+/**
+ * The first of MAC_BROWSERS installed, as its bundle's folder: looked for in
+ * /Applications, then in the Applications folder of home (HOME, an absolute
+ * path), by the bundle's Contents/Info.plist; null when none is. exists(path)
+ * says whether a file is there. Paths are built as text. Pure.
+ */
+export function macBrowserPath(home, exists) {
+  const folders = [
+    "/Applications",
+    ...(typeof home === "string" && home.startsWith("/")
+      ? [`${home.replace(/\/+$/, "")}/Applications`]
+      : []),
+  ];
+  for (const app of MAC_BROWSERS)
+    for (const folder of folders) {
+      const bundle = `${folder}/${app}`;
+      if (exists(`${bundle}/Contents/Info.plist`)) return bundle;
+    }
+  return null;
+}
+
+/** Why the form isn't opened on macOS before 26 with none of MAC_BROWSERS installed. */
+export const NO_MAC_BROWSER =
+  "on macOS before 26 it opens only in Chrome, Edge or Firefox, which resolve its .localhost name themselves, while Safari there asks the network's DNS; none of them is in /Applications or ~/Applications";
+
 /**
  * The command that opens the form's address: { program, args, hide }, or
- * null when SECRET_PASTE_NO_BROWSER is set (a session with no desktop). With
- * SECRET_PASTE_OPENER, that script, run by node (this Node's own path). On
- * Windows, the app window of the default browser when that is one of
- * APP_BROWSERS and installed; else the platform's own open, as before. hide
- * is the spawn's windowsHide: true for a console program only. progId()
- * gives the default browser's ProgId, or null when it can't be read; it is
- * asked on Windows only. Pure: it reads only what it is given.
+ * null when SECRET_PASTE_NO_BROWSER is set (a session with no desktop), or
+ * { refused } (why) when no browser that resolves its name is there to open
+ * it. With SECRET_PASTE_OPENER, that script, run by node (this Node's own
+ * path). On Windows, the app window of the default browser when that is one
+ * of APP_BROWSERS and installed; else cmd's start. On macOS 26 or later
+ * (release, os.release()), open; before it, open -a with the first of
+ * MAC_BROWSERS installed (macBrowserPath), never the default browser. On
+ * Linux, xdg-open. hide is the spawn's windowsHide: true for a console
+ * program only. progId() gives the default browser's ProgId, or null when it
+ * can't be read; it is asked on Windows only. Pure: it reads only what it is
+ * given.
  */
-export function openCommand({ platform, env, url, node, progId, exists }) {
+export function openCommand({ platform, release, env, url, node, progId, exists }) {
   if (env.SECRET_PASTE_NO_BROWSER) return null;
   if (env.SECRET_PASTE_OPENER)
     return { program: node, args: [env.SECRET_PASTE_OPENER, url], hide: true };
-  if (platform === "darwin")
-    return { program: "open", args: [url], hide: true };
+  if (platform === "darwin") {
+    if (!darwinAsksDns(release))
+      return { program: "open", args: [url], hide: true };
+    const app = macBrowserPath(env.HOME, exists);
+    return app
+      ? { program: "open", args: ["-a", app, url], hide: true }
+      : { refused: NO_MAC_BROWSER };
+  }
   if (platform !== "win32")
     return { program: "xdg-open", args: [url], hide: true };
   const browser = appBrowserPath(progId(), env, exists);
@@ -563,6 +638,13 @@ function isFile(path) {
   }
 }
 
+/**
+ * What secret-run says when nothing opened the form: why, and how the person
+ * can open it, never its address or its name.
+ */
+export const unopenedWords = (why) =>
+  `no browser opened the form (${why}), so it wasn't shown, and nothing was run. Its address goes to the browser alone, never to this output. To open it another way, set SECRET_PASTE_OPENER to a Node.js script of yours that opens the address it is given (the self-secret README, Opening the form).`;
+
 /** Why a program that was to open the form couldn't start: its error's code alone, never its words, which may name its arguments. */
 const couldNotStart = (err) =>
   `the program that opens it couldn't start: ${err?.code ?? "no code given"}`;
@@ -573,26 +655,38 @@ const couldNotStart = (err) =>
  * valueVars, the run's value variables (env.mjs, valueVarsOf; without it,
  * those this environment alone names). Resolves { opened: true } once the
  * program has started, or { opened: false, why } when nothing opens it: why
- * says which, and never holds the URL. Nothing is printed.
+ * says which, and never holds the URL. Nothing is printed. ownEnv (this
+ * process's environment), host (its platform and release) and exists (a
+ * file's there) are what openCommand reads; a test gives its own.
  */
 export function openBrowser(
   url,
-  { valueVars = valueVarsOf(process.env), callerEnv = process.env } = {},
+  {
+    valueVars = valueVarsOf(process.env),
+    callerEnv = process.env,
+    ownEnv = process.env,
+    host = { platform: platform(), release: release() },
+    exists = isFile,
+  } = {},
 ) {
   const env = withoutValues(callerEnv, valueVars);
   const command = openCommand({
-    platform: platform(),
-    env: process.env,
+    platform: host.platform,
+    release: host.release,
+    env: ownEnv,
     url,
     node: process.execPath,
     progId: () => readProgId(env),
-    exists: isFile,
+    exists,
   });
   if (!command)
     return Promise.resolve({
       opened: false,
       why: "SECRET_PASTE_NO_BROWSER is set",
     });
+  // No browser that resolves the form's name is there: nothing is started.
+  if (command.refused)
+    return Promise.resolve({ opened: false, why: command.refused });
   return new Promise((resolve) => {
     try {
       const child = spawn(command.program, command.args, {
@@ -964,7 +1058,7 @@ ${note ? `<p class=note>${htmlEscape(note)}</p>` : ""}
         });
       }
       if (!withPass(req)) return bare(res, 404);
-      // The form is drawn once; a later visit is told where it is, and gets no form and no token.
+      // The form is drawn once; a later visit is told it can't be shown again, and gets no form and no token.
       if (url.pathname === "/" && req.method === "GET")
         return drawn ? send(res, 409, endPage(DRAWN)) : draw(res, 200);
       if (req.method !== "POST" || (url.pathname !== "/" && url.pathname !== "/cancel"))

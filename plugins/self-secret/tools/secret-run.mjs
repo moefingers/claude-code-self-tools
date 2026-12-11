@@ -42,7 +42,11 @@ import {
   heedsNoCurrentFolder,
   valueVarsOf,
 } from "./secret-run/env.mjs";
-import { captureSecret, openBrowser } from "./secret-run/form.mjs";
+import {
+  captureSecret,
+  openBrowser,
+  unopenedWords,
+} from "./secret-run/form.mjs";
 import { json } from "./secret-run/frames.mjs";
 import {
   MAX_HOLD_MINUTES,
@@ -171,10 +175,6 @@ function formOpened(name, valueVars) {
   };
 }
 
-/** What is said when nothing opened the form: why, and how the person can open it, never its address. */
-const unopened = (why) =>
-  `no browser opened the form (${why}), so it wasn't shown, and nothing was run. Its address goes to the browser alone, never to this output. To open it another way, set SECRET_PASTE_OPENER to a Node.js script of yours that opens the address it is given (the self-secret README, Opening the form).`;
-
 /** What is said of a form whose address no browser opened before its time: why that may be, never the address or its name. */
 const NEVER_OPENED =
   "The form's address was never opened. It names this machine by a new name under .localhost each run, and the form is never served at 127.0.0.1 or localhost: a browser that doesn't resolve .localhost names to this machine can't open it.";
@@ -192,7 +192,7 @@ function endedWithout(result, timeoutSec) {
   else if (result.status === "bind-error") {
     say(`couldn't open the form: ${result.message}`);
     return 4;
-  } else if (result.status === "no-browser") say(unopened(result.message));
+  } else if (result.status === "no-browser") say(unopenedWords(result.message));
   else say(`${result.message ?? result.status}; nothing was run.`);
   return 1;
 }
