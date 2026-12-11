@@ -1,5 +1,5 @@
-// The form a person pastes a secret into: one page on 127.0.0.1, at an
-// address with a one-time nonce in it, in their own browser.
+// The form a person pastes a secret into: one page on this machine's loopback
+// addresses, at an address with a one-time nonce in it, in their own browser.
 //
 // A value that fails its check is refused on the same page, which says
 // why and asks again; nothing is handed back until one passes, the person
@@ -13,20 +13,42 @@
 // such a feature where no standard option exists (MDN, -webkit-text-security).
 //
 // Only this machine reaches it, and only through the address it hands to the
-// browser, once. It listens on 127.0.0.1, and the address it hands out is the
-// one the socket says it listens on. That address goes to the program that
-// opens the browser (openBrowser), and nowhere else: secret-run never prints
-// it. The nonce in it opens the form once: the first GET trades it for the
-// form's cookie (HttpOnly, SameSite=Strict, named for the form's port) and
-// sends the browser to the form's own address, "/", with no nonce in it.
-// Every later request needs that cookie or is not found, so a copy of the
-// address (the browser's command line or history) is dead once the person's
-// browser has opened it. Both the nonce and the cookie are compared in
-// constant time.
+// browser, once. It listens on 127.0.0.1, and on ::1 at the same port where
+// the machine has one, so no other program answers its name at either
+// loopback address a browser may try (listenOnLoopback).
+//
+// Its origin is new each run, so nothing a page left in the browser before
+// can reach it. The address names this machine by a new name, 32 random hex
+// digits (128 bits) under .localhost (formName), which a browser resolves to
+// the loopback addresses by itself. A service worker, cache or storage that a
+// page left at 127.0.0.1, at localhost or at another such name, on any port,
+// belongs to another origin: none of it applies to the form, which is never
+// served at any of them. The only Host it answers is its own name and port,
+// exactly. Its cookie is kept for that name alone (no Domain), and the
+// answers that open the form also send Clear-Site-Data: "storage". A browser
+// that doesn't resolve .localhost names to this machine can't open the form:
+// it isn't served at 127.0.0.1 instead; it ends at its time, saying it was
+// never opened.
+//
+// That address goes to the program that opens the browser (openBrowser), and
+// nowhere else: secret-run never prints it, nor the name. The nonce in it
+// opens the form once: the first GET trades it for the form's cookie
+// (HttpOnly, SameSite=Strict, named for the form's port) and sends the
+// browser to the form's own address, "/", with no nonce in it. Every later
+// request needs that cookie or is not found, so a copy of the address (the
+// browser's command line or history) is dead once the person's browser has
+// opened it. Both the nonce and the cookie are compared in constant time.
+//
+// At its time the form ends: it stops listening, which lets its port go, and
+// secret-run exits.
 //
 // Only the rendered form's tokens can submit or cancel. The form is drawn
 // once: the first GET of "/" with the cookie draws it, and a later one gets a
-// page that says where the form is, never the form. The page it draws carries
+// page that says it can't be shown again, never the form, a reload and a tab
+// the browser discarded and restored included. Drawing it again would hand a
+// new page, tokens and all, to whatever loads "/" in the person's browser:
+// the address, its name included, is in the command line of the program that
+// opened it, where a process of the same user can read it. The page it draws carries
 // two random tokens (256 bits each) that exist in that one page: one a submit
 // must carry, one a cancel must carry. Each is compared in constant time and
 // used once. A submit's token is replaced as the submit is taken, and the
@@ -34,13 +56,19 @@
 // refusal's JSON, or, without script, the form drawn again in the POST's own
 // answer); a cancel ends the form. A POST without the right token is refused
 // (403, no body), nothing else in it is looked at, and the form stays as it
-// was.
+// was. One case is answered otherwise: without script, a second press of
+// Submit while the first is being checked sends the page again with the token
+// that check spent; it waits for that check, and is answered with its outcome
+// (the form drawn again, or the end), so the form isn't lost to it.
 //
 // Nothing else on the form's origin can run. Every answer but the drawn form
 // has no body, or is served with a policy of `sandbox` (no scripts, no forms,
-// no origin of its own) and `default-src 'none'`: the page that says the
-// address was opened already, the one that says the form was drawn already,
-// the end pages, the errors and the JSON answers. Their words stay readable.
+// no origin of its own) and `default-src 'none'`: the trade's redirect, the
+// page that says the address was opened already, the one that says the form
+// was drawn already, the end pages, the errors and the JSON answers. Their
+// words stay readable. Every answer, the drawn form's included, says
+// Cache-Control: no-store, so none is kept for a later visit to serve, and
+// the origin is new each run, so no earlier server's answer is kept for it.
 //
 // A request whose Host is not the form's address is refused (another name
 // that resolves here, as a DNS rebinding page's would). A POST a browser
@@ -298,6 +326,30 @@ const HEADERS = { ...COMMON, "Content-Security-Policy": SANDBOX_POLICY };
 
 /** The headers of the drawn form, and of it alone. */
 const FORM_HEADERS = { ...COMMON, "Content-Security-Policy": FORM_POLICY };
+
+/** Headers as lines of an answer written to a socket by hand. */
+const headerLines = (headers) =>
+  Object.entries(headers)
+    .map(([k, v]) => `${k}: ${v}\r\n`)
+    .join("");
+
+/**
+ * Sets the answers Node would give on its own, to a request it can't read
+ * and to an Expect it doesn't know, to the same headers as every other
+ * answer (HEADERS), with no body.
+ */
+export function ownAnswers(server) {
+  server.on("clientError", (err, socket) => {
+    if (err?.code !== "ECONNRESET" && socket.writable && !socket.destroyed)
+      socket.end(
+        `HTTP/1.1 400 Bad Request\r\n${headerLines(HEADERS)}Content-Length: 0\r\nConnection: close\r\n\r\n`,
+      );
+    else socket.destroy();
+  });
+  server.on("checkExpectation", (req, res) => {
+    res.writeHead(417, { ...HEADERS, Connection: "close" }).end();
+  });
+}
 
 /** The bytes of each of a drawn form's tokens: 256 bits. */
 const TOKEN_BYTES = 32;
@@ -574,9 +626,76 @@ const sameNonce = (given, nonce) => {
 export const sameToken = (given, want) =>
   typeof want === "string" && typeof given === "string" && sameNonce(given, want);
 
-/** A listening socket's address as a URL's host and port: 127.0.0.1:<port>, [::1]:<port>. */
-export const hostOf = ({ address, family, port }) =>
-  family === "IPv6" ? `[${address}]:${port}` : `${address}:${port}`;
+/** The random bytes of a form's name: 128 bits, as 32 hex digits. */
+const NAME_BYTES = 16;
+
+/**
+ * A new name for a form, under .localhost, which a browser resolves to this
+ * machine: 32 hex digits from the system's random source, new each run, so
+ * that no page can have been at its origin before.
+ */
+export const formName = () =>
+  `${randomBytes(NAME_BYTES).toString("hex")}.localhost`;
+
+/** The errors that say this machine has no ::1 to listen on. */
+const NO_IPV6 = new Set(["EADDRNOTAVAIL", "EAFNOSUPPORT"]);
+
+/** How many ports are tried for one whose ::1 is free as well. */
+const PORT_TRIES = 20;
+
+/** Listens on host at port (0: one the system picks); resolves the port, or rejects with the error. */
+function listenOn(server, port, host) {
+  return new Promise((resolve, reject) => {
+    const failed = (err) => {
+      server.off("listening", listening);
+      reject(err);
+    };
+    const listening = () => {
+      server.off("error", failed);
+      resolve(server.address().port);
+    };
+    server.once("error", failed);
+    server.once("listening", listening);
+    server.listen(port, host);
+  });
+}
+
+/**
+ * Servers that answer onRequest on this machine's loopback addresses alone:
+ * 127.0.0.1 at a port the system picks, and ::1 at the same port, so that no
+ * other program answers the form's name at either address a browser may try
+ * for it. A machine with no ::1 has 127.0.0.1 alone; a port whose ::1 is
+ * taken is let go, and another tried, up to tries in all; port, when given,
+ * is the first one tried (a test's). setup(server) is called on each before
+ * it listens. Resolves { servers, port }; rejects with the error that left no
+ * port.
+ */
+export async function listenOnLoopback(
+  onRequest,
+  { tries = PORT_TRIES, port: first = 0, setup = () => {} } = {},
+) {
+  const made = () => {
+    const server = createServer(onRequest);
+    setup(server);
+    return server;
+  };
+  let last = null;
+  for (let i = 0; i < tries; i += 1) {
+    const v4 = made();
+    const port = await listenOn(v4, i === 0 ? first : 0, "127.0.0.1");
+    const v6 = made();
+    try {
+      await listenOn(v6, port, "::1");
+      return { servers: [v4, v6], port };
+    } catch (err) {
+      if (NO_IPV6.has(err.code)) return { servers: [v4], port };
+      v4.close();
+      last = err;
+      if (err.code !== "EADDRINUSE") break;
+    }
+  }
+  throw last;
+}
 
 /**
  * Whether a browser marks the request as sent from another page than the
@@ -600,20 +719,29 @@ export function cookiesNamed(header, name) {
     .map((pair) => pair.slice(name.length + 1));
 }
 
-/** What a later visit to "/" is told once the form has been drawn: where it is, never the form. */
+/** What a later visit to "/" is told once the form has been drawn: that it can't be shown again, never the form. */
 const DRAWN =
-  "This form is shown once, and it is open in the window that showed it first. If that window is gone, nothing can be pasted now: the form ends at its time, and nothing runs.";
+  "This form is shown once, and it has been shown: it can't be shown again, here or after a reload. If the page that showed it is gone, nothing can be pasted now: the form ends at its time, and nothing runs. Run the command again for a new form.";
 
 /** What a visit to the address after its first is told. */
 const OPENED =
   "This address opens the form once, and it has been opened: the form is in the window that opened it first.";
 
+/** Clear-Site-Data's word for everything an origin keeps but its cookies: its service workers, caches and storage. */
+const CLEAR_STORAGE = '"storage"';
+
 /**
  * Serves the form until a value passes its check. Resolves with
  *   { status: "ok", value, reached }
- *   { status: "cancelled" } | { status: "timeout" } | { status: "empty" }
+ *   { status: "cancelled" } | { status: "empty" }
+ *   { status: "timeout" }, with unopened: true when its address was never opened
  *   { status: "bind-error", message }
  *   { status: "no-browser", message }: signal was aborted, its reason the message
+ *
+ * It listens on this machine's loopback addresses alone (listenOnLoopback),
+ * and is reached by a new name (formName) at that port: its address, the
+ * only Host it answers, and the host its cookie is kept for. At its time it
+ * ends, and its port is let go.
  *
  * check(value) resolves { ok, reason, reached } and never shows the value;
  * without one, any value passes. emptyEnds makes an empty submission end
@@ -657,8 +785,11 @@ export function captureSecret({
     const nonce = randomBytes(24).toString("base64url");
     /** The form's cookie's value, what the nonce is traded for: never in an address. */
     const pass = randomBytes(24).toString("base64url");
-    const server = createServer();
-    /** The host and port it listens on, set once it listens: the only Host it answers. */
+    /** The form's own name, new each run: no page can have been at its origin before. */
+    const name = formName();
+    /** The servers it answers on, once it listens: 127.0.0.1, and ::1 where there is one. */
+    let servers = [];
+    /** Its name and port, set once it listens: its origin's host, and the only Host it answers. */
     let here = null;
     /** The form's cookie's name, set once it listens: one per port, as a browser keeps cookies by host alone. */
     let cookie = null;
@@ -674,6 +805,10 @@ export function captureSecret({
     /** The status the form resolved with, once it has. */
     let endedAs = null;
     let lastError = null;
+    /** The submit being checked: the token it spent, and its outcome, settled once it is answered; null when none is. */
+    let inFlight = null;
+    /** What the end says once a value passed: a second press of Submit is answered with it too. */
+    let acceptedWords = null;
 
     const finish = (result) => {
       if (finished) return;
@@ -682,14 +817,21 @@ export function captureSecret({
       submitToken = null;
       cancelToken = null;
       clearTimeout(timer);
-      server.close();
-      server.closeIdleConnections();
+      closeAll();
       resolve(result);
+    };
+    /** Stops listening, which lets the port go, and closes what is idle. */
+    const closeAll = () => {
+      for (const server of servers) {
+        server.close();
+        server.closeIdleConnections();
+      }
     };
     /** When the form's time runs out, by this process's clock: the page is told the time left. */
     const deadline = Date.now() + timeoutSec * 1000;
     const timer = setTimeout(
-      () => finish({ status: "timeout" }),
+      () =>
+        finish(traded ? { status: "timeout" } : { status: "timeout", unopened: true }),
       timeoutSec * 1000,
     );
     signal?.addEventListener(
@@ -724,13 +866,19 @@ export function captureSecret({
       });
       res.end(JSON.stringify({ state, words, ...more }));
     };
-    /** Draws the form, with new tokens, which no earlier page holds: the one answer served with FORM_HEADERS. */
+    /**
+     * Draws the form, with new tokens, which no earlier page holds: the one
+     * answer served with FORM_HEADERS. The first draw, as the trade before
+     * it, asks the browser to clear whatever its origin keeps.
+     */
     const draw = (res, status) => {
+      const first = !drawn;
       drawn = true;
       submitToken = newToken();
       cancelToken = newToken();
       res.writeHead(status, {
         ...FORM_HEADERS,
+        ...(first ? { "Clear-Site-Data": CLEAR_STORAGE } : {}),
         "Content-Type": "text/html; charset=utf-8",
       });
       res.end(formPage());
@@ -783,11 +931,8 @@ ${note ? `<p class=note>${htmlEscape(note)}</p>` : ""}
     const endPage = (text) =>
       page(title, `<h1>${htmlEscape(title)}</h1><p>${htmlEscape(text)}</p>`);
 
-    server.on("error", (err) =>
-      finish({ status: "bind-error", message: err.message }),
-    );
-
-    server.on("request", (req, res) => {
+    const onRequest = (req, res) => {
+      // Its own name and port, exactly: never 127.0.0.1, localhost, ::1 or another name.
       if (here === null || req.headers.host !== here) return bare(res, 403);
       if (req.method === "POST" && fromAnotherPage(req.headers, here))
         return bare(res, 403);
@@ -812,8 +957,10 @@ ${note ? `<p class=note>${htmlEscape(note)}</p>` : ""}
         }
         if (!sameNonce(url.searchParams.get("n"), nonce)) return bare(res, 404);
         traded = true;
+        // The cookie is kept for the form's own name alone (no Domain); whatever the origin keeps besides is cleared.
         return backToForm(res, {
           "Set-Cookie": `${cookie}=${pass}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${Math.ceil(timeoutSec)}`,
+          "Clear-Site-Data": CLEAR_STORAGE,
         });
       }
       if (!withPass(req)) return bare(res, 404);
@@ -848,7 +995,18 @@ ${note ? `<p class=note>${htmlEscape(note)}</p>` : ""}
           else send(res, 200, endPage(CANCELLED), true);
           return finish({ status: "cancelled" });
         }
-        if (!sameToken(fields.get("t"), submitToken)) return bare(res, 403);
+        // Without script, a second press of Submit while the first is being checked sends the same page
+        // again, its token the one that check spent: it is answered once that check is, with its outcome
+        // (the form drawn again, or the end), so the form isn't lost. Nothing in it is taken.
+        const spent = fields.get("t");
+        if (!json && inFlight !== null && sameToken(spent, inFlight.token)) {
+          await inFlight.outcome;
+          if (!finished) return draw(res, 422);
+          if (endedAs === "ok")
+            return send(res, 200, endPage(`${acceptedWords} You can close this window.`), true);
+          return sendEnded(res, false);
+        }
+        if (!sameToken(spent, submitToken)) return bare(res, 403);
         // Spent as it is taken: the next one goes out only in the answer that leaves the form open.
         submitToken = newToken();
         const raw = fields.get("v") ?? "";
@@ -874,6 +1032,13 @@ ${note ? `<p class=note>${htmlEscape(note)}</p>` : ""}
             return askAgain(res, json);
           }
         }
+        let settle = () => {};
+        inFlight = {
+          token: spent,
+          outcome: new Promise((r) => {
+            settle = r;
+          }),
+        };
         let result;
         try {
           result = check ? await check(value) : { ok: true, reached: null };
@@ -881,23 +1046,40 @@ ${note ? `<p class=note>${htmlEscape(note)}</p>` : ""}
           // What a failed check threw may quote the value; say only that it failed.
           result = { ok: false, reason: "the check itself failed" };
         }
-        if (finished) return sendEnded(res, json);
-        if (!result.ok) {
-          lastError = `That key didn't work: ${result.reason}`;
-          onRejected(result.reason);
-          return askAgain(res, json);
+        try {
+          if (finished) return sendEnded(res, json);
+          if (!result.ok) {
+            lastError = `That key didn't work: ${result.reason}`;
+            onRejected(result.reason);
+            return askAgain(res, json);
+          }
+          const words = `${pasted.found ? `Trimmed ${pasted.found}. ` : ""}${successText(result.reached)}`;
+          acceptedWords = words;
+          if (json) sendState(res, 200, "accepted", words, true);
+          else send(res, 200, endPage(`${words} You can close this window.`), true);
+          finish({ status: "ok", value, reached: result.reached ?? null });
+        } finally {
+          // Answered: a second press waiting on it is answered next.
+          inFlight = null;
+          settle();
         }
-        const words = `${pasted.found ? `Trimmed ${pasted.found}. ` : ""}${successText(result.reached)}`;
-        if (json) sendState(res, 200, "accepted", words, true);
-        else send(res, 200, endPage(`${words} You can close this window.`), true);
-        finish({ status: "ok", value, reached: result.reached ?? null });
       });
-    });
+    };
 
-    server.listen(0, "127.0.0.1", () => {
-      here = hostOf(server.address());
-      cookie = `secret-run-${server.address().port}`;
-      onListening(`http://${here}/?n=${nonce}`);
-    });
+    listenOnLoopback(onRequest, { setup: ownAnswers }).then(
+      ({ servers: listening, port }) => {
+        servers = listening;
+        for (const server of servers)
+          server.on("error", (err) =>
+            finish({ status: "bind-error", message: err.message }),
+          );
+        // Ended while it was finding a port (its time, or nothing to open it): it listens no longer.
+        if (finished) return closeAll();
+        here = `${name}:${port}`;
+        cookie = `secret-run-${port}`;
+        onListening(`http://${here}/?n=${nonce}`);
+      },
+      (err) => finish({ status: "bind-error", message: err.message }),
+    );
   });
 }

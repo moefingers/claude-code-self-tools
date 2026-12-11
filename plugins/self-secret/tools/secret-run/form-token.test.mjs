@@ -10,17 +10,21 @@
 //   node --test plugins/self-secret/tools/secret-run/form-token.test.mjs
 
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { createServer, request as httpRequest } from "node:http";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { holdsDir } from "./hold.mjs";
+import { holdFile, holdsDir } from "./hold.mjs";
 import {
   FORM_POLICY,
   SANDBOX_POLICY,
   captureSecret,
+  formName,
+  listenOnLoopback,
   sameToken,
 } from "./form.mjs";
 import {
@@ -393,8 +397,9 @@ test("the form's own submit and cancel work, by the page's script and without it
   }
 });
 
-test("the drawn form alone has the form's policy; every other answer is sandboxed, and those with no page have no body", async () => {
+test("every answer says no-store; the drawn form alone has the form's policy; every other answer is sandboxed, and those with no page have no body", async () => {
   const look = (what, r, { form = false } = {}) => {
+    assert.equal(r.headers["cache-control"], "no-store", `${what}: no-store`);
     const policy = r.headers["content-security-policy"];
     if (form) {
       assert.equal(policy, FORM_POLICY, what);
@@ -425,6 +430,11 @@ test("the drawn form alone has the form's policy; every other answer is sandboxe
   look("another method", await raw(`${origin}/`, { method: "PUT", headers: { Cookie: cookie, "Content-Length": "0" } }));
   look("another path", await raw(`${origin}/other`, { method: "POST", headers: { Cookie: cookie }, fields: {} }));
   look("no token", await postTo(origin, "/", { Cookie: cookie }, { v: WRONG }));
+  // What Node would answer on its own: a request it can't read, and an Expect it doesn't know.
+  const unreadable = await begun(origin, "GET", "/");
+  look("a request that can't be read", await unreadable.send({ "Bad header line": "x" }));
+  const expecting = await begun(origin, "POST", "/");
+  look("an Expect it doesn't know", await expecting.send({ Cookie: cookie, Expect: "something" }, { v: WRONG }));
   const refusedJson = await postTo(origin, "/", { Cookie: cookie, Accept: "application/json" }, { v: WRONG, t: tokens.t });
   assert.equal(refusedJson.status, 422);
   look("a refusal as JSON", refusedJson);
@@ -441,14 +451,74 @@ test("the drawn form alone has the form's policy; every other answer is sandboxe
   const json = await late[0].send({ Cookie: cookie, Accept: "application/json" }, { v: FAKE });
   assert.equal(json.status, 410);
   assert.equal(json.headers["content-security-policy"], SANDBOX_POLICY, "after the end, as JSON");
+  assert.equal(json.headers["cache-control"], "no-store", "after the end, as JSON");
   for (const [what, r] of [
     ["a POST after the end", await late[1].send({ Cookie: cookie }, { v: FAKE })],
     ["a GET after the end", await late[2].send({ Cookie: cookie })],
   ]) {
     assert.equal(r.status, 404, what);
     assert.equal(r.headers["content-security-policy"], SANDBOX_POLICY, what);
+    assert.equal(r.headers["cache-control"], "no-store", what);
     assert.doesNotMatch(r.body, /<|\{/, `${what}: no page`);
   }
+});
+
+test("without script, a second press of Submit while the first is checked is answered with that check's outcome, and the form isn't lost", async () => {
+  for (const [what, first, then] of [
+    ["refused", WRONG, "the form drawn again"],
+    ["accepted", FAKE, "the end"],
+  ]) {
+    let release;
+    const gate = new Promise((r) => {
+      release = r;
+    });
+    let begin;
+    const checking = new Promise((r) => {
+      begin = r;
+    });
+    const asked = [];
+    const form = served({
+      check: async (v) => {
+        asked.push(v);
+        begin();
+        await gate;
+        return v === FAKE ? { ok: true, reached: null } : { ok: false, reason: "a made-up reason" };
+      },
+    });
+    const { origin, cookie, tokens } = await personOpens(await form.address);
+    const headers = sameOrigin(origin, cookie);
+    const firstPress = postTo(origin, "/", headers, { v: first, ...tokens });
+    await checking;
+    // The same page sent again, as a browser does at a second press: its token is the one the check spent.
+    const secondPress = postTo(origin, "/", headers, { v: first, ...tokens });
+    release();
+    const [one, two] = [await firstPress, await secondPress];
+    assert.deepEqual(asked, [first], `${what}: checked once`);
+    if (first === WRONG) {
+      for (const r of [one, two]) assert.equal(r.status, 422, `${what}: ${then}`);
+      const again = tokensIn(two.body);
+      assert.ok(again, `${what}: the second press's answer is the form, with its tokens`);
+      assert.match(two.body, /That key didn&#39;t work: a made-up reason/);
+      // Its tokens are the live ones: the value goes in.
+      assert.equal((await postTo(origin, "/", headers, { v: FAKE, ...again })).status, 200);
+      assert.deepEqual(await form.done, { status: "ok", value: FAKE, reached: null });
+    } else {
+      for (const r of [one, two]) {
+        assert.equal(r.status, 200, `${what}: ${then}`);
+        assert.match(r.body, /Received\./);
+      }
+      assert.deepEqual(await form.done, { status: "ok", value: FAKE, reached: null });
+    }
+  }
+  // A press with that token once the check is answered is refused, as any spent token is.
+  const form = served();
+  const { origin, cookie, tokens } = await personOpens(await form.address);
+  const headers = sameOrigin(origin, cookie);
+  const answered = await postTo(origin, "/", headers, { v: WRONG, ...tokens });
+  assert.equal(answered.status, 422);
+  refused(await postTo(origin, "/", headers, { v: WRONG, ...tokens }), "the spent token, its check answered");
+  assert.equal((await postTo(origin, "/cancel", headers, { ...tokensIn(answered.body) })).status, 200);
+  assert.deepEqual(await form.done, { status: "cancelled" });
 });
 
 test("a token is 256 bits, new for each drawn page, and compared whole", () => {
@@ -492,7 +562,11 @@ test("each drawn page's tokens are its own: 43 base64url characters, never anoth
 /** The nonce in an address the stand-in opener was given. */
 const nonceOf = (address) => new URL(address).searchParams.get("n");
 
-test("secret-run's stdout and stderr never carry the form's address or its nonce, with a hold or without", async () => {
+/** The random label of the name in an address: its hex digits, before .localhost. */
+const labelOf = (address) => new URL(address).hostname.split(".")[0];
+
+test("secret-run's stdout and stderr never carry the form's address, its name or its nonce, with a hold or without, and each run's name is new", async () => {
+  const names = [];
   // Without a hold.
   {
     const ran = join(tmp.dir, "ran-once");
@@ -504,10 +578,12 @@ test("secret-run's stdout and stderr never carry the form's address or its nonce
     assert.equal(code, 0, stderr);
     assert.ok(existsSync(ran));
     assert.match(stderr, /the form for stand-in is opening in your browser\./);
+    names.push(labelOf(address));
     for (const text of [stdout, stderr]) {
       assert.ok(!text.includes(nonceOf(address)), "no nonce");
       assert.ok(!text.includes(address), "no address");
-      assert.doesNotMatch(text, /\?n=/);
+      assert.ok(!text.includes(labelOf(address)), "no name");
+      assert.doesNotMatch(text, /\?n=|\.localhost/);
     }
   }
   // With a hold: the broker hands the address to secret-run, which opens it and says nothing of it.
@@ -519,9 +595,13 @@ test("secret-run's stdout and stderr never carry the form's address or its nonce
     const { code, stdout, stderr } = await cli.done;
     assert.equal(code, 0, stderr);
     assert.match(stderr, /the form for stand-in is opening in your browser\./);
-    for (const text of [stdout, stderr]) {
+    names.push(labelOf(address));
+    // Nor does the hold's record, the one file the run writes.
+    const record = readFileSync(holdFile(join(state, "secret-run"), "stand-in"), "utf8");
+    for (const text of [stdout, stderr, record]) {
       assert.ok(!text.includes(nonceOf(address)), "no nonce, with a hold");
-      assert.doesNotMatch(text, /\?n=/);
+      assert.ok(!text.includes(labelOf(address)), "no name, with a hold");
+      assert.doesNotMatch(text, /\?n=|\.localhost/);
     }
     const ended = await launch(SECRET_RUN, ["--end-hold", "stand-in"], { home: state }).done;
     assert.equal(ended.code, 0, ended.stderr);
@@ -535,7 +615,10 @@ test("secret-run's stdout and stderr never carry the form's address or its nonce
     const { code, stdout, stderr } = await cli.done;
     assert.equal(code, 1);
     assert.ok(!`${stdout}${stderr}`.includes(nonceOf(address)), "no nonce, cancelled");
+    assert.ok(!`${stdout}${stderr}`.includes(labelOf(address)), "no name, cancelled");
+    names.push(labelOf(address));
   }
+  assert.equal(new Set(names).size, 3, "a new name each run");
 });
 
 test("with nothing to open the form, it ends at once, says how the person can open it, and nothing runs", async () => {
@@ -585,3 +668,225 @@ test(
     assert.equal(existsSync(ran), false);
   },
 );
+
+// The form's origin: a new name under .localhost each run, the only Host it answers, so nothing a page
+// left at another origin (a service worker, a cache, storage) ever applies to it.
+
+/** A label of 32 hex digits, built here at random: another name's. */
+const otherLabel = () => randomBytes(16).toString("hex");
+
+/** Whether something answers a TCP connection at that address and port. */
+const answers = (host, port) =>
+  new Promise((resolve) => {
+    const sock = connect({ host, port, timeout: 2000 });
+    sock.on("connect", () => {
+      sock.destroy();
+      resolve(true);
+    });
+    sock.on("error", () => resolve(false));
+    sock.on("timeout", () => {
+      sock.destroy();
+      resolve(false);
+    });
+  });
+
+/** Whether this machine has ::1 to listen on: where it hasn't, a browser can't try it either. */
+async function hasIpv6Loopback() {
+  const probe = createServer();
+  const ok = await new Promise((resolve) => {
+    probe.once("error", () => resolve(false));
+    probe.listen(0, "::1", () => resolve(true));
+  });
+  if (ok) await new Promise((r) => probe.close(r));
+  return ok;
+}
+
+/**
+ * Every way to ask the form at port, as Host: what a request for an origin a
+ * page could have been at before sends. Each with the form's own nonce,
+ * cookie and tokens, which still open nothing there.
+ */
+async function askedAs(host, port, { nonce, cookie, tokens }) {
+  const at = (path) => `http://127.0.0.1:${port}${path}`;
+  const headers = { Host: host, ...(cookie ? { Cookie: cookie } : {}) };
+  return [
+    await raw(at("/"), { headers }),
+    await raw(at(`/?n=${nonce}`), { headers }),
+    await raw(at("/"), { method: "POST", headers, fields: { v: FAKE, ...(tokens ?? {}) } }),
+    await raw(at("/cancel"), { method: "POST", headers, fields: { ...(tokens ?? {}) } }),
+  ];
+}
+
+test("a service worker or storage left first at 127.0.0.1, at localhost or at another .localhost name on the form's port never reaches the form: its origin differs, and nothing is served at those", async () => {
+  const form = served();
+  const address = await form.address;
+  const { origin, port, hostname } = new URL(address);
+  const nonce = nonceOf(address);
+  // The origins a page could have been at before the form took the port: never the form's.
+  const before = [`127.0.0.1:${port}`, `localhost:${port}`, `${otherLabel()}.localhost:${port}`];
+  for (const host of before) assert.notEqual(`http://${host}`, origin, host);
+  assert.match(hostname, /^[0-9a-f]{32}\.localhost$/);
+  // Asked at those origins, with the form's own nonce: refused with no body, and the nonce not spent.
+  for (const host of before)
+    for (const r of await askedAs(host, port, { nonce })) {
+      assert.equal(r.status, 403, host);
+      assert.equal(r.body, "", `${host}: nothing served`);
+    }
+  // The person's browser at the form's own origin: the cookie kept for its name alone, and what the
+  // origin keeps besides cleared, on the answers that open the form.
+  const traded = await raw(address);
+  assert.equal(traded.status, 303, "the nonce was not spent by the requests at other origins");
+  assert.doesNotMatch(traded.headers["set-cookie"][0], /domain=/i, "a cookie for the form's own name alone");
+  assert.equal(traded.headers["clear-site-data"], '"storage"');
+  const cookie = traded.headers["set-cookie"][0].split(";")[0];
+  const drawn = await raw(`${origin}/`, { headers: { Cookie: cookie } });
+  assert.equal(drawn.status, 200);
+  assert.equal(drawn.headers["clear-site-data"], '"storage"');
+  const tokens = tokensIn(drawn.body);
+  // Even with the cookie and the tokens, the other origins get nothing, and change nothing.
+  for (const host of before)
+    for (const r of await askedAs(host, port, { nonce, cookie, tokens })) {
+      assert.equal(r.status, 403, `${host}, with the cookie`);
+      assert.equal(r.body, "", `${host}, with the cookie: nothing served`);
+    }
+  assert.deepEqual(form.asked, [], "no value reached the check from them");
+  // The form takes the person's value at its own origin; none of it went anywhere else.
+  assert.equal((await postTo(origin, "/", sameOrigin(origin, cookie), { v: FAKE, ...tokens })).status, 200);
+  assert.deepEqual(await form.done, { status: "ok", value: FAKE, reached: null });
+});
+
+test(
+  "the form holds its port on ::1 too, so no other program answers its name there",
+  { skip: (await hasIpv6Loopback()) ? false : "this machine has no ::1 to listen on, so a browser can't try it either" },
+  async () => {
+    const form = served();
+    const address = await form.address;
+    const { port, host, origin } = new URL(address);
+    assert.equal(await answers("::1", port), true, "the form listens on ::1 at its port");
+    // What answers there is the form: another Host is refused, its own name is opened.
+    const there = (headers) =>
+      new Promise((resolve, reject) => {
+        const req = httpRequest({ host: "::1", port, path: `/?n=${nonceOf(address)}`, headers }, (res) => {
+          res.resume();
+          res.on("end", () => resolve(res));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+    assert.equal((await there({ Host: `[::1]:${port}` })).statusCode, 403);
+    const traded = await there({ Host: host });
+    assert.equal(traded.statusCode, 303, "the form's own name, by ::1");
+    const cookie = traded.headers["set-cookie"][0].split(";")[0];
+    const tokens = tokensIn((await raw(`${origin}/`, { headers: { Cookie: cookie } })).body);
+    assert.equal((await postTo(origin, "/cancel", sameOrigin(origin, cookie), { c: tokens.c })).status, 200);
+    assert.deepEqual(await form.done, { status: "cancelled" });
+    // A port whose ::1 another program holds is never used: another is found, or, with no other try, none.
+    const blocker = createServer();
+    await new Promise((r) => blocker.listen(0, "::1", r));
+    const taken = blocker.address().port;
+    try {
+      const found = await listenOnLoopback(() => {}, { port: taken });
+      for (const server of found.servers) server.close();
+      assert.notEqual(found.port, taken, "another port");
+      assert.equal(found.servers.length, 2, "held at both addresses");
+      await assert.rejects(listenOnLoopback(() => {}, { port: taken, tries: 1 }), { code: "EADDRINUSE" });
+    } finally {
+      blocker.close();
+    }
+  },
+);
+
+test("the Host check: 127.0.0.1, localhost, ::1, another .localhost name, or the form's name at another port or none gets 403 and no body", async () => {
+  const form = served();
+  const address = await form.address;
+  const { port, hostname } = new URL(address);
+  const nonce = nonceOf(address);
+  const hosts = [
+    `127.0.0.1:${port}`,
+    "127.0.0.1",
+    `localhost:${port}`,
+    "localhost",
+    `[::1]:${port}`,
+    `${otherLabel()}.localhost:${port}`,
+    `${hostname}:${Number(port) + 1}`,
+    hostname,
+    `${hostname.toUpperCase()}:${port}`,
+    `sub.${hostname}:${port}`,
+  ];
+  const check = async (when, extra) => {
+    for (const host of hosts)
+      for (const r of await askedAs(host, port, { nonce, ...extra })) {
+        assert.equal(r.status, 403, `${host} ${when}`);
+        assert.equal(r.body, "", `${host} ${when}: no body`);
+      }
+  };
+  await check("before the form is opened", {});
+  const { cookie, tokens, origin } = await personOpens(address);
+  await check("with the form's cookie and tokens", { cookie, tokens });
+  // Its own name and port: answered.
+  const cancelled = await postTo(origin, "/cancel", sameOrigin(origin, cookie), { c: tokens.c });
+  assert.equal(cancelled.status, 200);
+  assert.deepEqual(await form.done, { status: "cancelled" });
+});
+
+test("the form's name: 128 random bits as 32 hex digits under .localhost, new each run", async () => {
+  const many = Array.from({ length: 64 }, () => formName());
+  for (const name of many) assert.match(name, /^[0-9a-f]{32}\.localhost$/);
+  assert.equal(new Set(many).size, many.length, "no two alike");
+  // LOAD-BEARING: held as text, since randomness can't be seen in a sample: 16 bytes, from the system's source.
+  const source = readFileSync(fileURLToPath(new URL("./form.mjs", import.meta.url)), "utf8");
+  assert.match(source, /const NAME_BYTES = 16;/);
+  assert.match(source, /randomBytes\(NAME_BYTES\)\.toString\("hex"\)/);
+  assert.match(source, /const name = formName\(\);/, "one per form");
+  // Two forms in one process: two names.
+  const [a, b] = [served(), served()];
+  const [one, two] = [new URL(await a.address).hostname, new URL(await b.address).hostname];
+  assert.notEqual(one, two);
+  for (const form of [a, b]) {
+    const { origin, cookie, tokens } = await personOpens(await form.address);
+    await postTo(origin, "/cancel", sameOrigin(origin, cookie), { c: tokens.c });
+    await form.done;
+  }
+});
+
+test("a form no one opens ends at its time, and its port is let go", async () => {
+  const form = served({ timeoutSec: 1 });
+  const { port } = new URL(await form.address);
+  assert.equal(await answers("127.0.0.1", port), true, "listening while it waits");
+  assert.deepEqual(await form.done, { status: "timeout", unopened: true });
+  assert.equal(await answers("127.0.0.1", port), false, "127.0.0.1 let go");
+  assert.equal(await answers("::1", port), false, "::1 let go");
+  // Opened, then left: the same end, without the words for a form never opened.
+  const left = served({ timeoutSec: 2 });
+  const leftAddress = await left.address;
+  await personOpens(leftAddress);
+  assert.deepEqual(await left.done, { status: "timeout" });
+  assert.equal(await answers("127.0.0.1", new URL(leftAddress).port), false);
+});
+
+test("a form whose address no browser opened says so at its time, and is never served at 127.0.0.1 instead", async () => {
+  for (const hold of [[], ["--hold", "1"]]) {
+    const ran = join(tmp.dir, "ran-never-opened");
+    const what = hold.length ? "with a hold" : "without";
+    const cli = launch(
+      SECRET_RUN,
+      ["stand-in", "--profiles", profiles, ...hold, "--timeout", "5", "--", process.execPath, marker, ran],
+      { home: state },
+    );
+    const address = await cli.formUrl();
+    const { port } = new URL(address);
+    // What a browser that can't resolve the name might try instead: nothing is served there.
+    for (const r of await askedAs(`127.0.0.1:${port}`, port, { nonce: nonceOf(address) }))
+      assert.equal(r.status, 403, `${what}: never served at 127.0.0.1`);
+    const { code, stdout, stderr } = await cli.done;
+    assert.equal(code, 1, `${what}: ${stderr}`);
+    assert.ok(
+      stderr.includes(
+        "no key within 5 s; nothing was run. The form's address was never opened. It names this machine by a new name under .localhost each run, and the form is never served at 127.0.0.1 or localhost: a browser that doesn't resolve .localhost names to this machine can't open it.",
+      ),
+      `${what}: ${stderr}`,
+    );
+    assert.ok(!`${stdout}${stderr}`.includes(labelOf(address)), `${what}: no name`);
+    assert.equal(existsSync(ran), false, `${what}: nothing ran`);
+  }
+});

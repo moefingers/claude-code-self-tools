@@ -454,6 +454,7 @@ export function serveBroker() {
         type: "ended",
         status: result.status,
         message: result.message,
+        unopened: result.unopened === true,
       });
       process.exit(0);
     }

@@ -175,6 +175,10 @@ function formOpened(name, valueVars) {
 const unopened = (why) =>
   `no browser opened the form (${why}), so it wasn't shown, and nothing was run. Its address goes to the browser alone, never to this output. To open it another way, set SECRET_PASTE_OPENER to a Node.js script of yours that opens the address it is given (the self-secret README, Opening the form).`;
 
+/** What is said of a form whose address no browser opened before its time: why that may be, never the address or its name. */
+const NEVER_OPENED =
+  "The form's address was never opened. It names this machine by a new name under .localhost each run, and the form is never served at 127.0.0.1 or localhost: a browser that doesn't resolve .localhost names to this machine can't open it.";
+
 const rejected = (reason) =>
   say(`that key didn't work (${reason}); the form asks again.`);
 
@@ -182,7 +186,9 @@ const rejected = (reason) =>
 function endedWithout(result, timeoutSec) {
   if (result.status === "cancelled") say("cancelled; nothing was run.");
   else if (result.status === "timeout")
-    say(`no key within ${timeoutSec} s; nothing was run.`);
+    say(
+      `no key within ${timeoutSec} s; nothing was run.${result.unopened ? ` ${NEVER_OPENED}` : ""}`,
+    );
   else if (result.status === "bind-error") {
     say(`couldn't open the form: ${result.message}`);
     return 4;

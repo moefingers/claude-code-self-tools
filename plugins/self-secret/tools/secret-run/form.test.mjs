@@ -312,8 +312,9 @@ test("a request without the nonce, or with another, is not found", async () => {
   assert.equal(existsSync(ran), true);
 });
 
-/** One request with this target, as it is (no client's tidying), and these headers: its answer's status, or null when there was none. */
-function asked(port, method, target, headers = {}) {
+/** One request to the form at url (its name and port) with this target, as it is (no client's tidying), and these headers: its answer's status, or null when there was none. */
+function asked(url, method, target, headers = {}) {
+  const port = Number(url.port);
   return new Promise((resolve) => {
     const sock = connect({ host: "127.0.0.1", port });
     let text = "";
@@ -322,7 +323,7 @@ function asked(port, method, target, headers = {}) {
       // no answer: the status says so
     });
     sock.on("close", () => resolve(Number(/^HTTP\/1\.1 (\d+) /.exec(text)?.[1] ?? NaN) || null));
-    const lines = Object.entries({ Host: `127.0.0.1:${port}`, Connection: "close", ...headers });
+    const lines = Object.entries({ Host: url.host, Connection: "close", ...headers });
     sock.write(`${method} ${target} HTTP/1.1\r\n${lines.map(([k, v]) => `${k}: ${v}\r\n`).join("")}\r\n`);
   });
 }
@@ -348,15 +349,15 @@ test("a request for a target that is no address is not found", async () => {
         ["PUT", { "Content-Length": "0" }],
       ])
         assert.equal(
-          await asked(url.port, method, target, { ...headers, ...more }),
+          await asked(url, method, target, { ...headers, ...more }),
           404,
           `${method} ${target} ${when}`,
         );
   };
   await everyKind({}, "before the form is opened");
-  assert.equal(await asked(url.port, "GET", "http://", { Host: "evil.example" }), 403, "another Host is refused first, as for any target");
+  assert.equal(await asked(url, "GET", "http://", { Host: "evil.example" }), 403, "another Host is refused first, as for any target");
   assert.equal(
-    await asked(url.port, "POST", "http://", { "Content-Length": "0", Origin: "http://evil.example" }),
+    await asked(url, "POST", "http://", { "Content-Length": "0", Origin: "http://evil.example" }),
     403,
     "and so is another page's POST",
   );
@@ -394,7 +395,7 @@ test("requests without the form's cookie", async () => {
     ["DELETE", "/", {}, 404],
     ["GET", "/", { Upgrade: "websocket", Connection: "Upgrade, close" }, 404],
   ])
-    assert.equal(await asked(url.port, method, target, headers), status, `${method} ${target.slice(0, 40)} ${JSON.stringify(headers)}`);
+    assert.equal(await asked(url, method, target, headers), status, `${method} ${target.slice(0, 40)} ${JSON.stringify(headers)}`);
   // Not HTTP at all, a request cut off, a body longer than it said, a tunnel.
   for (const bytes of ["\u0000\u0001\u0002", "GET", "GET / HTTP/1.1\r\n", `POST / HTTP/1.1\r\nHost: ${url.host}\r\nContent-Length: 5\r\n\r\nab`, `CONNECT other.example:443 HTTP/1.1\r\nHost: ${url.host}\r\n\r\n`, `GET / HTTP/1.1\r\nHost: ${url.host}\r\nExpect: something\r\n\r\n`]) {
     const sock = connect({ host: "127.0.0.1", port: url.port });
@@ -532,6 +533,7 @@ test("a request for another Host is refused (DNS rebinding), whatever it carries
   for (const host of [
     `attacker.example:${port}`,
     `localhost:${port}`,
+    `127.0.0.1:${port}`,
     "127.0.0.1",
     `127.0.0.1:${Number(port) + 1}`,
   ]) {
@@ -647,7 +649,7 @@ const answers = (host, port) =>
     });
   });
 
-test("the form listens on 127.0.0.1 alone: the address it hands out is the one it listens on", async () => {
+test("the form listens on this machine's loopback addresses alone, reached by a name under .localhost", async () => {
   const cli = launch(SECRET_RUN, [
     ...generic("--timeout", "20"),
     "--",
@@ -656,7 +658,8 @@ test("the form listens on 127.0.0.1 alone: the address it hands out is the one i
     "",
   ]);
   const url = new URL(await cli.formUrl());
-  assert.equal(url.hostname, "127.0.0.1", "the socket's own address");
+  assert.match(url.hostname, /^[0-9a-f]{32}\.localhost$/, "its own name, which a browser resolves to this machine");
+  assert.equal(await answers("127.0.0.1", url.port), true, "it listens on 127.0.0.1");
   for (const address of elsewhere())
     assert.equal(
       await answers(address, url.port),

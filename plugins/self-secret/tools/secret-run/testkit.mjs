@@ -14,6 +14,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { lookup as systemLookup } from "node:dns";
 import { request } from "node:http";
 import { createServer } from "node:http";
 import {
@@ -382,6 +383,61 @@ function shows(kept, status, body) {
 }
 
 /**
+ * Resolves a name as a browser does for the form: one under .localhost to
+ * this machine (127.0.0.1), any other as the system resolves it. node:http's
+ * lookup, so a test reaches the form by its own name and sends that Host.
+ */
+export function loopback(hostname, options, callback) {
+  if (!hostname.endsWith(".localhost")) return systemLookup(hostname, options, callback);
+  if (options?.all) return callback(null, [{ address: "127.0.0.1", family: 4 }]);
+  return callback(null, "127.0.0.1", 4);
+}
+
+/**
+ * One request by node:http, reaching a .localhost name as a browser does
+ * (loopback), answered as fetch answers: a Response, its redirects never
+ * followed. init takes method, headers and a URLSearchParams body. Rejects
+ * when nothing answers at the address.
+ */
+function fetchHere(url, { method = "GET", headers = {}, body } = {}) {
+  const u = new URL(url);
+  const data = body === undefined ? null : String(body);
+  return new Promise((resolve, reject) => {
+    const req = request(
+      {
+        host: u.hostname,
+        port: u.port,
+        path: `${u.pathname}${u.search}`,
+        method,
+        lookup: loopback,
+        headers: {
+          ...(data === null
+            ? {}
+            : {
+                "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                "Content-Length": Buffer.byteLength(data),
+              }),
+          ...headers,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("error", reject);
+        res.on("end", () => {
+          const all = new Headers();
+          for (let i = 0; i < res.rawHeaders.length; i += 2) all.append(res.rawHeaders[i], res.rawHeaders[i + 1]);
+          const noBody = [204, 205, 304].includes(res.statusCode);
+          resolve(new Response(noBody ? null : Buffer.concat(chunks), { status: res.statusCode, headers: all }));
+        });
+      },
+    );
+    req.on("error", reject);
+    req.end(data ?? undefined);
+  });
+}
+
+/**
  * A request as the person's browser makes it. The first request for an
  * address the form handed out (`/?n=<nonce>`) opens it, trading the nonce
  * for the form's cookie and following the redirect to the form, as a
@@ -397,23 +453,20 @@ export async function browse(url, init = {}) {
   const u = new URL(url);
   const n = u.searchParams.get("n");
   if (n !== null && !jar.has(n)) {
-    const opened = await fetch(`${u.origin}/?n=${encodeURIComponent(n)}`, {
-      redirect: "manual",
-    });
+    const opened = await fetchHere(`${u.origin}/?n=${encodeURIComponent(n)}`);
     const set = opened.headers.getSetCookie()[0];
     if (opened.status !== 303 || !set) {
       if ((init.method ?? "GET") === "GET") return opened;
       await opened.arrayBuffer();
-      return fetch(u, { ...init, redirect: "manual" });
+      return fetchHere(u, init);
     }
     await opened.arrayBuffer();
     jar.set(n, { origin: u.origin, cookie: set.split(";")[0], shown: null, tokens: null });
   }
   const kept = keptFor(url);
   u.searchParams.delete("n");
-  const res = await fetch(u, {
+  const res = await fetchHere(u, {
     ...init,
-    redirect: "manual",
     headers: { ...(kept ? { cookie: kept.cookie } : {}), ...(init.headers ?? {}) },
   });
   if (kept && (init.method ?? "GET") === "GET" && u.pathname === "/" && res.status === 200)
@@ -488,7 +541,8 @@ export async function scriptPost(url, fields) {
 
 /**
  * One request with exactly the headers given (Host, Origin and
- * Sec-Fetch-Site included), as a browser or another page would send it.
+ * Sec-Fetch-Site included), as a browser or another page would send it. A
+ * name under .localhost reaches this machine (loopback).
  */
 export function raw(url, { method = "GET", headers = {}, fields } = {}) {
   const u = new URL(url);
@@ -500,6 +554,7 @@ export function raw(url, { method = "GET", headers = {}, fields } = {}) {
         port: u.port,
         path: `${u.pathname}${u.search}`,
         method,
+        lookup: loopback,
         headers: {
           ...(fields
             ? {

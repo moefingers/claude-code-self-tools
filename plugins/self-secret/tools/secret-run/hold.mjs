@@ -491,7 +491,7 @@ export function startHold({
         broker.unref();
         settle({ status: "ok", reached: m.reached, expiresAt: m.expiresAt });
       } else if (m.type === "ended")
-        settle({ status: m.status, message: m.message });
+        settle({ status: m.status, message: m.message, unopened: m.unopened === true });
     });
     broker.on("error", (err) =>
       settle({ status: "broker-error", message: err.message }),
