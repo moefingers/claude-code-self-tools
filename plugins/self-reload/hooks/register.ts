@@ -25,9 +25,19 @@
 //
 // #126: a `claude --cloud` start process creates a cloud session and exits without a turn here: its start sends no
 // resume, toast or note (cloud-start.ts).
+//
+// Whichever module reports the reload sends the tool's confirmation, `self-reload: reloaded. You may continue.`
+// (at-idle.ts), with the resume after it, as a prompt: resume or not, since the session idles until it comes. A reload
+// that didn't run, or that /reload-plugins skipped, sends the not-done line, `self-reload: not reloaded (<why>). You
+// may continue.`, the same way. An interrupted turn's not-done line goes as a note, never a prompt: the interrupt is the
+// person's stop. A record no module reported within STALE_MS is taken by the next module start, so the plugins did
+// reload: that start leaves the confirmation as a note, saying the report came too late for a turn of its own, the resume
+// only as what was asked. After a /clear or a /resume before the report, the conversation arrived at
+// never asked for the reload: the record is marked `moved`, and the report starts no turn there; that conversation
+// hears only why the resume was dropped, and a reload that didn't run, in notes.
 import type { EngineInterface, Register } from 'claude-code'
 import type { Pending, Queued } from '../types'
-import { idleWords } from './at-idle'
+import { confirmation, followedBy, idleWords, notDoneLine, queuedLine } from './at-idle'
 import { type ClassicIo, classicSeen, configureClassic, keepClassic, moveBegins } from './classic'
 import { configureCloudStart, isCloudStart } from './cloud-start'
 import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './update-check'
@@ -40,8 +50,8 @@ const pending = { plugin: 'self-reload', key: 'pending' } as const
  * already waiting when the turn ended still runs first, since Claude Code queues a plugin's command behind it, and the
  * reload then runs after that input's turn. The reload itself does no harm late, but its resume would: a person who
  * typed "stop" meanwhile would be answered by the old "go on". So a message the person sent after the arm marks the
- * pending resume (in $.state, which the reload keeps), and the resume goes to the model as a note instead of starting a
- * turn. Anything else first (a task's notification, a wake-up, another plugin's prompt) leaves the resume as it was.
+ * pending resume (in $.state, which the reload keeps), and the report that follows says to answer that message first,
+ * giving the resume only as what it was (report). Anything else first (a task's notification, a wake-up, another plugin's prompt) leaves the resume as it was.
  * (self-clear, self-exit, self-restart and self-switch wait half a second instead, so that their step stands down when
  * something is waiting.)
  */
@@ -63,7 +73,7 @@ const TURN_END_MS = 0
  * writes what is marked, before that turn can end and the reload run. A task's notification, a peer's message
  * and a plugin's prompt (this one's resume included) have other origins, and a subagent's turn makes no arm. Known
  * limit: a prompt the engine delivers into the running turn, which the model has read already, marks the arm too, so
- * that resume goes as a note, while the person is there to see the toast.
+ * that resume is held back too, while the person is there to see the toast.
  */
 type Typed = { entered: boolean; arms: Set<Arm> }
 /**
@@ -178,14 +188,19 @@ const STALE_MS = 10 * 60 * 1000
  */
 const SKIPPED = /\/reload-plugins --force/
 
+/** The plugin, as its confirmation and not-done line name it. */
+const PLUGIN = 'self-reload'
+
+/** The tool's confirmation, sent once the reload has run, by whichever module reports it. */
+const CONFIRMED = confirmation(PLUGIN, 'reloaded')
+
 const DESCRIPTION = [
   "Reloads this session's plugins once the current turn ends, as /reload-plugins does, so a plugin change made in this session takes effect without a restart.",
   'Call it after you have changed plugin files (a hooks module, a skill, a manifest) and the next step needs the change live, such as trying a tool you just edited.',
   'Not mid-edit: finish the change first. Not for a change that needs a new session anyway.',
-  '`resume` is the message that starts your next turn once the plugins have reloaded: what to check or do next.',
-  'Give it whenever you have a next step of your own; leave it out only when the next step waits on someone else (the user, another session, a check).',
-  "It runs when the session is idle: Claude Code queues a plugin's command behind anything already waiting (a message typed during this turn, a background task's notification) and has no slot between turns ahead of them, so under a nonstop stream of work and notifications it may run in the distant future. Nothing waiting is lost.",
-  idleWords(),
+  '`resume` is what to check or do next; it follows the confirmation. Leave it out only when the next step waits on someone else.',
+  "It runs once the session is idle, behind anything already waiting (a message typed during this turn, a background task's notification), so a nonstop stream of work may hold it back a long time. Nothing waiting is lost.",
+  idleWords(CONFIRMED),
 ].join(' ')
 
 /** What is queued: `resume` only when there is one, since stored state holds no undefined. */
@@ -234,24 +249,42 @@ function claim($: EngineInterface): Promise<Pending | undefined> {
   })
 }
 
-async function sendResume($: EngineInterface, said: string, resume: string): Promise<void> {
+/**
+ * Sends `line` as a prompt, a turn of its own. One the engine drops or refuses is said in a toast, and goes to the
+ * model as a note, word for word, so the next turn reads it.
+ */
+async function sendLine($: EngineInterface, line: string): Promise<void> {
   try {
-    const sent = await $.prompt.submit({ text: `${said} Resume: ${resume}` })
-    if (sent.drop !== undefined) $.ui.toast(`Resume not sent: ${sent.drop}`)
+    const sent = await $.prompt.submit({ text: line })
+    if (sent.drop === undefined) return
+    $.ui.toast(`Reload report not sent: ${sent.drop}. It waits as a note for the next message.`)
   } catch {
-    $.ui.toast('Resume not sent; the session waits for the next message.')
+    $.ui.toast('Reload report not sent; it waits as a note for the next message.')
   }
+  await tellModel($, line)
 }
 
+/** The toast when the person's message came after the reload was queued: the resume isn't sent as the next step. */
+const HELD_TOAST = 'Resume held back: your message came after the reload was queued, so Claude answers it first.'
+
 /**
- * Sends the resume, or, when the person's message came after the reload was queued, hands it to the model as a note:
- * their message came after the model asked to resume, and is answered first.
+ * Sends `line`, the confirmation or the not-done line, as a prompt, with the resume after it. When the person's message
+ * came after the reload was queued, the session idled on it, so the line still starts a turn; it says to answer that
+ * message first, and gives the resume as what it was, not as the next step: their message came after the model asked
+ * to resume. A /clear or a /resume before the report (`moved`) leaves a conversation that never asked for the reload:
+ * no turn of the tool's starts there. It hears why its resume was dropped in a note where the classic SessionStart
+ * didn't say so already (#53, `dropped`), and a reload that didn't run in a note too.
  */
-async function resumeOrNote($: EngineInterface, said: string, value: Pending): Promise<void> {
-  if (value.resume === undefined) return
-  if (value.turnSince !== true) return await sendResume($, said, value.resume)
-  $.ui.toast('Resume not sent: your message came after the reload was queued, so the model has it as a note.')
-  await tellModel($, `${said} The person's message came after the reload was queued, so its resume wasn't sent as a new message. It was: ${value.resume}`)
+async function report($: EngineInterface, line: string, value: Pending): Promise<void> {
+  if (value.moved === true || value.dropped !== undefined) {
+    if (value.dropped !== undefined) await tellModel($, droppedNote(value.dropped))
+    if (line !== CONFIRMED) await tellModel($, line)
+    return
+  }
+  if (value.resume === undefined) return await sendLine($, line)
+  if (value.turnSince !== true) return await sendLine($, followedBy(line, 'Resume', value.resume))
+  $.ui.toast(HELD_TOAST)
+  await sendLine($, `${line} The person's message came after the reload was queued: answer it first. The resume you gave was: ${value.resume}`)
 }
 
 /** A pending record with its resume left out. */
@@ -261,29 +294,36 @@ function withoutResume(value: Pending): Pending {
   return copy
 }
 
+/** A pending record left by a /clear or a /resume: its resume dropped, and `moved`, so its report starts no turn. */
+const movedRecord = (value: Pending, dropped?: 'clear' | 'resume'): Pending => ({ ...withoutResume(value), moved: true, ...(dropped === undefined ? {} : { dropped }) })
+
 /**
  * At a /clear's or a /resume's classic SessionStart, while a reload this module armed still waits: its resume
  * is dropped (the conversation it was for was left), from the module's copy and from $.state when the record
  * is still there (read fresh, so the compare-and-set's version is from after the move); when the wipe came
  * first, the record goes back without it, so the reload's end still reports. The person and the model are
- * told. The reload itself still runs. Nothing when the waiting reload has no resume.
+ * told. The reload itself still runs. The record is marked `moved` either way: the conversation held now never
+ * asked for the reload, so its report starts no turn there. A waiting reload with no resume is marked alone, and
+ * only while its record is there (a wiped one owes that conversation nothing); nothing is said.
  */
 function dropResume($: EngineInterface, source: 'clear' | 'resume'): Promise<void> {
   return serial(async () => {
     const mine = written
-    if (mine === undefined || mine.resume === undefined) return
-    const kept = withoutResume(mine)
+    if (mine === undefined) return
+    const isSaid = mine.resume !== undefined
+    const kept = movedRecord(mine)
     written = kept
     for (let tries = 0; tries < 3; tries += 1) {
       const held = await $.state.get(pending)
       // The wipe came first: the record goes back without its resume, so the reload's end still says how it went.
       if (!held.value) {
-        await $.state.set(pending, kept)
+        if (isSaid) await $.state.set(pending, kept)
         break
       }
-      if (held.value.at !== mine.at || held.value.resume === undefined) break
-      if ((await $.state.set(pending, withoutResume(held.value), { ifVersion: held.version })).isSet) break
+      if (held.value.at !== mine.at || held.value.moved === true) break
+      if ((await $.state.set(pending, movedRecord(held.value), { ifVersion: held.version })).isSet) break
     }
+    if (!isSaid) return
     const move = source === 'clear' ? '/clear' : '/resume'
     $.ui.toast(droppedToast(move))
     await tellModel($, `self-reload: a plugin reload queued before this ${move} still runs, but its resume was dropped: it was for the conversation the ${move} left, not this one.`)
@@ -305,25 +345,32 @@ const droppedToast = (move: string): string =>
  * /resume, while a reload this module armed waits with a resume, the module's copy loses it at once, marked `dropped`.
  * Answers the step that does the same to the record in $.state, after the engine's end step: read fresh, so the
  * compare-and-set's version is from after it; when the wipe came first, the record goes back without its resume, so
- * the reload's end still reports, and tells the model. Undefined when the waiting reload has no resume.
+ * the reload's end still reports, and tells the model. The record is marked `moved` too, so its report starts no turn
+ * in the conversation arrived at. A waiting reload with no resume is marked alone, and only while its record is there;
+ * `isSaid` is false for it, and nothing is said. Undefined when no reload of this module waits.
  */
-function dropAtEnd($: EngineInterface, source: 'clear' | 'resume'): (() => Promise<void>) | undefined {
+function dropAtEnd($: EngineInterface, source: 'clear' | 'resume'): { readonly isSaid: boolean; readonly settle: () => Promise<void> } | undefined {
   const mine = written
-  if (mine === undefined || mine.resume === undefined) return undefined
-  const kept: Pending = { ...withoutResume(mine), dropped: source }
+  if (mine === undefined) return undefined
+  const isSaid = mine.resume !== undefined
+  const dropped = isSaid ? source : undefined
+  const kept = movedRecord(mine, dropped)
   written = kept
-  return () =>
-    serial(async () => {
-      for (let tries = 0; tries < 3; tries += 1) {
-        const held = await $.state.get(pending)
-        if (!held.value) {
-          await $.state.set(pending, kept)
-          return
+  return {
+    isSaid,
+    settle: () =>
+      serial(async () => {
+        for (let tries = 0; tries < 3; tries += 1) {
+          const held = await $.state.get(pending)
+          if (!held.value) {
+            if (isSaid) await $.state.set(pending, kept)
+            return
+          }
+          if (held.value.at !== mine.at) return
+          if ((await $.state.set(pending, movedRecord(held.value, dropped), { ifVersion: held.version })).isSet) return
         }
-        if (held.value.at !== mine.at) return
-        if ((await $.state.set(pending, { ...withoutResume(held.value), dropped: source }, { ifVersion: held.version })).isSet) return
-      }
-    })
+      }),
+  }
 }
 
 /** Runs the reload; then, if this module is still the one running, sends what is pending. */
@@ -338,23 +385,24 @@ async function reloadNow($: EngineInterface): Promise<void> {
   }
   const value = await claim($)
   if (value === undefined) return
-  // #53: a /clear or a /resume before the reload dropped its resume, at the session end; the model hears why now.
-  if (value.dropped !== undefined) await tellModel($, droppedNote(value.dropped))
   if (failed !== undefined) {
     $.ui.toast(`Plugin reload didn't run: ${failed}`)
-    if (value.resume !== undefined) await resumeOrNote($, `Plugin reload didn't run (${failed}).`, value)
-    else await tellModel($, `The plugin reload you queued didn't run: ${failed}`)
-    return
+    return await report($, notDoneLine(PLUGIN, 'not reloaded', `the reload didn't run: ${failed}`), value)
   }
   if (output !== undefined && SKIPPED.test(output)) {
     $.ui.toast(`Plugin reload skipped: ${output}`)
-    if (value.resume !== undefined) await resumeOrNote($, `Plugin reload was skipped (${output}).`, value)
-    else await tellModel($, `The plugin reload you queued was skipped: ${output}`)
-    return
+    return await report($, notDoneLine(PLUGIN, 'not reloaded', `skipped: ${output}`), value)
   }
   $.ui.toast(output === undefined ? 'Plugins reloaded.' : `Plugins reloaded. ${output}`)
-  await resumeOrNote($, 'Plugins reloaded.', value)
+  await report($, CONFIRMED, value)
 }
+
+/**
+ * What a module start says of a reload whose record is over STALE_MS old: the plugins reloaded, and the report came too
+ * late for the resume to start a turn, so the resume is given only as what was asked.
+ */
+const lateReport = (resume: string | undefined): string =>
+  `${CONFIRMED} Its report came over 10 minutes after the reload was queued, so it is a note, not a turn of its own${resume === undefined ? '.' : `, and the resume isn't sent as the next step. The resume you gave was: ${resume}`}`
 
 /**
  * At a module's start: after a reload this session asked for, send its resume, once. #126: not in a `claude --cloud`
@@ -366,14 +414,18 @@ async function resumeAfterReload($: EngineInterface): Promise<void> {
   if (value === undefined) return
   $.ui.status(undefined)
   if ((await $.clock.now()) - value.at > STALE_MS) {
-    $.ui.toast('A queued resume was dropped: its plugin reload never reported back.')
+    // A module start found the record, so the plugins did load afresh after the reload was queued; only the report came
+    // late. The confirmation goes as a note, read with the next message, and the resume only as what was asked: a turn of
+    // its own this late could cut across whatever the session has done since.
+    $.ui.toast('Plugins reloaded, over 10 minutes after the reload was queued: its resume is not sent as a turn.')
+    if (value.moved !== true && value.dropped === undefined) await tellModel($, lateReport(value.resume))
     return
   }
   $.ui.toast('Plugins reloaded.')
-  // #53: a /clear or a /resume before the reload dropped its resume, at the session end; the model hears why now.
-  if (value.dropped !== undefined) await tellModel($, droppedNote(value.dropped))
+  // A /clear or a /resume before the report: notes alone, heard now.
+  if (value.moved === true || value.dropped !== undefined) return await report($, CONFIRMED, value)
   // Not awaited: a submitted prompt starts its turn only once this start has finished.
-  void resumeOrNote($, 'Plugins reloaded.', value)
+  void report($, CONFIRMED, value)
 }
 
 /** #53: the shared partner code's two keys (classic.ts), in this plugin's own $.state, read and written here by name. */
@@ -431,8 +483,7 @@ export const register: Register = (on, options) => {
     const resume = text((e as { resume?: unknown }).resume)
     await $.state.set(queued, entry(resume))
     $.ui.status('plugin reload queued for when this turn ends')
-    const then = resume === undefined ? 'then waits for the next message' : `then resumes with: ${resume}`
-    return { result: `Queued. Plugins reload once this turn ends, and the session ${then}` }
+    return { result: queuedLine('plugin reload after this turn', CONFIRMED) }
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'self-reload: queuing the reload failed; nothing is queued.' }))
 
   on('turn.complete', async ($, e, next) => {
@@ -449,6 +500,8 @@ export const register: Register = (on, options) => {
       if (e.isAborted || e.reason !== 'answer') {
         $.ui.status(undefined)
         $.ui.toast("Plugin reload cancelled: the turn didn't finish.")
+        // A note, never a prompt: the interrupt is the person's stop, and a prompt would start the model again over it.
+        await tellModel($, notDoneLine(PLUGIN, 'not reloaded', "the turn didn't finish"))
         return done
       }
       // Written before the reload replaces this module, so the module it starts finds it, marked when a person's
@@ -480,14 +533,15 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e))
 
   // #53, the partner: where no classic SessionStart reaches this plugin, the session end of a /clear or a /resume drops
-  // the waiting reload's resume (dropAtEnd): the module's copy at once, the record after the engine's end step.
+  // the waiting reload's resume, and marks its record moved (dropAtEnd): the module's copy at once, the record after the
+  // engine's end step.
   on('session.end', async ($, e, next) => {
     const begun = await moveBegins($, classicIo($), e)
-    const settle = begun === undefined ? undefined : dropAtEnd($, begun.reason)
+    const drop = begun === undefined ? undefined : dropAtEnd($, begun.reason)
     const ended = await next(e)
-    if (begun !== undefined && settle !== undefined) {
-      $.ui.toast(droppedToast(begun.reason === 'clear' ? '/clear' : '/resume'))
-      await settle().catch(() => undefined)
+    if (begun !== undefined && drop !== undefined) {
+      if (drop.isSaid) $.ui.toast(droppedToast(begun.reason === 'clear' ? '/clear' : '/resume'))
+      await drop.settle().catch(() => undefined)
     }
     return ended
   }).catch(($, e, next) => next(e))

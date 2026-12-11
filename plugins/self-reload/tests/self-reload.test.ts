@@ -9,9 +9,9 @@ const HOUR = 60 * 60 * 1000
 /**
  * The engine beneath the plugin. `reload` is what the reload command does: return (it left this
  * module in place), hang (it replaced this module, whose continuation never comes back in time), or
- * be refused.
+ * be refused. `refuse`: why the engine drops a prompt the plugin submits; left out, it enters.
  */
-function engine(on: On, { reload = 'returns', cloud }: { reload?: 'returns' | 'hangs' | 'refused' | 'skips'; cloud?: 'cloud' | 'session' } = {}) {
+function engine(on: On, { reload = 'returns', cloud, refuse }: { reload?: 'returns' | 'hangs' | 'refused' | 'skips'; cloud?: 'cloud' | 'session'; refuse?: string } = {}) {
   // #126: the `claude --cloud` start check (cloud-start.ts): with `cloud`, the Windows folder is set and its run answers
   // that word; without, there is no Windows folder, so it reads unknown and the plugin acts as ever.
   const checks: string[] = []
@@ -60,6 +60,7 @@ function engine(on: On, { reload = 'returns', cloud }: { reload?: 'returns' | 'h
       const drop = await new Promise<string | undefined>(resolve => held.set(e.text, resolve))
       if (drop !== undefined) return { drop }
     } else if (planned !== undefined) return { drop: planned.drop }
+    if (!isPerson && refuse !== undefined) return { drop: refuse }
     prompts.push(e.text)
     return { text: e.text }
   })
@@ -107,8 +108,13 @@ const registeredDescriptions: string[] = []
 /** A prompt the person typed at the terminal (or, `bridge`, from the app): over the running turn `over`, else while idle. */
 const typed = (text: string, over?: string, kind: 'composer' | 'bridge' = 'composer') => ({ text, wait: false, origin: { kind }, ...(over === undefined ? {} : { turnId: over }) })
 
-const STALE_TOAST = 'Resume not sent: your message came after the reload was queued, so the model has it as a note.'
-const STALE_NOTE = "The person's message came after the reload was queued, so its resume wasn't sent as a new message. It was: "
+/** The tool's confirmation, which every reload that ran sends, resume or not. */
+const CONFIRMED = 'self-reload: reloaded. You may continue.'
+/** The paragraph every queuing tool's description ended with before the confirmation, which no description says now. */
+const OLD_IDLE = 'go idle at once: end your turn, and do nothing more until it has run'
+const STALE_TOAST = 'Resume held back: your message came after the reload was queued, so Claude answers it first.'
+/** The report when the person's message came after the reload was queued: still a turn, the resume only as what it was. */
+const stale = (resume: string, line = CONFIRMED) => `${line} The person's message came after the reload was queued: answer it first. The resume you gave was: ${resume}`
 
 test('the reload runs once the turn ends, and the resume is sent once', async ($, on) => {
   const { commands, prompts, clock } = engine(on)
@@ -122,7 +128,7 @@ test('the reload runs once the turn ends, and the resume is sent once', async ($
   expect(commands).toEqual([])
   await clock.advance(1000)
   expect(commands).toEqual(['reload-plugins'])
-  expect(prompts).toEqual(['Plugins reloaded. Resume: Try the edited tool.'])
+  expect(prompts).toEqual([`${CONFIRMED} Resume: Try the edited tool.`])
 
   // A later start, and a later turn's end, send and run nothing more.
   await $.session.start(start)
@@ -142,10 +148,10 @@ test('a module the reload started sends the resume from its start, and only once
   expect(commands).toEqual(['reload-plugins'])
   expect(prompts).toEqual([])
 
-  // The reloaded module starts: it finds the resume in $.state and sends it.
+  // The reloaded module starts: it finds the resume in $.state and sends it after the confirmation.
   await $.session.start(start)
   await clock.settle()
-  expect(prompts).toEqual(['Plugins reloaded. Resume: Run the new tool once.'])
+  expect(prompts).toEqual([`${CONFIRMED} Resume: Run the new tool once.`])
 
   // Another start, and the old module's command coming back at last, send nothing more.
   await $.session.start(start)
@@ -164,26 +170,32 @@ for (const cloud of ['cloud', 'session'] as const) {
     await clock.advance(1000)
     await $.session.start(start)
     await clock.settle()
-    expect(prompts).toEqual(cloud === 'cloud' ? [] : ['Plugins reloaded. Resume: Run the new tool once.'])
+    expect(prompts).toEqual(cloud === 'cloud' ? [] : [`${CONFIRMED} Resume: Run the new tool once.`])
     expect(toasts.includes('Plugins reloaded.')).toBe(cloud !== 'cloud')
     expect(checks).toEqual([cloud])
   })
 }
 
-test('without resume, a reload sends nothing and the session waits', async ($, on) => {
+test('without resume, the call answers one queued line, and the reload sends the confirmation alone', async ($, on) => {
   const { commands, prompts, toasts, clock } = engine(on)
   await $.session.start(start)
 
   const queued = await $.tool.call({ tool: TOOL })
-  expect(queued.result).toMatch(/waits for the next message/)
+  expect(queued.result).toBe(`Queued: plugin reload after this turn. Go idle until «${CONFIRMED}».`)
   await $.turn.complete(answered)
   await clock.advance(1000)
   expect(commands).toEqual(['reload-plugins'])
-  expect(prompts).toEqual([])
+  expect(prompts).toEqual([CONFIRMED])
   expect(toasts.some(t => /Plugins reloaded/.test(t))).toBe(true)
 })
 
-test('a refused reload is told to the person, and the resume says it did not run', async ($, on) => {
+test('with resume, the call answers the same one queued line', async ($, on) => {
+  engine(on)
+  await $.session.start(start)
+  expect((await $.tool.call({ tool: TOOL, resume: 'Try the edited tool.' })).result).toBe(`Queued: plugin reload after this turn. Go idle until «${CONFIRMED}».`)
+})
+
+test('a refused reload is told to the person, and the not-done line says it did not run, with the resume after it', async ($, on) => {
   const { prompts, toasts, clock } = engine(on, { reload: 'refused' })
   await $.session.start(start)
 
@@ -192,10 +204,10 @@ test('a refused reload is told to the person, and the resume says it did not run
   await clock.advance(1000)
   expect(toasts.some(t => /didn't run/.test(t))).toBe(true)
   expect(prompts).toHaveLength(1)
-  expect(prompts[0]).toMatch(/^Plugin reload didn't run \(.+\)\. Resume: Go on\.$/)
+  expect(prompts[0]).toMatch(/^self-reload: not reloaded \(the reload didn't run: .+\)\. You may continue\. Resume: Go on\.$/)
 })
 
-test('a reload the command skips is not called a reload', async ($, on) => {
+test('a reload the command skips is not called a reload: the not-done line says it was skipped', async ($, on) => {
   const { prompts, toasts, clock } = engine(on, { reload: 'skips' })
   await $.session.start(start)
 
@@ -204,22 +216,23 @@ test('a reload the command skips is not called a reload', async ($, on) => {
   await clock.advance(1000)
   expect(toasts.some(t => t.startsWith('Plugin reload skipped:'))).toBe(true)
   expect(prompts).toHaveLength(1)
-  expect(prompts[0]).toMatch(/^Plugin reload was skipped \(.+--force to apply\.\)\. Resume: Go on\.$/)
+  expect(prompts[0]).toMatch(/^self-reload: not reloaded \(skipped: .+--force to apply\)\. You may continue\. Resume: Go on\.$/)
 })
 
-test('a refused reload with no resume is told to the model in a note', async ($, on) => {
+test('a refused reload with no resume sends the not-done line alone, a turn of its own', async ($, on) => {
   const { prompts, clock, session } = engine(on, { reload: 'refused' })
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL })
   await $.turn.complete(answered)
   await clock.advance(1000)
-  expect(prompts).toEqual([])
-  expect(JSON.stringify(session.appended())).toMatch(/reload you queued didn't run/)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-reload: not reloaded \(the reload didn't run: .+\)\. You may continue\.$/)
+  expect(JSON.stringify(session.appended())).not.toContain('not reloaded')
 })
 
-test('an interrupted turn cancels the reload and its resume', async ($, on) => {
-  const { commands, prompts, toasts, clock } = engine(on)
+test('an interrupted turn cancels the reload and its resume; the not-done line is a note, never a turn', async ($, on) => {
+  const { commands, prompts, toasts, clock, session } = engine(on)
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, resume: 'Go on.' })
@@ -228,6 +241,19 @@ test('an interrupted turn cancels the reload and its resume', async ($, on) => {
   expect(commands).toEqual([])
   expect(prompts).toEqual([])
   expect(toasts.some(t => /cancelled/.test(t))).toBe(true)
+  expect(JSON.stringify(session.appended())).toContain("self-reload: not reloaded (the turn didn't finish). You may continue.")
+})
+
+test("a report the engine won't take as a prompt goes to the model as a note, word for word", async ($, on) => {
+  const { prompts, toasts, clock, session } = engine(on, { refuse: 'the session is closing' })
+  await $.session.start(start)
+
+  await $.tool.call({ tool: TOOL, resume: 'Try the edited tool.' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(prompts).toEqual([])
+  expect(toasts).toContain('Reload report not sent: the session is closing. It waits as a note for the next message.')
+  expect(JSON.stringify(session.appended())).toContain(`${CONFIRMED} Resume: Try the edited tool.`)
 })
 
 test('a subagent is refused, and nothing is queued', async ($, on) => {
@@ -241,26 +267,47 @@ test('a subagent is refused, and nothing is queued', async ($, on) => {
   expect(commands).toEqual([])
 })
 
-test('a resume left pending too long is dropped, not sent', async ($, on) => {
-  const { prompts, toasts, clock } = engine(on, { reload: 'hangs' })
+test('L3: a reload whose report comes over 10 minutes late says it reloaded, as a note, the resume only as what was asked', async ($, on) => {
+  const { prompts, toasts, clock, session } = engine(on, { reload: 'hangs' })
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, resume: 'Go on.' })
   await $.turn.complete(answered)
   await clock.advance(11 * 60 * 1000)
+  // The module the reload started takes the record up: the plugins did reload.
   await $.session.start(start)
   await clock.settle()
   expect(prompts).toEqual([])
-  expect(toasts.some(t => /dropped/.test(t))).toBe(true)
+  expect(toasts).toContain('Plugins reloaded, over 10 minutes after the reload was queued: its resume is not sent as a turn.')
+  const notes = JSON.stringify(session.appended())
+  expect(notes).toContain(
+    `${CONFIRMED} Its report came over 10 minutes after the reload was queued, so it is a note, not a turn of its own, and the resume isn't sent as the next step. The resume you gave was: Go on.`,
+  )
+  expect(notes).not.toContain('not reloaded')
   await clock.advance(HOUR)
   expect(prompts).toEqual([])
 })
 
-test("the owner's design: the description says the tool runs only when the session is idle, why, and warns of the distant future", async ($, on) => {
+test('L3: with no resume, the late report is the confirmation as a note, saying why it is not a turn', async ($, on) => {
+  const { prompts, clock, session } = engine(on, { reload: 'hangs' })
+  await $.session.start(start)
+
+  await $.tool.call({ tool: TOOL })
+  await $.turn.complete(answered)
+  await clock.advance(11 * 60 * 1000)
+  await $.session.start(start)
+  await clock.settle()
+  expect(prompts).toEqual([])
+  expect(JSON.stringify(session.appended())).toContain(`${CONFIRMED} Its report came over 10 minutes after the reload was queued, so it is a note, not a turn of its own.`)
+})
+
+test("the owner's design: the description says the tool runs only when the session is idle, behind anything waiting", async ($, on) => {
   engine(on)
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   const said = registeredDescriptions.at(-1) ?? ''
-  expect(said).toContain("It runs when the session is idle: Claude Code queues a plugin's command behind anything already waiting (a message typed during this turn, a background task's notification) and has no slot between turns ahead of them, so under a nonstop stream of work and notifications it may run in the distant future. Nothing waiting is lost.")
+  expect(said).toContain(
+    "It runs once the session is idle, behind anything already waiting (a message typed during this turn, a background task's notification), so a nonstop stream of work may hold it back a long time. Nothing waiting is lost.",
+  )
 })
 
 test("the owner's A: the step starts the moment the turn's end returns, with no half-second beat", async ($, on) => {
@@ -273,14 +320,17 @@ test("the owner's A: the step starts the moment the turn's end returns, with no 
   expect(commands).toHaveLength(1)
 })
 
-test("the owner's note (#67): the description ends with the shared words, to go idle at once after the call, and why", async ($, on) => {
+test('the description ends with the one instruction: go idle until the confirmation', async ($, on) => {
   engine(on)
   await $.session.start(start)
-  expect(registeredDescriptions.at(-1) ?? '').toContain(idleWords('After calling it'))
-  expect(registeredDescriptions.at(-1) ?? '').toContain(`${GO_IDLE} ${WHY_IDLE}`)
+  const said = registeredDescriptions.at(-1) ?? ''
+  expect(said.endsWith(idleWords(CONFIRMED))).toBe(true)
+  expect(said.endsWith(`${GO_IDLE} «${CONFIRMED}» confirming it.`)).toBe(true)
+  expect(said).not.toContain(OLD_IDLE)
+  expect(said).not.toContain(WHY_IDLE)
 })
 
-test("the person's turn after the reload was queued, before it ran: the reload runs, and its resume goes to the model as a note, never as a turn", async ($, on) => {
+test("the person's turn after the reload was queued, before it ran: the reload runs, and its report still starts a turn, saying to answer the person first", async ($, on) => {
   const { commands, prompts, toasts, session, clock } = engine(on)
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, resume: 'Carry on with X.' })
@@ -291,9 +341,12 @@ test("the person's turn after the reload was queued, before it ran: the reload r
   await $.turn.complete({ ...answered, turnId: 't2' })
   await clock.advance(1000)
   expect(commands).toEqual(['reload-plugins'])
-  expect(prompts.some(p => p.includes('Carry on with X.'))).toBe(false)
+  // The session idled on the person's message, waiting for the confirmation: the report ends that wait, and the old
+  // "go on" is never the next step.
+  expect(prompts).toEqual(["stop, don't do X", stale('Carry on with X.')])
+  expect(prompts.some(p => p.includes('Resume: Carry on with X.'))).toBe(false)
   expect(toasts).toContain(STALE_TOAST)
-  expect(JSON.stringify(session.appended())).toContain(`${STALE_NOTE}Carry on with X.`)
+  expect(JSON.stringify(session.appended())).not.toContain('Carry on with X.')
 })
 
 test("a task's notification turn first, not the person's: the resume still goes as a new message", async ($, on) => {
@@ -307,14 +360,14 @@ test("a task's notification turn first, not the person's: the resume still goes 
   await $.turn.complete({ ...answered, turnId: 't2' })
   await clock.advance(1000)
   expect(commands).toEqual(['reload-plugins'])
-  expect(prompts).toEqual([note, 'Plugins reloaded. Resume: Run the tests.'])
-  expect(JSON.stringify(session.appended())).not.toContain("wasn't sent as a new message")
+  expect(prompts).toEqual([note, `${CONFIRMED} Resume: Run the tests.`])
+  expect(JSON.stringify(session.appended())).not.toContain('answer it first')
 })
 
 // The person's message, by turn id: no prompt text is held. The turn a prompt was typed over ends before that
 // prompt's own next(e) resolves, so these hold the person's prompt at the bottom, as Claude Code does, until its turn.
 
-test("the person types mid-turn and the model arms at that turn's end: the pending record is marked, and the resume is a note", async ($, on) => {
+test("the person types mid-turn and the model arms at that turn's end: the pending record is marked, and the resume is held back", async ($, on) => {
   const w = engine(on)
   w.hold('do Y instead')
   await $.session.start(start)
@@ -330,12 +383,11 @@ test("the person types mid-turn and the model arms at that turn's end: the pendi
   expect(w.pendings.at(-1)).toEqual({ resume: 'Carry on with X.', at: expect.any(Number), turnSince: true })
   await $.turn.complete({ ...answered, turnId: 't2' })
   await w.clock.advance(1000)
-  expect(w.prompts).toEqual(['do Y instead'])
+  expect(w.prompts).toEqual(['do Y instead', stale('Carry on with X.')])
   expect(w.toasts).toContain(STALE_TOAST)
-  expect(JSON.stringify(w.session.appended())).toContain(`${STALE_NOTE}Carry on with X.`)
 })
 
-test('the mark survives the reload: the module it starts sends the resume as a note', async ($, on) => {
+test('the mark survives the reload: the module it starts holds the resume back too', async ($, on) => {
   const w = engine(on, { reload: 'hangs' })
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, resume: 'Run the new tool once.' })
@@ -345,9 +397,8 @@ test('the mark survives the reload: the module it starts sends the resume as a n
   expect(w.commands).toEqual(['reload-plugins'])
   await $.session.start(start)
   await w.clock.settle()
-  expect(w.prompts).toEqual(['wait, not yet'])
+  expect(w.prompts).toEqual(['wait, not yet', stale('Run the new tool once.')])
   expect(w.toasts).toContain(STALE_TOAST)
-  expect(JSON.stringify(w.session.appended())).toContain(`${STALE_NOTE}Run the new tool once.`)
 })
 
 test("another plugin's resume runs first, not the person's: the resume still goes as a new message", async ($, on) => {
@@ -364,7 +415,7 @@ test("another plugin's resume runs first, not the person's: the resume still goe
   expect(w.toasts).not.toContain(STALE_TOAST)
 })
 
-test('the person types while idle after the arm, before the reload reports: the record is marked, and the resume is a note', async ($, on) => {
+test('the person types while idle after the arm, before the reload reports: the record is marked, and the resume is held back', async ($, on) => {
   const w = engine(on)
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, resume: 'Carry on with X.' })
@@ -372,11 +423,11 @@ test('the person types while idle after the arm, before the reload reports: the 
   await $.prompt.submit(typed('hold on'))
   expect(w.pendings.at(-1)).toEqual({ resume: 'Carry on with X.', at: expect.any(Number), turnSince: true })
   await w.clock.advance(1000)
-  expect(w.prompts.some(p => p.includes('Carry on with X.'))).toBe(false)
-  expect(JSON.stringify(w.session.appended())).toContain(`${STALE_NOTE}Carry on with X.`)
+  expect(w.prompts).toEqual(['hold on', stale('Carry on with X.')])
+  expect(w.prompts.some(p => p.includes('Resume: Carry on with X.'))).toBe(false)
 })
 
-test("a dropped person's prompt leaves no mark: the record is never marked, and the resume goes as a new message", async ($, on) => {
+test("a dropped person's prompt leaves no mark: the record is never marked, and the resume follows the confirmation", async ($, on) => {
   const w = engine(on)
   w.hold('blocked one')
   w.block('blocked two', 'a UserPromptSubmit hook blocked it')
@@ -389,7 +440,7 @@ test("a dropped person's prompt leaves no mark: the record is never marked, and 
   expect((await sent).drop).toBe('a UserPromptSubmit hook blocked it')
   expect(w.pendings).toEqual([{ resume: 'First resume.', at: expect.any(Number) }])
   await w.clock.advance(1000)
-  expect(w.prompts).toEqual(['Plugins reloaded. Resume: First resume.'])
+  expect(w.prompts).toEqual([`${CONFIRMED} Resume: First resume.`])
 
   await $.tool.call({ tool: TOOL, resume: 'Second resume.' })
   await $.turn.complete({ ...answered, turnId: 't3' })
@@ -416,11 +467,12 @@ test("a dropped prompt takes back only its own mark: another person's prompt tha
   await $.turn.start({ text: 'first', turnId: 't2' })
   expect(w.pendings.at(-1)).toEqual({ resume: 'Carry on with X.', at: expect.any(Number), turnSince: true })
   await w.clock.advance(1000)
-  expect(w.prompts.some(p => p.includes('Carry on with X.'))).toBe(false)
+  expect(w.prompts.some(p => p.includes('Resume: Carry on with X.'))).toBe(false)
+  expect(w.prompts).toContain(stale('Carry on with X.'))
   expect(w.toasts).toContain(STALE_TOAST)
 })
 
-test('a prompt typed over the arm\'s turn and still in flight when the reload reports counts here: the resume is a note', async ($, on) => {
+test('a prompt typed over the arm\'s turn and still in flight when the reload reports counts here: the resume is held back', async ($, on) => {
   const w = engine(on)
   w.hold('one more thing')
   await $.session.start(start)
@@ -430,20 +482,21 @@ test('a prompt typed over the arm\'s turn and still in flight when the reload re
   await $.turn.complete(answered)
   await w.clock.advance(1000)
   expect(w.commands).toEqual(['reload-plugins'])
-  expect(w.prompts.some(p => p.includes('Carry on with X.'))).toBe(false)
+  expect(w.prompts).toEqual([stale('Carry on with X.')])
   expect(w.toasts).toContain(STALE_TOAST)
   w.enter('one more thing')
   await sent
 })
 
-test("a slash command typed mid-turn is the person's message too: the resume is a note", async ($, on) => {
+test("a slash command typed mid-turn is the person's message too: the resume is held back", async ($, on) => {
   const w = engine(on)
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, resume: 'Carry on with X.' })
   await $.prompt.submit({ ...typed('/review the diff', 't1'), command: { name: 'review', args: 'the diff' } })
   await $.turn.complete(answered)
   await w.clock.advance(1000)
-  expect(w.prompts.some(p => p.includes('Carry on with X.'))).toBe(false)
+  expect(w.prompts.some(p => p.includes('Resume: Carry on with X.'))).toBe(false)
+  expect(w.prompts).toContain(stale('Carry on with X.'))
   expect(w.toasts).toContain(STALE_TOAST)
 })
 
@@ -500,7 +553,8 @@ test("the turns a prompt was typed over are all forgotten at each main-loop turn
   await $.turn.complete({ ...answered, turnId: 'a-t1', agentId: 'a1' })
   await $.turn.complete({ ...answered, turnId: 't3' })
   await w.clock.advance(1000)
-  expect(w.prompts.some(p => p.includes('Second resume.'))).toBe(false)
+  expect(w.prompts.some(p => p.includes('Resume: Second resume.'))).toBe(false)
+  expect(w.prompts).toContain(stale('Second resume.'))
   expect(w.toasts).toContain(STALE_TOAST)
 })
 

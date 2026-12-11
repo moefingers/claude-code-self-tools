@@ -22,7 +22,8 @@ const START = GRACE + 1000
 const SETTLE = 500
 /** The restart the old process kept: its reason, its first prompt and its claim. */
 const RESTART = { at: NOW - 30_000, reason: 'Switched accounts.', resume: 'Go on with the review.', claim: 'launch:00000000-0000-4000-a000-000000000004' }
-const PROMPT = 'Restarted. Resume: Go on with the review.'
+/** The restart's first prompt: its confirmation, the resume after it. */
+const PROMPT = 'self-restart: restarted. You may continue. Resume: Go on with the review.'
 
 type Options = {
   /** The restarts in the plugin's store. */

@@ -1,11 +1,19 @@
 /**
  * A switch the session was asked for, waiting for its turn to end: the conversation to resume here
  * (a session id), why, where the leaving session's notes are, the message the resumed conversation's
- * first turn starts with (absent: it waits for the next message), and the conversation that asked
- * (its session id at the call): the switch runs only while this session is still that one. `trees`:
- * worktrees of the start folder's repository the session worked in, checked clean before it moves (S11).
+ * first turn starts with (absent: the conversation switched to gets its arrival note alone; the leaving row
+ * carries the confirmation either way), and the conversation that asked (its session id at the call): the
+ * switch runs only while this session is still that one. `trees`: worktrees of the start folder's repository
+ * the session worked in, checked clean before it moves (S11).
  */
 export type Queued = { to: string; reason: string; notes: string; resume?: string; from: string; trees?: string[] }
+
+/**
+ * The not-done line a switch armed in memory owes while its run is under way (`$.state`, key `owedLine`): written as the
+ * turn's end arms it, taken (compare-and-set) by the run right before its leaving row is kept or by its own not-done
+ * line, or by the start of the module a plugin reload puts in its place, which sends it: the reload ended that run.
+ */
+export type OwedLine = { line: string; at: number }
 
 /**
  * A switch under way, kept in the plugin's own store (`$.store`, key `switches`) by the conversation
@@ -67,6 +75,7 @@ export type InputGo = {
  * The plugin's session state. #53, shared/hooks/classic.ts: `classic`, true once a classic hook reached this process
  * (Claude Code's built-in guard isn't loaded here); `started`, the conversation whose start this process took up,
  * so a reload doesn't take it again. `inputGo`: the person's go, while one waits or lasts (hooks/input-go.ts).
+ * `owedLine`: the not-done line of a switch armed in memory, while its run is under way (OwedLine).
  *
  * And the one value of another plugin's this plugin reads, never writes: self-remote-control's `title`, the
  * session's custom title as the last SessionStart or UserPromptSubmit carried it (null: none), which a switch
@@ -74,7 +83,7 @@ export type InputGo = {
  */
 declare module 'claude-code' {
   interface PluginState {
-    'self-switch': { queued: Queued | null; folder: Folder; cancels: Cancels | null; classic: boolean | null; started: string | null; inputGo: InputGo | null }
+    'self-switch': { queued: Queued | null; folder: Folder; cancels: Cancels | null; classic: boolean | null; started: string | null; inputGo: InputGo | null; owedLine: OwedLine | null }
     'self-remote-control': { title: string | null }
   }
 }

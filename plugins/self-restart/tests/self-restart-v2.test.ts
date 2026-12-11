@@ -112,6 +112,8 @@ function engine(
   const commands: string[] = []
   const toasts: string[] = []
   const logs: string[] = []
+  /** The messages the plugin sent the session: its confirmation, or a not-done line. */
+  const prompts: string[] = []
   const writes: { path: string; text: string }[] = []
   /** The machine as it is now: a test changes it between the call and the run. */
   const world: Required<Machine> = { probe, git, cwd, crons }
@@ -157,7 +159,10 @@ function engine(
   })
   on('agent.list', () => ({ value: [] }))
   on('classic.SessionStart', () => ({}))
-  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('prompt.submit', (_, e) => {
+    prompts.push(e.text)
+    return { text: e.text }
+  })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: 'done' }))
   on('process.run', (_, e) => {
@@ -184,7 +189,7 @@ function engine(
     await clock.sleep(HOUR)
     return {}
   })
-  return { probes, described, scripts, commands, toasts, logs, writes, world, held, clock, session }
+  return { probes, described, scripts, commands, toasts, logs, prompts, writes, world, held, clock, session }
 }
 
 const start = { cwd: 'C:\\work\\repo', surface: 'terminal', isInteractive: true } as const
@@ -286,8 +291,8 @@ test('the claim the window took is kept for the resumed session, which releases 
   expect(opened.scripts.filter(s => s.includes("'not-ours'"))).toHaveLength(1)
 })
 
-test('a claim another switch holds: the launcher resumes nothing, no window opens, nothing exits', async ($, on) => {
-  const { commands, toasts, session, held, clock } = engine(on, {
+test('a claim another switch holds: the launcher resumes nothing, no window opens, nothing exits, and the not-done line is sent', async ($, on) => {
+  const { commands, toasts, prompts, held, clock } = engine(on, {
     answer: { exitCode: 0, stdout: 'refused claim self-restart: another switch, restart or launch holds the claim on this conversation\r\n' },
   })
   await $.session.start(start)
@@ -296,12 +301,14 @@ test('a claim another switch holds: the launcher resumes nothing, no window open
   await clock.advance(1000)
   expect(commands).toEqual([])
   expect(toasts.some(t => /Restart didn't run/.test(t))).toBe(true)
-  expect(JSON.stringify(session.appended())).toMatch(/the launcher didn't place the restart \(refused: self-restart: another switch, restart or launch holds the claim/)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-restart: not restarted \(no window opened: the launcher didn't place the restart \(refused: self-restart: another switch, restart or launch holds the claim/)
+  expect(prompts[0]?.endsWith('). You may continue.')).toBe(true)
   expect(held.get('restarts')).toEqual({})
 })
 
 test('a start folder a launch never takes (a semicolon in it): refused, naming the character, nothing launched, nothing exits', async ($, on) => {
-  const { scripts, commands, toasts, session, clock } = engine(on, { answer: { exitCode: 0, stdout: WINDOW } })
+  const { scripts, commands, toasts, prompts, clock } = engine(on, { answer: { exitCode: 0, stdout: WINDOW } })
   await $.session.start({ ...start, cwd: 'C:\\work\\a;b' })
   await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
   await $.turn.complete(answered)
@@ -309,7 +316,9 @@ test('a start folder a launch never takes (a semicolon in it): refused, naming t
   expect(scripts).toEqual([])
   expect(commands).toEqual([])
   expect(toasts.some(t => /Restart didn't run/.test(t))).toBe(true)
-  expect(JSON.stringify(session.appended())).toContain('holds a semicolon (;), so a launch never takes it: it takes an absolute folder with no quote, control character, semicolon')
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-restart: not restarted \(/)
+  expect(prompts[0]).toContain('holds a semicolon (;), so a launch never takes it: it takes an absolute folder with no quote, control character, semicolon')
 })
 
 test('at the call and before the launch, the full safe point: the probe asks of this session alone, and claims nothing', async ($, on) => {
@@ -346,8 +355,8 @@ for (const [name, machine, said] of [
   ['git that cannot be read', { git: 'fails' as const }, /S2: git's state can't be read \(git rev-parse in C:\\\\work\\\\repo exited 128\)/],
   ['a session folder that cannot be read', { cwd: 'fails' as const }, /this session's folder can't be read, so git's state there is unknown/],
 ] as const) {
-  test(`${name}, there by the time the restart is armed, holds it: no window, no exit, the model told why, the marker done`, async ($, on) => {
-    const { scripts, commands, toasts, held, session, writes, world, clock } = engine(on, { answer: { exitCode: 0, stdout: WINDOW } })
+  test(`${name}, there by the time the restart is armed, holds it: no window, no exit, the not-done line says why, the marker done`, async ($, on) => {
+    const { scripts, commands, toasts, held, prompts, writes, world, clock } = engine(on, { answer: { exitCode: 0, stdout: WINDOW } })
     await $.session.start(start)
     expect((await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })).deny).toBeUndefined()
     // It comes after the call, before the turn ends.
@@ -357,7 +366,9 @@ for (const [name, machine, said] of [
     expect(scripts).toEqual([])
     expect(commands).toEqual([])
     expect(toasts.some(t => /Restart didn't run/.test(t))).toBe(true)
-    expect(JSON.stringify(session.appended())).toMatch(said)
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0]).toMatch(/^self-restart: not restarted \(/)
+    expect(JSON.stringify(prompts)).toMatch(said)
     expect(held.get('restarts')).toBeUndefined()
     expect(writes.map(w => w.text)).toEqual(['{"v":1,"kind":"restart","at":1000000}', '{"v":1,"kind":"restart","at":1000000}', '{"v":1,"done":true}'])
   })
@@ -425,8 +436,8 @@ test('the pending marker says done when the restart is cancelled: a new turn, an
   expect(kinds()).toEqual(['restart', 'restart', 'done', 'restart', 'done', 'restart', 'restart', 'done'])
 })
 
-test('a queued restart a new turn cancels is told in a plugin row; the third in a row says the session is busy', async ($, on) => {
-  const { scripts, commands, session, clock } = engine(on, { answer: { exitCode: 0, stdout: WINDOW } })
+test('a queued restart a new turn cancels sends its not-done line as a message; the third in a row says the session is busy', async ($, on) => {
+  const { scripts, commands, prompts, session, clock } = engine(on, { answer: { exitCode: 0, stdout: WINDOW } })
   await $.session.start(start)
   for (const turnId of ['t2', 't3', 't4']) {
     await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
@@ -436,15 +447,10 @@ test('a queued restart a new turn cancels is told in a plugin row; the third in 
   }
   expect(scripts).toEqual([])
   expect(commands).toEqual([])
-  const said = session.appended().map(row => JSON.stringify(row))
-  expect(said).toHaveLength(3)
-  const row = 'self-restart: your queued restart was cancelled because a new turn started; queue it again at the next finished break.'
-  expect(said[0]).toContain(`${row} The restart you queued didn't go ahead`)
-  expect(said[1]).toContain(`${row} The restart you queued didn't go ahead`)
-  expect(said[1]).not.toContain('in a row')
-  expect(said[2]).toContain(
-    `${row} That is 3 in a row: this session is busy. Queue it again when it's idle, or ask the merger or the owner.`,
-  )
+  const row = 'self-restart: not restarted (a new turn started before this session exited). You may continue. Queue it again at the next finished break.'
+  expect(prompts).toEqual([row, row, `${row} That is 3 in a row: this session is busy. Queue it again when it's idle, or ask the merger or the owner.`])
+  // Sent as messages, not notes: the session went idle after the call, and waits for one.
+  expect(session.appended()).toEqual([])
   // The break holds: the restart runs, and the count is over.
   await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
   await $.turn.complete(answered)
@@ -456,10 +462,10 @@ test("the tool's description says it holds on the full safe point, and what stil
   const { described } = engine(on, { answer: { exitCode: 0, stdout: '' } })
   await $.session.start(start)
   const [text] = described
-  expect(text).toContain('It refuses unless the session is at a safe point')
-  expect(text).toContain('while anything runs under this session (a background Bash, PowerShell or Monitor job, git, a build, test or lint, a dev server or Playwright, a heavy-slot job)')
-  expect(text).toContain("while any of that can't be read")
-  expect(text).toContain('What still ends with this process: Remote Control')
+  expect(text).toContain('It refuses unless the session is at a safe point, naming each blocker with how to stop it')
+  expect(text).toContain('anything running under this session (a background job, git, a build, a dev server, a heavy-slot job)')
+  expect(text).toContain('or any of that unreadable')
+  expect(text).toContain('Remote Control ends with this process')
 })
 
 test('a release that finds the lock held open throughout is logged, never taken as released', async ($, on) => {

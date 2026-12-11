@@ -1,7 +1,7 @@
 // self-switch's plugin, against a fake engine: the probe, the launcher, git and the release answer
 // from fixtures; /resume and /exit are recorded, never run. Nothing here starts a process.
 import { describe, expect, mock, test } from 'claude-code/testing'
-import { GO_IDLE, idleWords, WHY_IDLE } from '../hooks/at-idle'
+import { confirmation, GO_IDLE, idleWords, MAY_CONTINUE, WHY_IDLE } from '../hooks/at-idle'
 import { go } from '../hooks/go'
 import type { AgentInfo, AgentStatus, On, PromptOrigin } from 'claude-code'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
@@ -293,10 +293,13 @@ function engine(
     },
   }
   const session = mock.session(on)
+  promptsOf.set(session, prompts)
   mock.env(on, env)
   on('store.get', (_, e) => answer({ value: held.get(e.key) }))
   on('store.set', (_, e) => {
-    if (storeFails?.(e.key) === true) throw new Error('the store could not be written')
+    // A refused write, as the kit fails a call: a hook's `{ deny }` (a hook that throws is skipped, and the write then
+    // fails only as "no implementation for store.set").
+    if (storeFails?.(e.key) === true) return { deny: 'the store could not be written' }
     held.set(e.key, JSON.parse(JSON.stringify(e.value)))
     return answer({ value: undefined })
   })
@@ -571,7 +574,16 @@ const SESSION_ID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 const start = { cwd: REPO, surface: 'terminal', isInteractive: true } as const
 const answered = { answer: 'done', durationMs: 1, turnId: 't1', isAborted: false, reason: 'answer' } as const
 const call = { tool: TOOL, to: T, reason: 'The billing piece is next.', notes: 'notes/billing.md' } as const
-const rows = (session: { appended: () => readonly unknown[] }) => JSON.stringify(session.appended())
+/** The prompts each engine's plugin submitted, by its session: a not-done line goes as a prompt of its own. */
+const promptsOf = new WeakMap<object, readonly { text: string }[]>()
+/** What the model reads, as JSON: the rows appended, then the prompts submitted (a not-done line is one). */
+const rows = (session: { appended: () => readonly unknown[] }) => JSON.stringify([...session.appended(), ...(promptsOf.get(session) ?? []).map(p => p.text)])
+/** A switch's not-done line, up to its why: `self-switch: not switched to <to> (`. */
+const notSwitched = (to: string = T): string => `self-switch: not switched to ${to} (`
+/** A switch's confirmation, as the leaving row opens with it. */
+const switched = (to: string = T): string => confirmation('self-switch', `switched to ${to}`)
+/** The prompts' texts. */
+const submitted = (prompts: readonly { text: string }[]): string[] => prompts.map(p => p.text)
 /** The rows' texts, as the model reads them. */
 const texts = (session: { appended: () => readonly unknown[] }): string[] =>
   session.appended().flatMap(row => ((row as { message?: { content?: { text?: unknown }[] } }).message?.content ?? []).map(block => String(block.text)))
@@ -596,8 +608,8 @@ describe('transports', () => {
 
     const queued = await $.tool.call({ ...call, reason: ` The billing piece is next. ${HOSTILE} `, resume: ` Pick up the invoice tests. ${HOSTILE} ` })
     expect(queued.deny).toBeUndefined()
-    expect(queued.result).toContain(`A wake-up set with wake_after holds the switch until it is cancelled or has fired, and a session cron (CronCreate, /loop, ScheduleWakeup) holds one that ends this process until it is deleted; other pending wake-ups are dropped by the switch: set them again in ${T} if they are still needed.`)
-    expect(queued.result).toContain("If this pane runs a slot that can't be used, the switch says why, in the leaving row, a toast and the arrival, and a new window opens.")
+    // One line: what is queued, and the exact confirmation to wait for.
+    expect(queued.result).toBe(`Queued: a switch to conversation ${T} after this turn. Go idle until «${switched()}».`)
     // Nothing runs while the turn does, however long it goes on.
     await clock.advance(MINUTE)
     expect(kinds()).toEqual([])
@@ -625,8 +637,9 @@ describe('transports', () => {
     expect(runs.some(r => r.kind === 'git' && r.argv.join(' ') === 'git --no-optional-locks -C C:\\work\\repo -c core.fsmonitor=false status --porcelain=v1 -z --untracked-files=all')).toBe(true)
     expect(commands).toEqual([{ command: 'resume', args: T }])
     for (const part of ['Remove-Item', 'billing', 'invoice']) expect(JSON.stringify(runs)).not.toContain(part)
+    // The leaving row opens with the confirmation: this conversation ends here, and reads it when it is resumed.
     expect(texts(session)).toContain(
-      `self-switch: this session was switched away at 2026-11-03 12:01 UTC (switch_after_turn), to conversation \u00ab${T}\u00bb. Its reason: \u00abThe billing piece is next. ${ESCAPED}\u00bb. Its notes: \u00abnotes/billing.md\u00bb. ${DROPPED_HERE} Its context is untouched: resume it (claude --resume ${W}) to pick up here.`,
+      `self-switch: switched to ${T}. ${MAY_CONTINUE} This session was switched away at 2026-11-03 12:01 UTC (switch_after_turn), to conversation \u00ab${T}\u00bb. Its reason: \u00abThe billing piece is next. ${ESCAPED}\u00bb. Its notes: \u00abnotes/billing.md\u00bb. ${DROPPED_HERE} Its context is untouched: resume it (claude --resume ${W}) to pick up here.`,
     )
     expect(tickets()[T]).toMatchObject({ from: W, by: LAUNCH, transport: 'in-place', notes: 'notes/billing.md' })
     expect((held.get('recentSwitches') as Record<string, number>)[W]).toBeGreaterThan(0)
@@ -672,6 +685,71 @@ describe('transports', () => {
     expect(tickets()[T]).toMatchObject({ transport: 'window', by: LAUNCH })
     // Not in place: the dirty count wasn't asked for.
     expect(runs.some(r => r.kind === 'git' && r.argv.includes('status'))).toBe(false)
+  })
+
+  test("M3: in place, a ticket the store refuses takes the switch back: no /resume, and one not-done line says the row above doesn't stand", async ($, on) => {
+    const { commands, prompts, session, kinds, clock } = engine(on, { storeFails: key => key === 'switches' })
+    await $.session.start(start)
+    await switchNow($, clock)
+    await clock.advance(10_000)
+    // The row was written before the ticket; the command never ran.
+    expect(texts(session).some(t => t.startsWith(switched()))).toBe(true)
+    expect(commands).toEqual([])
+    // The claim is released, as any switch taken back releases it.
+    expect(kinds()).toContain('release')
+    // One line, naming the store's refusal (the kit's words around a refused call's reason are its own).
+    expect(submitted(prompts)).toHaveLength(1)
+    const line = submitted(prompts)[0] ?? ''
+    expect(line.startsWith(`${notSwitched()}its ticket couldn't be kept (`)).toBe(true)
+    expect(line).toContain('the store could not be written')
+    expect(line.endsWith(`), so the row above that says it switched doesn't stand). ${MAY_CONTINUE}`)).toBe(true)
+  })
+
+  test('M4: a plugin reload between the arm and the run: the new module\'s start sends the not-done line, and the old run stands down silently', async ($, on) => {
+    const { commands, prompts, session, toasts, kinds, clock } = engine(on)
+    await $.session.start(start)
+    const queued = await $.tool.call(call)
+    expect(queued.deny).toBeUndefined()
+    await $.turn.complete(answered)
+    // The reload's new module starts before the half-second beat: it finds the switch's owed line, and sends it.
+    await $.session.start(start)
+    await clock.settle()
+    expect(submitted(prompts)).toEqual([`${notSwitched()}the plugins reloaded before it ran). ${MAY_CONTINUE}`])
+    expect(toasts).toContain("Switch didn't run: the plugins reloaded before it ran.")
+    // The old run (alive here, as no reload kills it in the kit) finds its line taken: it takes the switch back, saying nothing more.
+    await clock.advance(10_000)
+    expect(commands).toEqual([])
+    expect(texts(session).some(t => t.startsWith(switched()))).toBe(false)
+    expect(kinds()).toContain('release')
+    expect(submitted(prompts)).toHaveLength(1)
+  })
+
+  test('M4: a switch that runs owes nothing after: a later start sends no line', async ($, on) => {
+    const { prompts, commands, clock } = engine(on)
+    await $.session.start(start)
+    await switchNow($, clock)
+    expect(commands).toEqual([{ command: 'resume', args: T }])
+    await $.session.start(start)
+    await clock.advance(1000)
+    expect(submitted(prompts).some(p => p.includes('the plugins reloaded before it ran'))).toBe(false)
+  })
+
+  test('M3: across projects, a ticket the store refuses takes the switch back: no /exit, and one not-done line after the row', async ($, on) => {
+    const { commands, prompts, session, clock } = engine(on, {
+      probe: machine(elsewhere),
+      store: { [`alive:${T}`]: { at: NOW - HOUR, folder: ELSEWHERE, project: 'C--work-other' } },
+      storeFails: key => key === 'switches',
+    })
+    await $.session.start(start)
+    await switchNow($, clock)
+    await clock.advance(10_000)
+    expect(texts(session).some(t => t.startsWith(switched()))).toBe(true)
+    expect(commands).toEqual([])
+    expect(submitted(prompts)).toHaveLength(1)
+    const line = submitted(prompts)[0] ?? ''
+    expect(line.startsWith(`${notSwitched()}its ticket couldn't be kept (`)).toBe(true)
+    expect(line).toContain('the store could not be written')
+    expect(line).toContain("), so the row above that says it switched doesn't stand)")
   })
 
   test("in this pane's slot, only when its script has the shipped hash: a record, then /exit", async ($, on) => {
@@ -783,7 +861,7 @@ describe('transports', () => {
     expect(commands).toEqual([])
     expect(kinds()).toEqual(['probe', 'check', 'release'])
     expect(tickets()).toEqual({})
-    expect(rows(session)).toContain(`didn't happen after all: at the last look before /resume, it is open elsewhere: process 4242 names it on its command line (L2)`)
+    expect(rows(session)).toContain(`${notSwitched()}at the last look before /resume, it is open elsewhere: process 4242 names it on its command line (L2)`)
   })
 
   for (const claim of ['not-ours', 'absent'] as const) {
@@ -794,17 +872,21 @@ describe('transports', () => {
       expect(commands).toEqual([])
       expect(kinds()).toEqual(['probe', 'check', 'release'])
       expect(tickets()).toEqual({})
-      expect(rows(session)).toContain(`didn't happen after all: the claim on ${T} no longer names this switch (${claim})`)
+      expect(rows(session)).toContain(`${notSwitched()}the claim on ${T} no longer names this switch (${claim})). ${MAY_CONTINUE}`)
     })
   }
 
-  test("an in-place /resume that didn't take keeps the ticket and says so", async ($, on) => {
-    const { commands, toasts, session, tickets, clock } = engine(on, { resume: 'stays' })
+  test("an in-place /resume that didn't take keeps the ticket and says so, by its not-done line in a turn of its own", async ($, on) => {
+    const { commands, toasts, session, tickets, prompts, clock } = engine(on, { resume: 'stays' })
     await $.session.start(start)
     await switchNow($, clock)
     expect(commands).toEqual([{ command: 'resume', args: T }])
     expect(toasts.some(t => /Switch didn't take/.test(t))).toBe(true)
-    expect(rows(session)).toMatch(/but this session is still conversation .+ so it did not switch/)
+    // The leaving row went first, with the confirmation; the not-done line follows it, as a prompt.
+    expect(texts(session).some(t => t.startsWith(switched()))).toBe(true)
+    expect(submitted(prompts)).toEqual([
+      `${notSwitched()}it ran /resume ${T}, but this session is still conversation ${W}: a dialog may be open, or it was answered no). ${MAY_CONTINUE} The ticket is kept: if the resume completes within 15 minutes, the resumed conversation gets its arrival note. Otherwise nothing changed, and the claim lock is released when the ticket runs out.`,
+    ])
     expect(tickets()[T]).toBeDefined()
     // It runs out after 15 minutes: the heartbeat's tick drops it and releases the claim.
     await clock.advance(16 * MINUTE)
@@ -822,7 +904,7 @@ describe('transports', () => {
     expect(commands).toEqual([])
     expect(kinds()).toEqual(['probe', 'launcher', 'release'])
     expect(tickets()).toEqual({})
-    expect(rows(session)).toMatch(/didn't happen after all: no window opened \(the launcher exited 4: self-switch: no claude on PATH/)
+    expect(rows(session)).toMatch(/self-switch: not switched to [0-9a-f-]+ \(no window opened \(the launcher exited 4: self-switch: no claude on PATH/)
   })
 })
 
@@ -1035,7 +1117,7 @@ describe("the claude wrapper's tab", () => {
     // The next /exit typed in this tab would otherwise be told its ticket was withdrawn.
     expect(writes).toEqual([])
     expect(tickets()).toEqual({})
-    expect(rows(session)).toContain("didn't happen after all: this tab's ticket wasn't written (the launcher exited 1: failed)")
+    expect(rows(session)).toContain(`${notSwitched()}this tab's ticket wasn't written (the launcher exited 1: failed)). ${MAY_CONTINUE}`)
   })
 
   test('a subagent started while the ticket was written: nothing exits, the ticket is withdrawn (the wrapper says so, and resumes nothing)', async ($, on) => {
@@ -1149,7 +1231,7 @@ describe('refusals, before and at the run', () => {
   })
 
   test('input already waiting at the turn\'s end: its turn starts after a step at once would have begun, and the switch stands down, saying so, rather than run a turn late', async ($, on) => {
-    const { kinds, commands, toasts, session, clock } = engine(on)
+    const { kinds, commands, toasts, session, prompts, clock } = engine(on)
     await $.session.start(start)
     await $.tool.call(call)
     await $.turn.complete(answered)
@@ -1160,18 +1242,24 @@ describe('refusals, before and at the run', () => {
     expect(kinds()).toEqual([])
     expect(commands).toEqual([])
     expect(toasts.some(t => /Switch cancelled: a new turn started/.test(t))).toBe(true)
-    expect(texts(session)).toEqual([`self-switch: your queued switch to \u00ab${T}\u00bb was cancelled because a new turn started; queue it again at the next finished break.`])
+    // Its not-done line, as a prompt of its own: the session that idles for the confirmation goes on.
+    expect(submitted(prompts)).toEqual([`${notSwitched()}a new turn started before it ran; queue it again at the next finished break). ${MAY_CONTINUE}`])
+    expect(texts(session)).toEqual([])
   })
 
-  test("the owner's note (#67): the description ends with the shared words, to go idle at once after the call, and why", async ($, on) => {
+  test("the owner's note: the description ends with the one instruction, naming the confirmation it waits for, and the old paragraph is gone", async ($, on) => {
     const { described } = engine(on)
     await $.session.start(start)
-    expect(described.join(' ')).toContain(idleWords('After calling it'))
-    expect(described.join(' ')).toContain(`${GO_IDLE} ${WHY_IDLE}`)
+    const said = described.join(' ')
+    expect(said).toContain(idleWords(confirmation('self-switch', 'switched to <to>')))
+    expect(described[0]?.endsWith(`${GO_IDLE} \u00abself-switch: switched to <to>. ${MAY_CONTINUE}\u00bb confirming it.`)).toBe(true)
+    expect(said).not.toContain('go idle at once')
+    expect(said).not.toContain(WHY_IDLE)
+    expect(said).toContain('the row it keeps opens with the confirmation, read when it is resumed')
   })
 
-  test('a new turn takes the queued switch back, and an interrupted turn cancels it', async ($, on) => {
-    const { kinds, commands, toasts, session, clock } = engine(on)
+  test('a new turn takes the queued switch back, and an interrupted turn cancels it with a note, never a prompt', async ($, on) => {
+    const { kinds, commands, toasts, session, prompts, clock } = engine(on)
     await $.session.start(start)
     await $.tool.call(call)
     await $.turn.complete(answered)
@@ -1180,16 +1268,33 @@ describe('refusals, before and at the run', () => {
     expect(kinds()).toEqual([])
     expect(commands).toEqual([])
     expect(toasts.some(t => /Switch cancelled: a new turn started/.test(t))).toBe(true)
-    expect(texts(session)).toEqual([`self-switch: your queued switch to \u00ab${T}\u00bb was cancelled because a new turn started; queue it again at the next finished break.`])
+    expect(submitted(prompts)).toEqual([`${notSwitched()}a new turn started before it ran; queue it again at the next finished break). ${MAY_CONTINUE}`])
 
+    // The person's stop: the not-done line waits as a note for their next message, and starts no turn.
     await $.tool.call(call)
     await $.turn.complete({ ...answered, isAborted: true, reason: 'aborted' })
     await clock.advance(MINUTE)
     expect(kinds()).toEqual([])
+    expect(texts(session)).toEqual([`${notSwitched()}the turn didn't finish). ${MAY_CONTINUE}`])
+    expect(prompts).toHaveLength(1)
+  })
+
+  test('a dropped not-done line is not lost: it waits as a note for the next message', async ($, on) => {
+    const { session, prompts, toasts, world, clock } = engine(on)
+    await $.session.start(start)
+    world.dropPrompts = true
+    await $.tool.call(call)
+    await $.turn.complete(answered)
+    await $.turn.start({ text: 'one more thing', turnId: 't2' })
+    await clock.advance(MINUTE)
+    const line = `${notSwitched()}a new turn started before it ran; queue it again at the next finished break). ${MAY_CONTINUE}`
+    expect(submitted(prompts)).toEqual([line])
+    expect(texts(session)).toEqual([line])
+    expect(toasts.some(t => t.startsWith("self-switch's line wasn't sent (a hook beneath refused it)"))).toBe(true)
   })
 
   test('cancels by a new turn are counted while they come in a row: the third says the session is busy', async ($, on) => {
-    const { kinds, commands, session, clock } = engine(on)
+    const { kinds, commands, prompts, clock } = engine(on)
     await $.session.start(start)
     const cancel = async (turnId: string) => {
       await $.tool.call(call)
@@ -1202,9 +1307,9 @@ describe('refusals, before and at the run', () => {
     await cancel('t4')
     expect(kinds()).toEqual([])
     expect(commands).toEqual([])
-    const said = texts(session)
+    const said = submitted(prompts)
     expect(said).toHaveLength(3)
-    const row = `self-switch: your queued switch to \u00ab${T}\u00bb was cancelled because a new turn started; queue it again at the next finished break.`
+    const row = `${notSwitched()}a new turn started before it ran; queue it again at the next finished break). ${MAY_CONTINUE}`
     expect(said[0]).toBe(row)
     expect(said[1]).toBe(row)
     expect(said[2]).toBe(
@@ -1212,11 +1317,11 @@ describe('refusals, before and at the run', () => {
     )
     // A fourth says it again, counting on.
     await cancel('t5')
-    expect(texts(session)[3]).toContain('That is 4 in a row')
+    expect(submitted(prompts)[3]).toContain('That is 4 in a row')
   })
 
   test('a run that begins ends the count; a switch to another conversation counts on its own', async ($, on) => {
-    const { session, clock } = engine(on, { store: { [`alive:${T}`]: { at: NOW, folder: REPO, project: PROJECT } } })
+    const { prompts, clock } = engine(on, { store: { [`alive:${T}`]: { at: NOW, folder: REPO, project: PROJECT } } })
     await $.session.start(start)
     for (const turnId of ['t2', 't3']) {
       await $.tool.call(call)
@@ -1228,12 +1333,12 @@ describe('refusals, before and at the run', () => {
     await $.tool.call(call)
     await $.turn.complete(answered)
     await clock.advance(1000)
-    expect(texts(session).at(-1)).toMatch(/L5: its heartbeat/)
+    expect(submitted(prompts).at(-1)).toMatch(/L5: its heartbeat/)
     await $.tool.call(call)
     await $.turn.complete(answered)
     await $.turn.start({ text: 'a message', turnId: 't4' })
     await clock.advance(1000)
-    expect(texts(session).at(-1)).not.toContain('in a row')
+    expect(submitted(prompts).at(-1)).not.toContain('in a row')
     // Two cancels of a switch to T, then one of a switch to another: that one counts from 1.
     await $.tool.call(call)
     await $.turn.complete(answered)
@@ -1242,7 +1347,7 @@ describe('refusals, before and at the run', () => {
     await $.turn.complete(answered)
     await $.turn.start({ text: 'a message', turnId: 't6' })
     await clock.advance(1000)
-    expect(texts(session).at(-1)).toBe(`self-switch: your queued switch to \u00ab${OTHER}\u00bb was cancelled because a new turn started; queue it again at the next finished break.`)
+    expect(submitted(prompts).at(-1)).toBe(`${notSwitched(OTHER)}a new turn started before it ran; queue it again at the next finished break). ${MAY_CONTINUE}`)
   })
 
   test("a subagent's turn, starting or ending, leaves the queued switch alone", async ($, on) => {
@@ -1435,11 +1540,11 @@ describe('refusals, before and at the run', () => {
     await clock.advance(5000)
     expect(kinds()).toEqual(['probe', 'release'])
     expect(commands).toEqual([])
-    expect(rows(session)).toMatch(/your queued switch to .+ was cancelled because a new turn started/)
+    expect(rows(session)).toContain(`${notSwitched()}a new turn started before it ran; queue it again at the next finished break). ${MAY_CONTINUE}`)
   })
 
-  test("a switch queued in one conversation doesn't run in another: a /resume or /clear came in between", async ($, on) => {
-    const { commands, kinds, toasts, session, world, clock } = engine(on)
+  test("a switch queued in one conversation doesn't run in another: a /resume or /clear came in between, said as a note that starts no turn", async ($, on) => {
+    const { commands, kinds, toasts, session, prompts, world, clock } = engine(on)
     await $.session.start(start)
     expect((await $.tool.call(call)).deny).toBeUndefined()
     await $.turn.complete(answered)
@@ -1452,6 +1557,8 @@ describe('refusals, before and at the run', () => {
     expect(texts(session).at(-1)).toBe(
       `self-switch: a switch to \u00ab${T}\u00bb, queued in conversation \u00ab${W}\u00bb, didn't run: this session is now conversation ${X}, not ${W}, which queued it (a /resume or /clear came in between). Nothing moved.`,
     )
+    // The conversation here never waited for the switch: no turn is started for it.
+    expect(prompts).toEqual([])
   })
 
   test("the SessionStart of a resume to another conversation takes an armed switch back", async ($, on) => {
@@ -2304,7 +2411,7 @@ describe("S10w: a wake-up armed with self-wake holds the switch (self-wake's mar
     await clock.advance(1000)
     expect(kinds()).toEqual([])
     expect(commands).toEqual([])
-    expect(rows(session)).toContain("didn't run: S10w: a wake-up is pending (due 2026-11-03 12:10 UTC): cancel it with cancel_wake, or wait for it.")
+    expect(rows(session)).toContain(`${notSwitched()}S10w: a wake-up is pending (due 2026-11-03 12:10 UTC): cancel it with cancel_wake, or wait for it). ${MAY_CONTINUE}`)
   })
 
   test('self-wake on with no marker for this conversation: unknown, and unknown holds (never read as none)', async ($, on) => {
@@ -2345,7 +2452,7 @@ describe("S10w: a wake-up armed with self-wake holds the switch (self-wake's mar
     await switchNow($, clock)
     expect(commands).toEqual([])
     expect(kinds()).toEqual(['probe', 'check', 'release'])
-    expect(rows(session)).toContain("didn't happen after all: S10w: a wake-up is pending (due 2026-11-03 12:10 UTC): cancel it with cancel_wake, or wait for it.")
+    expect(rows(session)).toContain(`${notSwitched()}S10w: a wake-up is pending (due 2026-11-03 12:10 UTC): cancel it with cancel_wake, or wait for it). ${MAY_CONTINUE}`)
   })
 
   test('a wake-up marked after the first read holds right before /exit too: the window placed is taken back (S1-5)', async ($, on) => {
@@ -2356,7 +2463,7 @@ describe("S10w: a wake-up armed with self-wake holds the switch (self-wake's mar
     expect(commands).toEqual([])
     expect(kinds()).toEqual(['probe', 'launcher', 'release'])
     expect(lefts()).toEqual([])
-    expect(rows(session)).toContain("didn't happen after all: S10w: a wake-up is pending (due 2026-11-03 12:10 UTC)")
+    expect(rows(session)).toContain(`${notSwitched()}S10w: a wake-up is pending (due 2026-11-03 12:10 UTC)`)
   })
 
   test('the conversation it is read for is the one the last SessionStart named: while $.session.id() reads another, nothing is queued (S1-6)', async ($, on) => {
@@ -2453,7 +2560,7 @@ describe('session crons: a switch that ends this process holds on one (S1-7)', (
     await switchNow($, clock)
     expect(commands).toEqual([])
     expect(kinds()).toEqual(['probe', 'release'])
-    expect(rows(session)).toContain("didn't run: this switch ends this process, and with it the session's crons: cron 7f3a9c21 (Every 5 minutes: \u00abcheck the deploy\u00bb) is set to wake this session: delete it with CronDelete (id 7f3a9c21).")
+    expect(rows(session)).toContain(`${notSwitched()}this switch ends this process, and with it the session's crons: cron 7f3a9c21 (Every 5 minutes: \u00abcheck the deploy\u00bb) is set to wake this session: delete it with CronDelete (id 7f3a9c21)). ${MAY_CONTINUE}`)
   })
 
   test("crons that can't be read hold too: unknown is never none", async ($, on) => {
@@ -2478,7 +2585,7 @@ describe('session crons: a switch that ends this process holds on one (S1-7)', (
     await switchNow($, clock)
     expect(commands).toEqual([])
     expect(kinds()).toEqual(['probe', 'release'])
-    expect(rows(session)).toContain("didn't run: durable cron 7f3a9c21 (Every 5 minutes: «check the deploy») is set, and survives the exit: delete it with CronDelete (id 7f3a9c21). This conversation goes on.")
+    expect(rows(session)).toContain(`${notSwitched()}durable cron 7f3a9c21 (Every 5 minutes: «check the deploy») is set, and survives the exit: delete it with CronDelete (id 7f3a9c21)). ${MAY_CONTINUE}`)
   })
 
   test('both kinds: the crons that end with the process, then the durable one apart (D-4)', async ($, on) => {
@@ -2487,7 +2594,7 @@ describe('session crons: a switch that ends this process holds on one (S1-7)', (
     await switchNow($, clock)
     expect(commands).toEqual([])
     expect(rows(session)).toContain(
-      "didn't run: this switch ends this process, and with it the session's crons: cron b2c4d6e8 (Every hour) is set to wake this session: delete it with CronDelete (id b2c4d6e8); durable cron 7f3a9c21 (Every 5 minutes: «check the deploy») is set, and survives the exit: delete it with CronDelete (id 7f3a9c21).",
+      `${notSwitched()}this switch ends this process, and with it the session's crons: cron b2c4d6e8 (Every hour) is set to wake this session: delete it with CronDelete (id b2c4d6e8); durable cron 7f3a9c21 (Every 5 minutes: «check the deploy») is set, and survives the exit: delete it with CronDelete (id 7f3a9c21)). ${MAY_CONTINUE}`,
     )
   })
 })
@@ -2568,20 +2675,26 @@ describe('the left record (\u00a73.4)', () => {
     expect(commands).toEqual([{ command: 'exit' }])
     expect(lefts()).toHaveLength(1)
     expect(writes).toContainEqual({ path: leftPath(STATE, W), text: '{"v":1,"cancelled":true}' })
-    expect(rows(session)).toMatch(/didn't happen after all: the exit didn't run/)
+    expect(rows(session)).toContain(`${notSwitched()}the exit didn't run`)
   })
 
   test('an /exit that runs but leaves the session open: the exit record stands until the next turn ends, then is taken back (D-2)', async ($, on) => {
-    const { commands, files, lefts, clock } = engine(on, { probe: machine(elsewhere), store: THERE, exit: 'stays' })
+    const { commands, files, lefts, prompts, session, clock } = engine(on, { probe: machine(elsewhere), store: THERE, exit: 'stays' })
     await $.session.start(start)
     await switchNow($, clock)
     expect(commands).toEqual([{ command: 'exit' }])
     expect(lefts()).toHaveLength(1)
     const record = files.get(leftPath(STATE, W))
     expect(JSON.parse(record ?? '{}')).toMatchObject({ v: 1, id: W, how: 'exit', pid: '100', created: ft(2) })
+    // The leaving row, with the confirmation, went in right before the exit.
+    expect(texts(session).some(t => t.startsWith(switched()))).toBe(true)
     // While no turn has ended, the exit may still go through (its dialog still open): the record stands.
     await clock.advance(10_000)
     expect(files.get(leftPath(STATE, W))).toBe(record)
+    // Still open 5 seconds on: the not-done line, in a turn of its own, so the session that waits goes on.
+    expect(prompts).toHaveLength(1)
+    expect(submitted(prompts)[0]?.startsWith(`${notSwitched()}its exit ran, but this session is still open: a dialog may have been answered no). ${MAY_CONTINUE} `)).toBe(true)
+    expect(submitted(prompts)[0]).toContain(`The claim on ${T} is released about 15 minutes after the switch.`)
     // A turn ends: the session went on, and a typed /exit later must not pass for the switch's.
     await $.turn.start({ text: 'a message', turnId: 't2' })
     await $.turn.complete({ ...answered, turnId: 't2' })
@@ -2882,7 +2995,7 @@ describe('the trampoline: a final command that checks again when it is dequeued'
         expect(kinds()).toContain('release')
         expect(tickets()[T]).toBeUndefined()
         expect(toasts.join(' ')).toContain('S6: bash.exe 500')
-        expect(rows(session)).toContain("didn't happen after all")
+        expect(rows(session)).toContain(notSwitched())
       },
     ],
   )
@@ -3040,8 +3153,9 @@ describe('S3: the words a person reads, and a ticket only for the process it is 
     await $.session.start(start)
     await switchNow($, clock)
     expect(tickets()).toEqual({})
-    expect(rows(session)).not.toMatch(/this session was switched away/)
-    expect(rows(session)).toContain("didn't happen after all: at the last look before /resume, it is open elsewhere: Claude Code 16252 holds it (L1)")
+    expect(rows(session)).not.toMatch(/was switched away/)
+    expect(rows(session)).not.toContain(switched())
+    expect(rows(session)).toContain(`${notSwitched()}at the last look before /resume, it is open elsewhere: Claude Code 16252 holds it (L1)`)
   })
 
   test("M27d: an in-place move's ticket is taken only by the process that wrote it: a session resuming that conversation by hand leaves it", async ($, on) => {

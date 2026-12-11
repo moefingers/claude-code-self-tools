@@ -114,6 +114,24 @@ test('a /resume does the same, said as a /resume; a reload with no resume waits 
   w.wipe()
   await $.classic.SessionStart({ source: 'clear' })
   expect(w.toasts.filter(t => t.startsWith('Resume dropped'))).toHaveLength(1)
+  // The cleared conversation never asked for that reload: no confirmation starts a turn there.
+  await w.clock.advance(RELOAD_MS + 1000)
+  expect(w.prompts).toEqual([])
+})
+
+test('a reload with no resume whose record is still there at the /clear: marked moved, so the cleared conversation gets no confirmation', async ($, on) => {
+  const w = engine(on)
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL })
+  await $.turn.complete(answered)
+  await w.clock.settle()
+  await $.classic.SessionStart({ source: 'clear' })
+  expect(w.toasts).toEqual([])
+  expect((w.state.get(PENDING)?.value as { moved?: boolean } | undefined)?.moved).toBe(true)
+  await w.clock.advance(RELOAD_MS + 1000)
+  expect(w.prompts).toEqual([])
+  expect(w.toasts).toEqual(['Plugins reloaded. Reloaded 3 plugins.'])
+  expect(JSON.stringify(w.session.appended())).not.toContain('self-reload: reloaded')
 })
 
 test('a compact, a fork, or a subagent\'s start drops nothing: the resume goes once the reload is done', async ($, on) => {
@@ -126,5 +144,5 @@ test('a compact, a fork, or a subagent\'s start drops nothing: the resume goes o
   await $.classic.SessionStart({ source: 'fork' })
   await $.classic.SessionStart({ source: 'clear', agent_id: 'a1' })
   await w.clock.advance(RELOAD_MS + 1000)
-  expect(w.prompts).toEqual(['Plugins reloaded. Resume: Try the edited tool.'])
+  expect(w.prompts).toEqual(['self-reload: reloaded. You may continue. Resume: Try the edited tool.'])
 })

@@ -5,8 +5,8 @@
  * the person chooses), then connect it again titled `name`; with a rename queued before it, the rename runs
  * first, to the reconnect's name (a rename after it is refused). `name` titles them all, the last one the turn
  * gave; a connect given none takes the session's title, or runs
- * bare when it has none. `resume`, the last one the turn gave: the message that starts the next turn
- * once the action has run, after what happened (absent: the session waits for the next message).
+ * bare when it has none. `resume`, the last one the turn gave: what follows the action's confirmation, or its
+ * not-done line, in the message that starts the next turn once the action has run (absent: that line alone).
  */
 export type Queued =
   | { connect: boolean; rename: true; name: string; resume?: string; reconnect?: true }
@@ -196,9 +196,17 @@ export type Resumes = {
 export type Pause = { sentAt: number; turnId?: string; endedAt?: number }
 
 /**
+ * A queued action's not-done line, kept while the action is in one module's hands (armed at a turn's end, then running
+ * on timers), which a plugin reload loses with that module: `id` names the action, `line` says where it stands (it is
+ * what the next module's start sends), `at` when it was last written (ms). `said`: a module's start sent it, so the
+ * module that held the action, if it still runs, stops without a word.
+ */
+export type Owed = { id: string; line: string; at: number; said?: true }
+
+/**
  * The plugin's session state. #53, shared/hooks/classic.ts: `classic`, true once a classic hook reached this process
  * (Claude Code's built-in guard isn't loaded here); `started`, the conversation whose start this process took up,
- * so a reload doesn't take it again.
+ * so a reload doesn't take it again. `owed`: the owed lines of the actions a module holds (Owed).
  */
 declare module 'claude-code' {
   interface PluginState {
@@ -214,6 +222,7 @@ declare module 'claude-code' {
       resumeClaims: string[] | null
       classic: boolean | null
       started: string | null
+      owed: Owed[] | null
     }
   }
 }

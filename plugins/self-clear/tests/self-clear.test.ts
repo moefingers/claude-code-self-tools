@@ -1,6 +1,13 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { AgentInfo, AgentStatus, On } from 'claude-code'
-import { GO_IDLE, idleWords, WHY_IDLE } from '../hooks/at-idle'
+import { idleWords } from '../hooks/at-idle'
+
+/** The confirmation, word for word: the start of the cleared conversation's first prompt. */
+const CLEARED = 'self-clear: cleared. You may continue.'
+
+/** The not-done line when a turn started before the clear ran, as a turn of its own. */
+const TURN_FIRST =
+  'self-clear: not cleared (a new turn started before it ran). You may continue. The conversation is as it was; call clear_after_turn again at the next break.'
 
 const TOOL = 'mcp__self-clear__clear_after_turn'
 
@@ -11,6 +18,13 @@ type Options = {
   agents?: { description: string; status: AgentStatus }[]
   /** Why the engine drops a prompt a plugin submits; left out, it enters. */
   dropped?: string
+  /**
+   * A plugin's prompt starts its own turn, as Claude Code's does once it enters: the test hands the kit's turn start
+   * (the kit doesn't start one on its own). Not awaited, as the engine runs that turn after the submit returns.
+   */
+  turnOf?: (text: string) => Promise<unknown>
+  /** The store can't read the owed line: its read throws. */
+  owedReadFails?: boolean
 }
 
 /**
@@ -34,7 +48,7 @@ const listed = (a: { description: string; status: AgentStatus }, i: number): Age
 })
 
 /** The engine beneath the plugin: its session id, its agents, and the commands and prompts it was asked for. */
-function engine(on: On, { clear = 'clears', agents = [], dropped }: Options = {}) {
+function engine(on: On, { clear = 'clears', agents = [], dropped, turnOf, owedReadFails = false }: Options = {}) {
   const commands: string[] = []
   const prompts: string[] = []
   const toasts: string[] = []
@@ -42,6 +56,11 @@ function engine(on: On, { clear = 'clears', agents = [], dropped }: Options = {}
   const world = { id: 'session-1', agents }
   const clock = mock.clock(on)
   const session = mock.session(on)
+  on('state.get', async (_, e, next) => {
+    // A refused read, as the kit fails a call: a hook's `{ deny }` (a hook that throws is skipped, never reaching the plugin).
+    if (owedReadFails && (e as { key?: unknown }).key === 'owed') return { deny: 'the store is unreadable' }
+    return next(e)
+  })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: world.id }))
   on('tool.register', (_, e) => {
@@ -59,6 +78,7 @@ function engine(on: On, { clear = 'clears', agents = [], dropped }: Options = {}
   on('prompt.submit', (_, e) => {
     if (dropped !== undefined) return { drop: dropped }
     prompts.push(e.text)
+    if (turnOf !== undefined) void turnOf(e.text)
     return { text: e.text }
   })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
@@ -75,13 +95,14 @@ function engine(on: On, { clear = 'clears', agents = [], dropped }: Options = {}
 const start = { cwd: '/', surface: 'terminal', isInteractive: true } as const
 const answered = { answer: 'done', durationMs: 1, turnId: 't1', isAborted: false, reason: 'answer' } as const
 
-test('the clear runs only once the turn has ended, and the handoff is the first prompt after it', async ($, on) => {
+test('the clear runs only once the turn has ended, and the confirmation, then the handoff, is the first prompt after it', async ($, on) => {
   const { commands, prompts, toasts, clock } = engine(on)
   await $.session.start(start)
 
   const queued = await $.tool.call({ tool: TOOL, why: 'complete', handoff: ' Start ticket 42; notes in docs/42.md. ' })
   expect(queued.deny).toBeUndefined()
-  expect(queued.result).toMatch(/Start ticket 42; notes in docs\/42\.md\.$/)
+  // One line: what is queued, and the exact confirmation to wait for.
+  expect(queued.result).toBe(`Queued: clear after this turn (why: complete). Go idle until «${CLEARED}».`)
   // Nothing runs while the turn does, however long it goes on: not at the call, not at the turn's
   // end, only after it.
   await clock.advance(60_000)
@@ -90,7 +111,7 @@ test('the clear runs only once the turn has ended, and the handoff is the first 
   expect(commands).toEqual([])
   await clock.advance(1000)
   expect(commands).toEqual(['clear'])
-  expect(prompts).toEqual(['Context cleared at your own request (clear_after_turn). Handoff: Start ticket 42; notes in docs/42.md.'])
+  expect(prompts).toEqual([`${CLEARED} Handoff: Start ticket 42; notes in docs/42.md.`])
   expect(toasts.some(t => /cleared/.test(t))).toBe(true)
 
   // Queued once, run once.
@@ -143,17 +164,17 @@ for (const [why, said] of [
 
     const queued = await $.tool.call({ tool: TOOL, why, handoff: 'Start ticket 42; notes in docs/42.md.' })
     expect(queued.deny).toBeUndefined()
-    expect(queued.result).toMatch(new RegExp(`^Queued \\(why: ${why}\\)\\.`))
+    expect(queued.result).toBe(`Queued: clear after this turn (why: ${why}). Go idle until «${CLEARED}».`)
     await $.turn.complete(answered)
     await clock.advance(1000)
     expect(commands).toEqual(['clear'])
-    expect(prompts).toEqual(['Context cleared at your own request (clear_after_turn). Handoff: Start ticket 42; notes in docs/42.md.'])
+    expect(prompts).toEqual([`${CLEARED} Handoff: Start ticket 42; notes in docs/42.md.`])
     const rows = session.appended().flatMap(row => ((row as { message?: { content?: { text?: unknown }[] } }).message?.content ?? []).map(block => String(block.text)))
     // The leaving row: the conversation's last before the clear.
     expect(rows).toEqual([
       `This conversation was cleared at its own request (clear_after_turn), because ${said} (why: ${why}). The cleared conversation starts from the handoff: Start ticket 42; notes in docs/42.md.`,
     ])
-    expect(toasts).toContain(`Conversation cleared because ${said}; the handoff is its first prompt.`)
+    expect(toasts).toContain(`Conversation cleared because ${said}; the confirmation and the handoff are its first prompt.`)
   })
 }
 
@@ -166,33 +187,34 @@ test('the description leads with compacting and restarting, and names the two re
   expect(text).toContain("or 'contaminated'")
 })
 
-test('a clear that leaves the session as it was sends no handoff, and says so', async ($, on) => {
-  const { commands, prompts, toasts, session, clock } = engine(on, { clear: 'no-op' })
+test('a clear that leaves the session as it was sends the not-done line, carrying the handoff, as a turn of its own', async ($, on) => {
+  const { commands, prompts, toasts, clock } = engine(on, { clear: 'no-op' })
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, why: 'complete', handoff: 'Go on.' })
   await $.turn.complete(answered)
   await clock.advance(1000)
   expect(commands).toEqual(['clear'])
-  expect(prompts).toEqual([])
   expect(toasts.some(t => /didn't take/.test(t))).toBe(true)
-  // The handoff is not lost: the note carries it.
-  expect(JSON.stringify(session.appended())).toMatch(/ran but didn't take.+It was: Go on\./)
+  // The handoff is not lost: the not-done line carries it.
+  expect(prompts).toEqual([
+    "self-clear: not cleared (it ran but didn't take: the session's id is unchanged). You may continue. The conversation is as it was, and the handoff was not sent. It was: Go on.",
+  ])
 })
 
-test('a refused clear sends no handoff, and tells the model the conversation stands', async ($, on) => {
-  const { prompts, toasts, session, clock } = engine(on, { clear: 'refused' })
+test('a refused clear sends the not-done line: the conversation stands', async ($, on) => {
+  const { prompts, toasts, clock } = engine(on, { clear: 'refused' })
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, why: 'complete', handoff: 'Go on.' })
   await $.turn.complete(answered)
   await clock.advance(1000)
-  expect(prompts).toEqual([])
   expect(toasts.some(t => /didn't run/.test(t))).toBe(true)
-  expect(JSON.stringify(session.appended())).toMatch(/didn't run.+as it was/)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-clear: not cleared \(.+\)\. You may continue\. The conversation is as it was\.$/)
 })
 
-test('a handoff the engine drops is kept as a note for the next message', async ($, on) => {
+test('a first prompt the engine drops is kept as a note for the next message', async ($, on) => {
   const { prompts, toasts, session, clock } = engine(on, { dropped: 'a Stop stands' })
   await $.session.start(start)
 
@@ -200,8 +222,8 @@ test('a handoff the engine drops is kept as a note for the next message', async 
   await $.turn.complete(answered)
   await clock.advance(1000)
   expect(prompts).toEqual([])
-  expect(toasts.some(t => /Handoff not sent: a Stop stands/.test(t))).toBe(true)
-  expect(JSON.stringify(session.appended())).toMatch(/Handoff: Start ticket 42\./)
+  expect(toasts.some(t => /Not sent: a Stop stands/.test(t))).toBe(true)
+  expect(JSON.stringify(session.appended())).toContain(`${CLEARED} Handoff: Start ticket 42.`)
 })
 
 test('a running subagent refuses the call, and one started before the turn ends cancels the clear', async ($, on) => {
@@ -218,12 +240,13 @@ test('a running subagent refuses the call, and one started before the turn ends 
   await $.turn.complete(answered)
   await clock.advance(1000)
   expect(commands).toEqual([])
-  expect(prompts).toEqual([])
   expect(toasts.some(t => /Clear cancelled/.test(t))).toBe(true)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-clear: not cleared \(a subagent is still running \(Lint\), .+\)\. You may continue\. The conversation is as it was; call clear_after_turn again once they have reported\.$/)
 })
 
-test('a message that starts a turn before the clear has run cancels it, and says so', async ($, on) => {
-  const { commands, prompts, toasts, session, clock } = engine(on)
+test('a message that starts a turn before the clear has run cancels it, and the not-done line follows as a turn of its own', async ($, on) => {
+  const { commands, prompts, toasts, clock } = engine(on)
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, why: 'complete', handoff: 'Go on.' })
@@ -232,9 +255,68 @@ test('a message that starts a turn before the clear has run cancels it, and says
   await $.turn.start({ text: 'one more thing', turnId: 't2' })
   await clock.advance(60_000)
   expect(commands).toEqual([])
-  expect(prompts).toEqual([])
   expect(toasts.some(t => /Clear cancelled: a new turn started/.test(t))).toBe(true)
-  expect(JSON.stringify(session.appended())).toMatch(/clear you queued didn't run: a new turn started/)
+  expect(prompts).toEqual([TURN_FIRST])
+})
+
+test("M1: a subagent that stops the clear sends one line: that line's own turn finds nothing armed, and says nothing more", async ($, on) => {
+  const { commands, prompts, toasts, world, clock } = engine(on, { turnOf: text => $.turn.start({ text, turnId: 't-line' }) })
+  await $.session.start(start)
+
+  await $.tool.call({ tool: TOOL, why: 'complete', handoff: 'Go on.' })
+  // A subagent starts before the clear runs: its stop sends the not-done line, whose prompt starts a turn.
+  world.agents = [{ description: 'Lint', status: 'pending' }]
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  await clock.settle()
+  expect(commands).toEqual([])
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-clear: not cleared \(a subagent is still running \(Lint\), .+\)\. You may continue\./)
+  expect(toasts.some(t => /a new turn started/.test(t))).toBe(false)
+})
+
+test('M4: a plugin reload between the arm and the clear: the new load says it did not run, once, and the replaced step stands down', async ($, on) => {
+  const { commands, prompts, clock } = engine(on)
+  await $.session.start(start)
+
+  await $.tool.call({ tool: TOOL, why: 'complete', handoff: 'Go on.' })
+  await $.turn.complete(answered)
+  // The reload: the new load's start, before the half second is up (the replaced module's timer stands for the step it held).
+  await $.session.start(start)
+  await clock.settle()
+  await clock.advance(1000)
+  expect(commands).toEqual([])
+  expect(prompts).toEqual([
+    'self-clear: not cleared (the plugins reloaded before it ran). You may continue. The conversation is as it was; call clear_after_turn again at the next break.',
+  ])
+})
+
+test('M4: a start with nothing owed says nothing, and a clear that ran leaves nothing owed for a later start', async ($, on) => {
+  const { commands, prompts, clock } = engine(on)
+  await $.session.start(start)
+  await $.session.start(start)
+  await clock.settle()
+  expect(prompts).toEqual([])
+
+  await $.tool.call({ tool: TOOL, why: 'complete', handoff: 'Go on.' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(commands).toEqual(['clear'])
+  await $.session.start(start)
+  await clock.settle()
+  expect(prompts).toEqual([`${CLEARED} Handoff: Go on.`])
+})
+
+test('a throw before /clear runs (the store unreadable) still ends with the not-done line', async ($, on) => {
+  const { commands, prompts, clock } = engine(on, { owedReadFails: true })
+  await $.session.start(start)
+
+  await $.tool.call({ tool: TOOL, why: 'complete', handoff: 'Go on.' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(commands).toEqual([])
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-clear: not cleared \(the clear failed: .*unreadable.*\)\. You may continue\. The conversation is as it was\.$/)
 })
 
 test("a subagent's turn, starting or ending, leaves the queued clear alone", async ($, on) => {
@@ -254,8 +336,8 @@ test("a subagent's turn, starting or ending, leaves the queued clear alone", asy
   expect(toasts.some(t => /cancelled/.test(t))).toBe(false)
 })
 
-test('an interrupted turn cancels the clear and its handoff', async ($, on) => {
-  const { commands, prompts, toasts, clock } = engine(on)
+test("an interrupted turn cancels the clear and its handoff; the not-done line is a note, never a turn over the person's stop", async ($, on) => {
+  const { commands, prompts, toasts, session, clock } = engine(on)
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, why: 'complete', handoff: 'Go on.' })
@@ -264,6 +346,7 @@ test('an interrupted turn cancels the clear and its handoff', async ($, on) => {
   expect(commands).toEqual([])
   expect(prompts).toEqual([])
   expect(toasts.some(t => /cancelled/.test(t))).toBe(true)
+  expect(JSON.stringify(session.appended())).toContain("self-clear: not cleared (the turn didn't finish). You may continue.")
 })
 
 test('a subagent is refused, and nothing is queued', async ($, on) => {
@@ -299,12 +382,11 @@ test("the owner's design: the description says a clear runs only when the sessio
   const { described } = engine(on)
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   const said = described.join(' ')
-  expect(said).toContain("It can run only when the session is idle: Claude Code queues a plugin's command behind anything already waiting (a message typed during this turn, a background task's notification) and has no slot between turns ahead of them. A turn that starts first cancels the clear")
-  expect(said).toContain('under a nonstop stream of work and notifications it may not run for a long time')
+  expect(said).toContain('It runs only once the session is idle, and a turn that starts first cancels it; under a nonstop stream of work, call it again when the stream pauses.')
 })
 
 test('input already waiting at the turn\'s end: its turn starts after a step at once would have been queued, and the clear stands down, saying so, rather than run a turn late', async ($, on) => {
-  const { commands, prompts, toasts, session, clock } = engine(on)
+  const { commands, prompts, toasts, clock } = engine(on)
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, why: 'complete', handoff: 'Next: the docs, notes in notes.md.' })
   await $.turn.complete(answered)
@@ -313,9 +395,8 @@ test('input already waiting at the turn\'s end: its turn starts after a step at 
   await $.turn.start({ text: 'one more thing', turnId: 't2' })
   await clock.advance(60_000)
   expect(commands).toEqual([])
-  expect(prompts).toEqual([])
   expect(toasts.some(t => /Clear cancelled: a new turn started/.test(t))).toBe(true)
-  expect(JSON.stringify(session.appended())).toMatch(/clear you queued didn't run: a new turn started/)
+  expect(prompts).toEqual([TURN_FIRST])
 })
 
 test('with nothing waiting, the clear starts half a second after the turn\'s end', async ($, on) => {
@@ -329,9 +410,11 @@ test('with nothing waiting, the clear starts half a second after the turn\'s end
   expect(commands).toEqual(['clear'])
 })
 
-test("the owner's note (#67): the description ends with the shared words, to go idle at once after the call, and why", async ($, on) => {
+test("the owner's ask: the description ends with one instruction, to go idle until its exact confirmation", async ($, on) => {
   const { described } = engine(on)
   await $.session.start(start)
-  expect(described.join(' ')).toContain(idleWords('After calling it'))
-  expect(described.join(' ')).toContain(`${GO_IDLE} ${WHY_IDLE}`)
+  const said = described[0] ?? ''
+  expect(said.endsWith(idleWords(CLEARED))).toBe(true)
+  expect(said.endsWith('Go idle and end every turn until you see «self-clear: cleared. You may continue.» confirming it.')).toBe(true)
+  expect(said).not.toContain('go idle at once')
 })

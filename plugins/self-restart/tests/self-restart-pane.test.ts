@@ -511,8 +511,8 @@ test("a conversation whose start named another id than $.session.id() reads: ref
   expect(kinds).toEqual(['pane'])
 })
 
-test('the claim held by another switch or restart: no ticket, nothing exits, and the model is told', async ($, on) => {
-  const { kinds, commands, toasts, rows, held, clock } = engine(on, { paneScript: 'held' })
+test('the claim held by another switch or restart: no ticket, nothing exits, and the not-done line is sent', async ($, on) => {
+  const { kinds, commands, toasts, prompts, held, clock } = engine(on, { paneScript: 'held' })
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
   await $.turn.complete(answered)
@@ -520,7 +520,8 @@ test('the claim held by another switch or restart: no ticket, nothing exits, and
   expect(kinds).toEqual(['pane'])
   expect(commands).toEqual([])
   expect(toasts.some(t => t.startsWith("Restart didn't run: the ticket for this tab wasn't written (refused: self-restart: another switch, restart or launch holds the claim"))).toBe(true)
-  expect(rows().at(-1)).toMatch(/^The restart you queued didn't run, and nothing was left for this tab \(/)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-restart: not restarted \(nothing was left for this tab: the ticket for this tab wasn't written \(refused: /)
   expect(held.get('restarts')).toEqual({})
 })
 
@@ -572,7 +573,7 @@ test("an 'auto' run that timed out after this pane's slot was verified: the slot
 })
 
 test('the full safe point holds first: a background job under the session, there by the time it is armed, writes no ticket and exits nothing', async ($, on) => {
-  const { kinds, commands, rows, world, writes, clock } = engine(on)
+  const { kinds, commands, prompts, world, writes, clock } = engine(on)
   await $.session.start(start)
   expect((await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })).deny).toBeUndefined()
   world.probe = probeOf([{ pid: 505, ppid: 100, created: '134062355678901240', name: 'bash.exe', cls: 'shell' }])
@@ -580,7 +581,7 @@ test('the full safe point holds first: a background job under the session, there
   await clock.advance(1000)
   expect(kinds).toEqual([])
   expect(commands).toEqual([])
-  expect(rows().at(-1)).toMatch(/the shell bash\.exe 505 runs under this session/)
+  expect(prompts.at(-1)).toMatch(/^self-restart: not restarted \(.*the shell bash\.exe 505 runs under this session/)
   expect(writes.map(w => w.text).at(-1)).toBe('{"v":1,"done":true}')
 })
 
@@ -594,13 +595,13 @@ test('the pre-check at the call: a session cron refuses it, and nothing is queue
   expect(writes).toEqual([])
 })
 
-for (const [where, options, toast] of [
-  ['the tab', {}, "This tab resumes the session if it exits (/exit) within 2 minutes."],
-  ["this pane's slot", { token: '', launcher: 'slot' as const }, "This pane's slot resumes the session if it exits (/exit) within 2 minutes."],
-  ['a new window', { token: '' }, 'Its window keeps waiting for this session to exit, and resumes it there when it does: exit (/exit) to resume there, or close the window to give up.'],
+for (const [where, options, toast, left] of [
+  ['the tab', {}, "This tab resumes the session if it exits (/exit) within 2 minutes.", "The restart left this tab's claude wrapper a ticket: if this session exits within 2 minutes, the wrapper resumes it in this tab; after that the ticket is ignored."],
+  ["this pane's slot", { token: '', launcher: 'slot' as const }, "This pane's slot resumes the session if it exits (/exit) within 2 minutes.", "The restart left this pane's slot a record: if this session exits within 2 minutes, the slot resumes it in this pane; after that the record is ignored."],
+  ['a new window', { token: '' }, 'Its window keeps waiting for this session to exit, and resumes it there when it does: exit (/exit) to resume there, or close the window to give up.', "The restart's window opened, and keeps waiting for this process to exit, then resumes the session there; the person can close it to give up."],
 ] as const) {
   test(`a restart stopped right before its exit, ${where} already holding the claim: the record keeps the claim, and the session resumed there releases it`, async ($, on) => {
-    const { scripts, kinds, commands, toasts, held, prompts, clock } = engine(on, { ...options, agentDuring: true })
+    const { scripts, kinds, commands, toasts, held, prompts, rows, clock } = engine(on, { ...options, agentDuring: true })
     await $.session.start(start)
     await $.tool.call({ tool: TOOL, reason: 'Switched accounts.', resume: 'Go on.' })
     await $.turn.complete(answered)
@@ -609,16 +610,22 @@ for (const [where, options, toast] of [
     expect(toasts).toContain(`Restart stopped before the exit: a subagent is still running (Lint), and its work would end with this process. ${toast}`)
     // The claim the ticket, the slot's record or the window holds.
     const claim = where === "this pane's slot" ? `slot:${SLOT}` : claimOf(scripts[0])
-    // Kept, with the claim, but not the first prompt: the session went on.
-    expect((held.get('restarts') as Record<string, unknown>)[ID]).toEqual({ at: 1_000_500, reason: 'Switched accounts.', claim })
+    // Kept, with the claim and marked stood down, but not the first prompt: the session went on.
+    expect((held.get('restarts') as Record<string, unknown>)[ID]).toEqual({ at: 1_000_500, reason: 'Switched accounts.', claim, stood: true })
+    // The not-done line, with what the place left waits for.
+    const stopped = `self-restart: not restarted (a subagent is still running (Lint), and its work would end with this process). You may continue. ${left}`
+    expect(prompts).toEqual([stopped])
 
-    // The person exits within 2 minutes, and the tab, the slot or the window resumes the session: its
-    // copy of the plugin releases that claim, once, and sends no first prompt.
+    // L2: the person exits within 2 minutes, and the tab, the slot or the window resumes the session: its copy of the
+    // plugin releases that claim, once, and leaves the confirmation as a note, never a turn of its own (nothing waits
+    // for it: the session had its not-done line), and never the old resume.
     await $.classic.SessionStart({ source: 'resume', session_id: ID })
     await clock.advance(1000)
     expect(kinds.at(-1)).toBe('release')
     expect(scripts.at(-1)).toContain(`$lock.by -cne '${claim}'`)
-    expect(prompts).toEqual([])
+    expect(prompts).toEqual([stopped])
+    expect(rows()).toContain('self-restart: restarted. You may continue. The restart had stood down before its exit; the session exited later, and resumed here.')
+    expect(rows().some(r => r.includes('Go on.'))).toBe(false)
     expect(held.get('restarts')).toEqual({})
   })
 }
@@ -634,15 +641,16 @@ test('the pending marker: written at the call and the arm, done right before the
   expect(writes.map(w => w.text)).toEqual(['{"v":1,"kind":"restart","at":1000000}', '{"v":1,"kind":"restart","at":1000000}', '{"v":1,"done":true}'])
 })
 
-test('an exit that is refused: this tab resumes the session if it exits within 2 minutes, and the model is told so', async ($, on) => {
-  const { commands, toasts, rows, clock } = engine(on, { exit: 'refused' })
+test('an exit that is refused: this tab resumes the session if it exits within 2 minutes, and the not-done line says so', async ($, on) => {
+  const { commands, toasts, prompts, clock } = engine(on, { exit: 'refused' })
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
   await $.turn.complete(answered)
   await clock.advance(1000)
   expect(commands).toEqual(['exit'])
   expect(toasts.some(t => /^Exit didn't run: .+\. This tab resumes the session if it exits \(\/exit\) within 2 minutes\.$/.test(t))).toBe(true)
-  expect(rows().at(-1)).toMatch(/^The restart left this tab's claude wrapper a ticket, but the exit didn't run: .+ If this process exits within 2 minutes, the wrapper resumes the session in this tab; after that this session goes on as it is\.$/)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-restart: not restarted \(the exit didn't run: .+\)\. You may continue\. The restart left this tab's claude wrapper a ticket: if this process exits within 2 minutes, the wrapper resumes the session in this tab; after that this session goes on as it is\.$/)
 })
 
 test("the tool's description says it restarts in the same tab through the claude wrapper", async ($, on) => {

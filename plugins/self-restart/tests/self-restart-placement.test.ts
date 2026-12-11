@@ -100,6 +100,8 @@ function engine(on: On, { env = {}, placement, refuses = () => undefined, wake, 
     return { value: undefined }
   })
   on('agent.list', () => ({ value: [] }))
+  // The confirmation or a not-done line the plugin sends: taken, and not looked at here (self-restart.test.ts reads them).
+  on('prompt.submit', (_, e) => ({ text: e.text }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: 'done' }))
   on('process.run', (_, e) => {
