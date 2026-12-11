@@ -57,6 +57,7 @@ import {
   post,
   scratch,
   watch,
+  withOpener,
 } from "./testkit.mjs";
 import { aclEnv, stateFolder, windowsAcl } from "./where.mjs";
 
@@ -138,9 +139,6 @@ const titled = (name) =>
 const FILLED_LOWER = FILLED.toLowerCase();
 const FILLED_TITLED = titled(FILLED);
 const TRUST = ["SECRET", "RUN", "TRUST", "PATHS"].join("_");
-
-/** A form's address as secret-run prints it, whole (a word character or hyphen never follows it). */
-const FORM_RE = /http:\/\/127\.0\.0\.1:\d+\/\?n=[\w-]+(?=[^\w-])/g;
 
 let tmp;
 let values;
@@ -240,10 +238,14 @@ before(() => {
   bin = join(tmp.dir, "bin");
   mkdirSync(bin, { mode: 0o700 });
   // The stand-in browser: on Linux secret-run starts xdg-open, found by PATH (form.mjs, openCommand).
-  // It writes the environment it was given, whole, once.
+  // It writes the address it is given where the testkit's opener does (nextForm reads it there), and
+  // the environment it was given, whole, once.
   seenBy = join(tmp.dir, "browser-env.txt");
   const xdgOpen = join(bin, "xdg-open");
-  writeFileSync(xdgOpen, `#!/bin/sh\nenv > '${seenBy}.part' && mv '${seenBy}.part' '${seenBy}'\n`);
+  writeFileSync(
+    xdgOpen,
+    `#!/bin/sh\nprintf '%s\\n' "$1" >> "$SECRET_PASTE_TEST_OPENED"\nenv > '${seenBy}.part' && mv '${seenBy}.part' '${seenBy}'\n`,
+  );
   chmodSync(xdgOpen, 0o755);
 });
 
@@ -265,13 +267,11 @@ after(() => {
 const run = (args, env = {}) => launch(SECRET_RUN, args, { home: state, env });
 const node = process.execPath;
 
-/** The next form a run printed, of those not yet seen; seen takes it. */
+/** The next form a run opened (its address given to the stand-in opener or browser), of those not yet seen; seen takes it. */
 async function nextForm(cli, seen, ms = 30_000) {
   const deadline = Date.now() + ms;
   for (;;) {
-    const fresh = [...(cli.stdout + cli.stderr).matchAll(FORM_RE)]
-      .map((m) => m[0])
-      .find((url) => !seen.has(url));
+    const fresh = cli.formUrls().find((url) => !seen.has(url));
     if (fresh) {
       seen.add(fresh);
       return fresh;
@@ -801,8 +801,8 @@ test(
   async () => {
     for (const how of [[], ["--hold", "1"]]) {
       const cli = run(["browser-probe", "--profiles", inner, ...how, "--", node, "-e", ""], {
-        // The testkit keeps the browser shut; this test opens it.
-        SECRET_PASTE_NO_BROWSER: "",
+        // The testkit's stand-in opener stands aside: this test opens the platform's own.
+        SECRET_PASTE_OPENER: "",
         PATH: `${bin}${delimiter}${process.env.PATH}`,
         DISPLAY: ":99",
         [FILLED]: "OUTER_BROWSER_KEY",
@@ -864,7 +864,7 @@ test("a stale profile or marker naming PATH leaves PATH in the broker's, a plain
   await t.test("the browser", { skip: noStandIn }, async () => {
     const cli = run(["stale-browser", "--profiles", stale, "--", node, "-e", ""], {
       ...env,
-      SECRET_PASTE_NO_BROWSER: "",
+      SECRET_PASTE_OPENER: "",
     });
     const { got } = await browserSaw(cli, "a stale PATH");
     assert.equal(got.PATH, env.PATH, "the browser has the caller's PATH");
@@ -944,9 +944,9 @@ const profilesOf = (name, profiles) => tmp.file(name, JSON.stringify(profiles));
 
 /** secret-run started with exactly this environment laid over this process's, less the names in drop. */
 function runWith(args, set, drop) {
-  const env = { ...process.env, SECRET_PASTE_NO_BROWSER: "1", SELF_SECRET_HOME: state, ...set };
+  const env = withOpener({ ...process.env, SELF_SECRET_HOME: state, ...set });
   for (const name of drop) if (!Object.hasOwn(set, name)) delete env[name];
-  return watch(spawn(node, [SECRET_RUN, ...args], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true }));
+  return watch(spawn(node, [SECRET_RUN, ...args], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true }), env);
 }
 
 test("the broker isn't given NODE_V8_COVERAGE, which Node would otherwise hand on to it", async () => {

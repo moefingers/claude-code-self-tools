@@ -15,9 +15,13 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  DARWIN_RESOLVES_LOCALHOST,
   HTTP_DEFAULT_KEY,
+  MAC_BROWSERS,
+  NO_MAC_BROWSER,
   REG_QUERY,
   agreedProgId,
+  darwinAsksDns,
   openBrowser,
   openCommand,
 } from "./form.mjs";
@@ -50,13 +54,22 @@ const app = (program) => ({
 /** Today's open on Windows: cmd's start, its console hidden. */
 const START = { program: "cmd", args: ["/c", "start", "", ADDRESS], hide: true };
 
+/** This Node's path, made up: what runs an opener script. */
+const NODE = "/made/up/node";
+
+/** A Darwin release of macOS 26 (Darwin 25), whose Safari resolves a .localhost name itself, and one of macOS 15 (Darwin 24), whose Safari asks the network's DNS. */
+const MACOS_26 = "25.0.0";
+const MACOS_15 = "24.6.0";
+
 /** openCommand for one row, with what it asked: how often the ProgId, and each path looked at, in order. */
-function choose({ platform, progId = null, installed = [], env = WIN_ENV }) {
+function choose({ platform, release = MACOS_26, progId = null, installed = [], env = WIN_ENV }) {
   const asked = { progId: 0, paths: [] };
   const command = openCommand({
     platform,
+    release,
     env,
     url: ADDRESS,
+    node: NODE,
     progId: () => {
       asked.progId += 1;
       return progId;
@@ -175,7 +188,7 @@ test("the form opens in the default browser's app window on Windows when that is
       { command: START, asked: { progId: 1, paths: [] } },
     ],
     [
-      "macOS: open, as before, and no ProgId asked",
+      "macOS 26 or later: open, the default browser, and nothing looked for",
       { platform: "darwin", progId: "ChromeHTML", installed: [CHROME_PF] },
       {
         command: { program: "open", args: [ADDRESS], hide: true },
@@ -208,11 +221,151 @@ test("the form opens in the default browser's app window on Windows when that is
       },
       { command: null, asked: { progId: 0, paths: [] } },
     ],
+    [
+      "SECRET_PASTE_OPENER on Windows: that script, by this Node, and nothing read",
+      {
+        platform: "win32",
+        progId: "ChromeHTML",
+        installed: [CHROME_PF],
+        env: { ...WIN_ENV, SECRET_PASTE_OPENER: "C:\\made\\up\\opener.mjs" },
+      },
+      {
+        command: { program: NODE, args: ["C:\\made\\up\\opener.mjs", ADDRESS], hide: true },
+        asked: { progId: 0, paths: [] },
+      },
+    ],
+    [
+      "SECRET_PASTE_OPENER on Linux",
+      { platform: "linux", env: { SECRET_PASTE_OPENER: "/made/up/opener.mjs" } },
+      {
+        command: { program: NODE, args: ["/made/up/opener.mjs", ADDRESS], hide: true },
+        asked: { progId: 0, paths: [] },
+      },
+    ],
+    [
+      "SECRET_PASTE_OPENER on macOS",
+      { platform: "darwin", env: { SECRET_PASTE_OPENER: "/made/up/opener.mjs" } },
+      {
+        command: { program: NODE, args: ["/made/up/opener.mjs", ADDRESS], hide: true },
+        asked: { progId: 0, paths: [] },
+      },
+    ],
+    [
+      "SECRET_PASTE_NO_BROWSER and SECRET_PASTE_OPENER: nothing opens",
+      {
+        platform: "linux",
+        env: { SECRET_PASTE_NO_BROWSER: "1", SECRET_PASTE_OPENER: "/made/up/opener.mjs" },
+      },
+      { command: null, asked: { progId: 0, paths: [] } },
+    ],
+    [
+      "an empty SECRET_PASTE_OPENER is none",
+      { platform: "linux", env: { SECRET_PASTE_OPENER: "" } },
+      {
+        command: { program: "xdg-open", args: [ADDRESS], hide: true },
+        asked: { progId: 0, paths: [] },
+      },
+    ],
   ];
   assert.deepEqual(
     rows.map(([name, input]) => [name, choose(input)]),
     rows.map(([name, , want]) => [name, want]),
   );
+});
+
+/** A Mac's home folder, made up, and where each browser's bundle is looked for, in order. */
+const MAC_HOME = "/Users/u";
+const MAC_ENV = { HOME: MAC_HOME };
+const plist = (folder, app) => `${folder}/${app}/Contents/Info.plist`;
+const CHROME_APPS = plist("/Applications", "Google Chrome.app");
+const CHROME_HOME = plist(`${MAC_HOME}/Applications`, "Google Chrome.app");
+const EDGE_APPS = plist("/Applications", "Microsoft Edge.app");
+const EDGE_HOME = plist(`${MAC_HOME}/Applications`, "Microsoft Edge.app");
+const FIREFOX_APPS = plist("/Applications", "Firefox.app");
+const FIREFOX_HOME = plist(`${MAC_HOME}/Applications`, "Firefox.app");
+const ALL_MAC = [CHROME_APPS, CHROME_HOME, EDGE_APPS, EDGE_HOME, FIREFOX_APPS, FIREFOX_HOME];
+/** open -a with that app bundle: a tab in that browser, never the default one. */
+const openIn = (bundle) => ({ program: "open", args: ["-a", bundle, ADDRESS], hide: true });
+
+test("on macOS before 26 the form opens only in Chrome, Edge or Firefox, never the default browser, and with none of them it isn't opened", () => {
+  const rows = [
+    [
+      "macOS 15, Chrome in /Applications: open -a with it",
+      { platform: "darwin", release: MACOS_15, env: MAC_ENV, installed: [CHROME_APPS, FIREFOX_APPS] },
+      { command: openIn("/Applications/Google Chrome.app"), asked: { progId: 0, paths: [CHROME_APPS] } },
+    ],
+    [
+      "macOS 15, Chrome in ~/Applications alone",
+      { platform: "darwin", release: MACOS_15, env: MAC_ENV, installed: [CHROME_HOME] },
+      { command: openIn(`${MAC_HOME}/Applications/Google Chrome.app`), asked: { progId: 0, paths: [CHROME_APPS, CHROME_HOME] } },
+    ],
+    [
+      "macOS 15, Edge and Firefox: Edge, as it comes first",
+      { platform: "darwin", release: MACOS_15, env: MAC_ENV, installed: [EDGE_HOME, FIREFOX_APPS] },
+      {
+        command: openIn(`${MAC_HOME}/Applications/Microsoft Edge.app`),
+        asked: { progId: 0, paths: [CHROME_APPS, CHROME_HOME, EDGE_APPS, EDGE_HOME] },
+      },
+    ],
+    [
+      "macOS 15, Firefox alone",
+      { platform: "darwin", release: MACOS_15, env: MAC_ENV, installed: [FIREFOX_HOME] },
+      { command: openIn(`${MAC_HOME}/Applications/Firefox.app`), asked: { progId: 0, paths: ALL_MAC } },
+    ],
+    [
+      "macOS 15, none of them: not opened, saying why",
+      { platform: "darwin", release: MACOS_15, env: MAC_ENV, installed: [] },
+      { command: { refused: NO_MAC_BROWSER }, asked: { progId: 0, paths: ALL_MAC } },
+    ],
+    [
+      "macOS 15 with no HOME: /Applications alone is looked in",
+      { platform: "darwin", release: MACOS_15, env: {}, installed: [CHROME_HOME] },
+      { command: { refused: NO_MAC_BROWSER }, asked: { progId: 0, paths: [CHROME_APPS, EDGE_APPS, FIREFOX_APPS] } },
+    ],
+    [
+      "a release that can't be read counts as before 26",
+      { platform: "darwin", release: "", env: MAC_ENV, installed: [CHROME_APPS] },
+      { command: openIn("/Applications/Google Chrome.app"), asked: { progId: 0, paths: [CHROME_APPS] } },
+    ],
+    [
+      "macOS 26 or later: open, the default browser, whatever is installed",
+      { platform: "darwin", release: MACOS_26, env: MAC_ENV, installed: ALL_MAC },
+      { command: { program: "open", args: [ADDRESS], hide: true }, asked: { progId: 0, paths: [] } },
+    ],
+    [
+      "macOS 15 with SECRET_PASTE_OPENER: the opener, the person's own choice",
+      { platform: "darwin", release: MACOS_15, env: { ...MAC_ENV, SECRET_PASTE_OPENER: "/made/up/opener.mjs" }, installed: [] },
+      { command: { program: NODE, args: ["/made/up/opener.mjs", ADDRESS], hide: true }, asked: { progId: 0, paths: [] } },
+    ],
+  ];
+  assert.deepEqual(
+    rows.map(([name, input]) => [name, choose(input)]),
+    rows.map(([name, , want]) => [name, want]),
+  );
+  // The words say why, and nothing of the address.
+  assert.match(NO_MAC_BROWSER, /macOS before 26/);
+  assert.match(NO_MAC_BROWSER, /Safari/);
+  assert.equal(MAC_BROWSERS.length, 3);
+});
+
+test("a Darwin release asks the network's DNS for a .localhost name before 25 (macOS 26), or when it can't be read", () => {
+  const rows = [
+    ["24.6.0", true],
+    ["24.0.0", true],
+    ["9.8.0", true],
+    ["25.0.0", false],
+    ["25.1.0", false],
+    ["26.0.0", false],
+    ["", true],
+    [undefined, true],
+    ["x.y.z", true],
+    ["25", true],
+  ];
+  assert.deepEqual(
+    rows.map(([release]) => [release, darwinAsksDns(release)]),
+    rows,
+  );
+  assert.equal(DARWIN_RESOLVES_LOCALHOST, 25);
 });
 
 /** reg query's output for these keys under the http key, each with its one value line, as reg prints them. */
@@ -307,7 +460,7 @@ test("the registry is read by one reg.exe call of fixed words, which changes not
   assert.match(source, /progId: \(\) => readProgId\(env\),/);
 });
 
-test("the open is detached, unwaited for, its output ignored, and hides a console program's window alone", () => {
+test("the open is detached, its end unwaited for, its output ignored, and hides a console program's window alone", () => {
   // LOAD-BEARING: held as text, since no test here may start a browser.
   const source = openBrowser.toString();
   assert.equal(source.match(/spawn\(/g)?.length, 1, "one spawn");
@@ -318,5 +471,12 @@ test("the open is detached, unwaited for, its output ignored, and hides a consol
   assert.match(source, /detached: true,/);
   assert.match(source, /windowsHide: command\.hide,/);
   assert.match(source, /child\.unref\(\);/);
-  assert.match(source, /if \(!command\) return false;/);
+  assert.match(source, /node: process\.execPath,/, "an opener script runs by this Node");
+  // It answers whether the program started, and never prints: the address goes to that program alone.
+  assert.match(source, /if \(!command\)\r?\n\s+return Promise\.resolve\(\{\r?\n\s+opened: false,/);
+  assert.match(source, /child\.once\("spawn", \(\) => resolve\(\{ opened: true \}\)\);/);
+  // No browser that resolves the form's name is there: nothing is started.
+  assert.match(source, /if \(command\.refused\)\r?\n\s+return Promise\.resolve\(\{ opened: false, why: command\.refused \}\);/);
+  assert.ok(source.indexOf("command.refused") < source.indexOf("spawn("), "before anything is started");
+  assert.doesNotMatch(source, /console\.|process\.std(out|err)/, "nothing printed");
 });

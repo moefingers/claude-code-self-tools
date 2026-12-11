@@ -1,19 +1,29 @@
 // What the secret-run tests share: made-up values, a stand-in for a check
-// endpoint, and the CLI run as a child with its browser kept shut and its
-// state folder a temporary one.
+// endpoint, and the CLI run as a child with a stand-in browser and its state
+// folder a temporary one.
 //
 // Every value here is made up, and the ones shaped like a secret are built
 // when the tests run, so none sits in the repository. The tests never see a
 // real key, never read the person's own profiles or holds (SELF_SECRET_HOME
 // is always a folder of the test's own), and drive the form over HTTP, the
-// way a browser would post it.
+// way a browser would post it. secret-run hands a form's address to the
+// program that opens it and to nothing else; here that program is the
+// stand-in opener (SECRET_PASTE_OPENER), which writes each address it is
+// given to a file of the test's own, where formUrl() reads it.
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { lookup as systemLookup } from "node:dns";
 import { request } from "node:http";
 import { createServer } from "node:http";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after } from "node:test";
@@ -160,37 +170,85 @@ writeFileSync(process.argv[2], "ran");
 /** A child script that prints its words as JSON, to show each reached it as written. */
 export const ARGV = `console.log("words " + JSON.stringify(process.argv.slice(2)));`;
 
-const URL_RE = /http:\/\/127\.0\.0\.1:\d+\/\?n=[\w-]+/;
+/**
+ * The stand-in opener: what secret-run runs, by its own Node, in place of a
+ * browser (SECRET_PASTE_OPENER). It writes the address it is given, a line
+ * of its own, to the file SECRET_PASTE_TEST_OPENED names.
+ */
+const OPENER = `
+import { appendFileSync } from "node:fs";
+const to = process.env.SECRET_PASTE_TEST_OPENED;
+if (to) appendFileSync(to, process.argv[2] + "\\n");
+`;
 
-/** The state folder a run gets when its test names none: one per test process, removed as it exits. */
+/** A folder of the test process's own, made when first asked for and removed as it exits. */
+function ownFolder(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+/** The state folder a run gets when its test names none: one per test process. */
 let fallbackHome = null;
 function ownHome() {
-  if (fallbackHome === null) {
-    fallbackHome = mkdtempSync(join(tmpdir(), "self-secret-home-"));
-    process.on("exit", () =>
-      rmSync(fallbackHome, { recursive: true, force: true }),
-    );
-  }
+  fallbackHome ??= ownFolder("self-secret-home-");
   return fallbackHome;
 }
 
+/** Where the stand-in opener and the addresses it is given are kept: one folder per test process. */
+let openerHome = null;
+let openedFiles = 0;
+
 /**
- * Run a script as a child with the browser kept shut and the state folder
- * the given home (or the test process's own), collecting what it prints.
- * formUrl() resolves with the form's address once it is printed.
+ * The environment, with the stand-in opener as its browser: SECRET_PASTE_OPENER
+ * names it, SECRET_PASTE_TEST_OPENED a new file of its own for the addresses
+ * it is given, and SECRET_PASTE_NO_BROWSER empty, which counts as not set.
+ * Hand the same object to watch, whose formUrl() reads that file.
+ */
+export function withOpener(env = {}) {
+  if (openerHome === null) {
+    openerHome = ownFolder("self-secret-opener-");
+    writeFileSync(join(openerHome, "opener.mjs"), OPENER, { mode: 0o600 });
+  }
+  openedFiles += 1;
+  return {
+    ...env,
+    SECRET_PASTE_NO_BROWSER: "",
+    SECRET_PASTE_OPENER: join(openerHome, "opener.mjs"),
+    SECRET_PASTE_TEST_OPENED: join(openerHome, `opened-${openedFiles}.txt`),
+  };
+}
+
+/** The addresses the stand-in opener was given under that environment (withOpener), in order. */
+export function openedUnder(env) {
+  const file = env?.SECRET_PASTE_TEST_OPENED;
+  if (!file || !existsSync(file)) return [];
+  // Whole lines alone: a line still being written is read the next time.
+  return readFileSync(file, "utf8").split("\n").slice(0, -1).filter(Boolean);
+}
+
+/**
+ * Run a script as a child with the stand-in opener as its browser
+ * (withOpener) and the state folder the given home (or the test process's
+ * own), collecting what it prints. formUrl() resolves with the form's
+ * address once the opener has been given it.
  */
 export function launch(script, args, { env = {}, home } = {}) {
   const own = home ?? ownHome();
+  const all = withOpener({
+    ...process.env,
+    SELF_SECRET_HOME: own,
+    ...env,
+  });
+  // A test that names these itself keeps its own.
+  for (const name of ["SECRET_PASTE_NO_BROWSER", "SECRET_PASTE_OPENER"])
+    if (Object.hasOwn(env, name)) all[name] = env[name];
   return watch(
     spawn(process.execPath, [script, ...args], {
-      env: {
-        ...process.env,
-        SECRET_PASTE_NO_BROWSER: "1",
-        SELF_SECRET_HOME: own,
-        ...env,
-      },
+      env: all,
       stdio: ["ignore", "pipe", "pipe"],
     }),
+    all,
   );
 }
 
@@ -200,8 +258,12 @@ after(() => {
   for (const child of running) child.kill();
 });
 
-/** Collects what a child prints; waitFor and formUrl read it as it comes. */
-export function watch(child) {
+/**
+ * Collects what a child prints; waitFor reads it as it comes. env, the
+ * environment it was started with (withOpener), is where formUrl() and
+ * formUrls() find the addresses the stand-in opener was given.
+ */
+export function watch(child, env = null) {
   running.add(child);
   child.once("close", () => running.delete(child));
   let stdout = "";
@@ -258,91 +320,229 @@ export function watch(child) {
         look();
       });
     },
-    async formUrl() {
-      return (await this.waitFor(URL_RE))[0];
+    /** Every address the stand-in opener was given for this child (and any run inside its command), in order. */
+    formUrls() {
+      return openedUnder(env);
+    },
+    /**
+     * Resolves with the first address the stand-in opener was given, once it
+     * has been; rejects when the child ends first, or none comes within ms.
+     */
+    formUrl(ms = 15000) {
+      if (!env?.SECRET_PASTE_TEST_OPENED)
+        return Promise.reject(new Error("started without the stand-in opener (withOpener)"));
+      const deadline = Date.now() + ms;
+      let endedAt = null;
+      return new Promise((resolve, reject) => {
+        const look = () => {
+          const [first] = openedUnder(env);
+          if (first) return resolve(first);
+          // The opener runs detached, so a child may end before it has written: it is given 2 s.
+          if (child.exitCode !== null || child.signalCode !== null) endedAt ??= Date.now();
+          if (endedAt !== null && Date.now() - endedAt > 2000)
+            return reject(new Error(`ended before a form opened:\n${stdout}\n${stderr}`));
+          if (Date.now() > deadline)
+            return reject(new Error(`no form opened:\n${stdout}\n${stderr}`));
+          setTimeout(look, 25);
+        };
+        look();
+      });
     },
   };
 }
 
-/** What the tests' browser keeps: the cookie each printed address was traded for, by its nonce, with its origin. */
+/**
+ * What the tests' browser keeps for each address it opened, by its nonce:
+ * the form's origin, the cookie the nonce was traded for, the page its
+ * window shows now (shown: { status, body }), and the tokens of the form it
+ * shows ({ t, c }; t is the next submit's once the page's script has been
+ * handed one).
+ */
 const jar = new Map();
 
+/** The tokens a drawn form carries, { t, c }, or null for a page that holds none. */
+export function tokensIn(html) {
+  const t = /<input type=hidden name=t value="([^"]*)">/.exec(html)?.[1];
+  const c = /<input type=hidden name=c value="([^"]*)">/.exec(html)?.[1];
+  return t && c ? { t, c } : null;
+}
+
+/** What the browser keeps for that address: by its nonce, or for an address with none, the last form opened at its origin. */
+function keptFor(url) {
+  const u = new URL(url);
+  const n = u.searchParams.get("n");
+  return n !== null
+    ? jar.get(n)
+    : [...jar.values()].reverse().find((k) => k.origin === u.origin);
+}
+
+/** The window now shows this page, and the form's tokens when it is the form. */
+function shows(kept, status, body) {
+  kept.shown = { status, body };
+  kept.tokens = tokensIn(body);
+}
+
 /**
- * A request as the person's browser makes it. The first request for a
- * printed address (`/?n=<nonce>`) opens it, trading the nonce for the form's
- * cookie and following the redirect to the form, as a browser's first visit
- * does; when that is refused, a GET answers the refusal. After that the
- * address stands for the form the browser was sent to: the same path with
- * no nonce, carrying the cookie. An address with no nonce carries the cookie
- * of the last form opened at its origin, if any. Its own answer's redirects
- * are not followed. raw() is the client with no cookies at all.
+ * Resolves a name as a browser does for the form: one under .localhost to
+ * this machine (127.0.0.1), any other as the system resolves it. node:http's
+ * lookup, so a test reaches the form by its own name and sends that Host.
+ */
+export function loopback(hostname, options, callback) {
+  if (!hostname.endsWith(".localhost")) return systemLookup(hostname, options, callback);
+  if (options?.all) return callback(null, [{ address: "127.0.0.1", family: 4 }]);
+  return callback(null, "127.0.0.1", 4);
+}
+
+/**
+ * One request by node:http, reaching a .localhost name as a browser does
+ * (loopback), answered as fetch answers: a Response, its redirects never
+ * followed. init takes method, headers and a URLSearchParams body. Rejects
+ * when nothing answers at the address.
+ */
+function fetchHere(url, { method = "GET", headers = {}, body } = {}) {
+  const u = new URL(url);
+  const data = body === undefined ? null : String(body);
+  return new Promise((resolve, reject) => {
+    const req = request(
+      {
+        host: u.hostname,
+        port: u.port,
+        path: `${u.pathname}${u.search}`,
+        method,
+        lookup: loopback,
+        headers: {
+          ...(data === null
+            ? {}
+            : {
+                "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                "Content-Length": Buffer.byteLength(data),
+              }),
+          ...headers,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("error", reject);
+        res.on("end", () => {
+          const all = new Headers();
+          for (let i = 0; i < res.rawHeaders.length; i += 2) all.append(res.rawHeaders[i], res.rawHeaders[i + 1]);
+          const noBody = [204, 205, 304].includes(res.statusCode);
+          resolve(new Response(noBody ? null : Buffer.concat(chunks), { status: res.statusCode, headers: all }));
+        });
+      },
+    );
+    req.on("error", reject);
+    req.end(data ?? undefined);
+  });
+}
+
+/**
+ * A request as the person's browser makes it. The first request for an
+ * address the form handed out (`/?n=<nonce>`) opens it, trading the nonce
+ * for the form's cookie and following the redirect to the form, as a
+ * browser's first visit does; when that is refused, a GET answers the
+ * refusal. After that the address stands for the form the browser was sent
+ * to: the same path with no nonce, carrying the cookie. An address with no
+ * nonce carries the cookie of the last form opened at its origin, if any.
+ * Its own answer's redirects are not followed. A GET that draws the form
+ * leaves the window showing it, tokens and all. raw() is the client with no
+ * cookies at all.
  */
 export async function browse(url, init = {}) {
   const u = new URL(url);
   const n = u.searchParams.get("n");
   if (n !== null && !jar.has(n)) {
-    const opened = await fetch(`${u.origin}/?n=${encodeURIComponent(n)}`, {
-      redirect: "manual",
-    });
+    const opened = await fetchHere(`${u.origin}/?n=${encodeURIComponent(n)}`);
     const set = opened.headers.getSetCookie()[0];
     if (opened.status !== 303 || !set) {
       if ((init.method ?? "GET") === "GET") return opened;
       await opened.arrayBuffer();
-      return fetch(u, { ...init, redirect: "manual" });
+      return fetchHere(u, init);
     }
     await opened.arrayBuffer();
-    jar.set(n, { origin: u.origin, cookie: set.split(";")[0] });
+    jar.set(n, { origin: u.origin, cookie: set.split(";")[0], shown: null, tokens: null });
   }
-  const kept =
-    n !== null
-      ? jar.get(n)
-      : [...jar.values()].reverse().find((k) => k.origin === u.origin);
+  const kept = keptFor(url);
   u.searchParams.delete("n");
-  return fetch(u, {
+  const res = await fetchHere(u, {
     ...init,
-    redirect: "manual",
     headers: { ...(kept ? { cookie: kept.cookie } : {}), ...(init.headers ?? {}) },
   });
+  if (kept && (init.method ?? "GET") === "GET" && u.pathname === "/" && res.status === 200)
+    shows(kept, res.status, await res.clone().text());
+  return res;
 }
 
-/** Posts form fields the way the browser does, without following a redirect. */
+/**
+ * What the browser keeps for that address (or its Cancel's), once its window
+ * has drawn the form at "/" (browse), as opening the address does.
+ */
+async function opened(url) {
+  if (!keptFor(url)?.shown) {
+    const form = new URL(url);
+    form.pathname = "/";
+    await (await browse(form.href)).arrayBuffer();
+  }
+  return keptFor(url);
+}
+
+/**
+ * Posts form fields the way the browser does, without following a redirect:
+ * the form its window shows, both its tokens in it (fields can name their
+ * own). An answer with a page leaves the window showing it.
+ */
 export async function post(url, fields) {
+  const kept = await opened(url);
   const res = await browse(url, {
     method: "POST",
-    body: new URLSearchParams(fields),
+    body: new URLSearchParams({ ...(kept?.tokens ?? {}), ...fields }),
   });
+  const body = await res.text();
+  if (kept && body) shows(kept, res.status, body);
   return {
     status: res.status,
     location: res.headers.get("location"),
-    body: await res.text(),
+    body,
   };
 }
 
 /**
  * Posts form fields the way the page's script does: by fetch, as the
- * browser that opened the form, asking for the JSON answer. Resolves
- * { status, headers, text, answer }, answer the parsed JSON or null; rejects
- * when nothing answers at the address.
+ * browser that opened the form, asking for the JSON answer, with the token
+ * for its path (t for "/", the next one a refusal handed out; c for
+ * "/cancel"; fields can name their own). Resolves { status, headers, text,
+ * answer, token }: answer the parsed JSON without its token, or null; token
+ * the next submit's, when the answer gave one. Rejects when nothing answers
+ * at the address.
  */
 export async function scriptPost(url, fields) {
+  const kept = await opened(url);
+  const cancel = new URL(url).pathname === "/cancel";
+  const tokens = kept?.tokens;
+  const own = tokens ? (cancel ? { c: tokens.c } : { t: tokens.t }) : {};
   const res = await browse(url, {
     method: "POST",
-    body: new URLSearchParams(fields),
+    body: new URLSearchParams({ ...own, ...fields }),
     headers: { accept: "application/json" },
   });
   const text = await res.text();
   let answer = null;
+  let token = null;
   try {
-    answer = JSON.parse(text);
+    ({ token = null, ...answer } = JSON.parse(text));
   } catch {
     // Not JSON: a bare refusal, as any request gets.
+    answer = null;
   }
-  return { status: res.status, headers: res.headers, text, answer };
+  if (tokens && typeof token === "string") tokens.t = token;
+  return { status: res.status, headers: res.headers, text, answer, token };
 }
 
 /**
  * One request with exactly the headers given (Host, Origin and
- * Sec-Fetch-Site included), as a browser or another page would send it.
+ * Sec-Fetch-Site included), as a browser or another page would send it. A
+ * name under .localhost reaches this machine (loopback).
  */
 export function raw(url, { method = "GET", headers = {}, fields } = {}) {
   const u = new URL(url);
@@ -354,6 +554,7 @@ export function raw(url, { method = "GET", headers = {}, fields } = {}) {
         port: u.port,
         path: `${u.pathname}${u.search}`,
         method,
+        lookup: loopback,
         headers: {
           ...(fields
             ? {
@@ -377,8 +578,14 @@ export function raw(url, { method = "GET", headers = {}, fields } = {}) {
   });
 }
 
-/** The page at a URL, as the person's browser shows it (browse), as text. */
+/**
+ * The page the person's browser shows for that address: once its window
+ * shows one (the form drawn, or what a POST of it answered), that; else
+ * what a GET of it answers (browse), as text.
+ */
 export async function page(url) {
+  const kept = keptFor(url);
+  if (kept?.shown) return { ...kept.shown };
   const res = await browse(url);
   return { status: res.status, body: await res.text() };
 }

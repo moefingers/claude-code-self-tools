@@ -24,9 +24,10 @@
  * passes, and later commands run through it with --use-hold.
  *
  * Exit codes: the command's own; 1 nothing was run (cancelled, timed out, no
- * hold), or, as its words then say, a hold took the command or stopped
- * answering and it may be running; 4 the form could not listen; 64 a usage
- * mistake; 127 the command could not start; 128 a signal ended it, its
+ * browser opened the form, no hold), or, as its words then say, a hold took
+ * the command or stopped answering and it may be running; 4 the form could
+ * not listen; 64 a usage mistake; 127 the command could not start; 128 a
+ * signal ended it, its
  * output could not be read, or its output could not be shown safely (a hold
  * where that happens, or where masking can't be set up for a command, ends).
  */
@@ -41,7 +42,11 @@ import {
   heedsNoCurrentFolder,
   valueVarsOf,
 } from "./secret-run/env.mjs";
-import { captureSecret, openBrowser } from "./secret-run/form.mjs";
+import {
+  captureSecret,
+  openBrowser,
+  unopenedWords,
+} from "./secret-run/form.mjs";
 import { json } from "./secret-run/frames.mjs";
 import {
   MAX_HOLD_MINUTES,
@@ -157,15 +162,22 @@ async function exit(code) {
   process.exit(code);
 }
 
-/** Opens the form in the browser, which gets none of the run's value variables (valueVars, env.mjs), and says where it is. */
+/**
+ * Opens the form in the browser, which gets none of the run's value variables (valueVars, env.mjs), and
+ * says it is opening; resolves openBrowser's answer. Its address, nonce and all, goes to the browser
+ * alone: it is never said here.
+ */
 function formOpened(name, valueVars) {
-  return (url) => {
-    const opened = openBrowser(url, { valueVars, callerEnv: CALLER_ENV });
-    say(
-      `the form for ${name} is at ${url}${opened ? " (opening it in your browser)" : "; open it in a browser"}.`,
-    );
+  return async (url) => {
+    const opened = await openBrowser(url, { valueVars, callerEnv: CALLER_ENV });
+    if (opened.opened) say(`the form for ${name} is opening in your browser.`);
+    return opened;
   };
 }
+
+/** What is said of a form whose address no browser opened before its time: why that may be, never the address or its name. */
+const NEVER_OPENED =
+  "The form's address was never opened. It names this machine by a new name under .localhost each run, and the form is never served at 127.0.0.1 or localhost: a browser that doesn't resolve .localhost names to this machine can't open it.";
 
 const rejected = (reason) =>
   say(`that key didn't work (${reason}); the form asks again.`);
@@ -174,11 +186,14 @@ const rejected = (reason) =>
 function endedWithout(result, timeoutSec) {
   if (result.status === "cancelled") say("cancelled; nothing was run.");
   else if (result.status === "timeout")
-    say(`no key within ${timeoutSec} s; nothing was run.`);
+    say(
+      `no key within ${timeoutSec} s; nothing was run.${result.unopened ? ` ${NEVER_OPENED}` : ""}`,
+    );
   else if (result.status === "bind-error") {
     say(`couldn't open the form: ${result.message}`);
     return 4;
-  } else say(`${result.message ?? result.status}; nothing was run.`);
+  } else if (result.status === "no-browser") say(unopenedWords(result.message));
+  else say(`${result.message ?? result.status}; nothing was run.`);
   return 1;
 }
 
@@ -510,6 +525,9 @@ async function main(argv) {
 
   // Set up before each value is checked, for that value: the run uses it only for the value that passed.
   let masking = null;
+  // Nothing opened the form: no one can, so it ends at once.
+  const unopenedForm = new AbortController();
+  const open = formOpened(name, valueVars);
   const result = await captureSecret({
     title: profile.title,
     prompt: profile.prompt,
@@ -523,7 +541,11 @@ async function main(argv) {
     },
     shape: profile.shape,
     spacesInside: profile.spacesInside,
-    onListening: formOpened(name, valueVars),
+    signal: unopenedForm.signal,
+    onListening: async (url) => {
+      const { opened, why } = await open(url);
+      if (!opened) unopenedForm.abort(why);
+    },
     onRejected: rejected,
   });
   if (result.status !== "ok") return endedWithout(result, timeoutSec);

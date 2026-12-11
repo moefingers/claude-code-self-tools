@@ -416,6 +416,12 @@ export function serveBroker() {
     if (record) clearHold(home, record);
   });
 
+  // The caller opens the form's address; when nothing could, no one can, and the form ends at once.
+  const unopened = new AbortController();
+  process.on("message", (m) => {
+    if (m?.type === "unopened") unopened.abort(String(m.why ?? ""));
+  });
+
   process.once("message", async (m) => {
     const { profile, minutes, timeoutSec, note, direct } = m;
     // Set up before each value is checked, for that value: the hold uses it only for the value that passed (beginHold).
@@ -436,6 +442,8 @@ export function serveBroker() {
       },
       shape: profile.shape,
       spacesInside: profile.spacesInside,
+      signal: unopened.signal,
+      // The address goes to the caller over the IPC channel alone, which opens it.
       onListening: (url) => tell({ type: "url", url }),
       onRejected: (reason) => tell({ type: "rejected", reason }),
       successText: (reached) =>
@@ -446,6 +454,7 @@ export function serveBroker() {
         type: "ended",
         status: result.status,
         message: result.message,
+        unopened: result.unopened === true,
       });
       process.exit(0);
     }

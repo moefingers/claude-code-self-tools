@@ -33,6 +33,7 @@ import {
   post,
   scratch,
   watch,
+  withOpener,
 } from "./testkit.mjs";
 
 const node = process.execPath;
@@ -459,19 +460,21 @@ const cli = (args, env = {}) =>
   });
 
 /** secret-run with its input a pipe this test writes to: the stand-in loaded into it first, unless plain. */
-const piped = (args, { home = state, plain = false } = {}) =>
-  watch(
+const piped = (args, { home = state, plain = false } = {}) => {
+  const env = withOpener({
+    ...process.env,
+    SELF_SECRET_HOME: home,
+    ...(plain ? {} : { NODE_OPTIONS: `--import ${standIn}` }),
+  });
+  return watch(
     spawn(node, [SECRET_RUN, ...args], {
-      env: {
-        ...process.env,
-        SECRET_PASTE_NO_BROWSER: "1",
-        SELF_SECRET_HOME: home,
-        ...(plain ? {} : { NODE_OPTIONS: `--import ${standIn}` }),
-      },
+      env,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     }),
+    env,
   );
+};
 
 /** Whether a stack trace is in the text: a line that starts with "at ", after spaces. */
 const hasStack = (text) => /^\s+at /m.test(text);
@@ -586,7 +589,7 @@ test("a value whose masking can't be set up is refused, and nothing is run", { t
       shown: shows(refused + stdout + stderr, value, PLANTED),
       ran: existsSync(ran),
     },
-    { status: 303, refused: true, code: 1, shown: false, ran: false },
+    { status: 422, refused: true, code: 1, shown: false, ran: false },
   );
 });
 

@@ -1,9 +1,9 @@
 // Nothing runs until a value passes its check, only this machine reaches the
-// form, only through the address it printed, and what the command prints
-// reaches the caller scrubbed.
+// form, only through the address it hands to the browser, and what the
+// command prints reaches the caller scrubbed.
 //
-// Drives secret-run.mjs as a child, its browser kept shut and its state
-// folder a temporary one, posting to its form as a browser would, and as the
+// Drives secret-run.mjs as a child, a stand-in opener as its browser and its
+// state folder a temporary one, posting to its form as a browser would, and as the
 // page's script does, against a stand-in check on this machine. What the form
 // answers after its end is driven in this process (captureSecret), since
 // secret-run exits as its form ends.
@@ -47,6 +47,7 @@ import {
   raw,
   scratch,
   scriptPost,
+  tokensIn,
 } from "./testkit.mjs";
 
 let tmp;
@@ -110,12 +111,9 @@ test("a wrong value is refused on the same page, and nothing runs until a right 
   assert.doesNotMatch(form.body, /<a /, "no url, no link");
 
   const refused = await post(url, { v: WRONG });
-  assert.equal(refused.status, 303, "it sends the browser back to the form");
-  assert.equal(
-    new URL(refused.location, url).href,
-    `${new URL(url).origin}/`,
-    "the form's own address, with no nonce in it",
-  );
+  assert.equal(refused.status, 422, "the answer is the form, drawn again");
+  assert.equal(refused.location, null, "in place: no redirect");
+  assert.match(refused.body, /<form method=post action="\/">/);
   const again = await page(url);
   assert.match(again.body, /That key didn&#39;t work: .*401/);
   assert.doesNotMatch(
@@ -127,7 +125,7 @@ test("a wrong value is refused on the same page, and nothing runs until a right 
   await cli.waitFor(/didn't work/);
 
   const empty = await post(url, { v: "   " });
-  assert.equal(empty.status, 303);
+  assert.equal(empty.status, 422);
   assert.match((await page(url)).body, /Nothing was pasted/);
 
   const accepted = await post(url, { v: `  ${FAKE}\n` });
@@ -308,14 +306,15 @@ test("a request without the nonce, or with another, is not found", async () => {
     assert.equal(r.body, "", "and no answer in it");
   }
   assert.equal(existsSync(ran), false, "nothing ran on a post without it");
-  // A wrong nonce spends nothing: the printed address still opens the form.
+  // A wrong nonce spends nothing: the form's address still opens the form.
   assert.equal((await post(url.href, { v: FAKE })).status, 200);
   assert.equal((await cli.done).code, 0);
   assert.equal(existsSync(ran), true);
 });
 
-/** One request with this target, as it is (no client's tidying), and these headers: its answer's status, or null when there was none. */
-function asked(port, method, target, headers = {}) {
+/** One request to the form at url (its name and port) with this target, as it is (no client's tidying), and these headers: its answer's status, or null when there was none. */
+function asked(url, method, target, headers = {}) {
+  const port = Number(url.port);
   return new Promise((resolve) => {
     const sock = connect({ host: "127.0.0.1", port });
     let text = "";
@@ -324,7 +323,7 @@ function asked(port, method, target, headers = {}) {
       // no answer: the status says so
     });
     sock.on("close", () => resolve(Number(/^HTTP\/1\.1 (\d+) /.exec(text)?.[1] ?? NaN) || null));
-    const lines = Object.entries({ Host: `127.0.0.1:${port}`, Connection: "close", ...headers });
+    const lines = Object.entries({ Host: url.host, Connection: "close", ...headers });
     sock.write(`${method} ${target} HTTP/1.1\r\n${lines.map(([k, v]) => `${k}: ${v}\r\n`).join("")}\r\n`);
   });
 }
@@ -350,23 +349,24 @@ test("a request for a target that is no address is not found", async () => {
         ["PUT", { "Content-Length": "0" }],
       ])
         assert.equal(
-          await asked(url.port, method, target, { ...headers, ...more }),
+          await asked(url, method, target, { ...headers, ...more }),
           404,
           `${method} ${target} ${when}`,
         );
   };
   await everyKind({}, "before the form is opened");
-  assert.equal(await asked(url.port, "GET", "http://", { Host: "evil.example" }), 403, "another Host is refused first, as for any target");
+  assert.equal(await asked(url, "GET", "http://", { Host: "evil.example" }), 403, "another Host is refused first, as for any target");
   assert.equal(
-    await asked(url.port, "POST", "http://", { "Content-Length": "0", Origin: "http://evil.example" }),
+    await asked(url, "POST", "http://", { "Content-Length": "0", Origin: "http://evil.example" }),
     403,
     "and so is another page's POST",
   );
   const opened = await raw(url.href);
-  assert.equal(opened.status, 303, "the printed address still opens the form");
+  assert.equal(opened.status, 303, "the form's address still opens the form");
   const cookie = opened.headers["set-cookie"][0].split(";")[0];
   await everyKind({ Cookie: cookie }, "with the form's cookie");
-  const accepted = await raw(`${url.origin}/`, { method: "POST", headers: { Cookie: cookie }, fields: { v: FAKE } });
+  const { t } = tokensIn((await raw(`${url.origin}/`, { headers: { Cookie: cookie } })).body);
+  const accepted = await raw(`${url.origin}/`, { method: "POST", headers: { Cookie: cookie }, fields: { v: FAKE, t } });
   assert.equal(accepted.status, 200);
   assert.match(accepted.body, /Received\./);
   assert.equal((await cli.done).code, 0, "and the form took the value");
@@ -395,7 +395,7 @@ test("requests without the form's cookie", async () => {
     ["DELETE", "/", {}, 404],
     ["GET", "/", { Upgrade: "websocket", Connection: "Upgrade, close" }, 404],
   ])
-    assert.equal(await asked(url.port, method, target, headers), status, `${method} ${target.slice(0, 40)} ${JSON.stringify(headers)}`);
+    assert.equal(await asked(url, method, target, headers), status, `${method} ${target.slice(0, 40)} ${JSON.stringify(headers)}`);
   // Not HTTP at all, a request cut off, a body longer than it said, a tunnel.
   for (const bytes of ["\u0000\u0001\u0002", "GET", "GET / HTTP/1.1\r\n", `POST / HTTP/1.1\r\nHost: ${url.host}\r\nContent-Length: 5\r\n\r\nab`, `CONNECT other.example:443 HTTP/1.1\r\nHost: ${url.host}\r\n\r\n`, `GET / HTTP/1.1\r\nHost: ${url.host}\r\nExpect: something\r\n\r\n`]) {
     const sock = connect({ host: "127.0.0.1", port: url.port });
@@ -429,12 +429,13 @@ test("a body past the limit, and the form after it", async () => {
       sock.end(`POST / HTTP/1.1\r\nHost: ${url.host}\r\nCookie: ${cookie}\r\nTransfer-Encoding: chunked\r\n\r\n${body}0\r\n\r\n`);
     });
   }
-  const accepted = await raw(`${url.origin}/`, { method: "POST", headers: { Cookie: cookie }, fields: { v: FAKE } });
+  const { t } = tokensIn((await raw(`${url.origin}/`, { headers: { Cookie: cookie } })).body);
+  const accepted = await raw(`${url.origin}/`, { method: "POST", headers: { Cookie: cookie }, fields: { v: FAKE, t } });
   assert.equal(accepted.status, 200, "the form still takes the value");
   assert.equal((await cli.done).code, 0);
 });
 
-test("the printed address opens the form once: its nonce is traded for the form's cookie, and a copy of it is dead after", async () => {
+test("the form's address opens the form once: its nonce is traded for the form's cookie, and a copy of it is dead after", async () => {
   const ran = join(tmp.dir, "ran-once");
   const cli = launch(SECRET_RUN, [
     ...generic("--timeout", "20"),
@@ -463,7 +464,7 @@ test("the printed address opens the form once: its nonce is traded for the form'
 
   // A copy of the address, used after: not found, by GET or POST, and nothing else opens the form.
   const again = await raw(url);
-  assert.equal(again.status, 404, "the printed address, a second time");
+  assert.equal(again.status, 404, "the form's address, a second time");
   assert.equal(again.headers["set-cookie"], undefined, "and no cookie for it");
   assert.match(again.body, /opens the form once, and it has been opened/);
   assert.equal(
@@ -491,7 +492,7 @@ test("the printed address opens the form once: its nonce is traded for the form'
   }
   assert.equal(existsSync(ran), false, "nothing ran");
 
-  // The browser that opened it: the form, with no nonce in it; the printed address only sends it back there.
+  // The browser that opened it: the form, with no nonce in it; the form's address only sends it back there.
   const form = await raw(`${origin}/`, { headers: { Cookie: `other=1; ${cookie}` } });
   assert.equal(form.status, 200);
   assert.match(form.body, /<form method=post action="\/">/);
@@ -504,7 +505,7 @@ test("the printed address opens the form once: its nonce is traded for the form'
   const accepted = await raw(`${origin}/`, {
     method: "POST",
     headers: { Cookie: cookie },
-    fields: { v: FAKE },
+    fields: { v: FAKE, t: tokensIn(form.body).t },
   });
   assert.equal(accepted.status, 200);
   assert.equal((await cli.done).code, 0);
@@ -532,6 +533,7 @@ test("a request for another Host is refused (DNS rebinding), whatever it carries
   for (const host of [
     `attacker.example:${port}`,
     `localhost:${port}`,
+    `127.0.0.1:${port}`,
     "127.0.0.1",
     `127.0.0.1:${Number(port) + 1}`,
   ]) {
@@ -599,10 +601,12 @@ test("a POST a browser marks as from another page is refused before its nonce or
   // What a browser sends from the form itself, under its same-origin referrer
   // policy: its own origin, same-origin, and the form's cookie.
   const fromForm = { Origin: own, "Sec-Fetch-Site": "same-origin", Cookie: cookie };
-  const wrong = await raw(`${own}/`, { method: "POST", headers: fromForm, fields: { v: WRONG } });
-  assert.equal(wrong.status, 303, "the form's own POST reaches the check");
+  const { t } = tokensIn((await raw(`${own}/`, { headers: { Cookie: cookie } })).body);
+  const wrong = await raw(`${own}/`, { method: "POST", headers: fromForm, fields: { v: WRONG, t } });
+  assert.equal(wrong.status, 422, "the form's own POST reaches the check");
   assert.equal(check.hits.length, asked + 1);
-  const r = await raw(`${own}/`, { method: "POST", headers: fromForm, fields: { v: FAKE } });
+  const next = tokensIn(wrong.body).t;
+  const r = await raw(`${own}/`, { method: "POST", headers: fromForm, fields: { v: FAKE, t: next } });
   assert.equal(r.status, 200);
   assert.equal((await cli.done).code, 0);
   assert.equal(existsSync(ran), true);
@@ -645,7 +649,7 @@ const answers = (host, port) =>
     });
   });
 
-test("the form listens on 127.0.0.1 alone: the address it prints is the one it listens on", async () => {
+test("the form listens on this machine's loopback addresses alone, reached by a name under .localhost", async () => {
   const cli = launch(SECRET_RUN, [
     ...generic("--timeout", "20"),
     "--",
@@ -654,7 +658,8 @@ test("the form listens on 127.0.0.1 alone: the address it prints is the one it l
     "",
   ]);
   const url = new URL(await cli.formUrl());
-  assert.equal(url.hostname, "127.0.0.1", "the socket's own address");
+  assert.match(url.hostname, /^[0-9a-f]{32}\.localhost$/, "its own name, which a browser resolves to this machine");
+  assert.equal(await answers("127.0.0.1", url.port), true, "it listens on 127.0.0.1");
   for (const address of elsewhere())
     assert.equal(
       await answers(address, url.port),
@@ -905,7 +910,7 @@ test("a value without its shape, or with a space inside, is refused before its c
   assert.equal(res.headers.get("cache-control"), "no-store");
   assert.match(html, /data-says="start with fake\+ and have no spaces"/);
 
-  assert.equal((await post(url, { v: WRONG })).status, 303);
+  assert.equal((await post(url, { v: WRONG })).status, 422);
   const refused = (await page(url)).body;
   assert.match(
     refused,
@@ -917,7 +922,7 @@ test("a value without its shape, or with a space inside, is refused before its c
     "the page never shows a value",
   );
 
-  assert.equal((await post(url, { v: "fake+ab cd" })).status, 303);
+  assert.equal((await post(url, { v: "fake+ab cd" })).status, 422);
   assert.match((await page(url)).body, /a space or line break inside it/);
   assert.equal(check.hits.length, asked, "the check was never asked");
 
@@ -1287,6 +1292,7 @@ test("a value the page's script posts that is refused is answered with the reaso
       "It doesn't look right: it should start with fake+ and have no spaces. Nothing was checked.",
   });
   assertNoLeak(unshaped.text, WRONG, "the answer");
+  assert.match(unshaped.token, /^[\w-]{43}$/, "the next submit's token, 256 bits");
   const empty = await scriptPost(url, { v: "   " });
   assert.equal(empty.status, 422);
   assert.deepEqual(empty.answer, { state: "refused", words: "Nothing was pasted." });
@@ -1301,10 +1307,8 @@ test("a value the page's script posts that is refused is answered with the reaso
   assertNoLeak(refused.text, nearly, "the answer");
   assert.equal(check.hits.length, asked + 1);
 
-  // Still open: the form, with the last reason in it, and a right value after.
-  const again = await page(url);
-  assert.equal(again.status, 200);
-  assert.match(again.body, /<p id=error class=error role=alert>That key didn&#39;t work: .*401/);
+  // Still open: each refusal handed out the next token, and a right value with the last one passes.
+  assert.equal(new Set([unshaped.token, empty.token, refused.token]).size, 3, "a new token each time");
   assert.equal((await scriptPost(url, { v: FAKE })).answer?.state, "accepted");
   assert.equal((await cli.done).code, 0);
 });
@@ -1365,10 +1369,15 @@ function heldForm(timeoutSec) {
   return { address, checking, release, done };
 }
 
-/** The headers the page's script sends: the form's cookie, traded for at its printed address, and the JSON Accept. */
+/**
+ * What the page's script sends with, from a form opened at its address and
+ * drawn: headers, the form's cookie and the JSON Accept; tokens, the drawn
+ * page's { t, c }; html, the page.
+ */
 async function scriptHeaders(url) {
   const cookie = (await raw(url)).headers["set-cookie"][0].split(";")[0];
-  return { Cookie: cookie, Accept: "application/json" };
+  const html = (await raw(`${new URL(url).origin}/`, { headers: { Cookie: cookie } })).body;
+  return { headers: { Cookie: cookie, Accept: "application/json" }, tokens: tokensIn(html), html };
 }
 
 test("a value still being checked when the form ends is answered closed, or expired at the form's timeout", { timeout: 60_000 }, async () => {
@@ -1387,18 +1396,18 @@ test("a value still being checked when the form ends is answered closed, or expi
     const form = heldForm(timeoutSec);
     const url = await form.address;
     const { origin } = new URL(url);
-    const headers = await scriptHeaders(url);
+    const { headers, tokens } = await scriptHeaders(url);
     const value = raw(`${origin}/`, {
       method: "POST",
       headers,
-      fields: { v: FAKE },
+      fields: { v: FAKE, t: tokens.t },
     });
     await form.checking;
     if (ending === "cancelled") {
       const cancelled = await raw(`${origin}/cancel`, {
         method: "POST",
         headers,
-        fields: {},
+        fields: { c: tokens.c },
       });
       assert.equal(cancelled.status, 200);
       assert.deepEqual(JSON.parse(cancelled.body), {
@@ -1454,18 +1463,18 @@ test("a request the form reads once it has ended: the page's script is told clos
   const form = heldForm(20);
   const url = await form.address;
   const { origin } = new URL(url);
-  const headers = await scriptHeaders(url);
-  const body = new URLSearchParams({ v: FAKE }).toString();
+  const { headers, tokens } = await scriptHeaders(url);
+  const body = new URLSearchParams({ v: FAKE, t: tokens.t }).toString();
   // Begun while the form is open, so their connections outlive its end. A whole request on
   // another connection, answered, comes after the form has read their first lines.
   const fromScript = await begun(url);
   const plain = await begun(url);
   const stranger = await begun(url);
-  assert.equal((await raw(`${origin}/`, { headers: { Cookie: headers.Cookie } })).status, 200);
+  assert.equal((await raw(`${origin}/`, { headers: { Cookie: headers.Cookie } })).status, 409, "drawn once already");
   const cancelled = await raw(`${origin}/cancel`, {
     method: "POST",
     headers,
-    fields: {},
+    fields: { c: tokens.c },
   });
   assert.equal(cancelled.status, 200);
   assert.deepEqual(await form.done, { status: "cancelled" });
@@ -1495,9 +1504,8 @@ async function servedScript() {
   const form = heldForm(60);
   const url = await form.address;
   const { origin } = new URL(url);
-  const { Cookie } = await scriptHeaders(url);
-  const html = (await raw(`${origin}/`, { headers: { Cookie } })).body;
-  await raw(`${origin}/cancel`, { method: "POST", headers: { Cookie }, fields: {} });
+  const { headers, tokens, html } = await scriptHeaders(url);
+  await raw(`${origin}/cancel`, { method: "POST", headers: { Cookie: headers.Cookie }, fields: { c: tokens.c } });
   await form.done;
   return /<script>([\s\S]*?)<\/script>/.exec(html)[1];
 }
@@ -1534,9 +1542,19 @@ function standIn(script, { closable = true } = {}) {
   const heading = element();
   const submitButton = element();
   const cancelButton = element({ formaction: "/cancel" });
+  // The drawn page's two tokens, made up.
+  const submitToken = element();
+  submitToken.value = "made-up-submit-token";
+  const cancelToken = element();
+  cancelToken.value = "made-up-cancel-token";
   const form = element();
   form.querySelector = (selector) =>
-    ({ "input[name=v]": field, "button:not([formaction])": submitButton })[selector] ?? null;
+    ({
+      "input[name=v]": field,
+      "input[name=t]": submitToken,
+      "input[name=c]": cancelToken,
+      "button:not([formaction])": submitButton,
+    })[selector] ?? null;
   const body = {
     children: null,
     replaceChildren(...children) {
@@ -1577,6 +1595,7 @@ function standIn(script, { closable = true } = {}) {
     error,
     submitButton,
     cancelButton,
+    submitToken,
     window,
     sent,
     submit: (button) =>
@@ -1611,6 +1630,8 @@ test("the page's script, run on a stand-in page: a deadline waits for a value th
     assert.equal(p.sent.length, 1);
     assert.equal(p.sent[0].url, "/");
     assert.equal(p.sent[0].init.body.get("v"), made);
+    assert.equal(p.sent[0].init.body.get("t"), "made-up-submit-token", "a submit carries the submit's token");
+    assert.equal(p.sent[0].init.body.get("c"), null, "and not the cancel's");
     p.fire(LEFT);
     assert.equal(p.ended(), null, "the deadline waits for the answer");
     p.sent[0].resolve(answer(ACCEPTED));
@@ -1650,6 +1671,8 @@ test("the page's script, run on a stand-in page: a deadline waits for a value th
     assert.equal(p.sent.length, 2);
     assert.equal(p.sent[1].url, "/cancel");
     assert.equal(p.sent[1].init.body.get("v"), null, "a Cancel sends no value");
+    assert.equal(p.sent[1].init.body.get("c"), "made-up-cancel-token", "a Cancel carries the cancel's token");
+    assert.equal(p.sent[1].init.body.get("t"), null, "and not the submit's");
     p.sent[1].resolve(answer(CANCELLED));
     await cancelling;
     assert.equal(p.ended(), CANCELLED.words);
@@ -1661,13 +1684,21 @@ test("the page's script, run on a stand-in page: a deadline waits for a value th
     assert.equal(p.window.closes, 1, "closed once");
   }
 
-  // A refusal before the deadline: open, the reason shown, the field empty, Submit back; the deadline then closes it.
+  // A refusal before the deadline: open, the reason shown, the field empty, Submit back, the next
+  // token kept for the next submit; the deadline then closes it.
   {
     const p = standIn(script);
     p.field.value = made;
     const sending = p.submit(p.submitButton);
-    p.sent[0].resolve(answer(REFUSED, 422));
+    p.sent[0].resolve(answer({ ...REFUSED, token: "made-up-next-token" }, 422));
     await sending;
+    assert.equal(p.submitToken.value, "made-up-next-token", "the next submit carries the refusal's token");
+    p.field.value = made;
+    const second = p.submit(p.submitButton);
+    assert.equal(p.sent[1].init.body.get("t"), "made-up-next-token");
+    p.sent[1].resolve(answer(REFUSED, 422));
+    await second;
+    assert.equal(p.submitToken.value, "made-up-next-token", "an answer without a token leaves it");
     assert.equal(p.ended(), null, "still open");
     assert.equal(p.error.textContent, REFUSED.words);
     assert.equal(p.error.hidden, false);

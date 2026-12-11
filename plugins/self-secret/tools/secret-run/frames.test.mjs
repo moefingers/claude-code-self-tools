@@ -863,7 +863,7 @@ test("--hold at such a peer asks for the value, as where there is no hold", { ti
       await post(cancelUrl(await run.formUrl()), {});
       const r = await run.done;
       assert.equal(r.code, 1, `${what}: ${r.stderr}`);
-      assert.match(r.stderr, /the form for stand-in is at /, what);
+      assert.match(r.stderr, /the form for stand-in is opening in your browser\./, what);
       assert.equal(TAKES_ITS_PLACE.test(r.stderr), hangsUp, `${what}: ${r.stderr}`);
       assert.match(there.types(), /^C*$/, what);
     } finally {
