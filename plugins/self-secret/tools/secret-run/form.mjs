@@ -333,6 +333,9 @@ const headerLines = (headers) =>
     .map(([k, v]) => `${k}: ${v}\r\n`)
     .join("");
 
+/** An answer with no body says so (Content-Length: 0), rather than in an empty chunked body. */
+const NO_BODY = { "Content-Length": 0 };
+
 /**
  * Sets the answers Node would give on its own, to a request it can't read
  * and to an Expect it doesn't know, to the same headers as every other
@@ -347,7 +350,7 @@ export function ownAnswers(server) {
     else socket.destroy();
   });
   server.on("checkExpectation", (req, res) => {
-    res.writeHead(417, { ...HEADERS, Connection: "close" }).end();
+    res.writeHead(417, { ...HEADERS, ...NO_BODY, Connection: "close" }).end();
   });
 }
 
@@ -846,7 +849,9 @@ const CLEAR_STORAGE = '"storage"';
  * https address its caller has checked (profiles.mjs), is the page where
  * the key is made, linked under the prompt. onListening(address) is handed
  * the address, nonce and all, to open; signal, when its caller aborts it
- * (nothing could open that address), ends the form.
+ * (nothing could open that address), ends the form. onHeld() is called when
+ * a second press of Submit is held to wait for the check its first began (a
+ * test's way to see it).
  *
  * A POST must carry the drawn form's token for its path (t for "/", c for
  * "/cancel"), or it is refused, 403 with no body, and nothing else in it is
@@ -872,6 +877,7 @@ export function captureSecret({
   signal = null,
   onListening = () => {},
   onRejected = () => {},
+  onHeld = () => {},
   successText = (reached) =>
     `Received.${reached ? ` The key reached ${reached}.` : ""} Running the command.`,
 }) {
@@ -945,10 +951,10 @@ export function captureSecret({
     };
     /** A refusal with no body. */
     const bare = (res, status) => {
-      res.writeHead(status, HEADERS).end();
+      res.writeHead(status, { ...HEADERS, ...NO_BODY }).end();
     };
     const backToForm = (res, set = {}) => {
-      res.writeHead(303, { ...HEADERS, ...set, Location: "/" });
+      res.writeHead(303, { ...HEADERS, ...NO_BODY, ...set, Location: "/" });
       res.end();
     };
     /** The answer the page's script reads: the state reached and the words to show, never the value; more, the next token. */
@@ -1094,7 +1100,9 @@ ${note ? `<p class=note>${htmlEscape(note)}</p>` : ""}
         // (the form drawn again, or the end), so the form isn't lost. Nothing in it is taken.
         const spent = fields.get("t");
         if (!json && inFlight !== null && sameToken(spent, inFlight.token)) {
-          await inFlight.outcome;
+          const outcome = inFlight.outcome;
+          onHeld();
+          await outcome;
           if (!finished) return draw(res, 422);
           if (endedAs === "ok")
             return send(res, 200, endPage(`${acceptedWords} You can close this window.`), true);

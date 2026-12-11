@@ -479,6 +479,12 @@ test("without script, a second press of Submit while the first is checked is ans
     const checking = new Promise((r) => {
       begin = r;
     });
+    // The form says when it holds the second press; the first check is let go only then, so the order
+    // is the same on every machine. Bounded, so a form that doesn't hold it fails here rather than hangs.
+    let held;
+    const holding = new Promise((r) => {
+      held = r;
+    });
     const asked = [];
     const form = served({
       check: async (v) => {
@@ -487,6 +493,7 @@ test("without script, a second press of Submit while the first is checked is ans
         await gate;
         return v === FAKE ? { ok: true, reached: null } : { ok: false, reason: "a made-up reason" };
       },
+      onHeld: () => held(true),
     });
     const { origin, cookie, tokens } = await personOpens(await form.address);
     const headers = sameOrigin(origin, cookie);
@@ -494,8 +501,17 @@ test("without script, a second press of Submit while the first is checked is ans
     await checking;
     // The same page sent again, as a browser does at a second press: its token is the one the check spent.
     const secondPress = postTo(origin, "/", headers, { v: first, ...tokens });
+    let bound;
+    const wasHeld = await Promise.race([
+      holding,
+      new Promise((r) => {
+        bound = setTimeout(() => r(false), 10_000);
+      }),
+    ]);
+    clearTimeout(bound);
     release();
     const [one, two] = [await firstPress, await secondPress];
+    assert.equal(wasHeld, true, `${what}: the second press was held for the check`);
     assert.deepEqual(asked, [first], `${what}: checked once`);
     if (first === WRONG) {
       for (const r of [one, two]) assert.equal(r.status, 422, `${what}: ${then}`);
