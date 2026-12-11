@@ -14,7 +14,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { ARGV, FAKE, SECRET_RUN, assertNoLeak, post, scratch, watch } from "./testkit.mjs";
+import { ARGV, FAKE, SECRET_RUN, assertNoLeak, post, scratch, watch, withOpener } from "./testkit.mjs";
 import { stateFolder } from "./where.mjs";
 
 const typescript = Boolean(process.features?.typescript);
@@ -42,19 +42,20 @@ before(() => {
 
 after(() => tmp.cleanup());
 
-/** A child with the browser kept shut and this file's state folder, its output watched. */
+/** A child with the stand-in opener as its browser and this file's state folder, its output watched. */
 function child(command, args, env = {}) {
+  const all = withOpener({
+    ...process.env,
+    SELF_SECRET_HOME: state,
+    ...env,
+  });
   return watch(
     spawn(command, args, {
-      env: {
-        ...process.env,
-        SECRET_PASTE_NO_BROWSER: "1",
-        SELF_SECRET_HOME: state,
-        ...env,
-      },
+      env: all,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     }),
+    all,
   );
 }
 
@@ -206,7 +207,7 @@ test("the Bash line reaches secret-run and the command word for word", { skip: s
   assert.equal(code, 0, stderr);
   const words = JSON.parse(/^words (.*)$/m.exec(stdout)?.[1] ?? "null");
   assert.deepEqual(words, AWKWARD);
-  assert.match(stderr, /the form for generic is at/);
+  assert.match(stderr, /the form for generic is opening in your browser\./);
 });
 
 /** PowerShell 7, when it is here. */

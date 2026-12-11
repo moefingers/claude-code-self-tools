@@ -435,9 +435,11 @@ export async function liveHolds(home) {
  * Starts a broker that serves the form for this profile and, once a value
  * passes, holds it. valueVars is the run's value variables (env.mjs,
  * valueVarsOf): the broker takes none of them from this process's
- * environment (brokerEnv). Resolves { status: "ok", reached,
- * expiresAt } once the hold is live, or the form's own ending (cancelled,
- * timeout, bind-error), or broker-error.
+ * environment (brokerEnv). onUrl(address) opens the form's address, which
+ * comes over the IPC channel alone; when it resolves { opened: false, why },
+ * the broker is told, and ends the form (no-browser). Resolves { status:
+ * "ok", reached, expiresAt } once the hold is live, or the form's own ending
+ * (cancelled, timeout, bind-error, no-browser), or broker-error.
  */
 export function startHold({
   profile,
@@ -477,7 +479,12 @@ export function startHold({
       resolve(result);
     };
     broker.on("message", (m) => {
-      if (m.type === "url") onUrl(m.url);
+      if (m.type === "url")
+        Promise.resolve(onUrl(m.url)).then((opened) => {
+          // Nothing opened it: no one can, so the broker ends the form. A broker gone by then has nothing to end.
+          if (opened && !opened.opened && broker.connected)
+            broker.send({ type: "unopened", why: opened.why }, () => {});
+        });
       else if (m.type === "rejected") onRejected(m.reason);
       else if (m.type === "ready") {
         broker.disconnect();

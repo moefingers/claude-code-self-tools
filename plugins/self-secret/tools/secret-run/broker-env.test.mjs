@@ -87,8 +87,6 @@ for (const n of names) {
 const CLEAN =
   "OUTER_KEY unset, SECRET unset, STRAY_DUMMY unset, TZ unset, SELF_SECRET_HOME unset, SECRET_PASTE_NO_BROWSER unset, PATH set; made-up values held: 0";
 
-const URL_RE = /http:\/\/127\.0\.0\.1:\d+\/\?n=[\w-]+/;
-
 let tmp;
 let check;
 let values;
@@ -169,11 +167,11 @@ const run = (args, env = {}) => launch(SECRET_RUN, args, { home: state, env });
 const node = process.execPath;
 
 /**
- * The form a run printed, answered with the value, which it takes. A form printed by a run inside a
+ * The form a run opened, answered with the value, which it takes. A form opened by a run inside a
  * hold's command comes through that hold, so it may take longer than the testkit's 15 s to show.
  */
 async function answer(cli, value) {
-  const [url] = await cli.waitFor(URL_RE, 30_000);
+  const url = await cli.formUrl(30_000);
   const accepted = await post(url, { v: value });
   assert.match(accepted.body, /Held until/, "the form took the value");
 }
@@ -382,6 +380,7 @@ test("the list names nothing a run puts a value in, nor what would weaken the br
     "SECRET",
     "SELF_SECRET_HOME",
     "SECRET_PASTE_NO_BROWSER",
+    "SECRET_PASTE_OPENER",
     "SECRET_RUN_TRUST_PATHS",
   ];
   assert.deepEqual(BROKER_ENV.filter((name) => never.includes(name.toUpperCase())), []);

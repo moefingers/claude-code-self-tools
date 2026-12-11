@@ -12,16 +12,35 @@
 // (MDN, Turning off form autocompletion). The CSS is non-standard; MDN allows
 // such a feature where no standard option exists (MDN, -webkit-text-security).
 //
-// Only this machine reaches it, and only through the address it printed,
-// once. It listens on 127.0.0.1, and the address it hands out is the one the
-// socket says it listens on. The nonce in that address opens the form once:
-// the first GET trades it for the form's cookie (HttpOnly, SameSite=Strict,
-// named for the form's port) and sends the browser to the form's own address,
-// "/", with no nonce in it. Every later request needs that cookie or is not
-// found, so a copy of the address that leaked (the printed line, the
-// browser's command line or history) is dead once the person's browser has
-// opened it; the same browser, cookie and all, is only sent back to the form.
-// Both the nonce and the cookie are compared in constant time.
+// Only this machine reaches it, and only through the address it hands to the
+// browser, once. It listens on 127.0.0.1, and the address it hands out is the
+// one the socket says it listens on. That address goes to the program that
+// opens the browser (openBrowser), and nowhere else: secret-run never prints
+// it. The nonce in it opens the form once: the first GET trades it for the
+// form's cookie (HttpOnly, SameSite=Strict, named for the form's port) and
+// sends the browser to the form's own address, "/", with no nonce in it.
+// Every later request needs that cookie or is not found, so a copy of the
+// address (the browser's command line or history) is dead once the person's
+// browser has opened it. Both the nonce and the cookie are compared in
+// constant time.
+//
+// Only the rendered form's tokens can submit or cancel. The form is drawn
+// once: the first GET of "/" with the cookie draws it, and a later one gets a
+// page that says where the form is, never the form. The page it draws carries
+// two random tokens (256 bits each) that exist in that one page: one a submit
+// must carry, one a cancel must carry. Each is compared in constant time and
+// used once. A submit's token is replaced as the submit is taken, and the
+// next one goes out only in the answer that leaves the form open (the
+// refusal's JSON, or, without script, the form drawn again in the POST's own
+// answer); a cancel ends the form. A POST without the right token is refused
+// (403, no body), nothing else in it is looked at, and the form stays as it
+// was.
+//
+// Nothing else on the form's origin can run. Every answer but the drawn form
+// has no body, or is served with a policy of `sandbox` (no scripts, no forms,
+// no origin of its own) and `default-src 'none'`: the page that says the
+// address was opened already, the one that says the form was drawn already,
+// the end pages, the errors and the JSON answers. Their words stay readable.
 //
 // A request whose Host is not the form's address is refused (another name
 // that resolves here, as a DNS rebinding page's would). A POST a browser
@@ -43,13 +62,16 @@
 // joining two lines into one; it never shows a character of the value.
 //
 // The same script sends the form. It posts the value by fetch to the form's own
-// address, with the form's cookie and through every check the form's own POST
-// goes through, asking for the answer as JSON (wantsJson): the end state
-// reached, and the words to show, never the value. It draws the answer in
-// place, so the page never navigates and its window keeps its one history
-// entry. The policy's connect-src is the form's own origin ('self'), so the
-// script can reach nothing else. Without script, the form posts as a plain
-// form, and its answers are what they always were.
+// address, with the form's cookie and the submit's token, through every check
+// the form's own POST goes through, asking for the answer as JSON (wantsJson):
+// the end state reached, and the words to show, never the value; a refusal
+// carries the next token, which the script keeps for the next submit. A cancel
+// carries the cancel's token. It draws the answer in place, so the page never
+// navigates and its window keeps its one history entry. The policy's
+// connect-src is the form's own origin ('self'), so the script can reach
+// nothing else. Without script, the form posts as a plain form, both tokens in
+// it, and a refusal's answer is the form drawn again, with the reason and new
+// tokens.
 //
 // So the window can close itself (MDN, Window.close(): a window the browser's
 // own UI opened "may only be closed if they have not been navigated (history
@@ -153,6 +175,8 @@ const WORDS = ${JSON.stringify({ closed: CLOSED, expired: EXPIRED, done: DONE })
 const ENDS = ["cancelled", "closed", "expired"];
 const form = document.querySelector("form");
 const field = form.querySelector("input[name=v]");
+const submitToken = form.querySelector("input[name=t]");
+const cancelToken = form.querySelector("input[name=c]");
 const status = document.getElementById("status");
 const error = document.getElementById("error");
 const heading = document.querySelector("h1");
@@ -223,7 +247,7 @@ form.addEventListener("submit", async (e) => {
   try {
     res = await fetch(cancel ? "/cancel" : "/", {
       method: "POST",
-      body: new URLSearchParams(cancel ? {} : { v: field.value }),
+      body: new URLSearchParams(cancel ? { c: cancelToken.value } : { v: field.value, t: submitToken.value }),
       headers: { Accept: "application/json" },
       credentials: "same-origin",
       cache: "no-store",
@@ -236,6 +260,7 @@ form.addEventListener("submit", async (e) => {
   const state = answer ? answer.state : null;
   if (state === "accepted") return end(answer.words, 1500);
   if (ENDS.includes(state)) return end(answer.words, 0);
+  if (state === "refused" && typeof answer.token === "string") submitToken.value = answer.token;
   error.textContent = state === "refused" ? answer.words : "The form's answer couldn't be read (HTTP " + res.status + "). Try again.";
   error.hidden = false;
   if (cancel) return;
@@ -248,16 +273,37 @@ form.addEventListener("submit", async (e) => {
 });
 })();`.replace(/\r\n?/g, "\n");
 
-const HEADERS = {
+/** The drawn form's policy: its one script by its hash, its fetch to its own origin alone (connect-src 'self'), its POST to itself. */
+export const FORM_POLICY = `default-src 'none'; script-src 'sha256-${createHash("sha256").update(SCRIPT).digest("base64")}'; connect-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`;
+
+/**
+ * Every other answer's policy: a sandbox with no allow- token, so no script
+ * runs, no form posts, and the page has no origin of its own; nothing loads
+ * but its own inline style, which keeps its words readable.
+ */
+export const SANDBOX_POLICY =
+  "sandbox; default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'";
+
+const COMMON = {
   "Cache-Control": "no-store",
   // The form's own POST then carries its real Origin, so "null" can be refused; its address holds no
   // nonce by then, and its one link (rel=noreferrer) sends none anyway.
   "Referrer-Policy": "same-origin",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
-  // connect-src 'self': the script's fetch reaches the form's own origin, and nothing else.
-  "Content-Security-Policy": `default-src 'none'; script-src 'sha256-${createHash("sha256").update(SCRIPT).digest("base64")}'; connect-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
 };
+
+/** The headers of every answer but the drawn form. */
+const HEADERS = { ...COMMON, "Content-Security-Policy": SANDBOX_POLICY };
+
+/** The headers of the drawn form, and of it alone. */
+const FORM_HEADERS = { ...COMMON, "Content-Security-Policy": FORM_POLICY };
+
+/** The bytes of each of a drawn form's tokens: 256 bits. */
+const TOKEN_BYTES = 32;
+
+/** A new token, from the system's random source. */
+const newToken = () => randomBytes(TOKEN_BYTES).toString("base64url");
 
 /**
  * Whether a request asks for the form's answer as JSON, as the page's
@@ -329,9 +375,18 @@ const page = (title, inner) =>
 // STARTUPINFO structure"), so a browser that wasn't running could start hidden. A browser has no console
 // to hide; cmd, open and xdg-open keep windowsHide, as before.
 //
-// The address, nonce and all, is an argument of the browser it starts, as it was of cmd's start before
-// (and is of open or xdg-open): a process of the same user can read it there, and on Linux another
-// user's can too, through /proc. Its nonce is spent once the window has opened it.
+// The address, nonce and all, is an argument of the program that opens it, and is handed to nothing
+// else: secret-run prints only that the form is opening. A process of the same user can read it in that
+// command line, and on Linux another user's can too, through /proc. Its nonce is spent once the window
+// has opened it.
+//
+// SECRET_PASTE_OPENER names a Node.js script that opens the address in place of the platform's own open:
+// it is run by this Node, with the address as its one argument, and the same environment a browser gets.
+// It is for a person whose browser the platform's open can't reach, and for the tests. SECRET_PASTE_NO_BROWSER
+// opens nothing. When nothing opens the form (that variable, or a program that couldn't start), no one can
+// open it, so the form ends at once and says so: the address goes to no output a session reads, and a
+// terminal, a file or the clipboard would be readable by any process of the same user, so none of them is
+// a way to hand it to the person alone.
 //
 // The browser, and the reg.exe that reads the default, get the caller's environment less the value
 // variables (env.mjs): a browser that wasn't running keeps the environment it started with for as
@@ -409,15 +464,18 @@ export function appBrowserPath(progId, env, exists) {
 
 /**
  * The command that opens the form's address: { program, args, hide }, or
- * null when SECRET_PASTE_NO_BROWSER is set (a test, or a session with no
- * desktop). On Windows, the app window of the default browser when that is
- * one of APP_BROWSERS and installed; else the platform's own open, as
- * before. hide is the spawn's windowsHide: true for a console program only.
- * progId() gives the default browser's ProgId, or null when it can't be
- * read; it is asked on Windows only. Pure: it reads only what it is given.
+ * null when SECRET_PASTE_NO_BROWSER is set (a session with no desktop). With
+ * SECRET_PASTE_OPENER, that script, run by node (this Node's own path). On
+ * Windows, the app window of the default browser when that is one of
+ * APP_BROWSERS and installed; else the platform's own open, as before. hide
+ * is the spawn's windowsHide: true for a console program only. progId()
+ * gives the default browser's ProgId, or null when it can't be read; it is
+ * asked on Windows only. Pure: it reads only what it is given.
  */
-export function openCommand({ platform, env, url, progId, exists }) {
+export function openCommand({ platform, env, url, node, progId, exists }) {
   if (env.SECRET_PASTE_NO_BROWSER) return null;
+  if (env.SECRET_PASTE_OPENER)
+    return { program: node, args: [env.SECRET_PASTE_OPENER, url], hide: true };
   if (platform === "darwin")
     return { program: "open", args: [url], hide: true };
   if (platform !== "win32")
@@ -453,11 +511,17 @@ function isFile(path) {
   }
 }
 
+/** Why a program that was to open the form couldn't start: its error's code alone, never its words, which may name its arguments. */
+const couldNotStart = (err) =>
+  `the program that opens it couldn't start: ${err?.code ?? "no code given"}`;
+
 /**
- * Opens the URL as openCommand says, detached and unwaited for, with the
- * caller's environment (callerEnv: this process's as it started) less
+ * Opens the URL as openCommand says, detached and its end unwaited for, with
+ * the caller's environment (callerEnv: this process's as it started) less
  * valueVars, the run's value variables (env.mjs, valueVarsOf; without it,
- * those this environment alone names). Says whether it tried.
+ * those this environment alone names). Resolves { opened: true } once the
+ * program has started, or { opened: false, why } when nothing opens it: why
+ * says which, and never holds the URL. Nothing is printed.
  */
 export function openBrowser(
   url,
@@ -468,27 +532,33 @@ export function openBrowser(
     platform: platform(),
     env: process.env,
     url,
+    node: process.execPath,
     progId: () => readProgId(env),
     exists: isFile,
   });
-  if (!command) return false;
-  const fail = (err) =>
-    console.error(
-      `Couldn't auto-launch browser (${err.message}). Open the URL manually.`,
-    );
-  try {
-    const child = spawn(command.program, command.args, {
-      env,
-      stdio: "ignore",
-      detached: true,
-      windowsHide: command.hide,
+  if (!command)
+    return Promise.resolve({
+      opened: false,
+      why: "SECRET_PASTE_NO_BROWSER is set",
     });
-    child.on("error", fail);
-    child.unref();
-  } catch (err) {
-    fail(err);
-  }
-  return true;
+  return new Promise((resolve) => {
+    try {
+      const child = spawn(command.program, command.args, {
+        env,
+        stdio: "ignore",
+        detached: true,
+        windowsHide: command.hide,
+      });
+      child.once("spawn", () => resolve({ opened: true }));
+      // An error after it started (it has none to give, detached and ignored) changes nothing.
+      child.on("error", (err) =>
+        resolve({ opened: false, why: couldNotStart(err) }),
+      );
+      child.unref();
+    } catch (err) {
+      resolve({ opened: false, why: couldNotStart(err) });
+    }
+  });
 }
 
 const sameNonce = (given, nonce) => {
@@ -496,6 +566,13 @@ const sameNonce = (given, nonce) => {
   const b = Buffer.from(nonce);
   return a.length === b.length && timingSafeEqual(a, b);
 };
+
+/**
+ * Whether given is the token wanted, compared in constant time. A token
+ * spent, or not yet drawn (want null), matches nothing.
+ */
+export const sameToken = (given, want) =>
+  typeof want === "string" && typeof given === "string" && sameNonce(given, want);
 
 /** A listening socket's address as a URL's host and port: 127.0.0.1:<port>, [::1]:<port>. */
 export const hostOf = ({ address, family, port }) =>
@@ -523,11 +600,20 @@ export function cookiesNamed(header, name) {
     .map((pair) => pair.slice(name.length + 1));
 }
 
+/** What a later visit to "/" is told once the form has been drawn: where it is, never the form. */
+const DRAWN =
+  "This form is shown once, and it is open in the window that showed it first. If that window is gone, nothing can be pasted now: the form ends at its time, and nothing runs.";
+
+/** What a visit to the address after its first is told. */
+const OPENED =
+  "This address opens the form once, and it has been opened: the form is in the window that opened it first.";
+
 /**
  * Serves the form until a value passes its check. Resolves with
  *   { status: "ok", value, reached }
  *   { status: "cancelled" } | { status: "timeout" } | { status: "empty" }
  *   { status: "bind-error", message }
+ *   { status: "no-browser", message }: signal was aborted, its reason the message
  *
  * check(value) resolves { ok, reason, reached } and never shows the value;
  * without one, any value passes. emptyEnds makes an empty submission end
@@ -536,15 +622,19 @@ export function cookiesNamed(header, name) {
  * and one without its shape ({ pattern, says }, or none) or with whitespace
  * inside (unless spacesInside) is refused before check is asked. url, an
  * https address its caller has checked (profiles.mjs), is the page where
- * the key is made, linked under the prompt.
+ * the key is made, linked under the prompt. onListening(address) is handed
+ * the address, nonce and all, to open; signal, when its caller aborts it
+ * (nothing could open that address), ends the form.
  *
- * A request that asks for JSON (wantsJson: the page's script) is answered
- * { state, words }, never the value: state is "accepted" (200), "refused"
- * (422, words the reason, the form still open), "cancelled" (200), "closed"
- * (200 for the empty value that ends it with emptyEnds, else 410: the form
- * ended before or while the request was served) or "expired" (410: it ended
- * at its timeout). The refusals before it is served (403, 404, 405, 413) are
- * the same for it as for any request.
+ * A POST must carry the drawn form's token for its path (t for "/", c for
+ * "/cancel"), or it is refused, 403 with no body, and nothing else in it is
+ * looked at. A request that asks for JSON (wantsJson: the page's script) is
+ * answered { state, words }, never the value: state is "accepted" (200),
+ * "refused" (422, words the reason, token the next submit's, the form still
+ * open), "cancelled" (200), "closed" (200 for the empty value that ends it
+ * with emptyEnds, else 410: the form ended before or while the request was
+ * served) or "expired" (410: it ended at its timeout). The refusals before it
+ * is served (403, 404, 405, 413) are the same for it as for any request.
  */
 export function captureSecret({
   title,
@@ -557,6 +647,7 @@ export function captureSecret({
   spacesInside = false,
   trim = true,
   emptyEnds = false,
+  signal = null,
   onListening = () => {},
   onRejected = () => {},
   successText = (reached) =>
@@ -571,18 +662,25 @@ export function captureSecret({
     let here = null;
     /** The form's cookie's name, set once it listens: one per port, as a browser keeps cookies by host alone. */
     let cookie = null;
-    /** Whether the printed address has been opened: its nonce is then spent. */
+    /** Whether the address has been opened: its nonce is then spent. */
     let traded = false;
+    /** Whether the form has been drawn: a GET draws it once. */
+    let drawn = false;
+    /** The token a submit must carry: the drawn page's, or the one its last refusal handed out; null before the form is drawn. */
+    let submitToken = null;
+    /** The token a cancel must carry: the drawn page's; null before the form is drawn. */
+    let cancelToken = null;
     let finished = false;
     /** The status the form resolved with, once it has. */
     let endedAs = null;
-    let checking = false;
     let lastError = null;
 
     const finish = (result) => {
       if (finished) return;
       finished = true;
       endedAs = result.status;
+      submitToken = null;
+      cancelToken = null;
       clearTimeout(timer);
       server.close();
       server.closeIdleConnections();
@@ -594,7 +692,13 @@ export function captureSecret({
       () => finish({ status: "timeout" }),
       timeoutSec * 1000,
     );
+    signal?.addEventListener(
+      "abort",
+      () => finish({ status: "no-browser", message: String(signal.reason) }),
+      { once: true },
+    );
 
+    /** A page that isn't the form: sandboxed (HEADERS), its words readable, nothing on it able to run or post. */
     const send = (res, status, html, last = false) => {
       res.writeHead(status, {
         ...HEADERS,
@@ -603,18 +707,33 @@ export function captureSecret({
       });
       res.end(html);
     };
+    /** A refusal with no body. */
+    const bare = (res, status) => {
+      res.writeHead(status, HEADERS).end();
+    };
     const backToForm = (res, set = {}) => {
       res.writeHead(303, { ...HEADERS, ...set, Location: "/" });
       res.end();
     };
-    /** The answer the page's script reads: the state reached and the words to show, never the value. */
-    const sendState = (res, status, state, words, last = false) => {
+    /** The answer the page's script reads: the state reached and the words to show, never the value; more, the next token. */
+    const sendState = (res, status, state, words, last = false, more = {}) => {
       res.writeHead(status, {
         ...HEADERS,
         "Content-Type": "application/json; charset=utf-8",
         ...(last ? { Connection: "close" } : {}),
       });
-      res.end(JSON.stringify({ state, words }));
+      res.end(JSON.stringify({ state, words, ...more }));
+    };
+    /** Draws the form, with new tokens, which no earlier page holds: the one answer served with FORM_HEADERS. */
+    const draw = (res, status) => {
+      drawn = true;
+      submitToken = newToken();
+      cancelToken = newToken();
+      res.writeHead(status, {
+        ...FORM_HEADERS,
+        "Content-Type": "text/html; charset=utf-8",
+      });
+      res.end(formPage());
     };
     /**
      * The answer to a request the form ended before serving, 410: expired
@@ -632,9 +751,16 @@ export function captureSecret({
       if (json) sendState(res, 410, state, words, true);
       else send(res, 410, endPage(words), true);
     };
-    /** Asks again, lastError saying why: as JSON for the page's script, else by sending the browser back to the form. */
+    /**
+     * Asks again, lastError saying why: as JSON for the page's script, with
+     * the next submit's token, else by drawing the form again in this answer.
+     */
     const askAgain = (res, json) =>
-      json ? sendState(res, 422, "refused", lastError) : backToForm(res);
+      json
+        ? sendState(res, 422, "refused", lastError, false, {
+            token: submitToken,
+          })
+        : draw(res, 422);
     const withPass = (req) =>
       cookiesNamed(req.headers.cookie, cookie).some((v) => sameNonce(v, pass));
     const formPage = () =>
@@ -646,6 +772,8 @@ ${url ? `<p><a href="${htmlEscape(url)}" target=_blank rel="noopener noreferrer"
 <p id=error class=error role=alert${lastError ? `>${htmlEscape(lastError)}` : " hidden>"}</p>
 <form method=post action="/">
 <input name=v type=text aria-label="${htmlEscape(title)}" autocomplete=off autocapitalize=off autocorrect=off spellcheck=false autofocus required aria-describedby=status data-left=${Math.max(0, deadline - Date.now())}${trim ? ` data-trim=1${shape ? ` data-pattern="${htmlEscape(shape.pattern)}" data-says="${htmlEscape(shape.says)}"` : ""}${spacesInside ? " data-spaces=1" : ""}` : ""}>
+<input type=hidden name=t value="${submitToken}">
+<input type=hidden name=c value="${cancelToken}">
 <p id=status class=status role=status aria-live=polite></p>
 <div class=row><button type=submit>Submit</button><button type=submit class=secondary formaction="/cancel" formnovalidate>Cancel</button></div>
 </form>
@@ -660,69 +788,41 @@ ${note ? `<p class=note>${htmlEscape(note)}</p>` : ""}
     );
 
     server.on("request", (req, res) => {
-      if (here === null || req.headers.host !== here) {
-        res.writeHead(403, HEADERS).end();
-        return;
-      }
-      if (req.method === "POST" && fromAnotherPage(req.headers, here)) {
-        res.writeHead(403, HEADERS).end();
-        return;
-      }
+      if (here === null || req.headers.host !== here) return bare(res, 403);
+      if (req.method === "POST" && fromAnotherPage(req.headers, here))
+        return bare(res, 403);
       // A target that is no address is nothing the form has.
-      if (!URL.canParse(req.url, `http://${here}`)) {
-        res.writeHead(404, HEADERS).end();
-        return;
-      }
+      if (!URL.canParse(req.url, `http://${here}`)) return bare(res, 404);
       const url = new URL(req.url, `http://${here}`);
       const json = wantsJson(req.headers);
       if (finished) {
         // The page's script, its window still open, is told the form has ended; anything else
         // finds nothing, as before.
         if (json && withPass(req)) return sendEnded(res, true);
-        res.writeHead(404, HEADERS).end();
-        return;
+        return bare(res, 404);
       }
-      // The printed address. Its first GET trades the nonce for the cookie; after that, only the
-      // browser holding the cookie is sent on to the form, and anything else is not found.
+      // The address handed to the browser. Its first GET trades the nonce for the cookie; after
+      // that, the browser holding the cookie is sent on to "/", and anything else is told it was
+      // opened, on a sandboxed page.
       if (url.searchParams.has("n")) {
-        if (req.method !== "GET" || url.pathname !== "/") {
-          res.writeHead(404, HEADERS).end();
-          return;
-        }
+        if (req.method !== "GET" || url.pathname !== "/") return bare(res, 404);
         if (traded) {
           if (withPass(req)) return backToForm(res);
-          return send(
-            res,
-            404,
-            endPage(
-              "This address opens the form once, and it has been opened: the form is in the window that opened it first.",
-            ),
-          );
+          return send(res, 404, endPage(OPENED));
         }
-        if (!sameNonce(url.searchParams.get("n"), nonce)) {
-          res.writeHead(404, HEADERS).end();
-          return;
-        }
+        if (!sameNonce(url.searchParams.get("n"), nonce)) return bare(res, 404);
         traded = true;
         return backToForm(res, {
           "Set-Cookie": `${cookie}=${pass}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${Math.ceil(timeoutSec)}`,
         });
       }
-      if (!withPass(req)) {
-        res.writeHead(404, HEADERS).end();
-        return;
-      }
+      if (!withPass(req)) return bare(res, 404);
+      // The form is drawn once; a later visit is told where it is, and gets no form and no token.
       if (url.pathname === "/" && req.method === "GET")
-        return send(res, 200, formPage());
-      if (url.pathname === "/cancel" && req.method === "POST") {
-        if (json) sendState(res, 200, "cancelled", CANCELLED, true);
-        else send(res, 200, endPage(CANCELLED), true);
-        return finish({ status: "cancelled" });
-      }
-      if (url.pathname !== "/" || req.method !== "POST") {
-        res.writeHead(405, HEADERS).end();
-        return;
-      }
+        return drawn ? send(res, 409, endPage(DRAWN)) : draw(res, 200);
+      if (req.method !== "POST" || (url.pathname !== "/" && url.pathname !== "/cancel"))
+        return bare(res, 405);
+      const cancel = url.pathname === "/cancel";
 
       const chunks = [];
       let size = 0;
@@ -731,7 +831,7 @@ ${note ? `<p class=note>${htmlEscape(note)}</p>` : ""}
         if (size > MAX_BODY) return;
         size += c.length;
         if (size > MAX_BODY) {
-          res.writeHead(413, HEADERS).end();
+          bare(res, 413);
           req.destroy();
         } else chunks.push(c);
       });
@@ -739,10 +839,19 @@ ${note ? `<p class=note>${htmlEscape(note)}</p>` : ""}
         if (size > MAX_BODY) return;
         // Ended while the body came in (a second POST after a first passed, say): answered, not left waiting.
         if (finished) return sendEnded(res, json);
-        const raw =
-          new URLSearchParams(Buffer.concat(chunks).toString("utf8")).get(
-            "v",
-          ) ?? "";
+        const fields = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+        // Only the drawn form's token for this path is taken; without it, nothing in the request is
+        // looked at, and the form stays as it was.
+        if (cancel) {
+          if (!sameToken(fields.get("c"), cancelToken)) return bare(res, 403);
+          if (json) sendState(res, 200, "cancelled", CANCELLED, true);
+          else send(res, 200, endPage(CANCELLED), true);
+          return finish({ status: "cancelled" });
+        }
+        if (!sameToken(fields.get("t"), submitToken)) return bare(res, 403);
+        // Spent as it is taken: the next one goes out only in the answer that leaves the form open.
+        submitToken = newToken();
+        const raw = fields.get("v") ?? "";
         const pasted = trim
           ? trimNotes(raw)
           : { value: raw, found: "", inside: false };
@@ -765,12 +874,6 @@ ${note ? `<p class=note>${htmlEscape(note)}</p>` : ""}
             return askAgain(res, json);
           }
         }
-        if (checking) {
-          lastError =
-            "The last key is still being checked; try again in a moment.";
-          return askAgain(res, json);
-        }
-        checking = true;
         let result;
         try {
           result = check ? await check(value) : { ok: true, reached: null };
@@ -778,7 +881,6 @@ ${note ? `<p class=note>${htmlEscape(note)}</p>` : ""}
           // What a failed check threw may quote the value; say only that it failed.
           result = { ok: false, reason: "the check itself failed" };
         }
-        checking = false;
         if (finished) return sendEnded(res, json);
         if (!result.ok) {
           lastError = `That key didn't work: ${result.reason}`;

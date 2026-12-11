@@ -13,7 +13,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { SECRET_RUN, cancelUrl, post, scratch, watch } from "./testkit.mjs";
+import { SECRET_RUN, cancelUrl, post, scratch, watch, withOpener } from "./testkit.mjs";
 
 const WINDOWS = process.platform === "win32";
 const MAJOR = Number(process.versions.node.split(".")[0]);
@@ -45,24 +45,26 @@ after(() => tmp.cleanup());
 /** secret-run as it is, with the variable set in its environment or not there in any spelling; watched. */
 function start(args, rule) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toUpperCase() !== RULE.toUpperCase()));
+  const all = withOpener({ ...env, ...(rule ? { [RULE]: "1" } : {}), SELF_SECRET_HOME: state });
   return watch(
     spawn(node, [SECRET_RUN, ...args], {
-      env: { ...env, ...(rule ? { [RULE]: "1" } : {}), SECRET_PASTE_NO_BROWSER: "1", SELF_SECRET_HOME: state },
+      env: all,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     }),
+    all,
   );
 }
 
 /**
- * Runs it to its end. A form it opens is cancelled once its address is printed, however long that takes: the
+ * Runs it to its end. A form it opens is cancelled once the stand-in opener has its address, however long that takes: the
  * time allowed is this file's patience, never the form's, so a slow machine shows what a fast one does.
  */
 async function ended(args, rule) {
   const cli = start(args, rule);
   const url = await Promise.race([
-    cli.waitFor(/http:\/\/127\.0\.0\.1:\d+\/\?n=[\w-]+(?=[^\w-])/, 120_000).then(
-      ([address]) => address,
+    cli.formUrl(120_000).then(
+      (address) => address,
       () => null,
     ),
     cli.done.then(() => null),
@@ -85,7 +87,7 @@ for (const rule of [false, true])
       const r = await ended(args, rule);
       const refusal = `secret-run: on Windows secret-run needs Node.js 22 or later, and this is ${process.version}: `;
       assert.equal(r.stderr.includes(refusal), REFUSED, `${says}: ${r.stderr}`);
-      assert.equal(r.stderr.includes(`the form for ${form} is at `), form !== null && !REFUSED, `${says}: ${r.stderr}`);
+      assert.equal(r.stderr.includes(`the form for ${form} is opening in your browser.`), form !== null && !REFUSED, `${says}: ${r.stderr}`);
       assert.deepEqual([r.code, r.stdout], [REFUSED ? 64 : 1, ""], `${says}: ${r.stderr}`);
       assert.equal(existsSync(ran), false, `${says}: the command ran`);
     }

@@ -24,9 +24,10 @@
  * passes, and later commands run through it with --use-hold.
  *
  * Exit codes: the command's own; 1 nothing was run (cancelled, timed out, no
- * hold), or, as its words then say, a hold took the command or stopped
- * answering and it may be running; 4 the form could not listen; 64 a usage
- * mistake; 127 the command could not start; 128 a signal ended it, its
+ * browser opened the form, no hold), or, as its words then say, a hold took
+ * the command or stopped answering and it may be running; 4 the form could
+ * not listen; 64 a usage mistake; 127 the command could not start; 128 a
+ * signal ended it, its
  * output could not be read, or its output could not be shown safely (a hold
  * where that happens, or where masking can't be set up for a command, ends).
  */
@@ -157,15 +158,22 @@ async function exit(code) {
   process.exit(code);
 }
 
-/** Opens the form in the browser, which gets none of the run's value variables (valueVars, env.mjs), and says where it is. */
+/**
+ * Opens the form in the browser, which gets none of the run's value variables (valueVars, env.mjs), and
+ * says it is opening; resolves openBrowser's answer. Its address, nonce and all, goes to the browser
+ * alone: it is never said here.
+ */
 function formOpened(name, valueVars) {
-  return (url) => {
-    const opened = openBrowser(url, { valueVars, callerEnv: CALLER_ENV });
-    say(
-      `the form for ${name} is at ${url}${opened ? " (opening it in your browser)" : "; open it in a browser"}.`,
-    );
+  return async (url) => {
+    const opened = await openBrowser(url, { valueVars, callerEnv: CALLER_ENV });
+    if (opened.opened) say(`the form for ${name} is opening in your browser.`);
+    return opened;
   };
 }
+
+/** What is said when nothing opened the form: why, and how the person can open it, never its address. */
+const unopened = (why) =>
+  `no browser opened the form (${why}), so it wasn't shown, and nothing was run. Its address goes to the browser alone, never to this output. To open it another way, set SECRET_PASTE_OPENER to a Node.js script of yours that opens the address it is given (the self-secret README, Opening the form).`;
 
 const rejected = (reason) =>
   say(`that key didn't work (${reason}); the form asks again.`);
@@ -178,7 +186,8 @@ function endedWithout(result, timeoutSec) {
   else if (result.status === "bind-error") {
     say(`couldn't open the form: ${result.message}`);
     return 4;
-  } else say(`${result.message ?? result.status}; nothing was run.`);
+  } else if (result.status === "no-browser") say(unopened(result.message));
+  else say(`${result.message ?? result.status}; nothing was run.`);
   return 1;
 }
 
@@ -510,6 +519,9 @@ async function main(argv) {
 
   // Set up before each value is checked, for that value: the run uses it only for the value that passed.
   let masking = null;
+  // Nothing opened the form: no one can, so it ends at once.
+  const unopenedForm = new AbortController();
+  const open = formOpened(name, valueVars);
   const result = await captureSecret({
     title: profile.title,
     prompt: profile.prompt,
@@ -523,7 +535,11 @@ async function main(argv) {
     },
     shape: profile.shape,
     spacesInside: profile.spacesInside,
-    onListening: formOpened(name, valueVars),
+    signal: unopenedForm.signal,
+    onListening: async (url) => {
+      const { opened, why } = await open(url);
+      if (!opened) unopenedForm.abort(why);
+    },
     onRejected: rejected,
   });
   if (result.status !== "ok") return endedWithout(result, timeoutSec);

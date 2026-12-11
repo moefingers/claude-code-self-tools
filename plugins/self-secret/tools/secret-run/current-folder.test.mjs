@@ -31,7 +31,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { SECRET_RUN, assertNoLeak, post, watch } from "./testkit.mjs";
+import { SECRET_RUN, assertNoLeak, post, watch, withOpener } from "./testkit.mjs";
 
 const SKIP =
   process.platform === "win32"
@@ -75,7 +75,8 @@ let cannotShow = null;
 function plain(set = {}) {
   const over = {
     PATH: `${join(dir, "bin")};${join(process.env.SystemRoot ?? "C:\\Windows", "System32")}`,
-    SECRET_PASTE_NO_BROWSER: "1",
+    // The stand-in opener as its browser (a Node script run by Node's own path), its own file of addresses.
+    ...withOpener(),
     SELF_SECRET_HOME: state,
     // The home folder, where a hold's broker runs: the planted program is in its current folder too.
     USERPROFILE: plant,
@@ -143,15 +144,18 @@ after(() => {
   rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
 });
 
-const start = (args, { cwd = plant, set } = {}) =>
-  watch(
+const start = (args, { cwd = plant, set } = {}) => {
+  const env = plain(set);
+  return watch(
     spawn(node, [SECRET_RUN, ...args], {
       cwd,
-      env: plain(set),
+      env,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     }),
+    env,
   );
+};
 
 /** Runs secret-run, pastes the value, and resolves what it printed, its form's answer with it. */
 async function pasted(args, how) {

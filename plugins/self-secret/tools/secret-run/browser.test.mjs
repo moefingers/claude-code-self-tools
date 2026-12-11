@@ -50,6 +50,9 @@ const app = (program) => ({
 /** Today's open on Windows: cmd's start, its console hidden. */
 const START = { program: "cmd", args: ["/c", "start", "", ADDRESS], hide: true };
 
+/** This Node's path, made up: what runs an opener script. */
+const NODE = "/made/up/node";
+
 /** openCommand for one row, with what it asked: how often the ProgId, and each path looked at, in order. */
 function choose({ platform, progId = null, installed = [], env = WIN_ENV }) {
   const asked = { progId: 0, paths: [] };
@@ -57,6 +60,7 @@ function choose({ platform, progId = null, installed = [], env = WIN_ENV }) {
     platform,
     env,
     url: ADDRESS,
+    node: NODE,
     progId: () => {
       asked.progId += 1;
       return progId;
@@ -208,6 +212,51 @@ test("the form opens in the default browser's app window on Windows when that is
       },
       { command: null, asked: { progId: 0, paths: [] } },
     ],
+    [
+      "SECRET_PASTE_OPENER on Windows: that script, by this Node, and nothing read",
+      {
+        platform: "win32",
+        progId: "ChromeHTML",
+        installed: [CHROME_PF],
+        env: { ...WIN_ENV, SECRET_PASTE_OPENER: "C:\\made\\up\\opener.mjs" },
+      },
+      {
+        command: { program: NODE, args: ["C:\\made\\up\\opener.mjs", ADDRESS], hide: true },
+        asked: { progId: 0, paths: [] },
+      },
+    ],
+    [
+      "SECRET_PASTE_OPENER on Linux",
+      { platform: "linux", env: { SECRET_PASTE_OPENER: "/made/up/opener.mjs" } },
+      {
+        command: { program: NODE, args: ["/made/up/opener.mjs", ADDRESS], hide: true },
+        asked: { progId: 0, paths: [] },
+      },
+    ],
+    [
+      "SECRET_PASTE_OPENER on macOS",
+      { platform: "darwin", env: { SECRET_PASTE_OPENER: "/made/up/opener.mjs" } },
+      {
+        command: { program: NODE, args: ["/made/up/opener.mjs", ADDRESS], hide: true },
+        asked: { progId: 0, paths: [] },
+      },
+    ],
+    [
+      "SECRET_PASTE_NO_BROWSER and SECRET_PASTE_OPENER: nothing opens",
+      {
+        platform: "linux",
+        env: { SECRET_PASTE_NO_BROWSER: "1", SECRET_PASTE_OPENER: "/made/up/opener.mjs" },
+      },
+      { command: null, asked: { progId: 0, paths: [] } },
+    ],
+    [
+      "an empty SECRET_PASTE_OPENER is none",
+      { platform: "linux", env: { SECRET_PASTE_OPENER: "" } },
+      {
+        command: { program: "xdg-open", args: [ADDRESS], hide: true },
+        asked: { progId: 0, paths: [] },
+      },
+    ],
   ];
   assert.deepEqual(
     rows.map(([name, input]) => [name, choose(input)]),
@@ -307,7 +356,7 @@ test("the registry is read by one reg.exe call of fixed words, which changes not
   assert.match(source, /progId: \(\) => readProgId\(env\),/);
 });
 
-test("the open is detached, unwaited for, its output ignored, and hides a console program's window alone", () => {
+test("the open is detached, its end unwaited for, its output ignored, and hides a console program's window alone", () => {
   // LOAD-BEARING: held as text, since no test here may start a browser.
   const source = openBrowser.toString();
   assert.equal(source.match(/spawn\(/g)?.length, 1, "one spawn");
@@ -318,5 +367,9 @@ test("the open is detached, unwaited for, its output ignored, and hides a consol
   assert.match(source, /detached: true,/);
   assert.match(source, /windowsHide: command\.hide,/);
   assert.match(source, /child\.unref\(\);/);
-  assert.match(source, /if \(!command\) return false;/);
+  assert.match(source, /node: process\.execPath,/, "an opener script runs by this Node");
+  // It answers whether the program started, and never prints: the address goes to that program alone.
+  assert.match(source, /if \(!command\)\r?\n\s+return Promise\.resolve\(\{\r?\n\s+opened: false,/);
+  assert.match(source, /child\.once\("spawn", \(\) => resolve\(\{ opened: true \}\)\);/);
+  assert.doesNotMatch(source, /console\.|process\.std(out|err)/, "nothing printed");
 });

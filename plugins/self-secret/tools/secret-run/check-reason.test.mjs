@@ -31,6 +31,7 @@ import {
   profilesFile,
   scratch,
   watch,
+  withOpener,
 } from "./testkit.mjs";
 
 /** What a request that can't be built says, for a check's address. */
@@ -471,11 +472,10 @@ test("a held check that goes without its caller's proxy adds that to an answer's
     { mode: 0o600 },
   );
   // As a caller whose Node uses its proxy, with this machine left out of it by NO_PROXY.
-  const env = {
+  const env = withOpener({
     ...process.env,
-    SECRET_PASTE_NO_BROWSER: "1",
     SELF_SECRET_HOME: state,
-  };
+  });
   for (const name of PROXY_NAMES) delete env[name];
   Object.assign(env, {
     NODE_USE_ENV_PROXY: "1",
@@ -488,6 +488,7 @@ test("a held check that goes without its caller's proxy adds that to an answer's
       [SECRET_RUN, "held-direct", "--profiles", file, "--hold", "1", "--", process.execPath, "-e", ""],
       { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
     ),
+    env,
   );
   try {
     const url = await cli.formUrl();
