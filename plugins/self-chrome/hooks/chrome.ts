@@ -24,7 +24,7 @@
 // What it never does: quit, kill or restart Chrome (that closes every session's tabs and tab groups), open a profile in
 // a Chrome it didn't just start (the alsoOpen windows go only to the browser process the start's own launch made, as
 // Windows named it, by its id and its start time, once it shows a window), sign in, or type anything into Chrome.
-import { GO_IDLE, WHY_IDLE } from './at-idle'
+import { confirmation, notDoneLine, queuedLine } from './at-idle'
 import { isSafeFolder, PSMODULEPATH_RESET, psQuote } from './machine'
 
 /** The flag that hides Chrome's "is debugging this browser" banner, for every extension and every profile in that Chrome. */
@@ -32,6 +32,16 @@ export const FLAG = '--silent-debugger-extension-api'
 
 /** Claude in Chrome's MCP server, as /mcp lists it and its tools are named (mcp__claude-in-chrome__<tool>). */
 export const SERVER = 'claude-in-chrome'
+
+/**
+ * The reconnect's confirmation, the message that starts the session's next turn once `/mcp reconnect` has run (its
+ * resume after it). It says the command ran, never that the server answers: /mcp shows that as its own transcript line,
+ * and hands the plugin no outcome.
+ */
+export const RECONNECTED = confirmation('self-chrome', `/mcp reconnect ${SERVER} ran`)
+
+/** The reconnect's not-done line, when it can't run: `why` in parentheses. */
+export const notReconnected = (why: string): string => notDoneLine('self-chrome', `/mcp reconnect ${SERVER} not run`, why)
 
 /** The environment variable whose 1, true or on turns the flag on while the silentDebugger setting is auto. */
 export const ENV_VAR = 'CLAUDE_CHROME_SILENT_DEBUGGER'
@@ -1201,9 +1211,9 @@ export type Start =
       readonly also?: AlsoOpen
     }
 
-/** What became of the reconnect. */
+/** What became of the reconnect. Its resume isn't said back: it follows the confirmation once the reconnect has run. */
 export type Reconnect =
-  | { readonly kind: 'queued'; readonly resume?: string }
+  | { readonly kind: 'queued' }
   | { readonly kind: 'not-asked' }
   | { readonly kind: 'not-running' }
   | { readonly kind: 'capped' }
@@ -1445,11 +1455,9 @@ export function answer(o: Outcome): string {
   }
   // The reconnect.
   const r = o.reconnect
-  if (r.kind === 'queued') {
-    const then = r.resume === undefined ? 'waits for the next message' : `resumes with: ${r.resume}`
-    // #67: the shared words of every tool that queues for the idle moment, as the description has them.
-    lines.push(`Reconnect: /mcp reconnect ${SERVER} runs once this turn ends, so ${GO_IDLE} ${WHY_IDLE} Then the session ${then}`)
-  } else if (r.kind === 'not-asked') lines.push('Reconnect: not asked for (reconnect is false).')
+  // Queued: what is queued, and the exact confirmation to wait for (at-idle.ts), in one line.
+  if (r.kind === 'queued') lines.push(queuedLine(`/mcp reconnect ${SERVER} after this turn`, RECONNECTED))
+  else if (r.kind === 'not-asked') lines.push('Reconnect: not asked for (reconnect is false).')
   else if (r.kind === 'not-running') lines.push("Reconnect: not queued: Chrome isn't known to run. reconnect_mcp_after_turn (self-mcp) reconnects Claude in Chrome by itself.")
   else if (r.kind === 'capped') {
     lines.push(

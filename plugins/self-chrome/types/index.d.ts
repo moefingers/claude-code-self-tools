@@ -1,6 +1,6 @@
 /**
- * The reconnect of Claude in Chrome the session asked for, waiting for its turn to end: the message it resumes with
- * once the reconnect has run (absent: it waits for the next message).
+ * The reconnect of Claude in Chrome the session asked for, waiting for its turn to end: what follows its confirmation,
+ * or its not-done line, in the message that starts the next turn once the reconnect has run (absent: that line alone).
  */
 export type Queued = { resume?: string }
 

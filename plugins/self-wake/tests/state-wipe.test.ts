@@ -253,15 +253,18 @@ test('a timer that loses the take keeps the wake-up armed and pinned, looks agai
   expect(w.prompts).toHaveLength(1)
 })
 
-test('a timer that loses every take drops the wake-up, says so, and clears the status line', async ($, on) => {
+test('a timer that loses every take drops the wake-up, sends the not-done line in its place, and clears the status line', async ($, on) => {
   const w = engine(on, { conflicts: 99 })
   await armed($, 2, 'check the deploy')
   expect(w.statuses.at(-1)).toBe('wake-up pending: check the deploy')
   await w.clock.advance(3 * MINUTE)
-  expect(w.prompts).toEqual([])
+  // The session waits for its wake-up: the not-done line, a turn of its own, ends that wait.
+  expect(w.prompts).toEqual([
+    'self-wake: not woken (your wake-up "check the deploy" couldn\'t be taken from session state, so it is dropped; set it again if it is still needed). You may continue.',
+  ])
   expect(w.statuses.at(-1)).toBeUndefined()
   expect(w.toasts).toEqual(["Wake-up not sent: it couldn't be taken from session state (another write came first, 3 times), so it is dropped."])
-  expect(JSON.stringify(w.session.appended())).toContain('self-wake: your wake-up (\\"check the deploy\\") wasn\'t sent')
+  expect(JSON.stringify(w.session.appended())).not.toContain('not woken')
   expect(w.stored()).toBeNull()
 })
 

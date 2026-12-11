@@ -4,9 +4,10 @@
 // not connected, titled with the name it was given, else with the session's own title: the app takes
 // a session's title as it connects. `rename` runs /rename once the turn ends and touches nothing
 // else. `reconnect` is for a session connected under the wrong title: once the turn ends it
-// disconnects Remote Control, then connects it again titled `name`. An optional `resume` is the
-// message that starts the session's next turn once the action has run, led by what happened; without
-// one, the person gets a toast and the model a note on its next turn when something didn't take.
+// disconnects Remote Control, then connects it again titled `name`. Once the action has run, the session's next turn
+// starts with its confirmation (`self-remote-control: connected as "<name>". You may continue.`), or, when it can't run,
+// its not-done line (`self-remote-control: not connected (<why>). You may continue.`), with the optional `resume` after
+// either; the person gets a toast too.
 //
 // Run while this session is connected, the remote-control command doesn't disconnect: in the
 // interactive terminal it opens the Remote Control panel (the session's link, Disconnect this session,
@@ -32,7 +33,8 @@
 // title and is not carried. With none, `connect` runs the command bare, as the person would.
 //
 // Only the main conversation acts this way, never a subagent. An interrupted turn cancels what it
-// queued, its resume included.
+// queued, its resume included; its not-done line goes to the model as a note on its next turn, never as a turn of its
+// own, since the interrupt is the person's stop.
 //
 // After a login change, the session reconnects Remote Control and resumes a turn the change (or
 // the limit before it) cut off, on its own: relogin.ts. A queued connect, a queued reconnect and that
@@ -52,7 +54,7 @@
 // cloud-start.ts).
 import type { EngineInterface, Register, RenderSurface } from 'claude-code'
 import type { Held, Queued } from '../types'
-import { idleWords } from './at-idle'
+import { confirmation, followedBy, idleWords, notDoneLine, queuedLine } from './at-idle'
 import { configureCloudStart } from './cloud-start'
 import { AREA_NAME, read, readNow, runRemoteControl, sessionTitle, why, type Reading } from './connection'
 import { LOCK_HOLD_MS, releaseLock, takeLock } from './rc-lock'
@@ -67,10 +69,12 @@ const title = { plugin: 'self-remote-control', key: 'title' } as const
  * When the connect or rename starts after the turn's end: at once, the moment the turn's end returns (the owner's A).
  * Input already waiting when the turn ended still runs first, since Claude Code queues a plugin's command behind it, and
  * the connect or rename then runs after that input's turn. The connect or rename itself does no harm late, but its
- * resume would: a person who typed "stop" meanwhile would be answered by the old "go on". So a message the person sent
- * after the arm marks it, and the resume goes to the model as a note instead of starting a turn. Anything else first (a
- * task's notification, a wake-up, another plugin's prompt) leaves the resume as it was. (self-clear, self-exit,
- * self-restart and self-switch wait half a second instead, so that their step stands down when something is waiting.)
+ * resume would: a person who typed "stop" meanwhile would be answered by the old "go on". And the session, waiting for
+ * the confirmation, went idle on that message. So a message the person sent after the arm marks it, and the
+ * confirmation's turn tells the model to answer that message first, the resume following only as what was asked (never
+ * under `Resume:`). Anything else first (a task's notification, a wake-up, another plugin's prompt) leaves the resume as
+ * it was. (self-clear, self-exit, self-restart and self-switch wait half a second instead, so that their step stands
+ * down when something is waiting.)
  */
 const TURN_END_MS = 0
 
@@ -84,7 +88,8 @@ const TURN_END_MS = 0
  *   marks are made before `next(e)`, and a prompt dropped beneath takes back its own, and only its own.
  * A task's notification, a peer's message and a plugin's prompt (this one's resume included) have other origins, and a
  * subagent's turn makes no arm. Known limit: a prompt the engine delivers into the running turn, which the model has
- * read already, marks the arm too, so that resume goes as a note, while the person is there to see the toast.
+ * read already, marks the arm too, so that confirmation says to answer it first, while the person is there to see the
+ * toast.
  */
 type Typed = { entered: boolean; arms: Set<Arm> }
 /** One connect or rename armed at a turn's end: stale once a person's prompt that marked it entered, or while one in flight holds it. */
@@ -156,6 +161,15 @@ const NAME_MAX = 200
 /** How often a reconnect looks, once it has opened the Remote Control panel, for the session to read not connected. */
 const DISCONNECT_LOOK_MS = 2000
 
+/** The plugin's name, as its confirmations and not-done lines open with it. */
+const PLUGIN = 'self-remote-control'
+
+/**
+ * The confirmations the description names, one per action: joined with "» or «", so the one instruction (idleWords,
+ * which sets its confirmation in «») names all three.
+ */
+const CONFIRMED = ['connected as "<name>"', 'reconnected as "<name>"', 'renamed to "<name>"'].map(done => confirmation(PLUGIN, done)).join('» or «')
+
 const DESCRIPTION = [
   'Reports on, connects, reconnects or renames this session for Remote Control: the link that lets the user follow and steer the session from a phone or a browser, whose session list shows each session by its title.',
   '`status` says whether this session is connected now, its title, what the Remote Control for all sessions setting holds, and which clients are attached.',
@@ -164,16 +178,25 @@ const DESCRIPTION = [
   "`rename` is how to give the session a proper title, a few words on what it is working on: once the turn ends it runs /rename with `name`, and nothing else. If the session is connected and the app doesn't show the new title, the session needs reconnecting (`reconnect`), or renaming in the app. `rename` then `reconnect` in one turn renames the session, then reconnects it under the new name; a `rename` after a `reconnect` in the same turn is refused, as it would change the name the reconnect connects under.",
   'Call `status` when the user asks whether they can reach this session remotely, and `connect` when they ask to be able to, such as before stepping away, with a `name` unless the session already has a title.',
   "Only `reconnect` runs /remote-control while connected, to open its panel; `connect` never does, and nothing disconnects without the user's own choice in that panel.",
-  '`resume` is the message that starts your next turn once the action has run, after what happened: what to do next. Leave it out when the next step waits on someone else (the user, another session, a check).',
-  "`connect`, `reconnect` and `rename` run when the session is idle: Claude Code queues a plugin's command behind anything already waiting (a message typed during this turn, a background task's notification) and has no slot between turns ahead of them, so under a nonstop stream of work and notifications they may run in the distant future. Nothing waiting is lost.",
-  idleWords('After `connect`, `reconnect` or `rename`'),
+  "`connect`, `reconnect` and `rename` run once the turn has ended and the session is idle, behind anything already waiting (a message typed during this turn, a background task's notification).",
+  '`resume` follows the confirmation in the same message: what to do next. Leave it out when the next step waits on someone else (the user, another session, a check).',
+  '`status`, and a call that queues nothing, answer at once. A rename queued with a connect or a reconnect is confirmed in one message (`renamed to "<name>" and connected as "<name>"`), a connect with no name as `connected`; the queued answer names the exact confirmation.',
+  idleWords(CONFIRMED),
 ].join(' ')
 
 const SUBAGENT =
   "A subagent can't read or change the session's Remote Control. Finish your piece and return its result; the main session can connect."
 
-/** How an action ended: a toast for the person, and for one that didn't take, a note for the model. */
-type Outcome = { toast: string; note?: string }
+/** How an action ended: a toast for the person, and for the model its confirmation or its not-done line. */
+type Outcome = { toast: string; line: string }
+
+/** A step of a queued action, as its not-done line names the one that didn't run. */
+type Step = 'rename' | 'connect' | 'reconnect'
+
+/** What the person's message after the arm makes the confirmation's turn say: that message comes first. */
+const STALE = "The person's message came after the Remote Control action was queued: answer it first."
+/** The person's toast for it, when there is a resume, which follows only as what was asked. */
+const STALE_TOAST = 'Your message came after the Remote Control action was queued, so the model answers it before the resume.'
 
 /** Trimmed text, or undefined when it is not a string or is blank. */
 function text(raw: unknown): string | undefined {
@@ -200,34 +223,53 @@ async function tellModel($: EngineInterface, note: string): Promise<void> {
   }
 }
 
-/** Starts the next turn with what happened and the resume; whether it was sent. */
-async function sendResume($: EngineInterface, said: string, resume: string): Promise<boolean> {
+/** Starts the next turn with `said`; whether it was sent. */
+async function submit($: EngineInterface, said: string): Promise<boolean> {
   try {
-    const sent = await $.prompt.submit({ text: `${said} Resume: ${resume}` })
+    const sent = await $.prompt.submit({ text: said })
     if (sent.drop === undefined) return true
-    $.ui.toast(`Resume not sent: ${sent.drop}`)
+    $.ui.toast(`Not sent as a new turn: ${sent.drop}. The model reads it as a note on its next turn.`)
   } catch {
-    $.ui.toast('Resume not sent; the session waits for the next message.')
+    $.ui.toast('Not sent as a new turn; the model reads it as a note on its next turn.')
   }
   return false
 }
 
+/** What a queued action did, as its confirmation says it: the rename, then the connect (as `name`) or the reconnect. */
+function doneWords(value: Queued, name: string | undefined): string {
+  const parts: string[] = []
+  if (value.rename) parts.push(`renamed to "${value.name}"`)
+  if (reconnects(value)) parts.push(`reconnected as "${value.name ?? ''}"`)
+  else if (value.connect) parts.push(name === undefined ? 'connected' : `connected as "${name}"`)
+  return parts.join(' and ')
+}
+
+/** A queued action's confirmation, with what else happened after it when there is something. */
+const confirmed = (value: Queued, name: string | undefined, detail?: string): string =>
+  `${confirmation(PLUGIN, doneWords(value, name))}${detail === undefined ? '' : ` ${detail}`}`
+
+/** A queued action's not-done line: a rename that ran before the step that didn't, then that step, then why. */
+function notDone(value: Queued, step: Step, why: string): string {
+  const ran = step !== 'rename' && value.rename ? `renamed to "${value.name}", ` : ''
+  return notDoneLine(PLUGIN, `${ran}not ${step === 'rename' ? 'renamed' : step === 'connect' ? 'connected' : 'reconnected'}`, why)
+}
+
+/** The first step a queued action runs: what an interrupted turn kept from running. */
+const firstStep = (value: Queued): Step => (value.rename ? 'rename' : reconnects(value) ? 'reconnect' : 'connect')
+
 /**
- * Says how an action ended: a toast, then the resume, led by the note (or the toast's words when it
- * took). Without a resume, or when it can't be sent, the model gets the note, if there is one. The
- * arm is closed however it ends.
+ * Says how an action ended: a toast, then a turn of its own that opens with the confirmation or the not-done line, the
+ * resume after it. When the person's message came after the arm, the session idled on it, so the turn says to answer
+ * it first, and the resume follows only as what was asked. A turn that can't be sent leaves the same words as a note
+ * for the next one. The arm is closed however it ends.
  */
-async function report($: EngineInterface, { toast, note }: Outcome, resume: string | undefined, arm?: Arm): Promise<void> {
+async function report($: EngineInterface, { toast, line }: Outcome, resume: string | undefined, arm?: Arm): Promise<void> {
   try {
     $.ui.toast(toast)
-    // The person's message after the arm came after the model asked to resume, and is answered first.
-    if (resume !== undefined && arm !== undefined && isStale(arm)) {
-      $.ui.toast('Resume not sent: your message came after the Remote Control action was queued, so the model has it as a note.')
-      await tellModel($, `${note ?? toast} The person's message came after the Remote Control action was queued, so its resume wasn't sent as a new message. It was: ${resume}`)
-      return
-    }
-    if (resume !== undefined && (await sendResume($, note ?? toast, resume))) return
-    if (note !== undefined) await tellModel($, note)
+    const isAfterPerson = arm !== undefined && isStale(arm)
+    if (isAfterPerson && resume !== undefined) $.ui.toast(STALE_TOAST)
+    const said = isAfterPerson ? `${line} ${STALE}${resume === undefined ? '' : ` The resume you gave was: ${resume}`}` : followedBy(line, 'Resume', resume)
+    if (!(await submit($, said))) await tellModel($, said)
   } finally {
     if (arm !== undefined) closeArm(arm)
   }
@@ -241,7 +283,7 @@ function refusal(reading: Reading): string {
   if (reading.state === 'unknown') {
     return `Can't tell whether Remote Control is connected: the remote-control command reads "${reading.description}", which this plugin doesn't recognise. Run while connected, that command opens its panel and waits for the user, so it isn't run.`
   }
-  return 'Remote Control is already connected; nothing to do.'
+  return 'Remote Control is already connected; nothing is queued.'
 }
 
 /** Keeps the session's custom title as a hook input carries it: absent, the session has none. */
@@ -277,10 +319,6 @@ async function status($: EngineInterface): Promise<string> {
   return `${connection} ${named} ${setting} ${attached}`
 }
 
-/** What a queued action's answer ends with: what starts the turn after it. */
-const then = (resume: string | undefined) =>
-  resume === undefined ? ' Then the session waits for the next message.' : ` Then the session resumes with: ${resume}`
-
 /** What is queued, with `name` and `resume` only when there are some: stored state holds no undefined. */
 function entry(connect: boolean, rename: boolean, name: string | undefined, resume: string | undefined): Queued {
   const extra = { ...(name === undefined ? {} : { name }), ...(resume === undefined ? {} : { resume }) }
@@ -303,12 +341,12 @@ async function queueReconnect($: EngineInterface, name: string, resume: string |
     : { connect: false, rename: false, reconnect: true, name, ...(kept === undefined ? {} : { resume: kept }) }
   await $.state.set(queued, value)
   $.ui.status(`Remote Control reconnects as "${name}" when this turn ends`)
-  const first = renames ? `the session is renamed "${name}" (/rename), then ` : ''
+  const first = renames ? `rename to "${name}", then ` : ''
   const replaced = earlier !== null && !renames && earlier.connect ? ' It takes the place of the connect queued earlier this turn.' : ''
-  return `Queued: once this turn ends, ${first}Remote Control reconnects as "${name}" (it reads connected now). It runs /remote-control, which opens the Remote Control panel in the terminal: the person chooses Disconnect this session there within ${LOCK_HOLD_MS / 1000} seconds, and the session connects again as "${name}". With no one at the terminal, the panel stays open and nothing more runs.${replaced}${then(value.resume)}`
+  return `${queuedLine(`${first}Remote Control reconnect as "${name}"${renames ? ',' : ''} after this turn`, confirmed(value, name))}${replaced}`
 }
 
-/** Queues a connect, folded into a rename this turn already queued; answers the call. */
+/** Queues a connect, folded into a rename this turn already queued; answers the call with the exact confirmation. */
 async function queueConnect($: EngineInterface, name: string | undefined, resume: string | undefined, earlier: Queued | null): Promise<string> {
   const value =
     earlier?.rename === true
@@ -316,34 +354,27 @@ async function queueConnect($: EngineInterface, name: string | undefined, resume
       : entry(true, false, name, resume ?? earlier?.resume)
   await $.state.set(queued, value)
   $.ui.status('Remote Control connects when this turn ends')
+  // The title it connects under: the name given, else the session's own title as it reads now.
   const known = value.name ?? (await sessionTitle($))
-  const under =
-    value.rename
-      ? `, as "${value.name}", after the session is renamed to it`
-      : value.name !== undefined
-        ? `, as "${value.name}"`
-        : known !== undefined
-          ? `, as "${known}", the session's title`
-          : ', with no name: the session has no title, so the app titles it from its conversation or a generated <hostname>-<adjective>-<noun>; to title it, pass `name` or call rename first'
-  return `Queued: Remote Control connects once this turn ends (it reads not connected now)${under}. The session checks again right before, and runs nothing if it is connected by then.${then(value.resume)}`
+  const what = value.rename
+    ? `rename to "${value.name}", then Remote Control connect as "${value.name}", after this turn`
+    : value.name !== undefined
+      ? `Remote Control connect as "${value.name}" after this turn`
+      : known !== undefined
+        ? `Remote Control connect as "${known}" (the session's title) after this turn`
+        : 'Remote Control connect, with no name, after this turn'
+  const untitled = known === undefined ? ' The session has no title, so the app titles it from its conversation or a generated name: to title it, call rename too.' : ''
+  return `${queuedLine(what, confirmed(value, known))}${untitled}`
 }
 
 /** Queues a rename, keeping a connect this turn already queued; answers the call. (A reconnect queued earlier this turn refuses the rename: the tool's call.) */
-async function queueRename($: EngineInterface, name: string, resume: string | undefined, reading: Reading, earlier: Queued | null): Promise<string> {
+async function queueRename($: EngineInterface, name: string, resume: string | undefined, earlier: Queued | null): Promise<string> {
   const connect = earlier?.connect === true
   const value = entry(connect, true, name, resume ?? earlier?.resume)
   await $.state.set(queued, value)
   $.ui.status(`Session renamed "${name}" when this turn ends`)
-  const renamed = `Queued: once this turn ends, the session's local title is set to "${name}" (/rename)`
-  const plan =
-    reading.state === 'connected'
-      ? `${renamed}; Remote Control isn't touched. The app normally shows the new title; if it doesn't, the session needs reconnecting, or renaming in the app.`
-      : connect && reading.state === 'not connected'
-        ? `${renamed}, then Remote Control connects under that name.`
-        : reading.state === 'not connected'
-          ? `${renamed}. Remote Control isn't connected; connect takes this title when it connects.`
-          : `${renamed}; Remote Control isn't touched.`
-  return `${plan}${then(value.resume)}`
+  const what = connect ? `rename to "${name}", then Remote Control connect as "${name}", after this turn` : `rename to "${name}" after this turn`
+  return queuedLine(what, confirmed(value, name))
 }
 
 /**
@@ -384,6 +415,13 @@ async function guardedFailure($: EngineInterface): Promise<string | undefined> {
   }
 }
 
+/**
+ * A queued action on its way, for its report: what was queued (its confirmation and its resume come from it), the
+ * title the connect runs under, the step a failure from here on is not-done for (a reconnect's own connect is still the
+ * reconnect's), what else its confirmation says, and its arm.
+ */
+type Job = { value: Queued; name: string | undefined; step: 'connect' | 'reconnect'; detail?: string; arm?: Arm }
+
 /** At the turn's end: the rename, then the connect or the reconnect if one is queued, then the report. */
 async function runQueued($: EngineInterface, value: Queued, arm: Arm): Promise<void> {
   $.ui.status(undefined)
@@ -392,78 +430,71 @@ async function runQueued($: EngineInterface, value: Queued, arm: Arm): Promise<v
     try {
       await $.command.run({ command: 'rename', args: value.name })
     } catch (err) {
-      const rest = value.connect ? ' Nothing else ran, the Remote Control connect included.' : reconnect ? ' Nothing else ran, the Remote Control reconnect included.' : ''
-      await report(
-        $,
-        { toast: `Session not renamed: ${why(err)}`, note: `The rename to "${value.name}" you queued didn't run: ${why(err)}.${rest}` },
-        value.resume,
-        arm,
-      )
+      const rest = value.connect ? '; nothing else ran, the Remote Control connect included' : reconnect ? '; nothing else ran, the Remote Control reconnect included' : ''
+      await report($, { toast: `Session not renamed: ${why(err)}`, line: notDone(value, 'rename', `${why(err)}${rest}`) }, value.resume, arm)
       return
     }
     // #53: where no UserPromptSubmit reaches this plugin to carry the title, the rename it ran is the title (this
     // plugin's own command passes none of its own hooks).
     if (!(await classicRuns($, classicIo($)))) await remember($, { session_title: value.name })
     if (!value.connect && !reconnect) {
-      await report($, { toast: `Session renamed "${value.name}".` }, value.resume, arm)
+      await report($, { toast: `Session renamed "${value.name}".`, line: confirmed(value, undefined) }, value.resume, arm)
       return
     }
   }
   const lead = value.rename ? `Session renamed "${value.name}". ` : ''
   if (reconnect && value.name !== undefined) {
-    await reconnectNow($, value.name, value.resume, lead, arm)
+    await reconnectNow($, { value, name: value.name, step: 'reconnect', arm }, lead)
     return
   }
-  await connectNow($, value.name ?? (await sessionTitle($)), value.resume, lead, arm)
+  await connectNow($, { value, name: value.name ?? (await sessionTitle($)), step: 'connect', arm }, lead)
 }
+
+/** Says how a job ended, with its resume, and closes its arm. */
+function reportJob($: EngineInterface, job: Job, toast: string, line: string): Promise<void> {
+  return report($, { toast, line }, job.value.resume, job.arm)
+}
+
+/** A job's arm closed, for a step that threw before its report. */
+const closeJob = (job: Job): void => (job.arm === undefined ? undefined : closeArm(job.arm))
 
 /**
  * Connects under the Remote Control lock (rc-lock.ts), only on a "not connected" reading taken once
  * the lock is held, then says whether it took, after `lead`. The lock is held until the session
  * reads connected, or LOCK_HOLD_MS.
  */
-async function connectNow($: EngineInterface, name: string | undefined, resume: string | undefined, lead: string, arm?: Arm): Promise<void> {
+async function connectNow($: EngineInterface, job: Job, lead: string): Promise<void> {
   const taken = await takeLock($, await $.clock.now())
   if ('busy' in taken) {
-    const busy = `${taken.busy}, so nothing ran; check with remote_control status.`
-    await report($, { toast: `${lead}Remote Control: ${busy}`, note: `${lead}The Remote Control connect you queued didn't run: ${busy}` }, resume, arm)
+    const busy = `${taken.busy}, so nothing ran; check with remote_control status`
+    await reportJob($, job, `${lead}Remote Control: ${busy}.`, notDone(job.value, job.step, busy))
     return
   }
-  await connectHeld($, taken.held, name, resume, lead, arm)
+  await connectHeld($, taken.held, job, lead)
 }
 
 /** connectNow's steps once the lock is held: the reading taken now, the command only on "not connected", then the check. */
-async function connectHeld($: EngineInterface, held: Held, name: string | undefined, resume: string | undefined, lead: string, arm?: Arm): Promise<void> {
+async function connectHeld($: EngineInterface, held: Held, job: Job, lead: string): Promise<void> {
   const taken = { held }
   const reading = await readNow($)
   if (reading.state === 'connected') {
     await releaseLock($, taken.held)
-    await report($, { toast: `${lead}Remote Control was already connected; nothing ran.` }, resume, arm)
+    await reportJob($, job, `${lead}Remote Control was already connected; nothing ran.`, notDone(job.value, job.step, 'Remote Control was already connected, so nothing ran'))
     return
   }
   if (reading.state !== 'not connected') {
     await releaseLock($, taken.held)
-    await report(
-      $,
-      { toast: `${lead}Remote Control not connected: ${refusal(reading)}`, note: `${lead}The Remote Control connect you queued did not run. ${refusal(reading)}` },
-      resume,
-      arm,
-    )
+    await reportJob($, job, `${lead}Remote Control not connected: ${refusal(reading)}`, notDone(job.value, job.step, refusal(reading)))
     return
   }
   try {
-    await runRemoteControl($, name)
+    await runRemoteControl($, job.name)
   } catch (err) {
     await releaseLock($, taken.held)
-    await report(
-      $,
-      { toast: `${lead}Remote Control didn't connect: ${why(err)}`, note: `${lead}The Remote Control connect you queued didn't run: ${why(err)}` },
-      resume,
-      arm,
-    )
+    await reportJob($, job, `${lead}Remote Control didn't connect: ${why(err)}`, notDone(job.value, job.step, why(err)))
     return
   }
-  $.clock.after(CHECK_MS, () => void checkConnected($, name, resume, lead, taken.held, arm).catch(() => (arm === undefined ? undefined : closeArm(arm))))
+  $.clock.after(CHECK_MS, () => void checkConnected($, job, lead, taken.held).catch(() => closeJob(job)))
 }
 
 /** Gives the lock back once the session reads connected, or once it has been held LOCK_HOLD_MS. */
@@ -475,22 +506,19 @@ async function holdUntilConnected($: EngineInterface, held: Held): Promise<void>
   $.clock.after(HOLD_LOOK_MS, () => void holdUntilConnected($, held))
 }
 
-async function checkConnected($: EngineInterface, name: string | undefined, resume: string | undefined, lead: string, held: Held, arm?: Arm): Promise<void> {
+async function checkConnected($: EngineInterface, job: Job, lead: string, held: Held): Promise<void> {
   const reading = await readNow($)
   if (reading.state === 'connected') {
     await releaseLock($, held)
-    await report($, { toast: `${lead}Remote Control connected${titled(name)}.` }, resume, arm)
+    await reportJob($, job, `${lead}Remote Control connected${titled(job.name)}.`, confirmed(job.value, job.name, job.detail))
     return
   }
   $.clock.after(HOLD_LOOK_MS, () => void holdUntilConnected($, held))
-  await report(
+  await reportJob(
     $,
-    {
-      toast: `${lead}Remote Control: the command ran, but the session does not read as connected yet.`,
-      note: `${lead}The remote-control command ran, but this session did not read as connected a few seconds later; check with remote_control status.`,
-    },
-    resume,
-    arm,
+    job,
+    `${lead}Remote Control: the command ran, but the session does not read as connected yet.`,
+    notDone(job.value, job.step, 'the remote-control command ran, but this session did not read as connected a few seconds later; check with remote_control status'),
   )
 }
 
@@ -505,11 +533,12 @@ async function checkConnected($: EngineInterface, name: string | undefined, resu
  * the lock goes back, nothing more runs, and the report says why. A session that reads not connected already
  * needs no disconnect: the connect alone runs.
  */
-async function reconnectNow($: EngineInterface, name: string, resume: string | undefined, lead: string, arm?: Arm): Promise<void> {
+async function reconnectNow($: EngineInterface, job: Job, lead: string): Promise<void> {
+  const name = job.name ?? ''
   const taken = await takeLock($, await $.clock.now())
   if ('busy' in taken) {
-    const busy = `${taken.busy}, so nothing ran; check with remote_control status.`
-    await report($, { toast: `${lead}Remote Control: ${busy}`, note: `${lead}The Remote Control reconnect you queued didn't run: ${busy}` }, resume, arm)
+    const busy = `${taken.busy}, so nothing ran; check with remote_control status`
+    await reportJob($, job, `${lead}Remote Control: ${busy}.`, notDone(job.value, 'reconnect', busy))
     return
   }
   const held = taken.held
@@ -517,24 +546,21 @@ async function reconnectNow($: EngineInterface, name: string, resume: string | u
   // unknown (readNow), and surfaces that can't be read are no terminal (outsideTerminal).
   const reading = await readNow($)
   if (reading.state === 'not connected') {
-    await connectHeld($, held, name, resume, `${lead}Remote Control was not connected any more, so only the connect ran. `, arm)
+    // Connected under `name` is what the reconnect is for: its confirmation stands, and says only the connect ran.
+    const only = 'Remote Control was not connected any more, so only the connect ran.'
+    await connectHeld($, held, { ...job, detail: only }, `${lead}${only} `)
     return
   }
   if (reading.state !== 'connected') {
     await releaseLock($, held)
-    await report(
-      $,
-      { toast: `${lead}Remote Control not reconnected: ${refusal(reading)}`, note: `${lead}The Remote Control reconnect you queued did not run. ${refusal(reading)}` },
-      resume,
-      arm,
-    )
+    await reportJob($, job, `${lead}Remote Control not reconnected: ${refusal(reading)}`, notDone(job.value, 'reconnect', refusal(reading)))
     return
   }
   // The terminal again, right before the command: anywhere else it would disconnect at once (outsideTerminal).
   const notTerminal = await outsideTerminal($)
   if (notTerminal !== undefined) {
     await releaseLock($, held)
-    await report($, { toast: `${lead}Remote Control not reconnected: ${notTerminal}`, note: `${lead}The Remote Control reconnect you queued did not run: ${notTerminal}` }, resume, arm)
+    await reportJob($, job, `${lead}Remote Control not reconnected: ${notTerminal}`, notDone(job.value, 'reconnect', notTerminal))
     return
   }
   // The disconnect: the panel opens, and the person chooses. The command's own answer comes when the panel
@@ -547,27 +573,28 @@ async function reconnectNow($: EngineInterface, name: string, resume: string | u
   const look = async (): Promise<void> => {
     if (refused !== undefined) {
       await releaseLock($, held)
-      await report(
-        $,
-        { toast: `${lead}Remote Control not reconnected: the command that opens its panel was refused (${refused}).`, note: `${lead}The Remote Control reconnect you queued didn't run: the command that opens its panel was refused (${refused}). Remote Control is still connected.` },
-        resume,
-        arm,
-      )
+      const said = `the command that opens its panel was refused (${refused})`
+      await reportJob($, job, `${lead}Remote Control not reconnected: ${said}.`, notDone(job.value, 'reconnect', `${said}; Remote Control is still connected`))
       return
     }
     if ((await readNow($)).state === 'not connected') {
-      await connectHeld($, held, name, resume, `${lead}Remote Control disconnected. `, arm)
+      await connectHeld($, held, job, `${lead}Remote Control disconnected. `)
       return
     }
     if ((await $.clock.now()) - held.at >= LOCK_HOLD_MS) {
       await releaseLock($, held)
       const still = `it still reads connected ${LOCK_HOLD_MS / 1000} seconds on: Disconnect this session wasn't chosen in its panel (Continue was, or no one was at the terminal, where the panel may still be open), so nothing more ran`
-      await report($, { toast: `${lead}Remote Control not reconnected: ${still}.`, note: `${lead}The Remote Control reconnect you queued didn't reconnect: ${still}. The title stays as it was; rename may set it, or a reconnect again with the person at the terminal.` }, resume, arm)
+      await reportJob(
+        $,
+        job,
+        `${lead}Remote Control not reconnected: ${still}.`,
+        notDone(job.value, 'reconnect', `${still}; the title stays as it was: rename may set it, or a reconnect again with the person at the terminal`),
+      )
       return
     }
-    $.clock.after(DISCONNECT_LOOK_MS, () => void look().catch(() => (arm === undefined ? undefined : closeArm(arm))))
+    $.clock.after(DISCONNECT_LOOK_MS, () => void look().catch(() => closeJob(job)))
   }
-  $.clock.after(DISCONNECT_LOOK_MS, () => void look().catch(() => (arm === undefined ? undefined : closeArm(arm))))
+  $.clock.after(DISCONNECT_LOOK_MS, () => void look().catch(() => closeJob(job)))
 }
 
 /** #53: the shared partner code's two keys (classic.ts), in this plugin's own $.state, read and written here by name. */
@@ -735,7 +762,7 @@ export const register: Register = (on, options) => {
       // reconnect, and the session is renamed to the reconnect's name.
       const armed = earlier.value ?? null
       if (reconnects(armed)) return { deny: `A reconnect is queued this turn, as "${armed?.name ?? ''}": a rename now would change the name it connects under. Call rename first and reconnect after it (the session is then renamed to the reconnect's name), or rename in a later turn.` }
-      return { result: await queueRename($, name, resume, reading, armed) }
+      return { result: await queueRename($, name, resume, armed) }
     }
     if (input.action === 'reconnect' && name !== undefined) {
       if (reading.state === 'not connected') return { deny: `Remote Control isn't connected now, so there is nothing to reconnect: use \`connect\` with \`name\` "${name}".` }
@@ -775,6 +802,8 @@ export const register: Register = (on, options) => {
       if (e.isAborted || e.reason !== 'answer') {
         $.ui.status(undefined)
         $.ui.toast(`Remote Control ${reconnects(value) ? 'reconnect' : value.rename ? 'rename' : 'connect'} cancelled: the turn didn't finish.`)
+        // A note, never a turn of its own: the interrupt is the person's stop, and the person's next message carries it.
+        await tellModel($, notDone(value, firstStep(value), "the turn didn't finish, so nothing ran"))
         return done
       }
       isArmed = true

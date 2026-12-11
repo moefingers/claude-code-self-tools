@@ -7,7 +7,10 @@
 //
 // The reason is logged twice before the command runs: as a row of the conversation, which the model
 // reads when the session is resumed (`claude --resume`), together with the optional `note` for
-// whoever resumes it; and as a transcript line the person sees, which the debug log keeps too.
+// whoever resumes it; and as a transcript line the person sees, which the debug log keeps too. An exit
+// that takes ends the session, so no confirmation can follow it: the row opens with the confirmation
+// (at-idle.ts), and a session resumed later reads it there and doesn't wait. Every path that doesn't
+// exit sends the not-done line, after that row when it was written.
 //
 // The pre-check (exitBlockers, in the shared machine code): it refuses while anything would make /exit
 // stop at its confirmation, or end work still running: a session cron (the built-in CronList, read
@@ -27,12 +30,20 @@
 // command has started cancels the exit, as an interrupted turn does.
 import type { EngineInterface, Register } from 'claude-code'
 import type { Queued } from '../types'
-import { idleWords } from './at-idle'
+import { confirmation, idleWords, notDoneLine, queuedLine } from './at-idle'
 import { blockersText, exitBlockers, isSafeFolder, markPending, powershellPath, readExit, SESSION_ID, stateFolder, SYSTEM_ROOT } from './machine'
 import type { PendingKind } from './machine'
 import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './update-check'
 
 const queued = { plugin: 'self-exit', key: 'queued' } as const
+
+const PLUGIN = 'self-exit'
+
+/** The confirmation, at the start of the row written right before /exit, which a resumed session reads. */
+const CONFIRMED = confirmation(PLUGIN, 'exited')
+
+/** The not-done line, sent when the exit doesn't run or doesn't take. */
+const notExited = (reason: string): string => notDoneLine(PLUGIN, 'not exited', reason)
 
 /**
  * How long after the turn's end the exit waits before it starts: half a second. Claude Code queues a plugin's
@@ -52,8 +63,9 @@ const DESCRIPTION = [
   '`reason` (required) says why; it is recorded in the transcript. `note` is for whoever resumes this session: what was left, and where its notes are. Write your notes down first.',
   "It refuses while anything would make /exit stop at its confirmation or cut work off, naming each with how to stop it: a session cron (delete it with CronDelete), a background Bash, PowerShell or Monitor job (stop it with TaskStop), a subagent still running, a wake-up from wake_after still pending (cancel it with cancel_wake); and while any of that can't be read. Stop them, then call again.",
   'What still ends with the session: Remote Control (the phone and browser lose the session).',
-  "It can run only when the session is idle: Claude Code queues a plugin's command behind anything already waiting (a message typed during this turn, a background task's notification) and has no slot between turns ahead of them. A turn that starts first cancels the exit, and you are told, so nothing waiting is lost or carried into another conversation; under a nonstop stream of work and notifications it may not run for a long time, so call it again when the stream pauses.",
-  idleWords(),
+  'It runs only once the session is idle, and a turn that starts first cancels it; under a nonstop stream of work, call it again when the stream pauses.',
+  'An exit that takes ends the session, so the confirmation is in the row a resumed session reads.',
+  idleWords(CONFIRMED),
 ].join(' ')
 
 const SUBAGENT =
@@ -90,6 +102,21 @@ async function tellModel($: EngineInterface, note: string): Promise<void> {
   } catch {
     // The toast has told the person; there is no other way to reach the model.
   }
+}
+
+/**
+ * Sends a not-done line as a new turn, so the session that idled waiting for the exit goes on. One the engine drops or
+ * refuses is left as a note, which the next turn reads.
+ */
+async function sendLine($: EngineInterface, line: string): Promise<void> {
+  try {
+    const sent = await $.prompt.submit({ text: line })
+    if (sent.drop === undefined) return
+    $.ui.toast(`Not sent: ${sent.drop}. It waits as a note for the next message.`)
+  } catch {
+    $.ui.toast('Not sent; it waits as a note for the next message.')
+  }
+  await tellModel($, line)
 }
 
 /**
@@ -140,12 +167,12 @@ async function mark($: EngineInterface, kind: PendingKind | null): Promise<void>
 }
 
 /**
- * The row the model reads when the session is resumed: why it asked to end, and the note. Written before /exit
- * runs, so it says what was asked, never that it ended: in a background session (/background) /exit leaves the
- * session running, and the row is read there too.
+ * The row the model reads when the session is resumed: the confirmation, why it asked to end, and the note. Written
+ * before /exit runs, the last thing this session can write: where /exit leaves the session running (a background
+ * session, /background) or doesn't take, the not-done line follows it.
  */
 const record = ({ reason, note }: Queued): string =>
-  `This session asked to end here (exit_after_turn). Reason: ${reason}${note === undefined ? '' : ` Note for whoever resumes it: ${note}`}`
+  `${CONFIRMED} This session asked to end here (exit_after_turn). Reason: ${reason}${note === undefined ? '' : ` Note for whoever resumes it: ${note}`}`
 
 /** Logs the reason, then runs the exit; says so when it didn't run, or the session is still here after it. */
 async function exitNow($: EngineInterface, value: Queued): Promise<void> {
@@ -159,7 +186,7 @@ async function exitNow($: EngineInterface, value: Queued): Promise<void> {
     armed = undefined
     await mark($, null)
     $.ui.toast(`Exit cancelled: ${stop}.`)
-    await tellModel($, `The exit you queued didn't run: ${stop}. The session goes on; stop them, then call exit_after_turn again.`)
+    await sendLine($, `${notExited(stop)} The session goes on; stop them, then call exit_after_turn again.`)
     return
   }
   armed = undefined
@@ -172,13 +199,13 @@ async function exitNow($: EngineInterface, value: Queued): Promise<void> {
     await $.command.run({ command: 'exit' })
   } catch (err) {
     $.ui.toast(`Exit didn't run: ${why(err)}`)
-    await tellModel($, `The exit you queued didn't run: ${why(err)}. The session goes on.`)
+    await sendLine($, `${notExited(why(err))} The session goes on.`)
     return
   }
   // An exit that took ends this module with the session, and this never fires.
   $.clock.after(CHECK_MS, () => {
     $.ui.toast('The exit ran, but the session is still open.')
-    void tellModel($, 'The exit you queued ran, but the session is still open (a dialog may have been answered no). It goes on.')
+    void sendLine($, `${notExited('it ran, but the session is still open: a dialog may have been answered no')} The session goes on.`)
   })
 }
 
@@ -228,10 +255,7 @@ export const register: Register = (on, options) => {
     await $.state.set(queued, entry(reason, note))
     await mark($, 'exit')
     $.ui.status('exit queued for when this turn ends')
-    const kept = note === undefined ? '' : ' The note goes in with it, for whoever resumes the session.'
-    return {
-      result: `Queued. This session exits once this turn ends; the reason is recorded in the transcript: ${reason}.${kept} Remote Control ends with it. Right before the exit it checks again for session crons, background jobs, subagents and a pending wake-up.`,
-    }
+    return { result: queuedLine('exit after this turn', CONFIRMED) }
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'self-exit: queuing the exit failed; nothing is queued.' }))
 
   on('turn.complete', async ($, e, next) => {
@@ -244,6 +268,8 @@ export const register: Register = (on, options) => {
       $.ui.status(undefined)
       $.ui.toast("Exit cancelled: the turn didn't finish.")
       await mark($, null)
+      // A note, not a turn: the interrupt is the person's stop, and their next message carries it.
+      await tellModel($, notExited("the turn didn't finish"))
       return done
     }
     armed = value
@@ -260,7 +286,8 @@ export const register: Register = (on, options) => {
     $.ui.status(undefined)
     $.ui.toast('Exit cancelled: a new turn started before it ran.')
     void mark($, null)
-    void tellModel($, "The exit you queued didn't run: a new turn started before it could. The session goes on; call exit_after_turn again when the work is done.")
+    // A turn of its own after this one, which the session spends idle, waiting.
+    void sendLine($, `${notExited('a new turn started before it ran')} The session goes on; call exit_after_turn again when the work is done.`)
     return started
   })
 }

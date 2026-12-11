@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { GO_IDLE, idleWords, WHY_IDLE } from '../hooks/at-idle'
+import { idleWords } from '../hooks/at-idle'
 
 const TOOL = 'mcp__self-mcp__reconnect_mcp_after_turn'
 
@@ -20,6 +20,8 @@ function engine(on: On, { reconnect = 'silent' }: { reconnect?: 'silent' | 'repo
    */
   const plan = new Map<string, 'hold' | { drop: string }>()
   const held = new Map<string, (drop: string | undefined) => void>()
+  /** The plugin's own prompts the engine drops, by text, with why (`refuse`). */
+  const refused = new Map<string, string>()
   const clock = mock.clock(on)
   const session = mock.session(on)
   on('state.set', (_, e, next) => (seen.push(JSON.stringify(e)), next(e)))
@@ -35,6 +37,8 @@ function engine(on: On, { reconnect = 'silent' }: { reconnect?: 'silent' | 'repo
   on('prompt.submit', async (_, e) => {
     const isPerson = e.origin.kind === 'composer' || e.origin.kind === 'bridge'
     if (!isPerson) seen.push(JSON.stringify(e))
+    const refusal = isPerson ? undefined : refused.get(e.text)
+    if (refusal !== undefined) return { drop: refusal }
     const planned = isPerson ? plan.get(e.text) : undefined
     if (planned === 'hold') {
       const drop = await new Promise<string | undefined>(resolve => held.set(e.text, resolve))
@@ -66,6 +70,7 @@ function engine(on: On, { reconnect = 'silent' }: { reconnect?: 'silent' | 'repo
     seen,
     hold: (text: string) => void plan.set(text, 'hold'),
     block: (text: string, why: string) => void plan.set(text, { drop: why }),
+    refuse: (text: string, why: string) => void refused.set(text, why),
     enter: (text: string) => release(text),
     drop: (text: string, why: string) => release(text, why),
   }
@@ -80,24 +85,29 @@ const registeredDescriptions: string[] = []
 /** A prompt the person typed at the terminal (or, `bridge`, from the app): over the running turn `over`, else while idle. */
 const typed = (text: string, over?: string, kind: 'composer' | 'bridge' = 'composer') => ({ text, wait: false, origin: { kind }, ...(over === undefined ? {} : { turnId: over }) })
 
-const STALE_TOAST = 'Resume not sent: your message came after the reconnect was queued, so the model has it as a note.'
-const STALE_NOTE = "The person's message came after the reconnect was queued, so its resume wasn't sent as a new message. It was: "
+const STALE_TOAST = 'Your message came after the reconnect was queued: the model answers it first, before the resume.'
 
-test('the reconnect runs once the turn ends, and the resume points to its outcome', async ($, on) => {
+/** The confirmation for a server, word for word. */
+const RAN = (server: string) => `self-mcp: /mcp reconnect ${server} ran. You may continue.`
+/** The confirmation's turn when the person's message came after the arm: their message first, the resume as what was asked. */
+const STALE = (resume: string, server = 'claude-in-chrome') =>
+  `${RAN(server)} The person's message came after the reconnect was queued: answer it first. The resume you gave was: ${resume}`
+
+test('the reconnect runs once the turn ends, and its confirmation starts the next turn, the resume after it', async ($, on) => {
   const { commands, prompts, clock } = engine(on)
   await $.session.start(start)
 
   const queued = await $.tool.call({ tool: TOOL, server: ' claude-in-chrome ', resume: ' Take the screenshot again. ' })
   expect(queued.deny).toBeUndefined()
+  // One line: what is queued, and the exact confirmation to wait for.
+  expect(queued.result).toBe(`Queued: /mcp reconnect claude-in-chrome after this turn. Go idle until «${RAN('claude-in-chrome')}».`)
   expect(commands).toEqual([])
 
   await $.turn.complete(answered)
   expect(commands).toEqual([])
   await clock.advance(1000)
   expect(commands).toEqual(['mcp reconnect claude-in-chrome'])
-  expect(prompts).toEqual([
-    "MCP reconnect of claude-in-chrome ran: Claude Code's own line above says whether it reconnected. Resume: Take the screenshot again.",
-  ])
+  expect(prompts).toEqual([`${RAN('claude-in-chrome')} Resume: Take the screenshot again.`])
 
   // A later turn's end runs nothing more.
   await $.turn.complete({ ...answered, turnId: 't2' })
@@ -106,20 +116,19 @@ test('the reconnect runs once the turn ends, and the resume points to its outcom
   expect(prompts).toHaveLength(1)
 })
 
-test('without resume, the model is told on its next turn, with any text the command hands back', async ($, on) => {
+test('without resume, the confirmation still starts a turn, with any text the command hands back', async ($, on) => {
   const { commands, prompts, session, clock } = engine(on, { reconnect: 'reports' })
   await $.session.start(start)
 
-  const queued = await $.tool.call({ tool: TOOL, server: 'all' })
-  expect(queued.result).toMatch(/waits for the next message/)
+  await $.tool.call({ tool: TOOL, server: 'all' })
   await $.turn.complete(answered)
   await clock.advance(1000)
   expect(commands).toEqual(['mcp reconnect all'])
-  expect(prompts).toEqual([])
-  expect(JSON.stringify(session.appended())).toMatch(/MCP reconnect of all: Reconnected to all\./)
+  expect(prompts).toEqual([`${RAN('all')} It said: Reconnected to all.`])
+  expect(JSON.stringify(session.appended())).not.toContain('self-mcp')
 })
 
-test('a refused reconnect says it did not run', async ($, on) => {
+test('a refused reconnect sends the not-done line, the resume after it', async ($, on) => {
   const { prompts, toasts, clock } = engine(on, { reconnect: 'refused' })
   await $.session.start(start)
 
@@ -128,11 +137,23 @@ test('a refused reconnect says it did not run', async ($, on) => {
   await clock.advance(1000)
   expect(toasts.some(t => /didn't run/.test(t))).toBe(true)
   expect(prompts).toHaveLength(1)
-  expect(prompts[0]).toMatch(/^MCP reconnect of chrome-1 didn't run: .+\. Resume: Go on\.$/)
+  expect(prompts[0]).toMatch(/^self-mcp: \/mcp reconnect chrome-1 not run \([^)]+\)\. You may continue\. Resume: Go on\.$/)
 })
 
-test('an interrupted turn cancels the reconnect', async ($, on) => {
-  const { commands, prompts, toasts, clock } = engine(on)
+test('a confirmation the engine drops is left as a note, so the next turn still reads it', async ($, on) => {
+  const w = engine(on)
+  w.refuse(`${RAN('chrome-1')} Resume: Go on.`, 'the queue is full')
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, server: 'chrome-1', resume: 'Go on.' })
+  await $.turn.complete(answered)
+  await w.clock.advance(1000)
+  expect(w.prompts).toEqual([])
+  expect(w.toasts.some(t => /Confirmation not sent: the queue is full/.test(t))).toBe(true)
+  expect(JSON.stringify(w.session.appended())).toContain(`${RAN('chrome-1')} Resume: Go on.`)
+})
+
+test("an interrupted turn cancels the reconnect, and leaves the not-done line as a note, never a turn over the person's stop", async ($, on) => {
+  const { commands, prompts, toasts, session, clock } = engine(on)
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, server: 'chrome-1', resume: 'Go on.' })
@@ -141,6 +162,7 @@ test('an interrupted turn cancels the reconnect', async ($, on) => {
   expect(commands).toEqual([])
   expect(prompts).toEqual([])
   expect(toasts.some(t => /cancelled/.test(t))).toBe(true)
+  expect(JSON.stringify(session.appended())).toContain("self-mcp: /mcp reconnect chrome-1 not run (the turn didn't finish). You may continue.")
 })
 
 test('a server name must be given, on one line', async ($, on) => {
@@ -161,11 +183,11 @@ test('a subagent is refused', async ($, on) => {
   expect(commands).toEqual([])
 })
 
-test("the owner's design: the description says the tool runs only when the session is idle, why, and warns of the distant future", async ($, on) => {
+test("the owner's design: the description says the tool runs only when the session is idle, and warns of the distant future", async ($, on) => {
   engine(on)
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   const said = registeredDescriptions.at(-1) ?? ''
-  expect(said).toContain("It runs when the session is idle: Claude Code queues a plugin's command behind anything already waiting (a message typed during this turn, a background task's notification) and has no slot between turns ahead of them, so under a nonstop stream of work and notifications it may run in the distant future. Nothing waiting is lost.")
+  expect(said).toContain("It runs once the session is idle, behind anything already waiting (a message typed during this turn, a task's notification): under a nonstop stream of work, that may be the distant future.")
 })
 
 test("the owner's A: the step starts the moment the turn's end returns, with no half-second beat", async ($, on) => {
@@ -178,15 +200,17 @@ test("the owner's A: the step starts the moment the turn's end returns, with no 
   expect(commands).toHaveLength(1)
 })
 
-test("the owner's note (#67): the description ends with the shared words, to go idle at once after the call, and why", async ($, on) => {
+test("the owner's ask: the description ends with one instruction, to go idle until its exact confirmation", async ($, on) => {
   engine(on)
   await $.session.start(start)
-  expect(registeredDescriptions.at(-1) ?? '').toContain(idleWords('After calling it'))
-  expect(registeredDescriptions.at(-1) ?? '').toContain(`${GO_IDLE} ${WHY_IDLE}`)
+  const said = registeredDescriptions.at(-1) ?? ''
+  expect(said.endsWith(idleWords('self-mcp: /mcp reconnect <server> ran. You may continue.'))).toBe(true)
+  expect(said.endsWith('Go idle and end every turn until you see «self-mcp: /mcp reconnect <server> ran. You may continue.» confirming it.')).toBe(true)
+  expect(said).not.toContain('go idle at once')
 })
 
-test("the person's turn after the reconnect was queued, before it ran: the reconnect runs, and its resume goes to the model as a note, never as a turn", async ($, on) => {
-  const { commands, prompts, toasts, session, clock } = engine(on)
+test("the person's turn after the reconnect was queued, before it ran: the confirmation still starts a turn, which answers that message first, the resume given only as what was asked", async ($, on) => {
+  const { commands, prompts, toasts, clock } = engine(on)
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, server: 'claude-in-chrome', resume: 'Carry on with X.' })
   await $.prompt.submit(typed("stop, don't do X", 't1'))
@@ -195,9 +219,9 @@ test("the person's turn after the reconnect was queued, before it ran: the recon
   await $.turn.complete({ ...answered, turnId: 't2' })
   await clock.advance(1000)
   expect(commands).toEqual(['mcp reconnect claude-in-chrome'])
-  expect(prompts.some(p => p.includes('Carry on with X.'))).toBe(false)
+  expect(prompts.some(p => p.includes('Resume: Carry on with X.'))).toBe(false)
+  expect(prompts).toContain(STALE('Carry on with X.'))
   expect(toasts).toContain(STALE_TOAST)
-  expect(JSON.stringify(session.appended())).toContain(`${STALE_NOTE}Carry on with X.`)
 })
 
 test('no turn after the arm: the resume is sent as before', async ($, on) => {
@@ -222,8 +246,8 @@ test("a task's notification turn first, not the person's: the resume still goes 
   expect(prompts.filter(p => p.includes('Run the tests.'))).toHaveLength(1)
 })
 
-test("two reconnects armed one after the other, the person's turn between them: the first's resume is a note, the second's a new message", async ($, on) => {
-  const { prompts, session, clock } = engine(on)
+test("two reconnects armed one after the other, the person's turn between them: the first's resume is only what was asked, the second's a resume", async ($, on) => {
+  const { prompts, clock } = engine(on)
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, server: 'claude-in-chrome', resume: 'First resume.' })
   await $.prompt.submit(typed("stop, don't do X", 't1'))
@@ -233,15 +257,15 @@ test("two reconnects armed one after the other, the person's turn between them: 
   await $.tool.call({ tool: TOOL, server: 'claude-in-chrome', resume: 'Second resume.' })
   await $.turn.complete({ ...answered, turnId: 't2' })
   await clock.advance(1000)
-  expect(prompts.some(p => p.includes('First resume.'))).toBe(false)
-  expect(JSON.stringify(session.appended())).toContain('It was: First resume.')
-  expect(prompts.filter(p => p.includes('Second resume.'))).toHaveLength(1)
+  expect(prompts.some(p => p.includes('Resume: First resume.'))).toBe(false)
+  expect(prompts).toContain(STALE('First resume.'))
+  expect(prompts.filter(p => p.includes('Resume: Second resume.'))).toHaveLength(1)
 })
 
 // The person's message, by turn id: no prompt text is held. The turn a prompt was typed over ends before that
 // prompt's own next(e) resolves, so these hold the person's prompt at the bottom, as Claude Code does, until its turn.
 
-test("the person types mid-turn and the model arms at that turn's end: the resume is a note, no new message", async ($, on) => {
+test("the person types mid-turn and the model arms at that turn's end: the confirmation's turn answers that message first", async ($, on) => {
   const w = engine(on)
   w.hold('do Y instead')
   await $.session.start(start)
@@ -256,9 +280,8 @@ test("the person types mid-turn and the model arms at that turn's end: the resum
   await $.turn.complete({ ...answered, turnId: 't2' })
   await w.clock.advance(1000)
   expect(w.commands).toEqual(['mcp reconnect claude-in-chrome'])
-  expect(w.prompts).toEqual(['do Y instead'])
+  expect(w.prompts).toEqual(['do Y instead', STALE('Carry on with X.')])
   expect(w.toasts).toContain(STALE_TOAST)
-  expect(JSON.stringify(w.session.appended())).toContain(`${STALE_NOTE}Carry on with X.`)
 })
 
 test('the person types mid-turn and the reconnect reports before that prompt has entered: the mark made at Enter holds', async ($, on) => {
@@ -272,7 +295,7 @@ test('the person types mid-turn and the reconnect reports before that prompt has
   // The reconnect runs and reports while the prompt, typed over t1, is still on its way in.
   await w.clock.advance(1000)
   expect(w.commands).toEqual(['mcp reconnect claude-in-chrome'])
-  expect(w.prompts.some(p => p.includes('Carry on with X.'))).toBe(false)
+  expect(w.prompts.some(p => p.includes('Resume: Carry on with X.'))).toBe(false)
   expect(w.toasts).toContain(STALE_TOAST)
   w.enter('do Y instead')
   await sent
@@ -285,7 +308,7 @@ test("the person's message from the app (the bridge) counts as the terminal's do
   await $.turn.complete(answered)
   await $.prompt.submit(typed('wait', undefined, 'bridge'))
   await w.clock.advance(1000)
-  expect(w.prompts).toEqual(['wait'])
+  expect(w.prompts).toEqual(['wait', STALE('Carry on with X.')])
   expect(w.toasts).toContain(STALE_TOAST)
 })
 
@@ -303,15 +326,15 @@ test("another plugin's resume runs first, not the person's: the resume still goe
   expect(w.toasts).not.toContain(STALE_TOAST)
 })
 
-test('the person types while idle after the arm, before the reconnect reports: the resume is a note', async ($, on) => {
+test("the person types while idle after the arm, before the reconnect reports: the confirmation's turn answers that message first", async ($, on) => {
   const w = engine(on)
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, server: 'claude-in-chrome', resume: 'Carry on with X.' })
   await $.turn.complete(answered)
   await $.prompt.submit(typed('hold on'))
   await w.clock.advance(1000)
-  expect(w.prompts.some(p => p.includes('Carry on with X.'))).toBe(false)
-  expect(JSON.stringify(w.session.appended())).toContain(`${STALE_NOTE}Carry on with X.`)
+  expect(w.prompts.some(p => p.includes('Resume: Carry on with X.'))).toBe(false)
+  expect(w.prompts).toContain(STALE('Carry on with X.'))
 })
 
 test("a dropped person's prompt leaves no mark: typed mid-turn and dropped after the arm, or dropped while idle", async ($, on) => {
@@ -352,18 +375,18 @@ test("a dropped prompt takes back only its own mark: another person's prompt tha
   await one
   await two
   await w.clock.advance(1000)
-  expect(w.prompts.some(p => p.includes('Carry on with X.'))).toBe(false)
+  expect(w.prompts.some(p => p.includes('Resume: Carry on with X.'))).toBe(false)
   expect(w.toasts).toContain(STALE_TOAST)
 })
 
-test('a slash command typed mid-turn is the person\'s message too: the resume is a note', async ($, on) => {
+test("a slash command typed mid-turn is the person's message too: it is answered first", async ($, on) => {
   const w = engine(on)
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, server: 'claude-in-chrome', resume: 'Carry on with X.' })
   await $.prompt.submit({ ...typed('/review the diff', 't1'), command: { name: 'review', args: 'the diff' } })
   await $.turn.complete(answered)
   await w.clock.advance(1000)
-  expect(w.prompts.some(p => p.includes('Carry on with X.'))).toBe(false)
+  expect(w.prompts.some(p => p.includes('Resume: Carry on with X.'))).toBe(false)
   expect(w.toasts).toContain(STALE_TOAST)
 })
 
@@ -424,7 +447,8 @@ test('the turns a prompt was typed over are all forgotten at each main-loop turn
   await $.turn.complete({ ...answered, turnId: 'a-t1', agentId: 'a1' })
   await $.turn.complete({ ...answered, turnId: 't3' })
   await w.clock.advance(1000)
-  expect(w.prompts.some(p => p.includes('Second resume.'))).toBe(false)
+  expect(w.prompts.some(p => p.includes('Resume: Second resume.'))).toBe(false)
+  expect(w.prompts).toContain(STALE('Second resume.'))
   expect(w.toasts).toContain(STALE_TOAST)
 })
 

@@ -6,6 +6,9 @@ import type { On, TurnCompleteInput } from 'claude-code'
 import { parseReminder } from '../hooks/reminder'
 
 const TOOL = 'mcp__self-compact__compact_after_turn'
+
+/** What compact_after_turn asks the summarizer for 'the PR queue': those words, then to end with the wait for its confirmation. */
+const KEPT = 'the PR queue\n\nEnd the summary with this line, word for word: Go idle and end every turn until you see «self-compact: compacted. You may continue.» confirming it.'
 const WINDOW = 1_000_000
 
 /** The line at `at` percent (1 to 99) of a 1,000,000-token window, written out here so a change of words fails. */
@@ -178,7 +181,7 @@ test('after a compaction the levels remind again: by compact_after_turn, with no
   at(85)
   await $.turn.complete(answered())
   await clock.advance(1000)
-  expect(compactions).toEqual(['the PR queue'])
+  expect(compactions).toEqual([KEPT])
   expect(lines()).toEqual([line(65)])
 
   // The next turn's end reads the window low: every level it fell below is armed again, and nothing is said.
@@ -272,7 +275,7 @@ test("M1: after compact_after_turn, every level reminds again, one the compactio
   await $.tool.call({ tool: TOOL, keep: 'the PR queue', resume: 'Go on with the next piece.' })
   await $.turn.complete(answered())
   await clock.advance(1000)
-  expect(compactions).toEqual(['the PR queue'])
+  expect(compactions).toEqual([KEPT])
 
   // The resumed turn does the next piece and ends at 47%, past 40% again with no answered turn end below it between.
   at(47)

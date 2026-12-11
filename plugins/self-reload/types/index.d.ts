@@ -1,6 +1,6 @@
 /**
- * A reload the session asked for, waiting for its turn to end: the message it resumes with once the
- * plugins have reloaded (absent: it waits for the next message).
+ * A reload the session asked for, waiting for its turn to end: the text that follows its confirmation once the
+ * plugins have reloaded (absent: the confirmation alone).
  */
 export type Queued = { resume?: string }
 
@@ -11,7 +11,8 @@ export type Queued = { resume?: string }
 export type Pending = Queued & {
   at: number
   /**
-   * The person's message came after the reload was queued: its resume goes to the model as a note, never as a turn.
+   * The person's message came after the reload was queued: the report says to answer it first, and gives the resume
+   * only as what it was, never as the next step.
    * A mark alone: nothing of the message is kept.
    */
   turnSince?: true
@@ -20,6 +21,11 @@ export type Pending = Queued & {
    * was dropped at the session end: the module that reports the reload tells the model so.
    */
   dropped?: 'clear' | 'resume'
+  /**
+   * A /clear or a /resume ran before the reload reported: the conversation held now never asked for it, so the report
+   * starts no turn there (notes alone).
+   */
+  moved?: true
 }
 
 /**

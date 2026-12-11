@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { GO_IDLE, idleWords, WHY_IDLE } from '../hooks/at-idle'
+import { idleWords, WHY_IDLE } from '../hooks/at-idle'
 import {
   accountFolders,
   accountMatch,
@@ -46,6 +46,7 @@ import {
   profileAccountsOf,
   profileCandidates,
   psArgv,
+  RECONNECTED,
   reconnectsWithin,
   type SessionSignIn,
   silentSetting,
@@ -174,9 +175,13 @@ type World = {
    * or one that never answers.
    */
   alsoRun?: 'launched' | 'first-only' | 'gone' | 'gone-after-first' | 'windowless' | 'mismatch' | 'fails' | 'hangs'
+  /** Claude Code refuses the reconnect's command (nothing beneath serves it); left out, it runs. */
+  reconnectRefused?: boolean
+  /** Why Claude Code drops a prompt the plugin submits; left out, it enters. */
+  promptDropped?: string
 }
 
-const ANSWERED = { answer: 'done', durationMs: 1, turnId: 't1', isAborted: false, reason: 'answer' } as const
+const ANSWERED ={ answer: 'done', durationMs: 1, turnId: 't1', isAborted: false, reason: 'answer' } as const
 const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
 
 /** The arguments a Windows start script passes Chrome: its `$arguments` literal, unquoted. */
@@ -375,13 +380,16 @@ function engine(on: On, world: World = {}) {
     return failed(`no such command: ${argv[0]}`, 127)
   })
   on('prompt.submit', (_, e) => {
+    const isPerson = e.origin.kind === 'composer' || e.origin.kind === 'bridge'
+    if (!isPerson && world.promptDropped !== undefined) return { drop: world.promptDropped }
     prompts.push(e.text)
     return { text: e.text }
   })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: 'done' }))
-  on('command.run', (_, e) => {
+  on('command.run', (_, e, next) => {
     commands.push(`${e.command} ${e.args}`)
+    if (world.reconnectRefused === true) return next(e)
     return {}
   })
   return { scripts, starts, alsos, releases, argvs, reads, stats, existed, lists, commands, prompts, toasts, described, store, clock, session, macLock: () => macLockThere, identityAsks: () => asks }
@@ -430,8 +438,15 @@ async function ensure($: Engine, input: Record<string, unknown> = {}): Promise<s
 /** Whether anything the plugin ran could quit, kill or restart a process. */
 const killsAnything = (scripts: readonly string[], argvs: readonly string[][]) => [...scripts, ...argvs.map(a => a.join(' '))].some(text => KILLS.test(text))
 
+/** The answer's line for a queued reconnect: what is queued, and the exact confirmation to wait for. */
+const QUEUED_LINE = `Queued: /mcp reconnect claude-in-chrome after this turn. Go idle until «${RECONNECTED}».`
+/** That line, as a whole line of an answer. */
+const QUEUED = /^Queued: \/mcp reconnect claude-in-chrome after this turn\. Go idle until «self-chrome: \/mcp reconnect claude-in-chrome ran\. You may continue\.»\.$/m
+/** The confirmation's turn once the reconnect has run, with no output from /mcp and one of its tools listed. */
+const RAN = `${RECONNECTED} Claude Code's own line above says whether it reconnected. 1 of its tools is listed now.`
+
 /** A browser of the person's, as the answer's pure tests give it. */
-const browser = (pid: number, flag: boolean, more: Partial<{ profile: string; namesProfile: boolean; background: boolean }> = {}) => ({ pid, flag, namesProfile: false, background: false, ...more })
+const browser =(pid: number, flag: boolean, more: Partial<{ profile: string; namesProfile: boolean; background: boolean }> = {}) => ({ pid, flag, namesProfile: false, background: false, ...more })
 
 // ---------------------------------------------------------------------------------------------
 // The flag: the setting and the environment variable.
@@ -458,9 +473,9 @@ test("not running, opted in by the variable, no profile named: Chrome starts wit
   expect(said).toMatch(/^Chrome: not running\.$/m)
   expect(said).toMatch(/^Flag: on: the silentDebugger setting is auto, and CLAUDE_CHROME_SILENT_DEBUGGER turns it on\.$/m)
   expect(said).toContain(`Did: started Chrome, with the profile folder "Profile 3" (its Google account has the email of Claude Code's account), --restore-last-session and ${FLAG}. It runs as PID 4321, and the flag took.`)
-  expect(said).toMatch(/^Reconnect: \/mcp reconnect claude-in-chrome runs once this turn ends/m)
-  // #67: the answer that says the reconnect is queued says what to do now in the shared words.
-  expect(said).toContain(`Reconnect: /mcp reconnect claude-in-chrome runs once this turn ends, so ${GO_IDLE} ${WHY_IDLE} Then the session `)
+  // The queued reconnect is one line: what is queued, and the exact confirmation to wait for.
+  expect(said).toMatch(/^Queued: \/mcp reconnect claude-in-chrome after this turn\. Go idle until «self-chrome: \/mcp reconnect claude-in-chrome ran\. You may continue\.»\.$/m)
+  expect(said).not.toContain(WHY_IDLE)
   expect(said).toMatch(/^Left for the person: nothing\.$/m)
   // The start: one short launch, then a look of its own, on the folder whose Google account has Claude Code's email.
   expect(starts).toHaveLength(1)
@@ -1112,7 +1127,7 @@ for (const c of RUNNING_CASES) {
     expect(lines[1]).toBe(c.line)
     expect(fakes.starts).toEqual([])
     expect(fakes.scripts).toHaveLength(1)
-    expect(said).toMatch(/^Reconnect: \/mcp reconnect claude-in-chrome runs once this turn ends/m)
+    expect(said).toMatch(QUEUED)
     heldToFolders(said, fakes)
   })
 }
@@ -1367,12 +1382,13 @@ test('a chromePath setting with [, ] or a backtick runs nothing: PowerShell woul
 // The reconnect.
 
 test("the reconnect is queued whenever Chrome runs, though Claude in Chrome's tools are listed nowhere (a server that dropped lists none)", async ($, on) => {
-  const { commands, clock } = engine(on, { running: [{ pid: 777, cmd: `"${CHROME}"` }], tools: ['Bash'] })
+  const { commands, prompts, clock } = engine(on, { running: [{ pid: 777, cmd: `"${CHROME}"` }], tools: ['Bash'] })
   await $.session.start(START)
-  expect(await ensure($)).toMatch(/^Reconnect: \/mcp reconnect claude-in-chrome runs once this turn ends/m)
+  expect(await ensure($)).toMatch(QUEUED)
   await $.turn.complete(ANSWERED)
   await clock.advance(1000)
   expect(commands).toEqual(['mcp reconnect claude-in-chrome'])
+  expect(prompts).toEqual([`${RECONNECTED} Claude Code's own line above says whether it reconnected. None of its tools are listed now.`])
 })
 
 test('reconnect false queues nothing', async ($, on) => {
@@ -1388,7 +1404,7 @@ test('at most 3 reconnects in 10 minutes: the fourth says to ask the person, and
   const { commands, clock } = engine(on, { running: [{ pid: 777, cmd: `"${CHROME}"` }] })
   await $.session.start(START)
   for (let i = 1; i <= 3; i += 1) {
-    expect(await ensure($, { resume: 'Try the tab again.' })).toMatch(/^Reconnect: \/mcp reconnect/m)
+    expect(await ensure($, { resume: 'Try the tab again.' })).toMatch(QUEUED)
     await $.turn.complete({ ...ANSWERED, turnId: `t${i}` })
     await clock.advance(MINUTE)
   }
@@ -1400,7 +1416,7 @@ test('at most 3 reconnects in 10 minutes: the fourth says to ask the person, and
   await clock.advance(MINUTE)
   expect(commands).toHaveLength(3)
   await clock.advance(10 * MINUTE)
-  expect(await ensure($)).toMatch(/^Reconnect: \/mcp reconnect/m)
+  expect(await ensure($)).toMatch(QUEUED)
 })
 
 test('two calls in one turn queue one reconnect, counted once, with the last resume', async ($, on) => {
@@ -1411,10 +1427,9 @@ test('two calls in one turn queue one reconnect, counted once, with the last res
   await $.turn.complete(ANSWERED)
   await clock.advance(1000)
   expect(commands).toEqual(['mcp reconnect claude-in-chrome'])
-  expect(prompts).toHaveLength(1)
-  expect(prompts[0]).toMatch(/Resume: Second\.$/)
+  expect(prompts).toEqual([`${RAN} Resume: Second.`])
   for (let i = 2; i <= 3; i += 1) {
-    expect(await ensure($)).toMatch(/^Reconnect: \/mcp reconnect/m)
+    expect(await ensure($)).toMatch(QUEUED)
     await $.turn.complete({ ...ANSWERED, turnId: `t${i}` })
   }
 })
@@ -1428,27 +1443,54 @@ test("the reconnect's count that can't be written queues nothing, and says so", 
   expect(commands).toEqual([])
 })
 
-test('with resume, the session resumes once the reconnect has run, saying how many of its tools are listed', async ($, on) => {
+test('with resume, the next turn starts with the confirmation, how many of its tools are listed, then the resume', async ($, on) => {
   const { commands, prompts, clock } = engine(on, { running: [{ pid: 777, cmd: `"${CHROME}"` }] })
   await $.session.start(START)
-  expect(await ensure($, { resume: ' Take the screenshot again. ' })).toMatch(/Then the session resumes with: Take the screenshot again\.$/m)
+  // The resume isn't said back: the answer's reconnect line names only what is queued and the confirmation.
+  const said = await ensure($, { resume: ' Take the screenshot again. ' })
+  expect(said.split('\n')).toContain(QUEUED_LINE)
+  expect(said).not.toContain('Take the screenshot again.')
   await $.turn.complete(ANSWERED)
   await clock.advance(1000)
   expect(commands).toEqual(['mcp reconnect claude-in-chrome'])
-  expect(prompts).toEqual(["Claude in Chrome reconnect ran: Claude Code's own line above says whether it reconnected. 1 of its tools is listed now. Resume: Take the screenshot again."])
+  expect(prompts).toEqual([
+    "self-chrome: /mcp reconnect claude-in-chrome ran. You may continue. Claude Code's own line above says whether it reconnected. 1 of its tools is listed now. Resume: Take the screenshot again.",
+  ])
 })
 
-test('without resume, the model is told on its next turn', async ($, on) => {
+test('without resume, the confirmation still starts a turn of its own', async ($, on) => {
   const { prompts, session, clock } = engine(on, { running: [{ pid: 777, cmd: `"${CHROME}"` }] })
   await $.session.start(START)
-  expect(await ensure($)).toMatch(/Then the session waits for the next message$/m)
+  expect(await ensure($)).toMatch(QUEUED)
+  await $.turn.complete(ANSWERED)
+  await clock.advance(1000)
+  expect(prompts).toEqual([RAN])
+  expect(session.appended()).toEqual([])
+})
+
+test('a reconnect Claude Code refuses starts a turn with its not-done line, the resume after it', async ($, on) => {
+  const { prompts, toasts, clock } = engine(on, { running: [{ pid: 777, cmd: `"${CHROME}"` }], reconnectRefused: true })
+  await $.session.start(START)
+  await ensure($, { resume: 'Try the tab again.' })
+  await $.turn.complete(ANSWERED)
+  await clock.advance(1000)
+  expect(toasts.some(t => t.startsWith("Claude in Chrome reconnect didn't run:"))).toBe(true)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-chrome: \/mcp reconnect claude-in-chrome not run \(.+\)\. You may continue\. Resume: Try the tab again\.$/)
+})
+
+test('a turn the engine drops leaves the same words as a note', async ($, on) => {
+  const { prompts, toasts, session, clock } = engine(on, { running: [{ pid: 777, cmd: `"${CHROME}"` }], promptDropped: 'a Stop hook blocked it' })
+  await $.session.start(START)
+  await ensure($, { resume: 'Try the tab again.' })
   await $.turn.complete(ANSWERED)
   await clock.advance(1000)
   expect(prompts).toEqual([])
-  expect(JSON.stringify(session.appended())).toContain('Claude in Chrome reconnect ran')
+  expect(toasts).toContain('Not sent as a new turn: a Stop hook blocked it. The model reads it as a note on its next turn.')
+  expect(JSON.stringify(session.appended())).toContain(JSON.stringify(`${RAN} Resume: Try the tab again.`))
 })
 
-test("the person's message after the reconnect was queued: its resume goes to the model as a note, never as a turn", async ($, on) => {
+test("the person's message after the reconnect was queued: the confirmation's turn says to answer it first, the resume only as asked", async ($, on) => {
   const { commands, prompts, toasts, session, clock } = engine(on, { running: [{ pid: 777, cmd: `"${CHROME}"` }] })
   await $.session.start(START)
   await ensure($, { resume: 'Carry on with X.' })
@@ -1458,19 +1500,24 @@ test("the person's message after the reconnect was queued: its resume goes to th
   await $.turn.complete({ ...ANSWERED, turnId: 't2' })
   await clock.advance(1000)
   expect(commands).toEqual(['mcp reconnect claude-in-chrome'])
-  expect(prompts.some(p => p.includes('Carry on with X.'))).toBe(false)
-  expect(toasts).toContain('Resume not sent: your message came after the reconnect was queued, so the model has it as a note.')
-  expect(JSON.stringify(session.appended())).toContain("its resume wasn't sent as a new message. It was: Carry on with X.")
+  // The session idled on the person's message, waiting: the confirmation still starts a turn, never under `Resume:`.
+  expect(prompts).toContain(`${RAN} The person's message came after the reconnect was queued: answer it first. The resume you gave was: Carry on with X.`)
+  expect(prompts.some(p => p.includes('Resume: Carry on with X.'))).toBe(false)
+  expect(toasts).toContain('Your message came after the reconnect was queued, so the model answers it before the resume.')
+  expect(session.appended()).toEqual([])
 })
 
-test('an interrupted turn cancels the reconnect', async ($, on) => {
-  const { commands, toasts, clock } = engine(on, { running: [{ pid: 777, cmd: `"${CHROME}"` }] })
+test('an interrupted turn cancels the reconnect, and its not-done line goes as a note, never a turn', async ($, on) => {
+  const { commands, prompts, toasts, session, clock } = engine(on, { running: [{ pid: 777, cmd: `"${CHROME}"` }] })
   await $.session.start(START)
-  await ensure($)
+  await ensure($, { resume: 'Go on.' })
   await $.turn.complete({ ...ANSWERED, isAborted: true, reason: 'aborted' })
   await clock.advance(1000)
   expect(commands).toEqual([])
   expect(toasts.some(t => /cancelled/.test(t))).toBe(true)
+  expect(prompts).toEqual([])
+  expect(JSON.stringify(session.appended())).toContain(JSON.stringify("self-chrome: /mcp reconnect claude-in-chrome not run (the turn didn't finish). You may continue."))
+  expect(JSON.stringify(session.appended())).not.toContain('Go on.')
 })
 
 test('a subagent is refused, and nothing runs', async ($, on) => {
@@ -1483,14 +1530,16 @@ test('a subagent is refused, and nothing runs', async ($, on) => {
   expect(commands).toEqual([])
 })
 
-test('the description says it never quits Chrome, to end the turn once the reconnect is queued, and to ask the person when told', async ($, on) => {
+test('the description says it never quits Chrome, to go idle until the confirmation once the reconnect is queued, and to ask the person when told', async ($, on) => {
   const { described } = engine(on)
   await $.session.start(START)
   const said = described.at(-1) ?? ''
   expect(said).toContain("It never quits, kills or restarts Chrome, which would close every session's tabs and tab groups")
-  // #67: the shared words of every tool that queues for the idle moment.
-  expect(said).toContain(idleWords('When it says the reconnect is queued'))
-  expect(said).toContain(`${GO_IDLE} ${WHY_IDLE}`)
+  // The one instruction every self tool that queues for the idle moment ends with, naming its confirmation.
+  expect(said.endsWith(`When it answers that the reconnect is queued: ${idleWords(RECONNECTED)}`)).toBe(true)
+  expect(said).toContain('Go idle and end every turn until you see «self-chrome: /mcp reconnect claude-in-chrome ran. You may continue.» confirming it.')
+  expect(said).not.toContain('go idle at once')
+  expect(said).not.toContain(WHY_IDLE)
   expect(said).toContain("When it says to ask the person, ask them; don't call it again.")
 })
 
@@ -1548,13 +1597,12 @@ test('a platform Claude Code leaves unsaid, with OS=Windows_NT, is Windows', asy
 /** The fakes' profile folders with one more, the one alsoOpen names first. */
 const PROFILES = ['Default', 'Profile 3', 'Profile 4']
 const ALSO = { alsoOpen: ['Profile 4', 'Default'] }
-const RECONNECT_QUEUED = `Reconnect: /mcp reconnect claude-in-chrome runs once this turn ends, so ${GO_IDLE} ${WHY_IDLE} Then the session waits for the next message`
 /** The answer of a start on the account match's folder, flag off, with nothing more: the same with alsoOpen unset or empty. */
 const TODAY = [
   'Chrome: not running.',
   "Flag: off: the silentDebugger setting is auto, and CLAUDE_CHROME_SILENT_DEBUGGER doesn't turn it on (1, true or on would).",
   STARTED_ON_3,
-  RECONNECT_QUEUED,
+  QUEUED_LINE,
   'Left for the person: nothing.',
 ].join('\n')
 /** A Preferences file the plugin asked about, by its profile folder's name. */

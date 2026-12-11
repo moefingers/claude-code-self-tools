@@ -7,7 +7,7 @@ Lets a session compact its own conversation at the break between two pieces of w
 `compact_after_turn` (Claude sees `mcp__self-compact__compact_after_turn`):
 
 - `keep` (required): what the summary must hold on to, such as open threads, decisions and where the session's notes are. It works like the text you type after `/compact`.
-- `resume` (optional): the message that starts the session's next turn once it has compacted, naming the next piece of work and where its details are.
+- `resume` (optional): the next piece of work and where its details are; it follows the confirmation in the same message.
 
 `compact_reminder` (Claude sees `mcp__self-compact__compact_reminder`; it sits behind ToolSearch, its name listed) sets this conversation's own [compact reminder](#compact-reminder) levels, or says where they stand:
 
@@ -20,11 +20,12 @@ It answers at once and queues nothing, and a toast says what the levels are now 
 
 - **The compaction runs as the turn ends.** Claude Code can't compact while a turn is running, so the call queues it. By default (`when: "between-turns"`) it compacts from the turn's end itself, ahead of anything queued meanwhile (a message you typed, a background task's notification), which then runs on the compacted conversation; nothing is lost. If a queued turn has started by then, it compacts at that turn's end.
 - **Or once the session is idle** (`when: "idle"`): half a second after a turn ends, and only if no turn has started by then, so anything queued goes first. Under a steady stream of work and notifications that can be a long way off.
-- **Claude goes idle after the call.** The description ends with the words every self tool that queues for the idle moment ends with (`hooks/at-idle.ts`, the same in each): go idle at once (end the turn), and do nothing more until it has run; then carry on in the turn that follows it, started by its resume message when it sends one, else by the next message. What it queues runs only once the turn has ended and the session is idle, so anything done meanwhile pushes it back.
+- **Claude idles until the confirmation.** The description ends with one instruction (`hooks/at-idle.ts`, the same words in every self tool that queues for the idle moment): "Go idle and end every turn until you see «self-compact: compacted. You may continue.» confirming it." The call's answer is one line naming what is queued and that exact confirmation: `Queued: compaction as this turn ends. Go idle until «self-compact: compacted. You may continue.»` (or `once the session is idle after this turn`, with `when: "idle"`).
+- **The summary keeps the wait.** The summarizer is asked to end the summary with that same instruction, word for word, after what `keep` asks for. So when something reaches the compacted conversation before the confirmation does (a message queued during the turn, which `between-turns` runs on the compacted conversation), Claude still waits for it.
+- **Every path ends with a message Claude can match.** Once compacted, the session sends itself the confirmation as a new turn, `self-compact: compacted. You may continue.`, with `Resume: <resume>` after it when one was given. If Claude Code skips the compaction, the not-done line takes its place, the resume after it: `self-compact: not compacted (skipped: <why>). You may continue.`. A line the engine drops waits as a note for the next message.
 - **Only compacting can run between turns.** Claude Code queues a plugin's command (`/exit`, `/clear`, `/resume`, `/reload-plugins`, `/mcp`, `/rename`) behind anything waiting, at the lowest priority, so the other `_after_turn` tools run when the session is idle, and say so.
-- **With `resume`, the session carries on.** Once compacted, it sends itself the `resume` message, which starts a new turn. If Claude Code skips the compaction, the message is still sent and says so. Without `resume`, the session waits for your next message.
-- **One resume per compaction.** A resumed turn compacts again only if it calls the tool again.
-- **An interrupted turn cancels it**, with a notice.
+- **One confirmation per compaction.** A resumed turn compacts again only if it calls the tool again.
+- **An interrupted turn cancels it**, with a notice, and `self-compact: not compacted (the turn didn't finish). You may continue.` goes to Claude as a note with your next message, never as a turn of its own: the interrupt is your stop.
 - **Subagents can't use it.** A subagent compacts on its own near its context limit; one that calls the tool is told to finish its piece and return its result instead.
 
 ## Compact reminder

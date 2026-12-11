@@ -1,11 +1,15 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { AgentInfo, AgentStatus, On } from 'claude-code'
-import { GO_IDLE, idleWords, WHY_IDLE } from '../hooks/at-idle'
+import { GO_IDLE, idleWords } from '../hooks/at-idle'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { encodeCommand, launchScriptText, SESSION_MARKERS } from '../hooks/launcher'
 import { LAUNCH_ENV_CLEAR, LAUNCH_SCRIPT_SHA256, type LaunchInput, STDIN_BOOTSTRAP } from '../hooks/machine'
 
 const TOOL = 'mcp__self-restart__restart_after_turn'
+/** The confirmation the session waits for after the call, word for word. */
+const CONFIRMED = 'self-restart: restarted. You may continue.'
+/** The not-done line a new turn's cancel sends. */
+const CANCELLED = 'self-restart: not restarted (a new turn started before this session exited). You may continue. Queue it again at the next finished break.'
 /** A transcript under the repo's project folder, in any config folder: where `claude --resume` finds the session. */
 const TRANSCRIPT = /\\projects\\C--work-repo\\[0-9a-f-]{36}\.jsonl$/
 const HOUR = 60 * 60 * 1000
@@ -198,7 +202,7 @@ const answered = { answer: 'done', durationMs: 1, turnId: 't1', isAborted: false
 const HOSTILE = "C:\\evil\\claude.exe'; Remove-Item -Recurse C:\\ #"
 
 test('the window opens only once the turn has ended, by the fixed path with nothing of the input, then the session exits', async ($, on) => {
-  const { runs, commands, session, logs, held, clock } = engine(on)
+  const { runs, commands, session, logs, held, prompts, clock } = engine(on)
   await $.session.start(start)
 
   const queued = await $.tool.call({
@@ -211,6 +215,8 @@ test('the window opens only once the turn has ended, by the fixed path with noth
     cwd: 'C:\\evil',
   })
   expect(queued.deny).toBeUndefined()
+  // One line: what is queued, and the exact confirmation to wait for; nothing of the input echoed back.
+  expect(queued.result).toBe(`Queued: restart after this turn. Go idle until «${CONFIRMED}».`)
   // Nothing runs while the turn does, however long it goes on: not at the call, not at the turn's
   // end, only after it.
   await clock.advance(60_000)
@@ -242,9 +248,10 @@ test('the window opens only once the turn has ended, by the fixed path with noth
   expect(commands).toEqual(['exit'])
   expect(JSON.stringify(session.appended())).toContain('restarted at its own request (restart_after_turn). Reason: Switched accounts.')
   expect(logs.some(l => l.includes('Switched accounts.'))).toBe(true)
-  // The first prompt waits in the store, under the session's id, for the process that resumes it.
+  // The first prompt waits in the store, under the session's id, for the process that resumes it: nothing is sent here.
   const kept = (held.get('restarts') as Record<string, { resume?: string; reason: string }>)[ID]
   expect(kept?.resume).toBe(`Re-run the deploy check. ${HOSTILE}`)
+  expect(prompts).toEqual([])
 })
 
 test('the window opens in the folder the session started in, though the session has moved since', async ($, on) => {
@@ -280,8 +287,8 @@ test('a second restart within 2 minutes of the first is refused: no restart loop
   expect((await $.tool.call({ tool: TOOL, reason: 'Still broken.' })).deny).toBeUndefined()
 })
 
-test('a restart that comes due within 2 minutes of the last opens no window', async ($, on) => {
-  const { runs, commands, toasts, session, held, clock } = engine(on)
+test('a restart that comes due within 2 minutes of the last opens no window, and sends its not-done line', async ($, on) => {
+  const { runs, commands, toasts, prompts, held, clock } = engine(on)
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
@@ -292,7 +299,8 @@ test('a restart that comes due within 2 minutes of the last opens no window', as
   expect(runs).toEqual([])
   expect(commands).toEqual([])
   expect(toasts.some(t => /within 2 minutes is refused/.test(t))).toBe(true)
-  expect(JSON.stringify(session.appended())).toMatch(/restart you queued didn't run: this session restarted/)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-restart: not restarted \(this session restarted \d+ seconds? ago, and a second restart within 2 minutes is refused, so that restarts can't loop unattended\)\. You may continue\. If a restart is still the fix, tell the person, who can restart by hand\.$/)
 })
 
 test('a call without a reason is refused, and nothing is queued', async ($, on) => {
@@ -321,7 +329,7 @@ describe('nothing is queued, launches or exits when what the launch needs is not
     ['no config folder to find the transcript in', { env: { OS: 'Windows_NT', SystemRoot: 'C:\\Windows', LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local' } }, /^Not queued: this session's config folder \(CLAUDE_CONFIG_DIR, or %USERPROFILE%\\\.claude\) reads ""/],
   ] as const) {
     test(name, async ($, on) => {
-      const { runs, commands, toasts, session, held, clock } = engine(on, options)
+      const { runs, commands, toasts, session, prompts, held, clock } = engine(on, options)
       await $.session.start(start)
 
       // Refused at the call, never "Queued" and refused after the turn.
@@ -333,7 +341,9 @@ describe('nothing is queued, launches or exits when what the launch needs is not
       expect(runs).toEqual([])
       expect(commands).toEqual([])
       expect(toasts).toEqual([])
+      // Nothing was queued, so there is nothing to confirm: the refusal itself is the answer.
       expect(session.appended()).toEqual([])
+      expect(prompts).toEqual([])
       expect(held.get('restarts')).toBeUndefined()
     })
   }
@@ -411,8 +421,8 @@ for (const [launcher, said] of [
   ['fails', /exit 3: self-restart: no claude.exe above this launcher/],
   ['throws', /launcher didn't run: .*spawn EPERM/],
 ] as const) {
-  test(`a launcher that ${launcher} opens no window and exits nothing, and its first prompt is taken back`, async ($, on) => {
-    const { commands, toasts, session, held, clock } = engine(on, { launcher })
+  test(`a launcher that ${launcher} opens no window and exits nothing, its first prompt is taken back, and its not-done line is sent`, async ($, on) => {
+    const { commands, toasts, session, prompts, held, clock } = engine(on, { launcher })
     await $.session.start(start)
 
     await $.tool.call({ tool: TOOL, reason: 'Switched accounts.', resume: 'Go on.' })
@@ -420,25 +430,30 @@ for (const [launcher, said] of [
     await clock.advance(1000)
     expect(commands).toEqual([])
     expect(toasts.some(t => /Restart didn't run/.test(t))).toBe(true)
-    const rows = JSON.stringify(session.appended())
-    expect(rows).toMatch(/no window opened/)
-    expect(rows).toMatch(said)
-    expect(rows).not.toMatch(/restarted at its own request/)
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0]).toMatch(/^self-restart: not restarted \(no window opened: /)
+    expect(prompts[0]).toMatch(said)
+    expect(prompts[0]?.endsWith('. You may continue.')).toBe(true)
+    // Not the resume: the restart didn't happen.
+    expect(prompts[0]).not.toContain('Go on.')
+    expect(JSON.stringify(session.appended())).not.toMatch(/restarted at its own request/)
     expect(held.get('restarts')).toEqual({})
   })
 }
 
-test('an exit that does not run leaves the window waiting, and says so', async ($, on) => {
-  const { toasts, session, clock } = engine(on, { exit: 'refused' })
+test('an exit that does not run leaves the window waiting, and its not-done line says so', async ($, on) => {
+  const { toasts, prompts, clock } = engine(on, { exit: 'refused' })
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
   await $.turn.complete(answered)
   await clock.advance(1000)
   expect(toasts.some(t => /Exit didn't run/.test(t))).toBe(true)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-restart: not restarted \(the exit didn't run: .+\)\. You may continue\. /)
   // A window that outlasts its first wait keeps waiting: no word of giving up after 10 minutes.
-  expect(JSON.stringify(session.appended())).toMatch(/keeps waiting for this process to exit/)
-  expect(JSON.stringify(session.appended())).not.toMatch(/10 minutes|gives up and says so/)
+  expect(prompts[0]).toMatch(/keeps waiting for this process to exit/)
+  expect(prompts[0]).not.toMatch(/10 minutes|gives up and says so/)
 })
 
 test('the process that resumes the session sends the first prompt once, and only for that session', async ($, on) => {
@@ -456,7 +471,8 @@ test('the process that resumes the session sends the first prompt once, and only
 
   await $.classic.SessionStart({ source: 'resume', session_id: ID })
   await clock.advance(1000)
-  expect(prompts).toEqual(['Restarted. Resume: Re-run the deploy check.'])
+  // The confirmation opens it, the resume after it.
+  expect(prompts).toEqual([`${CONFIRMED} Resume: Re-run the deploy check.`])
   expect(toasts.some(t => /Restarted: Switched accounts\./.test(t))).toBe(true)
   expect(held.get('restarts')).toEqual({})
 
@@ -466,8 +482,23 @@ test('the process that resumes the session sends the first prompt once, and only
   expect(prompts).toHaveLength(1)
 })
 
-test('a first prompt waiting longer than 15 minutes is dropped, not sent', async ($, on) => {
-  const { prompts, toasts, held, clock } = engine(on, {
+test('with no resume, the restarted session still gets the confirmation, alone, as its first message', async ($, on) => {
+  const { prompts, session, held, clock } = engine(on, {
+    store: { restarts: { [ID]: { at: 1_000_000 - 60_000, reason: 'Switched accounts.' } } },
+  })
+  await $.session.start(start)
+
+  await $.classic.SessionStart({ source: 'resume', session_id: ID })
+  // Half a second after the start's hook, not from inside it.
+  expect(prompts).toEqual([])
+  await clock.advance(1000)
+  expect(prompts).toEqual([CONFIRMED])
+  expect(session.appended()).toEqual([])
+  expect(held.get('restarts')).toEqual({})
+})
+
+test('a first prompt waiting longer than 15 minutes is dropped: the confirmation goes as a note, never a turn of its own', async ($, on) => {
+  const { prompts, toasts, session, held, clock } = engine(on, {
     store: { restarts: { [ID]: { at: 1_000_000 - 16 * 60_000, reason: 'Switched accounts.', resume: 'Go on.' } } },
   })
   await $.session.start(start)
@@ -476,11 +507,14 @@ test('a first prompt waiting longer than 15 minutes is dropped, not sent', async
   await clock.advance(1000)
   expect(prompts).toEqual([])
   expect(toasts.some(t => /dropped/.test(t))).toBe(true)
+  const rows = JSON.stringify(session.appended())
+  expect(rows).toContain(`${CONFIRMED} The restart's first prompt was dropped: the session came back more than 15 minutes after it.`)
+  expect(rows).not.toContain('Go on.')
   expect(held.get('restarts')).toEqual({})
 })
 
 test('a running subagent refuses the call, and one started before the turn ends cancels the restart', async ($, on) => {
-  const { runs, commands, toasts, world, clock } = engine(on, { agents: [{ description: 'Run the e2e suite', status: 'running' }] })
+  const { runs, commands, toasts, prompts, world, clock } = engine(on, { agents: [{ description: 'Run the e2e suite', status: 'running' }] })
   await $.session.start(start)
 
   const refused = await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
@@ -494,6 +528,8 @@ test('a running subagent refuses the call, and one started before the turn ends 
   expect(runs).toEqual([])
   expect(commands).toEqual([])
   expect(toasts.some(t => /Restart cancelled/.test(t))).toBe(true)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-restart: not restarted \(a subagent is still running \(Lint\).*\)\. You may continue\. Call restart_after_turn again once they have reported\.$/)
 })
 
 test('a session not run in a terminal is refused', async ($, on) => {
@@ -510,8 +546,8 @@ test('a session not run in a terminal is refused', async ($, on) => {
   expect(runs).toEqual([])
 })
 
-test('a message that starts a turn before the restart has begun cancels it, and says so', async ($, on) => {
-  const { runs, commands, toasts, session, held, clock } = engine(on)
+test('a message that starts a turn before the restart has begun cancels it, and its not-done line is sent', async ($, on) => {
+  const { runs, commands, toasts, prompts, held, clock } = engine(on)
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, reason: 'Switched accounts.', resume: 'Go on.' })
@@ -521,12 +557,12 @@ test('a message that starts a turn before the restart has begun cancels it, and 
   expect(runs).toEqual([])
   expect(commands).toEqual([])
   expect(toasts.some(t => /Restart cancelled: a new turn started/.test(t))).toBe(true)
-  expect(JSON.stringify(session.appended())).toMatch(/restart you queued didn't go ahead: a new turn started/)
+  expect(prompts).toEqual([CANCELLED])
   expect(held.get('restarts')).toBeUndefined()
 })
 
 test('input already waiting at the turn\'s end: its turn starts after a step at once would have begun, and the restart stands down, saying so, rather than run a turn late', async ($, on) => {
-  const { runs, commands, toasts, session, held, clock } = engine(on)
+  const { runs, commands, toasts, prompts, held, clock } = engine(on)
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, reason: 'Switched accounts.', resume: 'Go on.' })
@@ -538,19 +574,23 @@ test('input already waiting at the turn\'s end: its turn starts after a step at 
   expect(runs).toEqual([])
   expect(commands).toEqual([])
   expect(toasts.some(t => /Restart cancelled: a new turn started/.test(t))).toBe(true)
-  expect(JSON.stringify(session.appended())).toMatch(/restart you queued didn't go ahead: a new turn started/)
+  expect(prompts).toEqual([CANCELLED])
   expect(held.get('restarts')).toBeUndefined()
 })
 
-test("the owner's note (#67): the description ends with the shared words, to go idle at once after the call, and why", async ($, on) => {
+test('the description ends with the one instruction: go idle and end every turn until the confirmation, named exactly', async ($, on) => {
   const { described } = engine(on)
   await $.session.start(start)
-  expect(described.join(' ')).toContain(idleWords('After calling it'))
-  expect(described.join(' ')).toContain(`${GO_IDLE} ${WHY_IDLE}`)
+  const said = described.join(' ')
+  expect(said.endsWith(idleWords(CONFIRMED))).toBe(true)
+  expect(said.endsWith(`${GO_IDLE} «${CONFIRMED}» confirming it.`)).toBe(true)
+  // The long paragraph it replaced is gone.
+  expect(said).not.toContain('go idle at once')
+  expect(said).not.toContain('nonstop stream')
 })
 
 test('a message that starts a turn while the window opens stops the exit, and the window is said to wait', async ($, on) => {
-  const { runs, commands, toasts, session, held, clock } = engine(on, { launchMs: 2000 })
+  const { runs, commands, toasts, session, prompts, held, clock } = engine(on, { launchMs: 2000 })
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, reason: 'Switched accounts.', resume: 'Go on.' })
@@ -561,6 +601,8 @@ test('a message that starts a turn while the window opens stops the exit, and th
   await clock.advance(60_000)
   expect(commands).toEqual([])
   expect(toasts.some(t => /Restart stopped before the exit: a new turn started/.test(t))).toBe(true)
+  // The new turn's cancel sent the not-done line once; what became of the window is a note after it, not a second line.
+  expect(prompts).toEqual([CANCELLED])
   const rows = JSON.stringify(session.appended())
   expect(rows).toMatch(/window opened, but this session didn't exit: a new turn started/)
   expect(rows).not.toMatch(/restarted at its own request/)
@@ -570,8 +612,8 @@ test('a message that starts a turn while the window opens stops the exit, and th
   expect(held.get('restarts')).toEqual({ [ID]: { at: 1_000_500, reason: 'Switched accounts.', claim: LAUNCH } })
 })
 
-test('a subagent that starts while the window opens stops the exit', async ($, on) => {
-  const { commands, toasts, world, clock } = engine(on, { launchMs: 2000 })
+test('a subagent that starts while the window opens stops the exit, and the not-done line says the window waits', async ($, on) => {
+  const { commands, toasts, prompts, world, clock } = engine(on, { launchMs: 2000 })
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
@@ -581,6 +623,9 @@ test('a subagent that starts while the window opens stops the exit', async ($, o
   await clock.advance(60_000)
   expect(commands).toEqual([])
   expect(toasts.some(t => /Restart stopped before the exit: a subagent is still running \(Lint\)/.test(t))).toBe(true)
+  expect(prompts).toEqual([
+    "self-restart: not restarted (a subagent is still running (Lint), and its work would end with this process). You may continue. The restart's window opened, and keeps waiting for this process to exit, then resumes the session there; the person can close it to give up.",
+  ])
 })
 
 test("a subagent's turn, starting or ending, leaves the queued restart alone", async ($, on) => {
@@ -601,16 +646,20 @@ test("a subagent's turn, starting or ending, leaves the queued restart alone", a
   expect(toasts.some(t => /cancelled|stopped/.test(t))).toBe(false)
 })
 
-test('an interrupted turn cancels the restart', async ($, on) => {
-  const { runs, commands, toasts, clock } = engine(on)
+test('an interrupted turn cancels the restart: its not-done line goes as a note, never a message that would start the model again', async ($, on) => {
+  const { runs, commands, toasts, prompts, session, clock } = engine(on)
   await $.session.start(start)
 
-  await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+  await $.tool.call({ tool: TOOL, reason: 'Switched accounts.', resume: 'Go on.' })
   await $.turn.complete({ ...answered, isAborted: true, reason: 'aborted' })
   await clock.advance(1000)
   expect(runs).toEqual([])
   expect(commands).toEqual([])
   expect(toasts.some(t => /cancelled/.test(t))).toBe(true)
+  expect(prompts).toEqual([])
+  const rows = JSON.stringify(session.appended())
+  expect(rows).toContain("self-restart: not restarted (the turn didn't finish). You may continue.")
+  expect(rows).not.toContain('Go on.')
 })
 
 test('a subagent is refused, and nothing is queued', async ($, on) => {

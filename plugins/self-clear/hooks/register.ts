@@ -12,9 +12,11 @@
 //
 // A /clear ends the conversation and the process goes on under a new session id; no session.start
 // fires for it, so this module, its timers and its tools stay as they are. The continuation that ran
-// the command sends the handoff as the cleared conversation's first prompt. It reads the session id
-// before and after: an id that didn't change means the clear didn't take (a dialog the person
-// answered no, a hook that refused it), and then the handoff is not sent as if it had.
+// the command sends the cleared conversation's first prompt: the confirmation (at-idle.ts), then the
+// handoff. The conversation that called the tool never sees the confirmation, since the clear empties
+// it. It reads the session id before and after: an id that didn't change means the clear didn't take
+// (a dialog the person answered no, a hook that refused it), and then the not-done line is sent in
+// its place. Every other path that can't clear sends the not-done line too.
 //
 // It refuses while a subagent is running: its result would come back to a conversation that no
 // longer knows why it asked. That is checked at the call and again right before the command runs.
@@ -24,10 +26,18 @@
 // command has started cancels the clear, as an interrupted turn does.
 import type { EngineInterface, Register } from 'claude-code'
 import type { Queued, Why } from '../types'
-import { idleWords } from './at-idle'
+import { confirmation, followedBy, idleWords, notDoneLine, queuedLine } from './at-idle'
 import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './update-check'
 
 const queued = { plugin: 'self-clear', key: 'queued' } as const
+
+const PLUGIN = 'self-clear'
+
+/** The confirmation, at the start of the cleared conversation's first prompt. */
+const CONFIRMED = confirmation(PLUGIN, 'cleared')
+
+/** The not-done line, sent when the clear can't run. */
+const notCleared = (reason: string): string => notDoneLine(PLUGIN, 'not cleared', reason)
 
 /**
  * How long after the turn's end the clear waits before it starts: half a second. Claude Code queues a plugin's
@@ -65,12 +75,12 @@ const NOT_WHY =
 
 const DESCRIPTION = [
   "Prefer compact_after_turn, which keeps a summary of this conversation, or restart_after_turn, which gives a fresh process and resumes this same conversation: a clear loses this session's memory of the whole story.",
-  'Clears this conversation once the current turn ends, as /clear does: the context starts empty, and `handoff` is the first prompt it reads.',
+  'Clears this conversation once the current turn ends, as /clear does: the context starts empty, and its first prompt is the confirmation, then `handoff`.',
   "Only when `why` is 'complete' (the work is done, and its notes are written down) or 'contaminated' (what this context holds misleads the work); any other call is refused, and nothing is queued.",
   'Irreversible: nothing of this conversation is kept but `handoff` and what you wrote down. Before calling it, write what the next piece needs where your notes live (memory, files, the PR), and say where in `handoff`. Never mid-task.',
   'It refuses while subagents you started are still running. Background tasks you started report into the cleared conversation, which no longer knows why it asked: let them finish first.',
-  "It can run only when the session is idle: Claude Code queues a plugin's command behind anything already waiting (a message typed during this turn, a background task's notification) and has no slot between turns ahead of them. A turn that starts first cancels the clear, and you are told, so nothing waiting is lost or carried into another conversation; under a nonstop stream of work and notifications it may not run for a long time, so call it again when the stream pauses.",
-  idleWords(),
+  'It runs only once the session is idle, and a turn that starts first cancels it; under a nonstop stream of work, call it again when the stream pauses.',
+  idleWords(CONFIRMED),
 ].join(' ')
 
 const SUBAGENT =
@@ -101,6 +111,21 @@ async function tellModel($: EngineInterface, note: string): Promise<void> {
   } catch {
     // The toast has told the person; there is no other way to reach the model.
   }
+}
+
+/**
+ * Sends a confirmation or not-done line as a new turn, so the session that idled waiting for it goes on. One the engine
+ * drops or refuses is left as a note, which the next turn reads.
+ */
+async function sendLine($: EngineInterface, line: string): Promise<void> {
+  try {
+    const sent = await $.prompt.submit({ text: line })
+    if (sent.drop === undefined) return
+    $.ui.toast(`Not sent: ${sent.drop}. It waits as a note for the next message.`)
+  } catch {
+    $.ui.toast('Not sent; it waits as a note for the next message.')
+  }
+  await tellModel($, line)
 }
 
 /** The agents still to report, by their task's description; undefined when the list can't be read. */
@@ -145,7 +170,7 @@ async function clearNow($: EngineInterface, value: Queued): Promise<void> {
   const stop = blocked(await busyAgents($))
   if (stop !== undefined) {
     $.ui.toast(`Clear cancelled: ${stop}.`)
-    await tellModel($, `The clear you queued didn't run: ${stop}. The conversation is as it was; call clear_after_turn again once they have reported.`)
+    await sendLine($, `${notCleared(stop)} The conversation is as it was; call clear_after_turn again once they have reported.`)
     return
   }
   const before = await sessionId($)
@@ -157,29 +182,18 @@ async function clearNow($: EngineInterface, value: Queued): Promise<void> {
     await $.command.run({ command: 'clear' })
   } catch (err) {
     $.ui.toast(`Clear didn't run: ${why(err)}`)
-    await tellModel($, `The clear you queued didn't run: ${why(err)}. The conversation is as it was, and the handoff was not sent.`)
+    await sendLine($, `${notCleared(why(err))} The conversation is as it was.`)
     return
   }
   const after = await sessionId($)
   if (before !== undefined && after === before) {
     $.ui.toast("Clear didn't take: the session is still the same one.")
-    await tellModel(
-      $,
-      `The clear you queued ran but didn't take (the session's id is unchanged), so the conversation is as it was, and the handoff was not sent. It was: ${handoff}`,
-    )
+    await sendLine($, `${notCleared("it ran but didn't take: the session's id is unchanged")} The conversation is as it was, and the handoff was not sent. It was: ${handoff}`)
     return
   }
-  $.ui.toast(`Conversation cleared because ${WHY[reason]}; the handoff is its first prompt.`)
-  const prompt = `Context cleared at your own request (clear_after_turn). Handoff: ${handoff}`
-  try {
-    const sent = await $.prompt.submit({ text: prompt })
-    if (sent.drop === undefined) return
-    $.ui.toast(`Handoff not sent: ${sent.drop}. It waits as a note for the next message.`)
-  } catch {
-    $.ui.toast('Handoff not sent; it waits as a note for the next message.')
-  }
-  // Not lost: the cleared conversation reads it on its next turn.
-  await tellModel($, prompt)
+  $.ui.toast(`Conversation cleared because ${WHY[reason]}; the confirmation and the handoff are its first prompt.`)
+  // The cleared conversation's first prompt; one the engine drops waits as a note, which its next turn reads.
+  await sendLine($, followedBy(CONFIRMED, 'Handoff', handoff))
 }
 
 export const register: Register = (on, options) => {
@@ -232,9 +246,7 @@ export const register: Register = (on, options) => {
     if (stop !== undefined) return { deny: `Not queued: ${stop}. Wait for them to report, or stop them, then call again.` }
     await $.state.set(queued, { why: reason, handoff })
     $.ui.status('clear queued for when this turn ends')
-    return {
-      result: `Queued (why: ${reason}). This conversation clears once this turn ends, and nothing of it is kept but the handoff, which is the first prompt after the clear: ${handoff}`,
-    }
+    return { result: queuedLine(`clear after this turn (why: ${reason})`, CONFIRMED) }
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'self-clear: queuing the clear failed; nothing is queued.' }))
 
   on('turn.complete', async ($, e, next) => {
@@ -246,13 +258,15 @@ export const register: Register = (on, options) => {
     if (e.isAborted || e.reason !== 'answer') {
       $.ui.status(undefined)
       $.ui.toast("Clear cancelled: the turn didn't finish.")
+      // A note, not a turn: the interrupt is the person's stop, and their next message carries it.
+      await tellModel($, notCleared("the turn didn't finish"))
       return done
     }
     // A clear queued before `why` was required (an older copy of this plugin, reloaded mid-turn).
     if (!isWhy(value.why)) {
       $.ui.status(undefined)
       $.ui.toast('Clear cancelled: it was queued without a why.')
-      await tellModel($, `The clear you queued didn't run: it was queued without a why. ${NOT_WHY}`)
+      await sendLine($, `${notCleared('it was queued without a why')} ${NOT_WHY}`)
       return done
     }
     armed = value
@@ -267,7 +281,8 @@ export const register: Register = (on, options) => {
     armed = undefined
     $.ui.status(undefined)
     $.ui.toast('Clear cancelled: a new turn started before it ran.')
-    void tellModel($, "The clear you queued didn't run: a new turn started before it could. The conversation is as it was; call clear_after_turn again at the next break.")
+    // A turn of its own after this one, which the session spends idle, waiting.
+    void sendLine($, `${notCleared('a new turn started before it ran')} The conversation is as it was; call clear_after_turn again at the next break.`)
     return started
   })
 }

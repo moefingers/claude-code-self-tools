@@ -1,16 +1,18 @@
-// Every self tool that queues work for the session's idle moment says so in the same words (#67): the shared
-// sentences of shared/hooks/at-idle.ts, pinned here word for word, end the description of every tool any mod
-// registers, but for the tools that queue nothing (each named here, with why) and the one nothing waits on, which ends
-// with shared words of its own. The rule is written once more where every session reads it: the repository's README
-// and the self-hierarchy skill. Run with `node --test "scripts/*.test.mjs"`.
+// Every self tool that queues work for the session's idle moment says so in the same words (#67): the description of
+// every tool any mod registers ends with the one instruction of shared/hooks/at-idle.ts, to go idle and end every turn
+// until its confirmation comes (idleWords, given the tool's confirmation), but for the tools that queue nothing (each
+// named here, with why) and the one nothing waits on, which ends with shared words of its own. The shapes of the
+// instruction, the confirmation, the not-done line and the queued answer are pinned here word for word. The rule is
+// written once more where every session reads it: the repository's README and the self-hierarchy skill. Run with
+// `node --test "scripts/*.test.mjs"`.
 //
 // What it reads, and what it demands. It reads every file of each mod's folder but its tests, its types and its dot
 // folders, and skips a file that is a shared copy (it names its canonical path). In each, every `tool.register(` is a
 // registration, comment or not, and each must be in the house form, or the test fails, naming the file:
 //   $.tool.register({ name: '<the tool>', description: <NAME>, ...
 // with `const <NAME> = [ ... ].join(' ')` in the same file. Of that declaration, with its comment lines left out, the
-// last part must be idleWords(...) (a tool that queues), or WHY_IDLE then NO_WAIT (one nothing waits on). So a tool
-// written any other way, or in any other file of the plugin, fails here rather than slip past.
+// last part must be idleWords(<one name, no call inside>) (a tool that queues), or WHY_IDLE then NO_WAIT (one nothing
+// waits on). So a tool written any other way, or in any other file of the plugin, fails here rather than slip past.
 //
 // What it can't see, so a registration written so goes uncounted: one not spelled `tool.register(` (as
 // `$.tool['register'](`, a destructured `register(`, `tool.register?.(` or `tool.register.call(`); one in a file that
@@ -144,14 +146,20 @@ function unsaid(root) {
 }
 
 test('the shared words, word for word', () => {
-  assert.equal(
-    words.GO_IDLE,
-    'go idle at once: end your turn, and do nothing more until it has run; then carry on in the turn that follows it, started by its resume message when it sends one, else by the next message.',
-  )
+  assert.equal(words.MAY_CONTINUE, 'You may continue.')
+  assert.equal(words.GO_IDLE, 'Go idle and end every turn until you see')
+  const compacted = words.confirmation('self-compact', 'compacted')
+  assert.equal(compacted, 'self-compact: compacted. You may continue.')
+  assert.equal(words.idleWords(compacted), 'Go idle and end every turn until you see «self-compact: compacted. You may continue.» confirming it.')
+  assert.equal(words.queuedLine('compaction as this turn ends', compacted), 'Queued: compaction as this turn ends. Go idle until «self-compact: compacted. You may continue.».')
+  assert.equal(words.followedBy(compacted, 'Resume', 'the next piece.'), 'self-compact: compacted. You may continue. Resume: the next piece.')
+  assert.equal(words.followedBy(compacted, 'Resume', undefined), compacted)
+  // The not-done line: the reason in parentheses, trimmed, with no closing period; a blank one says so.
+  assert.equal(words.notDoneLine('self-compact', 'not compacted', "the turn didn't finish"), "self-compact: not compacted (the turn didn't finish). You may continue.")
+  assert.equal(words.notDoneLine('self-mcp', '/mcp reconnect x not run', ' refused. '), 'self-mcp: /mcp reconnect x not run (refused). You may continue.')
+  assert.equal(words.notDoneLine('self-clear', 'not cleared', '  '), 'self-clear: not cleared (no reason given). You may continue.')
   assert.equal(words.WHY_IDLE, 'What it queues runs only once your turn has ended and the session is idle, so anything done meanwhile pushes it back.')
   assert.equal(words.NO_WAIT, 'Nothing waits on it, though, and nothing resumes the session after it: you need not end your turn for it; it runs at the next idle moment.')
-  assert.equal(words.idleWords(), `After calling it, ${words.GO_IDLE} ${words.WHY_IDLE}`)
-  assert.equal(words.idleWords('After `connect` or `rename`'), `After \`connect\` or \`rename\`, ${words.GO_IDLE} ${words.WHY_IDLE}`)
 })
 
 test('every registration in the mods is read, and every tool found is one this test knows', () => {
@@ -189,12 +197,15 @@ test("a new tool fails unless its description ends with the words, and a registr
     const left = "self-new snooze_after_turn: it queues for the session's idle moment, so its description ends with idleWords(...) from hooks/at-idle.ts"
     put('plugins/self-new/hooks/register.ts', plugin(["'After calling it, end your turn.'"]))
     assert.deepEqual(unsaid(root), [left])
-    put('plugins/self-new/hooks/register.ts', plugin(['idleWords()']))
+    put('plugins/self-new/hooks/register.ts', plugin(['idleWords(CONFIRMED)']))
     assert.deepEqual(unsaid(root), [])
     // The words somewhere else than last, or only in a comment, are not the words a description ends with.
-    put('plugins/self-new/hooks/register.ts', plugin(['idleWords()', "'And one more thing.'"]))
+    put('plugins/self-new/hooks/register.ts', plugin(['idleWords(CONFIRMED)', "'And one more thing.'"]))
     assert.deepEqual(unsaid(root), [left])
-    put('plugins/self-new/hooks/register.ts', plugin(['// idleWords(),', "'After calling it, end your turn.'"]))
+    put('plugins/self-new/hooks/register.ts', plugin(['// idleWords(CONFIRMED),', "'After calling it, end your turn.'"]))
+    assert.deepEqual(unsaid(root), [left])
+    // A call inside is not read as the words: the confirmation goes in a const of its own.
+    put('plugins/self-new/hooks/register.ts', plugin(["idleWords(confirmation('self-new', 'snoozed'))"]))
     assert.deepEqual(unsaid(root), [left])
     // Named as queuing nothing, a tool needs no words; but no _after_turn tool can be named so.
     put('plugins/self-new/hooks/register.ts', plugin(["'Answers at once.'"], 'tools_check'))
@@ -208,7 +219,7 @@ test("a new tool fails unless its description ends with the words, and a registr
     assert.deepEqual(unsaid(root), [form])
     put('plugins/self-new/hooks/register.ts', 'await $.tool.register(spec)\n')
     assert.deepEqual(unsaid(root), [form])
-    put('plugins/self-new/hooks/register.ts', plugin(['idleWords()']))
+    put('plugins/self-new/hooks/register.ts', plugin(['idleWords(CONFIRMED)']))
     put('plugins/self-new/hooks/tools/nap.js', 'await engine.tool.register({ name: "nap" })\n')
     assert.deepEqual(unsaid(root), ['not in the house form, so not read: plugins/self-new/hooks/tools/nap.js: 1 tool.register( and 0 in the house form'])
     // A name with no declaration of its own in the file is not read either.
@@ -223,10 +234,16 @@ test("a new tool fails unless its description ends with the words, and a registr
 })
 
 test('the rule is written where every session reads it: the README and the self-hierarchy skill', () => {
-  const rule = `${words.GO_IDLE} ${words.WHY_IDLE}`
+  // The instruction and the not-done line in their general shapes, with placeholders, as each tool fills them in.
+  const rule = words.idleWords(words.confirmation('<plugin>', '<what happened>'))
+  const notDone = words.notDoneLine('<plugin>', 'not <done>', '<why>')
+  assert.equal(rule, 'Go idle and end every turn until you see «<plugin>: <what happened>. You may continue.» confirming it.')
+  assert.equal(notDone, '<plugin>: not <done> (<why>). You may continue.')
   for (const path of ['README.md', 'plugins/self-hierarchy/skills/session-hierarchy/SKILL.md', 'plugins/self-hierarchy/skills/session-hierarchy/reference.md']) {
     const text = readFileSync(join(ROOT, path), 'utf8')
     assert.ok(text.includes(rule), `${path} says the rule in the shared words`)
+    assert.ok(text.includes(notDone), `${path} says the not-done line in the shared words`)
+    assert.ok(!text.includes('go idle at once'), `${path} no longer says the old words`)
     assert.ok(text.includes(words.NO_WAIT), `${path} says why color_after_turn is the exception, in its shared words`)
   }
 })

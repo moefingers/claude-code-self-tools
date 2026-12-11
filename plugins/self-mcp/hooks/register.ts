@@ -6,22 +6,35 @@
 //
 // `/mcp reconnect` is the typed form of the /mcp menu's Reconnect: it opens no menu, so it runs
 // unattended. Its outcome (reconnected, failed, no such server) is its own transcript line, as if
-// typed; the toast and the resume, or a note the model reads, point to it.
+// typed. Once it has run, the session gets its confirmation as a new turn, with the resume after it;
+// when it can't run, the not-done line (at-idle.ts).
 import type { EngineInterface, Register } from 'claude-code'
 import type { Queued } from '../types'
-import { idleWords } from './at-idle'
+import { confirmation, followedBy, idleWords, notDoneLine, queuedLine } from './at-idle'
 import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './update-check'
 
 const queued = { plugin: 'self-mcp', key: 'queued' } as const
+
+const PLUGIN = 'self-mcp'
+
+/** The confirmation for a server: the plugin sees that the command ran, not how; Claude Code's own line says that. */
+const ran = (server: string): string => confirmation(PLUGIN, `/mcp reconnect ${server} ran`)
+
+/** The not-done line for a server. */
+const notRun = (server: string, reason: string): string => notDoneLine(PLUGIN, `/mcp reconnect ${server} not run`, reason)
+
+/** The confirmation as the description names it. */
+const CONFIRMED = ran('<server>')
 
 /**
  * When the reconnect starts after the turn's end: at once, the moment the turn's end returns (the owner's A). Input
  * already waiting when the turn ended still runs first, since Claude Code queues a plugin's command behind it, and the
  * reconnect then runs after that input's turn. The reconnect itself does no harm late, but its resume would: a person who
  * typed "stop" meanwhile would be answered by the old "go on". So a message the person sent after the arm marks it, and
- * the resume goes to the model as a note instead of starting a turn. Anything else first (a task's notification, a
- * wake-up, another plugin's prompt) leaves the resume as it was. (self-clear, self-exit, self-restart and self-switch
- * wait half a second instead, so that their step stands down when something is waiting.)
+ * the confirmation's turn then says to answer that message first, giving the resume as what was asked, never as
+ * `Resume:`. The turn still comes: the session idled on the person's message, waiting for it. Anything else first (a
+ * task's notification, a wake-up, another plugin's prompt) leaves the resume as it was. (self-clear, self-exit,
+ * self-restart and self-switch wait half a second instead, so that their step stands down when something is waiting.)
  */
 const TURN_END_MS = 0
 
@@ -35,7 +48,8 @@ const TURN_END_MS = 0
  *   marks are made before `next(e)`, and a prompt dropped beneath takes back its own, and only its own.
  * A task's notification, a peer's message and a plugin's prompt (this one's resume included) have other origins, and a
  * subagent's turn makes no arm. Known limit: a prompt the engine delivers into the running turn, which the model has
- * read already, marks the arm too, so that resume goes as a note, while the person is there to see the toast.
+ * read already, marks the arm too, so that confirmation says to answer it first, while the person is there to see the
+ * toast.
  */
 type Typed = { entered: boolean; arms: Set<Arm> }
 /** One reconnect armed at a turn's end: stale once a person's prompt that marked it entered, or while one in flight holds it. */
@@ -102,10 +116,10 @@ const DESCRIPTION = [
   'Reconnects one of this session\'s MCP servers once the current turn ends, as /mcp reconnect does: for a server whose tools stopped answering (a browser extension that dropped, a server that crashed or timed out), where reconnecting is all it needs.',
   '`server` is its name as /mcp lists it; for a tool named mcp__<server>__<tool> that is usually <server>. `all` reconnects every server that is not connected.',
   'Not for a server that needs sign-in, or one turned off: /mcp is the person\'s for those.',
-  '`resume` is the message that starts your next turn once the reconnect has run, with what the reconnect said: what to try again.',
-  'Give it whenever you have a next step of your own; leave it out only when the next step waits on someone else (the user, another session, a check).',
-  "It runs when the session is idle: Claude Code queues a plugin's command behind anything already waiting (a message typed during this turn, a background task's notification) and has no slot between turns ahead of them, so under a nonstop stream of work and notifications it may run in the distant future. Nothing waiting is lost.",
-  idleWords(),
+  "Claude Code's own transcript line says whether it reconnected; the confirmation says it ran.",
+  '`resume` follows the confirmation: what to try again. Leave it out only when the next step waits on someone else.',
+  "It runs once the session is idle, behind anything already waiting (a message typed during this turn, a task's notification): under a nonstop stream of work, that may be the distant future.",
+  idleWords(CONFIRMED),
 ].join(' ')
 
 /** Trimmed text, or undefined when it is not a string or is blank. */
@@ -135,20 +149,30 @@ async function tellModel($: EngineInterface, note: string): Promise<void> {
   }
 }
 
-async function sendResume($: EngineInterface, said: string, resume: string): Promise<void> {
+/**
+ * Sends a confirmation or not-done line as a new turn, so the session that idled waiting for it goes on. One the engine
+ * drops or refuses is left as a note, which the next turn reads.
+ */
+async function sendLine($: EngineInterface, line: string): Promise<void> {
   try {
-    const sent = await $.prompt.submit({ text: `${said} Resume: ${resume}` })
-    if (sent.drop !== undefined) $.ui.toast(`Resume not sent: ${sent.drop}`)
+    const sent = await $.prompt.submit({ text: line })
+    if (sent.drop === undefined) return
+    $.ui.toast(`Confirmation not sent: ${sent.drop}. The model has it as a note.`)
   } catch {
-    $.ui.toast('Resume not sent; the session waits for the next message.')
+    $.ui.toast('Confirmation not sent; the model has it as a note for the next message.')
   }
+  await tellModel($, line)
 }
+
+/** The toast when the person's message came after the arm: the confirmation's turn answers that message first. */
+const STALE_TOAST = 'Your message came after the reconnect was queued: the model answers it first, before the resume.'
 
 /** Runs the reconnect, then tells the person and the model what it said. Its arm is closed however it ends. */
 async function reconnectNow($: EngineInterface, value: Queued, arm: Arm): Promise<void> {
   try {
     $.ui.status(undefined)
     let said: string
+    let line: string
     try {
       const output = text((await $.command.run({ command: 'mcp', args: `reconnect ${value.server}` })).text)
       // /mcp shows its outcome as its own transcript line, which the person and the model both read,
@@ -157,16 +181,17 @@ async function reconnectNow($: EngineInterface, value: Queued, arm: Arm): Promis
         output === undefined
           ? `MCP reconnect of ${value.server} ran: Claude Code's own line above says whether it reconnected.`
           : `MCP reconnect of ${value.server}: ${oneLine(output)}`
+      line = output === undefined ? ran(value.server) : `${ran(value.server)} It said: ${oneLine(output)}`
     } catch (err) {
       said = `MCP reconnect of ${value.server} didn't run: ${why(err)}.`
+      line = notRun(value.server, why(err))
     }
     $.ui.toast(said)
     // The person's message after the arm came after the model asked to resume, and is answered first.
-    if (value.resume === undefined) await tellModel($, said)
-    else if (!isStale(arm)) await sendResume($, said, value.resume)
+    if (value.resume === undefined || !isStale(arm)) await sendLine($, followedBy(line, 'Resume', value.resume))
     else {
-      $.ui.toast('Resume not sent: your message came after the reconnect was queued, so the model has it as a note.')
-      await tellModel($, `${said} The person's message came after the reconnect was queued, so its resume wasn't sent as a new message. It was: ${value.resume}`)
+      $.ui.toast(STALE_TOAST)
+      await sendLine($, `${line} The person's message came after the reconnect was queued: answer it first. The resume you gave was: ${value.resume}`)
     }
   } finally {
     closeArm(arm)
@@ -221,8 +246,7 @@ export const register: Register = (on, options) => {
     const resume = text(input.resume)
     await $.state.set(queued, entry(server, resume))
     $.ui.status(`MCP reconnect of ${server} queued for when this turn ends`)
-    const then = resume === undefined ? 'then waits for the next message' : `then resumes with: ${resume}`
-    return { result: `Queued. ${server} reconnects once this turn ends, and the session ${then}` }
+    return { result: queuedLine(`/mcp reconnect ${server} after this turn`, ran(server)) }
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'self-mcp: queuing the reconnect failed; nothing is queued.' }))
 
   on('turn.complete', async ($, e, next) => {
@@ -239,6 +263,8 @@ export const register: Register = (on, options) => {
       if (e.isAborted || e.reason !== 'answer') {
         $.ui.status(undefined)
         $.ui.toast("MCP reconnect cancelled: the turn didn't finish.")
+        // A note, not a turn: the interrupt is the person's stop, and their next message carries it.
+        await tellModel($, notRun(value.server, "the turn didn't finish"))
         return done
       }
       isArmed = true

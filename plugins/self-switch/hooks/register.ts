@@ -126,7 +126,7 @@
 // section is above `register`.
 import type { EngineInterface, Register, Timer } from 'claude-code'
 import type { Heartbeat, Queued, Ticket } from '../types'
-import { idleWords } from './at-idle'
+import { confirmation, idleWords, notDoneLine, queuedLine } from './at-idle'
 import { type ClassicIo, classicRuns, classicSeen, configureClassic, keepClassic, type Move, moveBegins, moveLook, movePending, startPartner, type StartSource, takeOwedStart } from './classic'
 import { configureCloudStart, isCloudStart, startCloudStart, unlessCloudStart } from './cloud-start'
 import { go } from './go'
@@ -289,6 +289,21 @@ const OWED_RETRY_MS = [3000, 30_000] as const
 /** An owed release this old is no longer tried, and the log says so: the store stays bounded. */
 const OWED_KEEP_MS = DAY_MS
 
+/** The plugin's name, as its confirmation and not-done line open. */
+const PLUGIN = 'self-switch'
+
+/** What a switch that took did, for its confirmation and its not-done line (`not switched to <to>`). */
+const switchedTo = (to: string): string => `switched to ${to}`
+
+/** The confirmation, as the description names it: the conversation switched to stands in for `<to>`. */
+const CONFIRMED = confirmation(PLUGIN, switchedTo('<to>'))
+
+/** The confirmation of a switch to `to`: it opens the row this conversation keeps, written right before the switch. */
+const switchedLine = (to: string): string => confirmation(PLUGIN, switchedTo(to))
+
+/** The not-done line of a switch to `to` that didn't run, with why. */
+const notSwitchedLine = (to: string, said: string): string => notDoneLine(PLUGIN, `not ${switchedTo(to)}`, said)
+
 const DESCRIPTION = [
   "Switches this terminal to another conversation once the current turn ends: this conversation ends here, its context untouched, and conversation `to` (a session id, as claude --resume takes) is resumed in its place: in this same process when both live in one project folder, else in this pane's slot (a Windows Terminal pane running self-switch's claude-slot.ps1), else in this same tab when Claude Code was started through the claude wrapper (the `claude` function from claude-code-self-tools in the person's PowerShell profile), else in a new window.",
   "For the person's own use: call it only when they ask you to switch to another conversation, at a finished break (never mid-merge, mid-push or mid-task), with your notes written first. Stop Monitor tasks first. A wake-up pending from wake_after holds the switch: cancel it (cancel_wake) or wait for it. A session cron (CronCreate, /loop, ScheduleWakeup) holds a switch that ends this process (to a slot, a tab or a window): delete it (CronDelete) first. Wake-ups of any other kind are dropped by the switch, so set them again in the conversation switched to if they are still needed.",
@@ -296,8 +311,9 @@ const DESCRIPTION = [
   '`reason` and `notes` (where your notes are) are required; both are recorded in this conversation and in the one resumed. `resume` is the message that starts the resumed conversation\'s first turn.',
   'Before anything runs it checks, and refuses saying why: when `to` is open, or may be open, anywhere on this machine; when anything still runs under this session (subagents, background Bash or Monitor jobs, git, builds, dev servers, a heavy slot); when an in-place switch would leave changes made since this conversation started uncommitted in the checkout both share; when a worktree named in `trees`, or the one this session works in, has uncommitted changes; within 2 minutes of a switch. Windows only, in a terminal.',
   '`trees` (optional): the git worktrees you worked in, absolute paths, each a worktree of the repository this session started in; each must be clean.',
-  "It can run only when the session is idle: Claude Code queues a plugin's command behind anything already waiting (a message typed during this turn, a background task's notification) and has no slot between turns ahead of them. A turn that starts first cancels the switch, and you are told, so nothing waiting is lost or carried into another conversation; under a nonstop stream of work and notifications it may not run for a long time, so call it again when the stream pauses.",
-  idleWords(),
+  'It runs once the session is idle, after anything already waiting; a turn that starts first cancels it.',
+  'A switch that takes ends this conversation here: the row it keeps opens with the confirmation, read when it is resumed.',
+  idleWords(CONFIRMED),
 ].join(' ')
 
 const SUBAGENT =
@@ -397,9 +413,36 @@ async function tellModel($: EngineInterface, note: string): Promise<void> {
   }
 }
 
-async function refuse($: EngineInterface, toast: string, note: string): Promise<void> {
-  $.ui.toast(toast)
-  await tellModel($, note)
+/**
+ * Sends a line the session waits for as a prompt of its own, so a new turn starts on it; dropped or refused, the same
+ * text goes as a note for the next turn, so it is never lost.
+ */
+async function sendLine($: EngineInterface, line: string): Promise<void> {
+  try {
+    const sent = await $.prompt.submit({ text: line })
+    if (sent.drop === undefined) return
+    $.ui.toast(`self-switch's line wasn't sent (${sent.drop}): it waits as a note for the next message.`)
+  } catch {
+    $.ui.toast("self-switch's line wasn't sent: it waits as a note for the next message.")
+  }
+  await tellModel($, line)
+}
+
+/** The switches whose not-done line has gone: one each, though a turn's start and the run's own look may both see it go. */
+const toldNotDone = new WeakSet<Queued>()
+
+/** The switches past their leaving row: the command is on its way, and its own steps say how it went. */
+const committed = new WeakSet<Queued>()
+
+/**
+ * A queued switch that didn't run: the toast (when one is given), and its not-done line sent (sendLine), so the session
+ * that waits for the confirmation goes on; `after` follows the line in the same message. Once per switch.
+ */
+async function notSwitched($: EngineInterface, value: Queued, toast: string | undefined, said: string, after = ''): Promise<void> {
+  if (toldNotDone.has(value)) return
+  toldNotDone.add(value)
+  if (toast !== undefined) $.ui.toast(toast)
+  await sendLine($, `${notSwitchedLine(value.to, said)}${after}`)
 }
 
 /** A variable of this process's environment, or undefined when unset or unreadable. */
@@ -1240,11 +1283,12 @@ function notWritten($: EngineInterface, id: string, reason: string, code?: strin
 }
 
 /**
- * The row the model reads in this conversation, written before the transport: where it went. Its own
- * reason and notes, quoted all the same: one line each, at most 400 characters.
+ * The row the model reads in this conversation, written before the transport: where it went. It opens with the
+ * switch's confirmation, which the session that called it waits for: this conversation ends here, so the row is where
+ * it reads it, once resumed. Its own reason and notes, quoted all the same: one line each, at most 400 characters.
  */
 const leaving = (own: string, value: Queued, at: number, fallback?: string): string =>
-  `self-switch: this session was switched away at ${stamp(at)} (switch_after_turn), to conversation ${quoted(value.to)}${fallback === undefined ? '' : `, in a new window, not this pane's slot: ${quoted(fallback)}`}. Its reason: ${quoted(value.reason)}. Its notes: ${quoted(value.notes)}. ${DROPPED_HERE} Its context is untouched: resume it (claude --resume ${own}) to pick up here.`
+  `${switchedLine(value.to)} This session was switched away at ${stamp(at)} (switch_after_turn), to conversation ${quoted(value.to)}${fallback === undefined ? '' : `, in a new window, not this pane's slot: ${quoted(fallback)}`}. Its reason: ${quoted(value.reason)}. Its notes: ${quoted(value.notes)}. ${DROPPED_HERE} Its context is untouched: resume it (claude --resume ${own}) to pick up here.`
 
 /** What the leaving row says of wake-ups: the switch dropped them. */
 const DROPPED_HERE = 'Wake-ups pending in this process were dropped with the switch: set them again in the conversation switched to, or here when this one is resumed, if they are still needed.'
@@ -1327,9 +1371,9 @@ async function arrive($: EngineInterface, id: string): Promise<void> {
 }
 
 /**
- * A queued switch that a new turn took back, told to the model in a plugin row, never lost silently.
+ * A queued switch that a new turn took back: its not-done line, sent (notSwitched), never lost silently.
  * Cancels of a switch to the same conversation are counted while they come in a row; from the third,
- * the row says the session is busy: queue it again when it is idle, or ask the merger or the owner.
+ * the line is followed by word that the session is busy: queue it again when it is idle, or ask the merger or the owner.
  */
 async function cancelled($: EngineInterface, value: Queued): Promise<void> {
   let count = 1
@@ -1341,7 +1385,7 @@ async function cancelled($: EngineInterface, value: Queued): Promise<void> {
     // Counted or not, the row goes.
   }
   const busy = count >= BUSY_AFTER ? ` That is ${count} in a row: this session is busy. Queue it again when it's idle, or ask the merger or the owner.` : ''
-  await tellModel($, `self-switch: your queued switch to ${quoted(value.to)} was cancelled because a new turn started; queue it again at the next finished break.${busy}`)
+  await notSwitched($, value, undefined, 'a new turn started before it ran; queue it again at the next finished break', busy)
 }
 
 /** Why a queued switch doesn't run in this session now: it isn't the conversation that queued it. */
@@ -1350,14 +1394,14 @@ function movedOn(value: Queued, own: string | undefined): string | undefined {
   return `this session is now conversation ${own ?? '(unknown)'}, not ${value.from}, which queued it (a /resume or /clear came in between)`
 }
 
-/** A switch whose conversation moved on: told here, as a switch another conversation queued. */
+/**
+ * A switch whose conversation moved on: told here as a note, as a switch another conversation queued. The conversation
+ * here never waited for it, so no turn is started for it; the one that queued it isn't in this process any more.
+ */
 async function movedAway($: EngineInterface, value: Queued, said: string): Promise<void> {
   if (armed === value) armed = undefined
-  await refuse(
-    $,
-    "Switch didn't run: this session became another conversation after it was queued.",
-    `self-switch: a switch to ${quoted(value.to)}, queued in conversation ${quoted(value.from ?? '')}, didn't run: ${said}. Nothing moved.`,
-  )
+  $.ui.toast("Switch didn't run: this session became another conversation after it was queued.")
+  await tellModel($, `self-switch: a switch to ${quoted(value.to)}, queued in conversation ${quoted(value.from ?? '')}, didn't run: ${said}. Nothing moved.`)
 }
 
 /** Runs the switch, step by step; says so at each step that didn't go ahead. */
@@ -1374,7 +1418,7 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
   const { to } = value
   const notRun = async (said: string): Promise<void> => {
     if (armed === value) armed = undefined
-    await refuse($, `Switch didn't run: ${said}.`, `The switch to ${to} you queued didn't run: ${said}. This conversation goes on.`)
+    await notSwitched($, value, `Switch didn't run: ${said}.`, said)
   }
   const ctx = await context($)
   if ('refusal' in ctx) return notRun(ctx.refusal)
@@ -1539,6 +1583,7 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
    * very process for an in-place move; for a move that places another process, one started after the ticket.
    */
   const commit = async (): Promise<void> => {
+    committed.add(value)
     await tellModel($, leaving(ctx.own, value, at, fallback))
     ownTickets.set(to, ticket.at)
     await keepTicket($, to, ticket)
@@ -1572,7 +1617,7 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
         })()
       })
     }
-    await refuse($, `Switch didn't run: ${said}.`, `The switch to ${to} didn't happen after all: ${said}. This session is still its own conversation, and goes on.`)
+    await notSwitched($, value, `Switch didn't run: ${said}.`, said)
   }
 
   if (pick.transport === 'in-place') {
@@ -1604,10 +1649,12 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
       after: async () => {
         const after = await sessionId($)
         if (after !== to) {
-          $.ui.toast(`Switch didn't take: this session is still ${after === undefined ? 'its own conversation' : after.slice(0, 8)}. Its ticket waits 15 minutes in case the resume completes.`)
-          await tellModel(
+          await notSwitched(
             $,
-            `The switch ran /resume ${to}, but this session is still conversation ${after ?? ctx.own} (a dialog may be open, or it was answered no), so it did not switch. The ticket is kept: if the resume completes within 15 minutes, the resumed conversation gets its arrival note. Otherwise nothing changed, and the claim lock is released when the ticket runs out.`,
+            value,
+            `Switch didn't take: this session is still ${after === undefined ? 'its own conversation' : after.slice(0, 8)}. Its ticket waits 15 minutes in case the resume completes.`,
+            `it ran /resume ${to}, but this session is still conversation ${after ?? ctx.own}: a dialog may be open, or it was answered no`,
+            ' The ticket is kept: if the resume completes within 15 minutes, the resumed conversation gets its arrival note. Otherwise nothing changed, and the claim lock is released when the ticket runs out.',
           )
           return
         }
@@ -1746,16 +1793,21 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
             : pick.transport === 'pane' || placedHere
               ? "This tab's claude wrapper honours its ticket for 2 minutes, then gives up"
               : `${opened} resumes the conversation if this session exits within about 15 minutes of the switch; then the switch's claim is released, and it gives up`
-        $.ui.toast(`The exit ran, but the session is still open. ${waits}.`)
-        void tellModel($, `The switch's exit ran, but this session is still open (a dialog may have been answered no). ${waits}. The claim on ${to} is released about 15 minutes after the switch.`)
+        void notSwitched(
+          $,
+          value,
+          `The exit ran, but the session is still open. ${waits}.`,
+          'its exit ran, but this session is still open: a dialog may have been answered no',
+          ` ${waits}. The claim on ${to} is released about 15 minutes after the switch.`,
+        )
       })
     },
   })
 }
 
 /**
- * switchNow, from its timer: a step that throws ends the switch, said in the log, never left as an
- * unhandled rejection (a module unloaded mid-switch refuses every call after).
+ * switchNow, from its timer: a step that throws ends the switch, said in the log and by its not-done line, never left
+ * as an unhandled rejection (a module unloaded mid-switch refuses every call after, the line's send included).
  */
 async function runSwitch($: EngineInterface, value: Queued): Promise<void> {
   try {
@@ -1763,6 +1815,8 @@ async function runSwitch($: EngineInterface, value: Queued): Promise<void> {
   } catch (err) {
     if (armed === value) armed = undefined
     $.ui.log(`the switch to ${value.to} stopped: ${why(err)}`)
+    // Past its leaving row the switch's command was on its way, and its own steps say how it went.
+    if (!committed.has(value)) await notSwitched($, value, `Switch stopped: ${why(err)}`, `it stopped: ${why(err)}`).catch(() => undefined)
   }
 }
 
@@ -2348,9 +2402,7 @@ export const register: Register = (on, options) => {
     const asked = { to, reason, notes, from: own, ...(trees.length > 0 ? { trees } : {}) }
     await $.state.set(queued, resume === undefined ? asked : { ...asked, resume })
     $.ui.status('switch queued for when this turn ends')
-    return {
-      result: `Queued. Once this turn ends, this terminal switches to conversation ${to}: this conversation ends here, untouched, and ${to} resumes in this process, in this pane's slot, in this tab (when Claude Code was started through the claude wrapper), or in a new window, whichever applies. First the plugin checks that ${to} is open nowhere on this machine and that nothing runs under this session; if anything is, nothing moves and you are told on your next turn. If this pane runs a slot that can't be used, the switch says why, in the leaving row, a toast and the arrival, and a new window opens. A wake-up set with wake_after holds the switch until it is cancelled or has fired, and a session cron (CronCreate, /loop, ScheduleWakeup) holds one that ends this process until it is deleted; other pending wake-ups are dropped by the switch: set them again in ${to} if they are still needed. Reason: ${quoted(reason)}. Notes: ${quoted(notes)}.`,
-    }
+    return { result: queuedLine(`a switch to conversation ${to} after this turn`, switchedLine(to)) }
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'self-switch: queuing the switch failed; nothing is queued.' }))
 
   // #91: launch_sessions answers in the call itself, once every launch has run: it queues nothing for the turn's end.
@@ -2391,6 +2443,8 @@ export const register: Register = (on, options) => {
     if (e.isAborted || e.reason !== 'answer') {
       $.ui.status(undefined)
       $.ui.toast("Switch cancelled: the turn didn't finish.")
+      // A note, never a prompt: the interrupt is the person's stop, and a prompt would start the model again over it.
+      await tellModel($, notSwitchedLine(value.to, "the turn didn't finish"))
       return done
     }
     armed = value

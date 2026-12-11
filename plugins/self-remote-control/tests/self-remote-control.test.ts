@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On, RenderSurface } from 'claude-code'
-import { GO_IDLE, idleWords, WHY_IDLE } from '../hooks/at-idle'
+import { confirmation, idleWords, notDoneLine, queuedLine, WHY_IDLE } from '../hooks/at-idle'
 
 const TOOL = 'mcp__self-remote-control__remote_control'
 const ENGINE = { plugin: 'engine', tier: 'core' } as const
@@ -151,8 +151,18 @@ const answered = { answer: 'done', durationMs: 1, isAborted: false, reason: 'ans
 /** A prompt the person typed at the terminal (or, `bridge`, from the app): over the running turn `over`, else while idle. */
 const typed = (text: string, over?: string, kind: 'composer' | 'bridge' = 'composer') => ({ text, wait: false, origin: { kind }, ...(over === undefined ? {} : { turnId: over }) })
 
-const STALE_TOAST = 'Resume not sent: your message came after the Remote Control action was queued, so the model has it as a note.'
-const STALE_NOTE = "The person's message came after the Remote Control action was queued, so its resume wasn't sent as a new message. It was: "
+const PLUGIN = 'self-remote-control'
+/** An action's confirmation, saying what it did. */
+const done = (what: string) => confirmation(PLUGIN, what)
+/** An action's not-done line: what didn't run, and why. */
+const notDone = (what: string, why: string) => notDoneLine(PLUGIN, what, why)
+/** The not-done line an interrupted turn leaves as a note. */
+const CANCELLED = "the turn didn't finish, so nothing ran"
+
+const STALE_TOAST = 'Your message came after the Remote Control action was queued, so the model answers it before the resume.'
+const STALE = "The person's message came after the Remote Control action was queued: answer it first."
+/** The confirmation's turn when the person's message came after the arm: that message first, the resume only as asked. */
+const staleSaid = (line: string, resume: string) => `${line} ${STALE} The resume you gave was: ${resume}`
 
 test('status reports the connection, the title, the setting for all sessions and the attached clients', async ($, on) => {
   engine(on, { description: CONNECTED, remoteControl: 'false', surfaces: ['terminal'] })
@@ -177,47 +187,55 @@ test('status says so when the reading is not one it knows, or there is no comman
   expect((await $.tool.call({ tool: TOOL, action: 'status' })).result).toMatch(/^Remote Control: unavailable in this session/)
 })
 
-test('connect runs the command once the turn ends, when not connected, and says it took', async ($, on) => {
-  const { commands, toasts, clock } = engine(on)
+test('connect runs the command once the turn ends, when not connected, and confirms it took', async ($, on) => {
+  const { commands, toasts, prompts, clock, session } = engine(on)
   await $.session.start(start)
 
   const queued = await $.tool.call({ tool: TOOL, action: 'connect' })
-  expect(queued.result).toMatch(/^Queued: Remote Control connects once this turn ends \(it reads not connected now\), with no name: /)
-  expect(queued.result).toMatch(/ Then the session waits for the next message\.$/)
+  // One line: what is queued and the exact confirmation to wait for, then the one fact that varies (no title).
+  expect(queued.result).toBe(
+    `${queuedLine('Remote Control connect, with no name, after this turn', done('connected'))} The session has no title, so the app titles it from its conversation or a generated name: to title it, call rename too.`,
+  )
   expect(commands).toEqual([])
 
   await $.turn.complete({ ...answered, turnId: 't1' })
   await clock.advance(1000)
   expect(commands).toEqual(['remote-control'])
+  expect(prompts).toEqual([])
   await clock.advance(3000)
   expect(toasts).toContain('Remote Control connected.')
+  // The confirmation starts a turn of its own, with no resume asked for too.
+  expect(prompts).toEqual(['self-remote-control: connected. You may continue.'])
+  expect(session.appended()).toEqual([])
 })
 
 test('connect with a name connects under that name', async ($, on) => {
-  const { commands, toasts, rc, clock } = engine(on)
+  const { commands, toasts, prompts, rc, clock } = engine(on)
   await $.session.start(start)
   await $.classic.UserPromptSubmit({ prompt: 'go', session_title: 'old title' })
 
   const queued = await $.tool.call({ tool: TOOL, action: 'connect', name: '  billing export  ' })
-  expect(queued.result).toMatch(/^Queued: Remote Control connects once this turn ends \(it reads not connected now\), as "billing export"\. /)
+  expect(queued.result).toBe('Queued: Remote Control connect as "billing export" after this turn. Go idle until «self-remote-control: connected as "billing export". You may continue.».')
   await $.turn.complete({ ...answered, turnId: 't1' })
   await clock.advance(5000)
   expect(commands).toEqual(['remote-control billing export'])
   expect(rc.title).toBe('billing export')
   expect(toasts).toContain('Remote Control connected as "billing export".')
+  expect(prompts).toEqual([done('connected as "billing export"')])
 })
 
 test('connect without a name takes the session title, as the last prompt carried it', async ($, on) => {
-  const { commands, rc, clock } = engine(on)
+  const { commands, prompts, rc, clock } = engine(on)
   await $.session.start(start)
   await $.classic.SessionStart({ source: 'resume', session_title: 'auth-refactor' })
 
   const queued = await $.tool.call({ tool: TOOL, action: 'connect' })
-  expect(queued.result).toMatch(/, as "auth-refactor", the session's title\. /)
+  expect(queued.result).toBe(queuedLine('Remote Control connect as "auth-refactor" (the session\'s title) after this turn', done('connected as "auth-refactor"')))
   await $.turn.complete({ ...answered, turnId: 't1' })
   await clock.advance(5000)
   expect(commands).toEqual(['remote-control auth-refactor'])
   expect(rc.title).toBe('auth-refactor')
+  expect(prompts).toEqual([done('connected as "auth-refactor"')])
 })
 
 test('a prompt that carries no title clears it, and connect runs bare', async ($, on) => {
@@ -249,10 +267,11 @@ test('connect never runs the command while connected', async ($, on) => {
   const { commands, rc, clock } = engine(on, { description: CONNECTED })
   await $.session.start(start)
 
+  // Nothing queued, so nothing to wait for: the answer says so, and names no confirmation.
   const already = await $.tool.call({ tool: TOOL, action: 'connect' })
-  expect(already.result).toBe('Remote Control is already connected; nothing to do.')
+  expect(already.result).toBe('Remote Control is already connected; nothing is queued.')
   const named = await $.tool.call({ tool: TOOL, action: 'connect', name: 'billing export' })
-  expect(named.result).toBe('Remote Control is already connected; nothing to do. To title it "billing export", call rename.')
+  expect(named.result).toBe('Remote Control is already connected; nothing is queued. To title it "billing export", call rename.')
   await $.turn.complete({ ...answered, turnId: 't1' })
   await clock.advance(5000)
   expect(commands).toEqual([])
@@ -260,7 +279,7 @@ test('connect never runs the command while connected', async ($, on) => {
 })
 
 test('connect checks again at the turn end, and runs nothing if it connected meanwhile', async ($, on) => {
-  const { commands, toasts, rc, clock } = engine(on)
+  const { commands, toasts, prompts, rc, clock } = engine(on)
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, action: 'connect' })
@@ -270,6 +289,7 @@ test('connect checks again at the turn end, and runs nothing if it connected mea
   expect(commands).toEqual([])
   expect(rc.description).toBe(CONNECTED)
   expect(toasts).toContain('Remote Control was already connected; nothing ran.')
+  expect(prompts).toEqual([notDone('not connected', 'Remote Control was already connected, so nothing ran')])
 })
 
 test('connect refuses a reading it does not recognise, and when there is no command', async ($, on) => {
@@ -286,8 +306,8 @@ test('connect refuses a reading it does not recognise, and when there is no comm
   expect(commands).toEqual([])
 })
 
-test('a reading that turns unknown by the turn end runs nothing, and the model is told', async ($, on) => {
-  const { commands, toasts, rc, clock, session } = engine(on)
+test('a reading that turns unknown by the turn end runs nothing, and its not-done line starts a turn', async ($, on) => {
+  const { commands, toasts, prompts, rc, clock } = engine(on)
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, action: 'connect' })
@@ -296,11 +316,16 @@ test('a reading that turns unknown by the turn end runs nothing, and the model i
   await clock.advance(5000)
   expect(commands).toEqual([])
   expect(toasts.some(t => t.startsWith('Remote Control not connected:'))).toBe(true)
-  expect(JSON.stringify(session.appended())).toMatch(/connect you queued did not run/)
+  expect(prompts).toEqual([
+    notDone(
+      'not connected',
+      `Can't tell whether Remote Control is connected: the remote-control command reads "Remote Control (beta)", which this plugin doesn't recognise. Run while connected, that command opens its panel and waits for the user, so it isn't run.`,
+    ),
+  ])
 })
 
-test('an interrupted turn cancels a queued connect', async ($, on) => {
-  const { commands, toasts, clock } = engine(on)
+test('an interrupted turn cancels a queued connect, and its not-done line goes as a note, never a turn', async ($, on) => {
+  const { commands, toasts, prompts, clock, session } = engine(on)
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, action: 'connect' })
@@ -308,17 +333,20 @@ test('an interrupted turn cancels a queued connect', async ($, on) => {
   await clock.advance(5000)
   expect(commands).toEqual([])
   expect(toasts.some(t => /cancelled/.test(t))).toBe(true)
+  expect(prompts).toEqual([])
+  expect(JSON.stringify(session.appended())).toContain(JSON.stringify(notDone('not connected', CANCELLED)))
 })
 
-test('a refused command is told to the person and to the model', async ($, on) => {
-  const { toasts, clock, session } = engine(on, { refused: ['remote-control'] })
+test('a refused command is told to the person, and its not-done line starts a turn', async ($, on) => {
+  const { toasts, prompts, clock } = engine(on, { refused: ['remote-control'] })
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, action: 'connect' })
   await $.turn.complete({ ...answered, turnId: 't1' })
   await clock.advance(5000)
   expect(toasts.some(t => t.startsWith("Remote Control didn't connect:"))).toBe(true)
-  expect(JSON.stringify(session.appended())).toMatch(/connect you queued didn't run/)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-remote-control: not connected \(.+\)\. You may continue\.$/)
 })
 
 test('a subagent is refused', async ($, on) => {
@@ -333,13 +361,12 @@ test('a subagent is refused', async ($, on) => {
   expect(commands).toEqual([])
 })
 
-test('rename while connected runs /rename only, and says the app may need a reconnect', async ($, on) => {
-  const { commands, toasts, rc, local, clock } = engine(on, { description: CONNECTED })
+test('rename while connected runs /rename only, and confirms it', async ($, on) => {
+  const { commands, toasts, prompts, rc, local, clock } = engine(on, { description: CONNECTED })
   await $.session.start(start)
 
   const queued = await $.tool.call({ tool: TOOL, action: 'rename', name: 'billing export' })
-  expect(queued.result).toMatch(/^Queued: once this turn ends, the session's local title is set to "billing export" \(\/rename\); Remote Control isn't touched\. /)
-  expect(queued.result).toMatch(/if it doesn't, the session needs reconnecting, or renaming in the app\./)
+  expect(queued.result).toBe('Queued: rename to "billing export" after this turn. Go idle until «self-remote-control: renamed to "billing export". You may continue.».')
   expect(commands).toEqual([])
   await $.turn.complete({ ...answered, turnId: 't1' })
   await clock.advance(20000)
@@ -347,6 +374,7 @@ test('rename while connected runs /rename only, and says the app may need a reco
   expect(local.title).toBe('billing export')
   expect(rc.description).toBe(CONNECTED)
   expect(toasts).toContain('Session renamed "billing export".')
+  expect(prompts).toEqual([done('renamed to "billing export"')])
 })
 
 test('rename while not connected only renames, and does not connect', async ($, on) => {
@@ -354,7 +382,7 @@ test('rename while not connected only renames, and does not connect', async ($, 
   await $.session.start(start)
 
   const queued = await $.tool.call({ tool: TOOL, action: 'rename', name: 'billing export' })
-  expect(queued.result).toMatch(/Remote Control isn't connected; connect takes this title when it connects\./)
+  expect(queued.result).toBe(queuedLine('rename to "billing export" after this turn', done('renamed to "billing export"')))
   await $.turn.complete({ ...answered, turnId: 't1' })
   await clock.advance(20000)
   expect(commands).toEqual(['rename billing export'])
@@ -363,22 +391,24 @@ test('rename while not connected only renames, and does not connect', async ($, 
   expect(toasts).toContain('Session renamed "billing export".')
 })
 
-test('rename and connect in one turn rename, then connect under the new name', async ($, on) => {
-  const { commands, rc, toasts, clock } = engine(on)
+test('rename and connect in one turn rename, then connect under the new name, confirmed in one message', async ($, on) => {
+  const { commands, rc, toasts, prompts, clock } = engine(on)
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, action: 'rename', name: 'billing export' })
   const connect = await $.tool.call({ tool: TOOL, action: 'connect' })
-  expect(connect.result).toMatch(/, as "billing export", after the session is renamed to it\. /)
+  const both = done('renamed to "billing export" and connected as "billing export"')
+  expect(connect.result).toBe(queuedLine('rename to "billing export", then Remote Control connect as "billing export", after this turn', both))
   await $.turn.complete({ ...answered, turnId: 't1' })
   await clock.advance(20000)
   expect(commands).toEqual(['rename billing export', 'remote-control billing export'])
   expect(rc.title).toBe('billing export')
   expect(toasts).toContain('Session renamed "billing export". Remote Control connected as "billing export".')
+  expect(prompts).toEqual([both])
 })
 
-test('a refused rename runs nothing else, and is told to the person and the model', async ($, on) => {
-  const { commands, toasts, rc, clock, session } = engine(on, { refused: ['rename'] })
+test('a refused rename runs nothing else, and its not-done line says so', async ($, on) => {
+  const { commands, toasts, prompts, rc, clock } = engine(on, { refused: ['rename'] })
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, action: 'rename', name: 'billing export' })
@@ -388,7 +418,8 @@ test('a refused rename runs nothing else, and is told to the person and the mode
   expect(commands).toEqual(['rename billing export'])
   expect(rc.description).toBe(NOT_CONNECTED)
   expect(toasts.some(t => t.startsWith('Session not renamed:'))).toBe(true)
-  expect(JSON.stringify(session.appended())).toMatch(/rename to \\"billing export\\" you queued didn't run: .*Nothing else ran, the Remote Control connect included\./)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-remote-control: not renamed \(.+; nothing else ran, the Remote Control connect included\)\. You may continue\.$/)
 })
 
 test('rename needs a name on one line, within what /rename keeps', async ($, on) => {
@@ -405,8 +436,8 @@ test('rename needs a name on one line, within what /rename keeps', async ($, on)
   expect(commands).toEqual([])
 })
 
-test('an interrupted turn cancels a queued rename', async ($, on) => {
-  const { commands, toasts, clock } = engine(on, { description: CONNECTED })
+test('an interrupted turn cancels a queued rename, and its not-done line goes as a note', async ($, on) => {
+  const { commands, toasts, prompts, clock, session } = engine(on, { description: CONNECTED })
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, action: 'rename', name: 'billing export' })
@@ -414,23 +445,26 @@ test('an interrupted turn cancels a queued rename', async ($, on) => {
   await clock.advance(20000)
   expect(commands).toEqual([])
   expect(toasts).toContain("Remote Control rename cancelled: the turn didn't finish.")
+  expect(prompts).toEqual([])
+  expect(JSON.stringify(session.appended())).toContain(JSON.stringify(notDone('not renamed', CANCELLED)))
 })
 
-test('with resume, the next turn starts with what happened, and the model gets no note', async ($, on) => {
+test('with resume, the next turn starts with the confirmation and the resume after it, and the model gets no note', async ($, on) => {
   const { commands, prompts, toasts, clock, session } = engine(on)
   await $.session.start(start)
 
   const queued = await $.tool.call({ tool: TOOL, action: 'connect', name: 'billing export', resume: ' Tell the owner it is reachable. ' })
-  expect(queued.result).toMatch(/ Then the session resumes with: Tell the owner it is reachable\.$/)
+  // The resume isn't said back: the answer names only what is queued and the confirmation.
+  expect(queued.result).toBe(queuedLine('Remote Control connect as "billing export" after this turn', done('connected as "billing export"')))
   await $.turn.complete({ ...answered, turnId: 't1' })
   await clock.advance(5000)
   expect(commands).toEqual(['remote-control billing export'])
   expect(toasts).toContain('Remote Control connected as "billing export".')
-  expect(prompts).toEqual(['Remote Control connected as "billing export". Resume: Tell the owner it is reachable.'])
+  expect(prompts).toEqual(['self-remote-control: connected as "billing export". You may continue. Resume: Tell the owner it is reachable.'])
   expect(session.appended()).toEqual([])
 })
 
-test('with resume, a rename starts the next turn saying so', async ($, on) => {
+test('with resume, a rename starts the next turn with its confirmation', async ($, on) => {
   const { commands, prompts, clock } = engine(on, { description: CONNECTED })
   await $.session.start(start)
 
@@ -438,10 +472,10 @@ test('with resume, a rename starts the next turn saying so', async ($, on) => {
   await $.turn.complete({ ...answered, turnId: 't1' })
   await clock.advance(20000)
   expect(commands).toEqual(['rename billing export'])
-  expect(prompts).toEqual(['Session renamed "billing export". Resume: Carry on with the export.'])
+  expect(prompts).toEqual([`${done('renamed to "billing export"')} Resume: Carry on with the export.`])
 })
 
-test('with resume, a connect that does not take starts a turn that says so', async ($, on) => {
+test('with resume, a connect that does not take starts a turn with its not-done line, the resume after it', async ($, on) => {
   const { commands, prompts, toasts, rc, clock, session } = engine(on, { failsToConnect: true })
   await $.session.start(start)
 
@@ -452,12 +486,12 @@ test('with resume, a connect that does not take starts a turn that says so', asy
   expect(rc.description).toBe(NOT_CONNECTED)
   expect(toasts).toContain('Remote Control: the command ran, but the session does not read as connected yet.')
   expect(prompts).toEqual([
-    'The remote-control command ran, but this session did not read as connected a few seconds later; check with remote_control status. Resume: Tell the owner how it went.',
+    'self-remote-control: not connected (the remote-control command ran, but this session did not read as connected a few seconds later; check with remote_control status). You may continue. Resume: Tell the owner how it went.',
   ])
   expect(session.appended()).toEqual([])
 })
 
-test('a resume the engine drops falls back to the note', async ($, on) => {
+test('a turn the engine drops falls back to the same words as a note', async ($, on) => {
   const { prompts, toasts, clock, session } = engine(on, { failsToConnect: true, dropped: 'a Stop hook blocked it' })
   await $.session.start(start)
 
@@ -465,8 +499,9 @@ test('a resume the engine drops falls back to the note', async ($, on) => {
   await $.turn.complete({ ...answered, turnId: 't1' })
   await clock.advance(20000)
   expect(prompts).toEqual([])
-  expect(toasts).toContain('Resume not sent: a Stop hook blocked it')
-  expect(JSON.stringify(session.appended())).toMatch(/did not read as connected a few seconds later/)
+  expect(toasts).toContain('Not sent as a new turn: a Stop hook blocked it. The model reads it as a note on its next turn.')
+  const said = notDone('not connected', 'the remote-control command ran, but this session did not read as connected a few seconds later; check with remote_control status')
+  expect(JSON.stringify(session.appended())).toContain(JSON.stringify(`${said} Resume: Tell the owner how it went.`))
 })
 
 test('rename and connect in one turn keep the resume either one gave', async ($, on) => {
@@ -475,14 +510,15 @@ test('rename and connect in one turn keep the resume either one gave', async ($,
 
   await $.tool.call({ tool: TOOL, action: 'connect', resume: 'Go on.' })
   const rename = await $.tool.call({ tool: TOOL, action: 'rename', name: 'billing export' })
-  expect(rename.result).toMatch(/then Remote Control connects under that name\. Then the session resumes with: Go on\.$/)
+  const both = done('renamed to "billing export" and connected as "billing export"')
+  expect(rename.result).toBe(queuedLine('rename to "billing export", then Remote Control connect as "billing export", after this turn', both))
   await $.turn.complete({ ...answered, turnId: 't1' })
   await clock.advance(20000)
-  expect(prompts).toEqual(['Session renamed "billing export". Remote Control connected as "billing export". Resume: Go on.'])
+  expect(prompts).toEqual([`${both} Resume: Go on.`])
 })
 
-test('an interrupted turn cancels the resume with what it queued', async ($, on) => {
-  const { commands, prompts, clock } = engine(on, { description: CONNECTED })
+test('an interrupted turn cancels the resume with what it queued: the note carries no resume', async ($, on) => {
+  const { commands, prompts, clock, session } = engine(on, { description: CONNECTED })
   await $.session.start(start)
 
   await $.tool.call({ tool: TOOL, action: 'rename', name: 'billing export', resume: 'Go on.' })
@@ -490,6 +526,8 @@ test('an interrupted turn cancels the resume with what it queued', async ($, on)
   await clock.advance(20000)
   expect(commands).toEqual([])
   expect(prompts).toEqual([])
+  expect(JSON.stringify(session.appended())).toContain(JSON.stringify(notDone('not renamed', CANCELLED)))
+  expect(JSON.stringify(session.appended())).not.toContain('Go on.')
 })
 
 test("the owner's A: a rename starts the moment the turn's end returns, with no half-second beat", async ($, on) => {
@@ -502,14 +540,20 @@ test("the owner's A: a rename starts the moment the turn's end returns, with no 
   expect(commands).toHaveLength(1)
 })
 
-test("the owner's note (#67): the description ends with the shared words, to go idle at once after connect, reconnect or rename, and why", async ($, on) => {
+test('the description ends with the one instruction, naming the three confirmations; the old idle paragraph is gone', async ($, on) => {
   const { described } = engine(on)
   await $.session.start(start)
-  expect(described.join(' ')).toContain(idleWords('After `connect`, `reconnect` or `rename`'))
-  expect(described.join(' ')).toContain(`${GO_IDLE} ${WHY_IDLE}`)
+  const said = described.join(' ')
+  const confirmed = ['connected as "<name>"', 'reconnected as "<name>"', 'renamed to "<name>"'].map(done).join('» or «')
+  expect(said.endsWith(idleWords(confirmed))).toBe(true)
+  expect(said).toContain(
+    'Go idle and end every turn until you see «self-remote-control: connected as "<name>". You may continue.» or «self-remote-control: reconnected as "<name>". You may continue.» or «self-remote-control: renamed to "<name>". You may continue.» confirming it.',
+  )
+  expect(said).not.toContain('go idle at once')
+  expect(said).not.toContain(WHY_IDLE)
 })
 
-test("the person's turn after a rename was queued, before it ran: the rename runs, and its resume goes to the model as a note, never as a turn", async ($, on) => {
+test("the person's turn after a rename was queued, before it ran: the rename runs, and its confirmation's turn says to answer that message first", async ($, on) => {
   const { commands, prompts, toasts, session, clock } = engine(on)
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, action: 'rename', name: 'billing export', resume: 'Carry on with X.' })
@@ -519,13 +563,15 @@ test("the person's turn after a rename was queued, before it ran: the rename run
   await $.turn.complete({ ...answered, turnId: 't2' })
   await clock.advance(1000)
   expect(commands).toEqual(['rename billing export'])
-  expect(prompts.some(p => p.includes('Carry on with X.'))).toBe(false)
+  // The session idled on the person's message, waiting: the confirmation still starts a turn, never under `Resume:`.
+  expect(prompts).toContain(staleSaid(done('renamed to "billing export"'), 'Carry on with X.'))
+  expect(prompts.some(p => p.includes('Resume: Carry on with X.'))).toBe(false)
   expect(toasts).toContain(STALE_TOAST)
-  expect(JSON.stringify(session.appended())).toContain(`${STALE_NOTE}Carry on with X.`)
+  expect(session.appended()).toEqual([])
 })
 
-test("the person's turn after a connect was queued, before it ran: it connects, and its resume goes to the model as a note", async ($, on) => {
-  const { commands, prompts, toasts, session, clock } = engine(on)
+test("the person's turn after a connect was queued, before it ran: it connects, and its confirmation's turn says to answer that message first", async ($, on) => {
+  const { commands, prompts, toasts, clock } = engine(on)
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, action: 'connect', name: 'billing export', resume: 'Carry on with X.' })
   await $.prompt.submit(typed("stop, don't do X", 't1'))
@@ -534,12 +580,25 @@ test("the person's turn after a connect was queued, before it ran: it connects, 
   await $.turn.complete({ ...answered, turnId: 't2' })
   await clock.advance(5000)
   expect(commands).toEqual(['remote-control billing export'])
-  expect(prompts.some(p => p.includes('Carry on with X.'))).toBe(false)
+  expect(prompts).toContain(staleSaid(done('connected as "billing export"'), 'Carry on with X.'))
+  expect(prompts.some(p => p.includes('Resume: Carry on with X.'))).toBe(false)
   expect(toasts).toContain(STALE_TOAST)
-  expect(JSON.stringify(session.appended())).toContain('It was: Carry on with X.')
 })
 
-test("a task's notification turn first, not the person's: a rename's resume still goes as a new message", async ($, on) => {
+test("the person's turn first, with no resume given: the confirmation's turn still says to answer that message first", async ($, on) => {
+  const { prompts, toasts, clock } = engine(on)
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, action: 'rename', name: 'billing export' })
+  await $.prompt.submit(typed('what are you doing?', 't1'))
+  await $.turn.complete({ ...answered, turnId: 't1' })
+  await $.turn.start({ text: 'what are you doing?', turnId: 't2' })
+  await $.turn.complete({ ...answered, turnId: 't2' })
+  await clock.advance(1000)
+  expect(prompts).toContain(`${done('renamed to "billing export"')} ${STALE}`)
+  expect(toasts).not.toContain(STALE_TOAST)
+})
+
+test("a task's notification turn first, not the person's: a rename's resume still follows its confirmation", async ($, on) => {
   const { prompts, clock } = engine(on)
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, action: 'rename', name: 'billing export', resume: 'Run the tests.' })
@@ -549,11 +608,11 @@ test("a task's notification turn first, not the person's: a rename's resume stil
   await $.turn.start({ text: note, turnId: 't2' })
   await $.turn.complete({ ...answered, turnId: 't2' })
   await clock.advance(1000)
-  expect(prompts.filter(p => p.includes('Run the tests.'))).toHaveLength(1)
+  expect(prompts.filter(p => p.includes('Run the tests.'))).toEqual([`${done('renamed to "billing export"')} Resume: Run the tests.`])
 })
 
-test("two renames armed one after the other, the person's turn between them: the first's resume is a note, the second's a new message", async ($, on) => {
-  const { prompts, session, clock } = engine(on)
+test("two renames armed one after the other, the person's turn between them: the first's turn puts that message first, the second's resume follows its confirmation", async ($, on) => {
+  const { prompts, clock } = engine(on)
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, action: 'rename', name: 'billing export', resume: 'First resume.' })
   await $.prompt.submit(typed("stop, don't do X", 't1'))
@@ -562,23 +621,22 @@ test("two renames armed one after the other, the person's turn between them: the
   await $.tool.call({ tool: TOOL, action: 'rename', name: 'billing export two', resume: 'Second resume.' })
   await $.turn.complete({ ...answered, turnId: 't2' })
   await clock.advance(1000)
-  expect(prompts.some(p => p.includes('First resume.'))).toBe(false)
-  expect(JSON.stringify(session.appended())).toContain('It was: First resume.')
-  expect(prompts.filter(p => p.includes('Second resume.'))).toHaveLength(1)
+  expect(prompts).toContain(staleSaid(done('renamed to "billing export"'), 'First resume.'))
+  expect(prompts.some(p => p.includes('Resume: First resume.'))).toBe(false)
+  expect(prompts.filter(p => p.includes('Resume: Second resume.'))).toEqual([`${done('renamed to "billing export two"')} Resume: Second resume.`])
 })
 
 // reconnect: for a session connected under the wrong title. Its two steps, the disconnect (the panel the command opens
 // while connected, where the person chooses Disconnect this session) and then the connect titled `name`, and its refusals.
 
 test('reconnect: once the turn ends it opens the panel, and once the person disconnects it connects again titled name', async ($, on) => {
-  const { commands, toasts, rc, clock } = engine(on, { description: CONNECTED, panel: 'disconnects' })
+  const { commands, toasts, prompts, rc, clock } = engine(on, { description: CONNECTED, panel: 'disconnects' })
   rc.title = 'claude-host-quiet-river'
   await $.session.start(start)
 
   const queued = await $.tool.call({ tool: TOOL, action: 'reconnect', name: 'lane-x' })
   expect(queued.deny).toBeUndefined()
-  expect(queued.result).toMatch(/^Queued: once this turn ends, Remote Control reconnects as "lane-x" \(it reads connected now\)\. It runs \/remote-control, which opens the Remote Control panel in the terminal: the person chooses Disconnect this session there within 60 seconds, and the session connects again as "lane-x"\. /)
-  expect(queued.result).toMatch(/ Then the session waits for the next message\.$/)
+  expect(queued.result).toBe('Queued: Remote Control reconnect as "lane-x" after this turn. Go idle until «self-remote-control: reconnected as "lane-x". You may continue.».')
   expect(commands).toEqual([])
 
   await $.turn.complete({ ...answered, turnId: 't1' })
@@ -594,6 +652,7 @@ test('reconnect: once the turn ends it opens the panel, and once the person disc
   expect(rc.description).toBe(CONNECTED)
   expect(rc.title).toBe('lane-x')
   expect(toasts).toContain('Remote Control disconnected. Remote Control connected as "lane-x".')
+  expect(prompts).toEqual([done('reconnected as "lane-x"')])
 })
 
 test('reconnect with no one choosing Disconnect: still connected 60 seconds on, nothing more runs, and the person and the model are told', async ($, on) => {
@@ -611,8 +670,8 @@ test('reconnect with no one choosing Disconnect: still connected 60 seconds on, 
   expect(rc.description).toBe(CONNECTED)
   expect(rc.title).toBe('claude-host-quiet-river')
   expect(toasts.some(t => t.startsWith('Remote Control not reconnected: it still reads connected 60 seconds on: Disconnect this session wasn\'t chosen in its panel'))).toBe(true)
-  // The resume starts a turn that says so.
-  expect(prompts.filter(p => p.startsWith("The Remote Control reconnect you queued didn't reconnect: it still reads connected 60 seconds on") && p.endsWith(' Resume: Tell the owner how it went.'))).toHaveLength(1)
+  // Its not-done line starts a turn, the resume after it.
+  expect(prompts.filter(p => p.startsWith('self-remote-control: not reconnected (it still reads connected 60 seconds on') && p.endsWith('). You may continue. Resume: Tell the owner how it went.'))).toHaveLength(1)
   // The lock went back: a connect queued later takes it.
   rc.description = NOT_CONNECTED
   await $.tool.call({ tool: TOOL, action: 'connect', name: 'lane-x' })
@@ -644,12 +703,13 @@ test('reconnect refuses: no name, a name not of the session-name shape, not conn
   expect(commands).toEqual([])
 })
 
-test('rename and reconnect in one turn: the rename, then the panel, then the connect under the new name', async ($, on) => {
-  const { commands, toasts, rc, local, clock } = engine(on, { description: CONNECTED, panel: 'disconnects' })
+test('rename and reconnect in one turn: the rename, then the panel, then the connect under the new name, confirmed in one message', async ($, on) => {
+  const { commands, toasts, prompts, rc, local, clock } = engine(on, { description: CONNECTED, panel: 'disconnects' })
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, action: 'rename', name: 'lane-x' })
   const queued = await $.tool.call({ tool: TOOL, action: 'reconnect', name: 'lane-x' })
-  expect(queued.result).toMatch(/^Queued: once this turn ends, the session is renamed "lane-x" \(\/rename\), then Remote Control reconnects as "lane-x"/)
+  const both = done('renamed to "lane-x" and reconnected as "lane-x"')
+  expect(queued.result).toBe(queuedLine('rename to "lane-x", then Remote Control reconnect as "lane-x", after this turn', both))
   await $.turn.complete({ ...answered, turnId: 't1' })
   await clock.advance(2001)
   await clock.advance(3000)
@@ -657,10 +717,22 @@ test('rename and reconnect in one turn: the rename, then the panel, then the con
   expect(local.title).toBe('lane-x')
   expect(rc.title).toBe('lane-x')
   expect(toasts).toContain('Session renamed "lane-x". Remote Control disconnected. Remote Control connected as "lane-x".')
+  expect(prompts).toEqual([both])
 })
 
-test('a reconnect whose panel command is refused: nothing more runs, and the person and the model are told', async ($, on) => {
-  const { commands, toasts, rc, clock, session } = engine(on, { description: CONNECTED, refused: ['remote-control'] })
+test('a reconnect that finds the session no longer connected runs only the connect, and its confirmation stands, saying so', async ($, on) => {
+  const { commands, prompts, rc, clock } = engine(on, { description: CONNECTED, panel: 'disconnects' })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, action: 'reconnect', name: 'lane-x' })
+  rc.description = NOT_CONNECTED
+  await $.turn.complete({ ...answered, turnId: 't1' })
+  await clock.advance(5000)
+  expect(commands).toEqual(['remote-control lane-x'])
+  expect(prompts).toEqual([`${done('reconnected as "lane-x"')} Remote Control was not connected any more, so only the connect ran.`])
+})
+
+test('a reconnect whose panel command is refused: nothing more runs, and its not-done line starts a turn', async ($, on) => {
+  const { commands, toasts, prompts, rc, clock } = engine(on, { description: CONNECTED, refused: ['remote-control'] })
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, action: 'reconnect', name: 'lane-x' })
   await $.turn.complete({ ...answered, turnId: 't1' })
@@ -668,7 +740,8 @@ test('a reconnect whose panel command is refused: nothing more runs, and the per
   expect(commands).toEqual(['remote-control'])
   expect(rc.description).toBe(CONNECTED)
   expect(toasts.some(t => t.startsWith('Remote Control not reconnected: the command that opens its panel was refused'))).toBe(true)
-  expect(JSON.stringify(session.appended())).toMatch(/reconnect you queued didn't run: the command that opens its panel was refused/)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).toMatch(/^self-remote-control: not reconnected \(the command that opens its panel was refused \(.+\); Remote Control is still connected\)\. You may continue\.$/)
 })
 
 // The panel is Claude Code's terminal's: in VS Code and the Desktop app /remote-control while connected disconnects at once.
@@ -714,11 +787,8 @@ test('reconnect in the terminal with a phone attached runs; one no longer drawn 
  */
 const engineRefused = (call: string, said: string) => `self-remote-control: ${call}: ${said}`
 
-/** A note the model is told, as it sits whole in what the session appended: a string value, bounded by its own quotes. */
-const asAppended = (note: string) => JSON.stringify(note)
-
 test("a reconnect whose surfaces can't be read: refused at the call, and at its turn's end nothing runs, the lock goes back at once, and it says why", async ($, on) => {
-  const { commands, toasts, rc, clock, session, fails } = engine(on, { description: CONNECTED, panel: 'disconnects' })
+  const { commands, toasts, prompts, rc, clock, fails } = engine(on, { description: CONNECTED, panel: 'disconnects' })
   await $.session.start(start)
   const unserved = 'the surfaces are not served here'
   const unread = `\`reconnect\` runs only where Claude Code's terminal draws the session, and where this one is drawn couldn't be read (${engineRefused('$.session.surfaces', unserved)}), so reconnect isn't run.`
@@ -733,7 +803,7 @@ test("a reconnect whose surfaces can't be read: refused at the call, and at its 
   expect(commands).toEqual([])
   expect(rc.description).toBe(CONNECTED)
   expect(toasts).toContain(`Remote Control not reconnected: ${unread}`)
-  expect(JSON.stringify(session.appended())).toContain(asAppended(`The Remote Control reconnect you queued did not run: ${unread}`))
+  expect(prompts).toEqual([notDone('not reconnected', unread)])
   // The lock went back at once: a connect queued next takes it, well inside the 90 s a held lock stays fresh.
   fails.surfaces = undefined
   rc.description = NOT_CONNECTED
@@ -745,7 +815,7 @@ test("a reconnect whose surfaces can't be read: refused at the call, and at its 
 })
 
 test("a reconnect whose reading fails at its turn's end: nothing runs, the lock goes back at once, and it says why", async ($, on) => {
-  const { commands, toasts, rc, clock, session, fails } = engine(on, { description: CONNECTED, panel: 'disconnects' })
+  const { commands, toasts, prompts, rc, clock, fails } = engine(on, { description: CONNECTED, panel: 'disconnects' })
   await $.session.start(start)
   expect((await $.tool.call({ tool: TOOL, action: 'reconnect', name: 'lane-x' })).deny).toBeUndefined()
   const unserved = 'the command list is not served here'
@@ -756,7 +826,7 @@ test("a reconnect whose reading fails at its turn's end: nothing runs, the lock 
   expect(rc.description).toBe(CONNECTED)
   const unknown = `Can't tell whether Remote Control is connected: the remote-control command reads "no reading: ${engineRefused('$.command.list', unserved)}", which this plugin doesn't recognise. Run while connected, that command opens its panel and waits for the user, so it isn't run.`
   expect(toasts).toContain(`Remote Control not reconnected: ${unknown}`)
-  expect(JSON.stringify(session.appended())).toContain(asAppended(`The Remote Control reconnect you queued did not run. ${unknown}`))
+  expect(prompts).toEqual([notDone('not reconnected', unknown)])
   // The lock went back at once: a connect queued next takes it.
   fails.list = undefined
   rc.description = NOT_CONNECTED
@@ -783,20 +853,22 @@ test('a rename after a reconnect in the same turn is refused: the reconnect keep
   expect(local.title).toBeUndefined()
 })
 
-test('an interrupted turn cancels a queued reconnect', async ($, on) => {
-  const { commands, toasts, clock } = engine(on, { description: CONNECTED, panel: 'disconnects' })
+test('an interrupted turn cancels a queued reconnect, and its not-done line goes as a note', async ($, on) => {
+  const { commands, toasts, prompts, clock, session } = engine(on, { description: CONNECTED, panel: 'disconnects' })
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, action: 'reconnect', name: 'lane-x' })
   await $.turn.complete({ ...answered, turnId: 't1', isAborted: true, reason: 'aborted' })
   await clock.advance(70_000)
   expect(commands).toEqual([])
   expect(toasts).toContain("Remote Control reconnect cancelled: the turn didn't finish.")
+  expect(prompts).toEqual([])
+  expect(JSON.stringify(session.appended())).toContain(JSON.stringify(notDone('not reconnected', CANCELLED)))
 })
 
 test('connect still never runs the command while connected, and the description says reconnect alone opens the panel', async ($, on) => {
   const { commands, described, clock } = engine(on, { description: CONNECTED, panel: 'disconnects' })
   await $.session.start(start)
-  expect((await $.tool.call({ tool: TOOL, action: 'connect', name: 'lane-x' })).result).toMatch(/^Remote Control is already connected; nothing to do\./)
+  expect((await $.tool.call({ tool: TOOL, action: 'connect', name: 'lane-x' })).result).toMatch(/^Remote Control is already connected; nothing is queued\./)
   await $.turn.complete({ ...answered, turnId: 't1' })
   await clock.advance(5000)
   expect(commands).toEqual([])
@@ -808,8 +880,10 @@ test('connect still never runs the command while connected, and the description 
 
 /** Queues a rename in the running turn, `resume` to follow it. */
 const queueRename = (resume: string) => ({ tool: TOOL, action: 'rename', name: 'billing export', resume }) as const
+/** That rename's confirmation. */
+const RENAMED = done('renamed to "billing export"')
 
-test("the person types mid-turn and the model arms at that turn's end: a rename's resume is a note, no new message", async ($, on) => {
+test("the person types mid-turn and the model arms at that turn's end: the rename's turn says to answer that message first", async ($, on) => {
   const w = engine(on)
   w.hold('do Y instead')
   await $.session.start(start)
@@ -823,9 +897,9 @@ test("the person types mid-turn and the model arms at that turn's end: a rename'
   await $.turn.complete({ ...answered, turnId: 't2' })
   await w.clock.advance(1000)
   expect(w.commands).toEqual(['rename billing export'])
-  expect(w.prompts).toEqual(['do Y instead'])
+  expect(w.prompts).toEqual(['do Y instead', staleSaid(RENAMED, 'Carry on with X.')])
   expect(w.toasts).toContain(STALE_TOAST)
-  expect(JSON.stringify(w.session.appended())).toContain(`${STALE_NOTE}Carry on with X.`)
+  expect(w.session.appended()).toEqual([])
 })
 
 test('the person types mid-turn and the rename reports before that prompt has entered: the mark made at Enter holds', async ($, on) => {
@@ -838,13 +912,13 @@ test('the person types mid-turn and the rename reports before that prompt has en
   await $.turn.complete({ ...answered, turnId: 't1' })
   await w.clock.advance(1000)
   expect(w.commands).toEqual(['rename billing export'])
-  expect(w.prompts.some(p => p.includes('Carry on with X.'))).toBe(false)
+  expect(w.prompts).toEqual([staleSaid(RENAMED, 'Carry on with X.')])
   expect(w.toasts).toContain(STALE_TOAST)
   w.enter('do Y instead')
   await sent
 })
 
-test("another plugin's resume runs first, not the person's: a rename's resume still goes as a new message", async ($, on) => {
+test("another plugin's resume runs first, not the person's: a rename's resume still follows its confirmation", async ($, on) => {
   const w = engine(on)
   await $.session.start(start)
   await $.tool.call(queueRename('Run the tests.'))
@@ -854,22 +928,22 @@ test("another plugin's resume runs first, not the person's: a rename's resume st
   await $.turn.start({ text: woke, turnId: 't2' })
   await $.turn.complete({ ...answered, turnId: 't2' })
   await w.clock.advance(1000)
-  expect(w.prompts.filter(p => p.includes('Run the tests.'))).toHaveLength(1)
+  expect(w.prompts.filter(p => p.includes('Run the tests.'))).toEqual([`${RENAMED} Resume: Run the tests.`])
   expect(w.toasts).not.toContain(STALE_TOAST)
 })
 
-test("the person types while idle after the arm, before the rename reports, from the app's bridge: the resume is a note", async ($, on) => {
+test("the person types while idle after the arm, before the rename reports, from the app's bridge: that message comes first", async ($, on) => {
   const w = engine(on)
   await $.session.start(start)
   await $.tool.call(queueRename('Carry on with X.'))
   await $.turn.complete({ ...answered, turnId: 't1' })
   await $.prompt.submit(typed('hold on', undefined, 'bridge'))
   await w.clock.advance(1000)
-  expect(w.prompts.some(p => p.includes('Carry on with X.'))).toBe(false)
-  expect(JSON.stringify(w.session.appended())).toContain(`${STALE_NOTE}Carry on with X.`)
+  expect(w.prompts).toContain(staleSaid(RENAMED, 'Carry on with X.'))
+  expect(w.prompts.some(p => p.includes('Resume: Carry on with X.'))).toBe(false)
 })
 
-test('a connect armed: the person typing during its check, before it reports, makes the resume a note', async ($, on) => {
+test('a connect armed: the person typing during its check, before it reports, puts that message first', async ($, on) => {
   const w = engine(on)
   await $.session.start(start)
   await $.tool.call({ tool: TOOL, action: 'connect', name: 'billing export', resume: 'Carry on with X.' })
@@ -879,7 +953,8 @@ test('a connect armed: the person typing during its check, before it reports, ma
   await $.prompt.submit(typed('one more thing'))
   await w.clock.advance(3000)
   expect(w.toasts).toContain('Remote Control connected as "billing export".')
-  expect(w.prompts.some(p => p.includes('Carry on with X.'))).toBe(false)
+  expect(w.prompts).toContain(staleSaid(done('connected as "billing export"'), 'Carry on with X.'))
+  expect(w.prompts.some(p => p.includes('Resume: Carry on with X.'))).toBe(false)
   expect(w.toasts).toContain(STALE_TOAST)
 })
 
@@ -920,18 +995,20 @@ test("a dropped prompt takes back only its own mark: another person's prompt tha
   await one
   await two
   await w.clock.advance(1000)
-  expect(w.prompts.some(p => p.includes('Carry on with X.'))).toBe(false)
+  expect(w.prompts).toContain(staleSaid(RENAMED, 'Carry on with X.'))
+  expect(w.prompts.some(p => p.includes('Resume: Carry on with X.'))).toBe(false)
   expect(w.toasts).toContain(STALE_TOAST)
 })
 
-test("a slash command typed mid-turn is the person's message too: the resume is a note", async ($, on) => {
+test("a slash command typed mid-turn is the person's message too: that message comes first", async ($, on) => {
   const w = engine(on)
   await $.session.start(start)
   await $.tool.call(queueRename('Carry on with X.'))
   await $.prompt.submit({ ...typed('/review the diff', 't1'), command: { name: 'review', args: 'the diff' } })
   await $.turn.complete({ ...answered, turnId: 't1' })
   await w.clock.advance(1000)
-  expect(w.prompts.some(p => p.includes('Carry on with X.'))).toBe(false)
+  expect(w.prompts).toContain(staleSaid(RENAMED, 'Carry on with X.'))
+  expect(w.prompts.some(p => p.includes('Resume: Carry on with X.'))).toBe(false)
   expect(w.toasts).toContain(STALE_TOAST)
 })
 
@@ -988,7 +1065,8 @@ test("the turns a prompt was typed over are all forgotten at each main-loop turn
   await $.turn.complete({ ...answered, turnId: 'a-t1', agentId: 'a1' })
   await $.turn.complete({ ...answered, turnId: 't3' })
   await w.clock.advance(1000)
-  expect(w.prompts.some(p => p.includes('Second resume.'))).toBe(false)
+  expect(w.prompts).toContain(staleSaid(RENAMED, 'Second resume.'))
+  expect(w.prompts.some(p => p.includes('Resume: Second resume.'))).toBe(false)
   expect(w.toasts).toContain(STALE_TOAST)
 })
 

@@ -23,11 +23,12 @@
 //    running is said to run on the account match's folder, or another, as far as its command line shows. It opens no
 //    profile in a Chrome it didn't just start.
 // 4. Queues `/mcp reconnect claude-in-chrome` for when the turn ends, as self-mcp does, whenever Chrome runs, at most
-//    RECONNECT_CAP times in RECONNECT_WINDOW_MS a session; then resumes with `resume`, or tells the model.
+//    RECONNECT_CAP times in RECONNECT_WINDOW_MS a session; once it has run, the session's next turn starts with its
+//    confirmation (RECONNECTED), `resume` after it, or its not-done line when it can't run.
 // The rules are in chrome.ts, pure; this file runs them. It hooks no event Claude Code's built-in guard passes over.
 import type { EngineInterface, Register } from 'claude-code'
 import type { Queued } from '../types'
-import { idleWords } from './at-idle'
+import { followedBy, idleWords } from './at-idle'
 import {
   accountFolders,
   accountMatch,
@@ -75,11 +76,13 @@ import {
   pgrepArgv,
   ID,
   type Platform,
+  notReconnected,
   type ProfileAccount,
   profileAccountsOf,
   profileCandidates,
   psArgv,
   type Reconnect,
+  RECONNECTED,
   reconnectsWithin,
   RMDIR,
   SERVER,
@@ -127,9 +130,11 @@ let alsoOpenSetting: readonly unknown[] = []
 
 // ---------------------------------------------------------------------------------------------
 // The person's message after the reconnect was queued: self-mcp's rule, for the same reason. The reconnect does no
-// harm late, but its resume would: a person who typed "stop" meanwhile would be answered by the old "go on". So a
-// message from the person after the arm marks it, and the resume goes to the model as a note instead of starting a
-// turn. The message is known by the turn it came in over, never by its words: no prompt text is held or logged.
+// harm late, but its resume would: a person who typed "stop" meanwhile would be answered by the old "go on". And the
+// session, waiting for the confirmation, went idle on that message. So a message from the person after the arm marks
+// it, and the confirmation's turn tells the model to answer that message first, the resume following only as what was
+// asked (never under `Resume:`). The message is known by the turn it came in over, never by its words: no prompt text
+// is held or logged.
 
 type Typed = { entered: boolean; arms: Set<Arm> }
 /** One reconnect armed at a turn's end: stale once a person's prompt that marked it entered, or while one in flight holds it. */
@@ -202,10 +207,11 @@ const DESCRIPTION = [
   "On Windows, right after a start, it also opens a window of each profile folder the person's alsoOpen setting lists (the first 8), in the Chrome it started: only when Windows named the process the start launched, with its start time, and that process is the browser that showed; never when Chrome was running already.",
   "`profile` (optional) is the profile folder a start opens, by its folder's name (Default, Profile 2), never an account, and only one that is in Chrome's user data folder; left out, the plugin's profile setting, else the account match: the one profile folder whose Google account (in Chrome's Local State) has the email of Claude Code's Claude account (in its .claude.json). That email counts only when this session's own sign-in (as Claude Code answers it) runs on a Claude account whose id is the one .claude.json records; where Claude Code won't say, the file stands alone, and the answer says so.",
   "The match stands in for the profile whose Claude in Chrome is signed in to Claude Code's account, and fails where the two emails differ. When no folder or several match, or either account can't be read or confirmed, it starts nothing and says why: then name the profile, which is also how to start the profile Chrome used last. With Chrome running and no profile named, it says whether Chrome's command line names the matched folder. It names profile folders only, never an account.",
-  '`reconnect` (default true) queues the reconnect. `resume` is the message that starts your next turn once the reconnect has run: what to try again.',
-  "The reconnect runs when the session is idle: Claude Code queues a plugin's command behind anything already waiting (a message typed during this turn, a background task's notification), so under a nonstop stream of work and notifications it may run in the distant future. Nothing waiting is lost.",
+  '`reconnect` (default true) queues the reconnect. `resume` follows its confirmation in the same message: what to try again.',
+  "The reconnect runs once the turn has ended and the session is idle, behind anything already waiting (a message typed during this turn, a background task's notification).",
   "Windows and macOS. When it says to ask the person, ask them; don't call it again.",
-  idleWords('When it says the reconnect is queued'),
+  'When it answers that the reconnect is queued:',
+  idleWords(RECONNECTED),
 ].join(' ')
 
 const SUBAGENT =
@@ -830,7 +836,7 @@ async function queueReconnect($: EngineInterface, asked: boolean, running: boole
     return { kind: 'failed' }
   }
   $.ui.status('Claude in Chrome reconnect queued for when this turn ends')
-  return resume === undefined ? { kind: 'queued' } : { kind: 'queued', resume }
+  return { kind: 'queued' }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -845,14 +851,22 @@ async function tellModel($: EngineInterface, note: string): Promise<void> {
   }
 }
 
-async function sendResume($: EngineInterface, said: string, resume: string): Promise<void> {
+/** Starts the next turn with `said`, or, when Claude Code won't take it as a turn, leaves the same words as a note. */
+async function send($: EngineInterface, said: string): Promise<void> {
   try {
-    const sent = await $.prompt.submit({ text: `${said} Resume: ${resume}` })
-    if (sent.drop !== undefined) $.ui.toast(`Resume not sent: ${sent.drop}`)
+    const sent = await $.prompt.submit({ text: said })
+    if (sent.drop === undefined) return
+    $.ui.toast(`Not sent as a new turn: ${sent.drop}. The model reads it as a note on its next turn.`)
   } catch {
-    $.ui.toast('Resume not sent; the session waits for the next message.')
+    $.ui.toast('Not sent as a new turn; the model reads it as a note on its next turn.')
   }
+  await tellModel($, said)
 }
+
+/** What the person's message after the arm makes the confirmation's turn say: that message comes first. */
+const STALE = "The person's message came after the reconnect was queued: answer it first."
+/** The person's toast for it, when there is a resume, which follows only as what was asked. */
+const STALE_TOAST = 'Your message came after the reconnect was queued, so the model answers it before the resume.'
 
 /** How many of Claude in Chrome's tools the session lists now, as a sentence; empty when the list can't be read. */
 async function toolsNow($: EngineInterface): Promise<string> {
@@ -864,29 +878,32 @@ async function toolsNow($: EngineInterface): Promise<string> {
   }
 }
 
-/** Runs the reconnect, then tells the person and the model what it said. Its arm is closed however it ends. */
+/**
+ * Runs the reconnect, then starts the session's next turn with its confirmation (what the command said, and how many of
+ * Claude in Chrome's tools are listed, after it), or its not-done line, the resume after either. When the person's
+ * message came after the arm, the session idled on it, so the turn says to answer it first, and the resume follows
+ * only as what was asked. Its arm is closed however it ends.
+ */
 async function reconnectNow($: EngineInterface, value: Queued, arm: Arm): Promise<void> {
   try {
     $.ui.status(undefined)
-    let said: string
+    let toast: string
+    let line: string
     try {
       const output = text((await $.command.run({ command: 'mcp', args: `reconnect ${SERVER}` })).text)
       // /mcp shows its outcome as its own transcript line, which the person and the model both read, and hands the
       // caller no text; a version that hands one back has it passed on.
-      said =
-        output === undefined
-          ? `Claude in Chrome reconnect ran: Claude Code's own line above says whether it reconnected.${await toolsNow($)}`
-          : `Claude in Chrome reconnect: ${oneLine(output)}${await toolsNow($)}`
+      const said = output === undefined ? `Claude Code's own line above says whether it reconnected.${await toolsNow($)}` : `${oneLine(output)}${await toolsNow($)}`
+      toast = `Claude in Chrome reconnect ran: ${said}`
+      line = `${RECONNECTED} ${said}`
     } catch (err) {
-      said = `Claude in Chrome reconnect didn't run: ${why(err)}.`
+      toast = `Claude in Chrome reconnect didn't run: ${why(err)}.`
+      line = notReconnected(why(err))
     }
-    $.ui.toast(said)
-    if (value.resume === undefined) await tellModel($, said)
-    else if (!isStale(arm)) await sendResume($, said, value.resume)
-    else {
-      $.ui.toast('Resume not sent: your message came after the reconnect was queued, so the model has it as a note.')
-      await tellModel($, `${said} The person's message came after the reconnect was queued, so its resume wasn't sent as a new message. It was: ${value.resume}`)
-    }
+    $.ui.toast(toast)
+    const isAfterPerson = isStale(arm)
+    if (isAfterPerson && value.resume !== undefined) $.ui.toast(STALE_TOAST)
+    await send($, isAfterPerson ? `${line} ${STALE}${value.resume === undefined ? '' : ` The resume you gave was: ${value.resume}`}` : followedBy(line, 'Resume', value.resume))
   } finally {
     closeArm(arm)
   }
@@ -966,6 +983,8 @@ export const register: Register = (on, options) => {
       if (e.isAborted || e.reason !== 'answer') {
         $.ui.status(undefined)
         $.ui.toast("Claude in Chrome reconnect cancelled: the turn didn't finish.")
+        // A note, never a turn of its own: the interrupt is the person's stop, and the person's next message carries it.
+        await tellModel($, notReconnected("the turn didn't finish"))
         return done
       }
       isArmed = true

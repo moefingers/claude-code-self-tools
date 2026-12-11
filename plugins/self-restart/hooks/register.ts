@@ -61,6 +61,12 @@
 // as another (moveLook). Whichever comes first takes the record out of the store, so the first prompt
 // is sent once.
 //
+// The confirmation: the session goes idle after the call until it reads «self-restart: restarted. You may continue.»
+// (at-idle.ts). The first prompt opens with it, the resume after it, and is sent always, resume or not; a record found
+// stale says it as a note instead, since the session was resumed by hand. Every path where the restart doesn't go ahead
+// sends the not-done line, «self-restart: not restarted (<why>). You may continue.», as a message of its own, so the
+// session never waits forever; an interrupted turn's goes as a note, since the interrupt is the person's stop.
+//
 // The pre-check (exitBlockers, in the shared machine code), as self-exit's: it refuses while anything
 // would make the exit stop at its confirmation, or end work still running: a session cron (the
 // built-in CronList, read through $.tool.call once $.tool.check allows it, so never a dialog), a
@@ -100,7 +106,7 @@
 // (its toast, its claim's release, its first prompt) is never taken up there (cloud-start.ts).
 import type { EngineInterface, Register } from 'claude-code'
 import type { Queued, Restart } from '../types'
-import { idleWords } from './at-idle'
+import { confirmation, followedBy, idleWords, notDoneLine, queuedLine } from './at-idle'
 import { configureCloudStart, isCloudStart } from './cloud-start'
 import { go } from './go'
 import { launch as buildLaunch, parseLaunch, powershellPath, RELEASED, releaseScript, SESSION_ID, stateFolder, SYSTEM_ROOT } from './launcher'
@@ -147,14 +153,20 @@ const MAX_KEPT = 50
 /** A second restart of one session sooner than this after the first is refused: no restart loop. */
 const LOOP_MS = 2 * 60 * 1000
 
+/** The confirmation: the restarted session's first message opens with it, its resume after it. */
+const CONFIRMED = confirmation('self-restart', 'restarted')
+
+/** The not-done line every path of a restart that didn't go ahead ends with, saying why. */
+const notRestarted = (why: string): string => notDoneLine('self-restart', 'not restarted', why)
+
 const DESCRIPTION = [
-  "Restarts this session once the current turn ends: when Claude Code was started through the claude wrapper (the `claude` function from claude-code-self-tools in the person's PowerShell profile), it restarts in this same terminal tab; otherwise it opens a new terminal window in the folder this session started in. This session exits, and the tab or the window resumes it (claude --resume <this session's id>) once this process has gone. The conversation carries on there.",
-  'Call it when a restart is the fix: the person switched accounts, changed a setting that takes effect at startup, or a plugin won\'t reload (try reload_plugins_after_turn first, if it is available). Only at a finished break: never mid-merge, mid-push or mid-task. Never on your own to clear a problem a restart doesn\'t fix.',
-  'Windows only, in a session run in a terminal.',
-  '`reason` (required) says why; it is recorded in the transcript. `resume` is the message that starts your first turn in the restarted session: what to check or do next. Give it whenever you have a next step of your own; leave it out only when the next step waits on someone else.',
-  'It refuses unless the session is at a safe point: while a session cron is set (delete it with CronDelete), while subagents you started are still running, while a wake-up from wake_after is pending (cancel it with cancel_wake), while anything runs under this session (a background Bash, PowerShell or Monitor job, git, a build, test or lint, a dev server or Playwright, a heavy-slot job), while a git operation is in flight in the repo, and while any of that can\'t be read; each is named with how to stop it. It refuses a second restart within 2 minutes of the last. What still ends with this process: Remote Control; when it is on (connected now, or on for all sessions), the resumed session connects it again under the session\'s own title from its first connect, when that title is a session name (lowercase letters, digits and hyphens).',
-  "It can run only when the session is idle: Claude Code queues a plugin's command behind anything already waiting (a message typed during this turn, a background task's notification) and has no slot between turns ahead of them. A turn that starts first cancels the restart, and you are told, so nothing waiting is lost or carried into another conversation; under a nonstop stream of work and notifications it may not run for a long time, so call it again when the stream pauses.",
-  idleWords(),
+  "Restarts this session once the current turn ends: when Claude Code was started through the claude wrapper (the `claude` function from claude-code-self-tools in the person's PowerShell profile), it restarts in this same terminal tab; otherwise it opens a new terminal window in the folder this session started in. This session exits, and the tab or the window resumes this same conversation (claude --resume <this session's id>) once this process has gone.",
+  "Call it when a restart is the fix: the person switched accounts, changed a setting that takes effect at startup, or a plugin won't reload (try reload_plugins_after_turn first, if it is available). Only at a finished break: never mid-merge, mid-push or mid-task. Windows only, in a session run in a terminal.",
+  '`reason` (required) is recorded in the transcript. `resume` follows the confirmation in the restarted session\'s first message: what to check or do next.',
+  'It refuses unless the session is at a safe point, naming each blocker with how to stop it: a session cron (CronDelete), a subagent still running, a pending wake_after (cancel_wake), anything running under this session (a background job, git, a build, a dev server, a heavy-slot job), a git operation in flight, or any of that unreadable. It refuses a second restart within 2 minutes of the last.',
+  "Remote Control ends with this process; when it is on, the resumed session connects it again under the session's own title, when that title is a session name.",
+  'It runs only once the session is idle, and a turn that starts first cancels it.',
+  idleWords(CONFIRMED),
 ].join(' ')
 
 const SUBAGENT =
@@ -252,13 +264,19 @@ async function tellModel($: EngineInterface, note: string): Promise<void> {
   }
 }
 
-async function sendResume($: EngineInterface, said: string, resume: string): Promise<void> {
+/**
+ * Sends `line` as a message of its own, which starts a turn: the confirmation, or a not-done line. One the engine drops
+ * or refuses goes in as a note instead, read on the session's next turn, so it is never lost.
+ */
+async function sendLine($: EngineInterface, line: string): Promise<void> {
   try {
-    const sent = await $.prompt.submit({ text: `${said} Resume: ${resume}` })
-    if (sent.drop !== undefined) $.ui.toast(`Resume not sent: ${sent.drop}`)
+    const sent = await $.prompt.submit({ text: line })
+    if (sent.drop === undefined) return
+    $.ui.toast(`Not sent as a message (${sent.drop}): the model reads it as a note on its next turn.`)
   } catch {
-    $.ui.toast('Resume not sent; the session waits for the next message.')
+    $.ui.toast('Not sent as a message: the model reads it as a note on its next turn.')
   }
+  await tellModel($, line)
 }
 
 /** The agents still to report (any that hasn't ended); undefined when the list can't be read. */
@@ -642,11 +660,16 @@ async function loop($: EngineInterface, at: number): Promise<string> {
   return `this session restarted ${secondsText(seconds)} ago, and a second restart within 2 minutes is refused, so that restarts can't loop unattended`
 }
 
-/** Says an armed restart didn't go ahead: the pending marker done, a toast for the person, a note for the model. */
-async function refuse($: EngineInterface, toast: string, note: string): Promise<void> {
+/**
+ * Says an armed restart didn't go ahead: the pending marker done, a toast for the person, and for the model `line`, its
+ * not-done line, sent as a message (sendLine); or, `asNote`, as a note, when a new turn took the restart back and that
+ * turn's not-done line went already (cancelled).
+ */
+async function refuse($: EngineInterface, toast: string, line: string, asNote = false): Promise<void> {
   await mark($, null)
   $.ui.toast(toast)
-  await tellModel($, note)
+  if (asNote) await tellModel($, line)
+  else await sendLine($, line)
 }
 
 /**
@@ -658,21 +681,42 @@ const record = ({ reason }: Queued, fallback?: string, tab?: string): string =>
   `This session restarted at its own request (restart_after_turn). Reason: ${reason}${fallback === undefined ? '' : ` It restarted in a new window, not this pane's slot: ${quoted(fallback)}.`}${tab === undefined ? '' : ` It restarted in a new window, not in its tab through the claude wrapper: ${quoted(tab)}.`}`
 
 /**
- * A queued restart that a new turn took back, told to the model in a plugin row, never lost silently;
- * `then` says what became of it. Cancels are counted while they come in a row; from the third, the row
- * says the session is busy: queue it again when it is idle, or ask the merger or the owner.
+ * A queued restart that a new turn took back: its not-done line, sent as a message (sendLine), never lost silently.
+ * Cancels are counted while they come in a row; from the third, the line says the session is busy: queue it again
+ * when it is idle, or ask the merger or the owner.
  */
-async function cancelled($: EngineInterface, then: string): Promise<void> {
+async function cancelled($: EngineInterface): Promise<void> {
   let count = 1
   try {
     const { value: last } = await $.state.get(cancelsKey)
     count = last !== null && last !== undefined && last.key === 'restart' ? last.count + 1 : 1
     await $.state.set(cancelsKey, { key: 'restart', count })
   } catch {
-    // Counted or not, the row goes.
+    // Counted or not, the line goes.
   }
   const busy = count >= BUSY_AFTER ? ` That is ${count} in a row: this session is busy. Queue it again when it's idle, or ask the merger or the owner.` : ''
-  await tellModel($, `self-restart: your queued restart was cancelled because a new turn started; queue it again at the next finished break.${busy} ${then}`)
+  await sendLine($, `${notRestarted('a new turn started before this session exited')} Queue it again at the next finished break.${busy}`)
+}
+
+/**
+ * Runs the armed restart (restartNow). One that fails outright, while still armed, ends with its not-done line too, so
+ * the session, idle since the call, never waits forever.
+ */
+async function restartOrSay($: EngineInterface, value: Queued): Promise<void> {
+  try {
+    await restartNow($, value)
+  } catch (err) {
+    if (armed !== value) {
+      $.ui.log(`the restart failed after it was taken back or had said how it went: ${why(err)}`)
+      return
+    }
+    armed = undefined
+    try {
+      await refuse($, `Restart failed: ${why(err)}`, notRestarted(`the restart failed: ${why(err)}`))
+    } catch {
+      // Nothing more reaches the session.
+    }
+  }
 }
 
 /** Opens the window, then exits; says so at each step that didn't go ahead. */
@@ -691,20 +735,20 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
   if (stop !== undefined) {
     armed = undefined
     const once = busy !== undefined && agentsWayOut(busy) !== undefined ? 'they have ended' : 'they have reported'
-    await refuse($, `Restart cancelled: ${stop}.`, `The restart you queued didn't run: ${stop}. The session goes on; call restart_after_turn again once ${once}.`)
+    await refuse($, `Restart cancelled: ${stop}.`, `${notRestarted(stop)} Call restart_after_turn again once ${once}.`)
     return
   }
   const launch = await plan($)
   if ('refusal' in launch) {
     armed = undefined
-    await refuse($, `Restart didn't run: ${launch.refusal}.`, `The restart you queued didn't run: ${launch.refusal}. The session goes on.`)
+    await refuse($, `Restart didn't run: ${launch.refusal}.`, notRestarted(launch.refusal))
     return
   }
   const lately = await lastRestart($, launch.id)
   if (lately !== undefined) {
     armed = undefined
     const said = await loop($, lately)
-    await refuse($, `Restart didn't run: ${said}.`, `The restart you queued didn't run: ${said}. The session goes on; if a restart is still the fix, tell the person, who can restart by hand.`)
+    await refuse($, `Restart didn't run: ${said}.`, `${notRestarted(said)} If a restart is still the fix, tell the person, who can restart by hand.`)
     return
   }
   // The pre-check again, and the safe point (S1-S6), as a switch's: nothing may still run under this
@@ -712,7 +756,7 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
   const judged = await notSafe($, launch)
   if ('unsafe' in judged) {
     armed = undefined
-    await refuse($, `Restart didn't run: ${judged.unsafe}.`, `The restart you queued didn't run: ${judged.unsafe}. The session goes on; call restart_after_turn again once they are done.`)
+    await refuse($, `Restart didn't run: ${judged.unsafe}.`, `${notRestarted(judged.unsafe)} Call restart_after_turn again once they are done.`)
     return
   }
   // A turn that started while the checks above ran has taken it back, and said so.
@@ -872,7 +916,7 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
     if (armed === value) armed = undefined
     await keep($, launch.id, null)
     const nothing = triedTab ? 'nothing was left for this tab' : 'no window opened'
-    await refuse($, `Restart didn't run: ${opened}`, `The restart you queued didn't run, and ${nothing} (${opened}). The session goes on.`)
+    await refuse($, `Restart didn't run: ${opened}`, notRestarted(`${nothing}: ${opened}`))
     return
   }
   /** Where the session resumes when it isn't a new window: this pane's slot, or this tab's claude wrapper. */
@@ -885,6 +929,9 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
   // Right before the exit: a turn that started meanwhile, or a subagent, leaves the window waiting.
   const late = armed !== value ? 'a new turn started' : blocked(await busyAgents($))
   if (late !== undefined || armed !== value) {
+    // A new turn took it back: that turn's not-done line went already (cancelled), so what was left is a note.
+    const byTurn = armed !== value
+    const stopped = late ?? 'a new turn started'
     armed = undefined
     // The ticket, the slot's record or the waiting window still resumes the session if it exits in
     // time, and holds the claim meanwhile: the record stays, with the claim, so that whichever process
@@ -893,15 +940,21 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
     if (spot !== undefined) {
       await refuse(
         $,
-        `Restart stopped before the exit: ${late ?? 'a new turn started'}. ${spot.Name} resumes the session if it exits (/exit) within ${SLOT_SECONDS / 60} minutes.`,
-        `The restart ${spot.left}, but this session didn't exit: ${late ?? 'a new turn started'}. The session goes on. If it exits within ${SLOT_SECONDS / 60} minutes, ${spot.it}; after that ${spot.kept} is ignored.`,
+        `Restart stopped before the exit: ${stopped}. ${spot.Name} resumes the session if it exits (/exit) within ${SLOT_SECONDS / 60} minutes.`,
+        byTurn
+          ? `The restart ${spot.left}, but this session didn't exit: ${stopped}. The session goes on. If it exits within ${SLOT_SECONDS / 60} minutes, ${spot.it}; after that ${spot.kept} is ignored.`
+          : `${notRestarted(stopped)} The restart ${spot.left}: if this session exits within ${SLOT_SECONDS / 60} minutes, ${spot.it}; after that ${spot.kept} is ignored.`,
+        byTurn,
       )
       return
     }
     await refuse(
       $,
-      `Restart stopped before the exit: ${late ?? 'a new turn started'}. Its window keeps waiting for this session to exit, and resumes it there when it does: exit (/exit) to resume there, or close the window to give up.`,
-      `The restart's window opened, but this session didn't exit: ${late ?? 'a new turn started'}. The session goes on. The window keeps waiting for this process to exit, and resumes the session there when it does; the person can close it to give up.`,
+      `Restart stopped before the exit: ${stopped}. Its window keeps waiting for this session to exit, and resumes it there when it does: exit (/exit) to resume there, or close the window to give up.`,
+      byTurn
+        ? `The restart's window opened, but this session didn't exit: ${stopped}. The session goes on. The window keeps waiting for this process to exit, and resumes the session there when it does; the person can close it to give up.`
+        : `${notRestarted(stopped)} The restart's window opened, and keeps waiting for this process to exit, then resumes the session there; the person can close it to give up.`,
+      byTurn,
     )
     return
   }
@@ -940,30 +993,31 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
       if (slot !== undefined && siteState !== undefined) await withdrawIfOurs($, idPathOrNone(siteState, 'slotRecord', slot), raw => raw.resume === launch.id)
       if (claimed !== undefined) await release($, launch.id, claimed)
       await keep($, launch.id, null)
-      await refuse($, `Restart stood down: ${said}.`, `The restart stood down when its exit came up: ${said}. What it had placed was taken back. The session goes on.`)
+      await refuse($, `Restart stood down: ${said}.`, `${notRestarted(`it stood down when its exit came up: ${said}`)} What it had placed was taken back.`)
     },
     failed: async err => {
       if (spot !== undefined) {
         $.ui.toast(`Exit didn't run: ${why(err)}. ${spot.Name} resumes the session if it exits (/exit) within ${SLOT_SECONDS / 60} minutes.`)
-        await tellModel($, `The restart ${spot.left}, but the exit didn't run: ${why(err)}. If this process exits within ${SLOT_SECONDS / 60} minutes, ${spot.session}; after that this session goes on as it is.`)
+        await sendLine($, `${notRestarted(`the exit didn't run: ${why(err)}`)} The restart ${spot.left}: if this process exits within ${SLOT_SECONDS / 60} minutes, ${spot.session}; after that this session goes on as it is.`)
         return
       }
       $.ui.toast(`Exit didn't run: ${why(err)}. The new window keeps waiting for this session to exit (/exit), and resumes it there when it does; close the window to give up.`)
-      await tellModel(
+      await sendLine(
         $,
-        `The restart's new window opened, but the exit didn't run: ${why(err)}. The window keeps waiting for this process to exit, and then resumes the session there; the person can exit (/exit) for that, or close the window to give up. Until then this session goes on.`,
+        `${notRestarted(`the exit didn't run: ${why(err)}`)} The restart's new window keeps waiting for this process to exit, and then resumes the session there; the person can exit (/exit) for that, or close the window to give up. Until then this session goes on.`,
       )
     },
     after: async () => {
       // An exit that took ends this module with the session, and this never fires.
       $.clock.after(CHECK_MS, () => {
+        const open = 'the exit ran, but the session is still open (a dialog may have been answered no)'
         if (tab) {
           $.ui.toast(`The exit ran, but the session is still open. This tab resumes it if it exits within ${SLOT_SECONDS / 60} minutes.`)
-          void tellModel($, `The restart's exit ran, but the session is still open (a dialog may have been answered no). If it exits within ${SLOT_SECONDS / 60} minutes, the wrapper resumes it in this tab; after that the ticket is ignored.`)
+          void sendLine($, `${notRestarted(open)} If it exits within ${SLOT_SECONDS / 60} minutes, the wrapper resumes it in this tab; after that the ticket is ignored.`)
           return
         }
         $.ui.toast('The exit ran, but the session is still open. The new window keeps waiting for it to exit, and resumes it there when it does.')
-        void tellModel($, 'The restart\'s exit ran, but the session is still open (a dialog may have been answered no). The new window waits for it to exit, then resumes it there.')
+        void sendLine($, `${notRestarted(open)} The new window waits for it to exit, then resumes it there.`)
       })
     },
   })
@@ -1032,15 +1086,18 @@ async function welcome($: EngineInterface, id: unknown): Promise<void> {
     await keep($, id, null)
     if (found === undefined) {
       $.ui.toast("A restart's first prompt was dropped: the session came back more than 15 minutes after it.")
+      // Resumed by hand, long after: the confirmation goes as a note, read with the person's message, never a turn of its own.
+      await tellModel($, `${CONFIRMED} The restart's first prompt was dropped: the session came back more than 15 minutes after it.`)
       return
     }
     $.ui.toast(`Restarted: ${found.reason}`)
     // The claim lock the launcher took on this conversation: this process holds it now.
     const claim = found.claim
     if (claim !== undefined) $.clock.after(SETTLE_MS, () => void release($, id, claim))
-    const resume = found.resume
-    // Later, not awaited: a prompt submitted from the start's hook would wait on that hook.
-    if (resume !== undefined) $.clock.after(SETTLE_MS, () => void sendResume($, 'Restarted.', resume))
+    // The confirmation, always, the resume after it. Later, not awaited: a prompt submitted from the start's hook would
+    // wait on that hook.
+    const first = followedBy(CONFIRMED, 'Resume', found.resume)
+    $.clock.after(SETTLE_MS, () => void sendLine($, first))
   } finally {
     welcoming.delete(id)
   }
@@ -1240,10 +1297,7 @@ export const register: Register = (on, options) => {
     await $.state.set(queued, entry(reason, resume))
     await mark($, 'restart')
     $.ui.status('restart queued for when this turn ends')
-    const then = resume === undefined ? 'then waits for the next message' : `then resumes with: ${resume}`
-    return {
-      result: `Queued. Once this turn ends, a new terminal window opens in the folder this session started in, this session exits, and the window resumes it once this process has gone; the reason is recorded in the transcript: ${reason}. The restarted session ${then}. When Claude Code was started through the claude wrapper, this same tab resumes it instead, with no new window; in a pane running self-switch's slot runner, the pane does. When the tab or the slot can't be used, the restart says why.`,
-    }
+    return { result: queuedLine('restart after this turn', CONFIRMED) }
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'self-restart: queuing the restart failed; nothing is queued.' }))
 
   on('turn.complete', async ($, e, next) => {
@@ -1257,11 +1311,13 @@ export const register: Register = (on, options) => {
       $.ui.status(undefined)
       $.ui.toast("Restart cancelled: the turn didn't finish.")
       await mark($, null)
+      // A note, never a message: the interrupt is the person's stop, and a message would start the model again over it.
+      await tellModel($, notRestarted("the turn didn't finish"))
       return done
     }
     armed = value
     await mark($, 'restart')
-    $.clock.after(SETTLE_MS, () => void restartNow($, value))
+    $.clock.after(SETTLE_MS, () => void restartOrSay($, value))
     return done
   })
 
@@ -1276,7 +1332,7 @@ export const register: Register = (on, options) => {
     $.ui.status(undefined)
     $.ui.toast('Restart cancelled: a new turn started before this session exited.')
     void mark($, null)
-    void cancelled($, "The restart you queued didn't go ahead: a new turn started before this session exited. The session goes on.")
+    void cancelled($)
     return started
   })
 }

@@ -106,6 +106,21 @@ test('#53, guarded: a session end whose wipe lands after it leaves no record, so
   expect(w.toasts).toEqual([DROPPED_TOAST])
 })
 
+test('#53, guarded: a /clear while a reload with no resume waits: nothing said, the record marked moved, and the cleared conversation gets no confirmation', async ($, on) => {
+  const w = engine(on)
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL })
+  await $.turn.complete(answered)
+  await w.clock.settle()
+  await $.session.end(clearEnds)
+  expect(w.toasts).toEqual([])
+  expect((w.state.get(PENDING)?.value as { moved?: boolean } | undefined)?.moved).toBe(true)
+  await w.clock.advance(RELOAD_MS + 1000)
+  expect(w.prompts).toEqual([])
+  expect(w.toasts).toEqual(['Plugins reloaded. Reloaded 3 plugins.'])
+  expect(w.notes()).not.toContain('self-reload: reloaded')
+})
+
 test('#53, guarded: the module a reload starts reports a record the partner marked: the model hears why no resume came, and nothing is sent', async ($, on) => {
   const w = engine(on, { [PENDING]: { at: 0, dropped: 'clear' } })
   await $.session.start(start)

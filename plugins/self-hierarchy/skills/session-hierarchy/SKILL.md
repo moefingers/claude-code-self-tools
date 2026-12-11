@@ -97,13 +97,13 @@ Some projects name protected paths, where every head needs an explicit acceptanc
 
 - Every wait loop needs an exit: a timeout, a terminal state, or a cap on tries. So does every watch.
 - Before you start a wait, decide what you do when it ends and what you do when it times out.
-- When nothing will tell you a slow job is done, call `wake_after` (in minutes, or in seconds for a short wait) and go idle at once: end the turn. Call `cancel_wake` if the answer comes first.
+- When nothing will tell you a slow job is done, call `wake_after` (in minutes, or in seconds for a short wait) and go idle until its `Wake-up: <note>`. Call `cancel_wake` if the answer comes first.
 
 ## The self tools in a hierarchy
 
 Each self tool acts on the session that calls it, never on another. So the coordinator asks a lane to restart, and the lane calls `restart_after_turn` itself.
 
-Most of the tools act once the turn ends, and each says so in the same words: After calling it, go idle at once: end your turn, and do nothing more until it has run; then carry on in the turn that follows it, started by its resume message when it sends one, else by the next message. What it queues runs only once your turn has ended and the session is idle, so anything done meanwhile pushes it back. The one exception is `color_after_turn` (self-color), which has no resume: Nothing waits on it, though, and nothing resumes the session after it: you need not end your turn for it; it runs at the next idle moment.
+Most of the tools act once the turn ends, and each ends its description with one instruction in the same words, naming its own confirmation: Go idle and end every turn until you see «<plugin>: <what happened>. You may continue.» confirming it. Its answer names the same confirmation. Every path ends with a message you can match: the confirmation once it has run, your `resume` after it, or the not-done line when it can't run, <plugin>: not <done> (<why>). You may continue. Where this conversation can't receive it (a clear, a restart, an exit, a switch), the first message after carries it. `wake_after`'s confirmation is its `Wake-up: <note>`. The one exception is `color_after_turn` (self-color), which sends no confirmation: What it queues runs only once your turn has ended and the session is idle, so anything done meanwhile pushes it back. Nothing waits on it, though, and nothing resumes the session after it: you need not end your turn for it; it runs at the next idle moment.
 
 | Tool | What it costs | When |
 | :- | :- | :- |
