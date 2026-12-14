@@ -124,12 +124,26 @@
 // under the prompt, in a new tab, with rel="noopener noreferrer": the page it
 // opens learns neither the form's address, nonce and all, nor a way back to
 // its window. A link is no script, so the policy stays as it is.
+//
+// Under the prompt the page says where the value goes (routesOf): the host
+// its check is made at, or the command that checks it, or that it isn't
+// checked; the command that then gets it, and for a hold the later
+// commands; and the file the profile comes from when that isn't the
+// person's own. What of that comes from the command line or a file is
+// text, never markup: HTML-escaped, each run of whitespace shown by its
+// length and each other character that can't be seen (controls, bidi and
+// zero-width marks, separators) as <U+XXXX>, past SHOWN_LENGTH its start
+// and its end with its length (shownText), and set on one line that
+// scrolls and never wraps, in an element whose direction is its own, so it
+// can't pass for the form's own words. The title and the prompt are shown
+// by the same rule.
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { statSync } from "node:fs";
 import { createServer } from "node:http";
 import { platform, release } from "node:os";
+import { urlHost } from "./check.mjs";
 import { valueVarsOf, withoutValues } from "./env.mjs";
 import { system32 } from "./where.mjs";
 
@@ -380,7 +394,10 @@ button.secondary{background:transparent;color:CanvasText}
 .note{margin-top:24px;opacity:.7;font-size:12px}
 .status{font-size:13px;min-height:1.4em;margin:8px 0 0}
 .status[data-state=wrong]{color:light-dark(#a1001b,#ff8d94)}
-.status[data-state=fits]{color:light-dark(#0a6b2d,#7ee2a1)}`;
+.status[data-state=fits]{color:light-dark(#0a6b2d,#7ee2a1)}
+.routes{border-left:3px solid GrayText;padding:2px 0 2px 12px;margin:0 0 16px}
+.routes p{font-size:13px;margin:0 0 4px}
+.routes code{display:inline-block;max-width:100%;box-sizing:border-box;overflow-x:auto;white-space:pre;vertical-align:bottom;unicode-bidi:isolate;direction:ltr;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padding:0 4px;border:1px solid GrayText;border-radius:4px}`;
 
 /** The text, safe inside HTML. */
 export function htmlEscape(s) {
@@ -393,8 +410,105 @@ export function htmlEscape(s) {
   );
 }
 
+/** How many characters of a text from the command line or a file a line shows whole: past it, its start and its end. */
+export const SHOWN_LENGTH = 200;
+
+/** Of a text past SHOWN_LENGTH, how many characters of its start, and of its end, are shown. */
+export const SHOWN_END = 100;
+
+/** A run of two or more whitespace characters: shown by its length, so padding can't push a command's tail out of view. */
+const WHITE_RUN = /\s{2,}/gu;
+
+/** The words for a run of whitespace: how many, and of what. */
+function runWords(run) {
+  const n = Array.from(run).length;
+  const kind = /^ +$/.test(run)
+    ? "spaces"
+    : /^\t+$/.test(run)
+      ? "tabs"
+      : "whitespace characters";
+  return `⟨${n} ${kind}⟩`;
+}
+
+/**
+ * The characters a route shows by number: controls, format characters (the bidi marks, the zero-width
+ * ones, the byte order mark), private-use, unassigned and lone surrogate code points, the line and
+ * paragraph separators, every space but the plain one, and whatever else Unicode says to draw as
+ * nothing (Default_Ignorable_Code_Point: soft hyphens, fillers, variation selectors, tags). All by
+ * property, so no such character is in this file.
+ */
+const UNSEEN =
+  /[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]|(?! )\p{Zs}/gu;
+
+/**
+ * Text as the form shows it, before it is escaped: each run of two or more whitespace characters as
+ * its length (WHITE_RUN), each other character that can't be seen as <U+XXXX>; and, past SHOWN_LENGTH
+ * characters, its first SHOWN_END and its last SHOWN_END with an ellipsis between and its whole
+ * length after, so the end of a command always shows. Pure.
+ */
+export function shownText(text, max = SHOWN_LENGTH) {
+  const original = String(text);
+  const marked = original
+    .replace(WHITE_RUN, runWords)
+    .replace(
+      UNSEEN,
+      (c) =>
+        `<U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}>`,
+    );
+  const points = Array.from(marked);
+  if (points.length <= max) return marked;
+  return `${points.slice(0, SHOWN_END).join("")} … ${points.slice(-SHOWN_END).join("")} (${Array.from(original).length} characters)`;
+}
+
+/** A command's words as a route shows them: each as given, in double quotes when it isn't plain. Pure. */
+export const wordsShown = (argv) =>
+  argv
+    .map((w) =>
+      /^[\w@%+=:,./\\-]+$/.test(w) ? w : `"${String(w).replaceAll('"', '\\"')}"`,
+    )
+    .join(" ");
+
+/**
+ * Where a pasted value goes, in the form's words, each route { words, quoted, after }: quoted (from
+ * the command line or a file) is shown as text alone (shownText). check is the profile's; command, the
+ * argv that gets the value; heldFor, for a hold, how long later commands get it ("60 minutes"); from,
+ * the profiles file the profile comes from when that isn't the person's own. Pure.
+ */
+export function routesOf({ check, command, heldFor = null, from = null }) {
+  const routes = [];
+  if (check?.type === "http")
+    routes.push({ words: "It is checked at ", quoted: urlHost(check.url), after: "." });
+  else if (check?.type === "command")
+    routes.push({
+      words: "It is checked by a command on this machine: ",
+      quoted: Array.isArray(check.argv) ? wordsShown(check.argv) : check.shell,
+    });
+  else routes.push({ words: "It is not checked first." });
+  routes.push({ words: "Then it goes to: ", quoted: wordsShown(command) });
+  if (heldFor !== null)
+    routes.push({ words: `and to later commands for ${heldFor}.` });
+  if (from !== null)
+    routes.push({
+      words: "This profile comes from ",
+      quoted: from,
+      after: ", not from your own profiles file.",
+    });
+  return routes;
+}
+
+/** The routes as the page draws them: the form's own words, and each quoted text escaped, on one line of its own. */
+const routesHtml = (routes) =>
+  routes.length
+    ? `<div class=routes>${routes
+        .map(
+          ({ words, quoted, after }) =>
+            `<p>${htmlEscape(words)}${quoted === undefined ? "" : `<code>${htmlEscape(shownText(quoted))}</code>`}${after ? htmlEscape(after) : ""}</p>`,
+        )
+        .join("\n")}</div>\n`
+    : "";
+
 const page = (title, inner) =>
-  `<!doctype html><html lang=en><head><meta charset=utf-8><title>${htmlEscape(title)}</title>
+  `<!doctype html><html lang=en><head><meta charset=utf-8><title>${htmlEscape(shownText(title))}</title>
 <meta name=viewport content="width=device-width,initial-scale=1"><style>${STYLE}</style></head>
 <body>${inner}</body></html>`;
 
@@ -847,7 +961,8 @@ const CLEAR_STORAGE = '"storage"';
  * and one without its shape ({ pattern, says }, or none) or with whitespace
  * inside (unless spacesInside) is refused before check is asked. url, an
  * https address its caller has checked (profiles.mjs), is the page where
- * the key is made, linked under the prompt. onListening(address) is handed
+ * the key is made, linked under the prompt. routes (routesOf) say under the
+ * prompt where the value goes. onListening(address) is handed
  * the address, nonce and all, to open; signal, when its caller aborts it
  * (nothing could open that address), ends the form. onHeld() is called when
  * a second press of Submit is held to wait for the check its first began (a
@@ -867,6 +982,7 @@ export function captureSecret({
   title,
   prompt,
   url = null,
+  routes = [],
   note,
   timeoutSec = 300,
   check = null,
@@ -1014,12 +1130,11 @@ export function captureSecret({
     const formPage = () =>
       page(
         title,
-        `<h1>${htmlEscape(title)}</h1>
-<p>${htmlEscape(prompt)}</p>
-${url ? `<p><a href="${htmlEscape(url)}" target=_blank rel="noopener noreferrer">Make one at ${htmlEscape(new URL(url).host)}</a> (opens in a new tab)</p>` : ""}
-<p id=error class=error role=alert${lastError ? `>${htmlEscape(lastError)}` : " hidden>"}</p>
+        `<h1>${htmlEscape(shownText(title))}</h1>
+<p>${htmlEscape(shownText(prompt))}</p>
+${url ? `<p><a href="${htmlEscape(url)}" target=_blank rel="noopener noreferrer">Make one at ${htmlEscape(new URL(url).host)}</a> (opens in a new tab)</p>\n` : ""}${routesHtml(routes)}<p id=error class=error role=alert${lastError ? `>${htmlEscape(lastError)}` : " hidden>"}</p>
 <form method=post action="/">
-<input name=v type=text aria-label="${htmlEscape(title)}" autocomplete=off autocapitalize=off autocorrect=off spellcheck=false autofocus required aria-describedby=status data-left=${Math.max(0, deadline - Date.now())}${trim ? ` data-trim=1${shape ? ` data-pattern="${htmlEscape(shape.pattern)}" data-says="${htmlEscape(shape.says)}"` : ""}${spacesInside ? " data-spaces=1" : ""}` : ""}>
+<input name=v type=text aria-label="${htmlEscape(shownText(title))}" autocomplete=off autocapitalize=off autocorrect=off spellcheck=false autofocus required aria-describedby=status data-left=${Math.max(0, deadline - Date.now())}${trim ? ` data-trim=1${shape ? ` data-pattern="${htmlEscape(shape.pattern)}" data-says="${htmlEscape(shape.says)}"` : ""}${spacesInside ? " data-spaces=1" : ""}` : ""}>
 <input type=hidden name=t value="${submitToken}">
 <input type=hidden name=c value="${cancelToken}">
 <p id=status class=status role=status aria-live=polite></p>
@@ -1029,7 +1144,7 @@ ${note ? `<p class=note>${htmlEscape(note)}</p>` : ""}
 <script>${SCRIPT}</script>`,
       );
     const endPage = (text) =>
-      page(title, `<h1>${htmlEscape(title)}</h1><p>${htmlEscape(text)}</p>`);
+      page(title, `<h1>${htmlEscape(shownText(title))}</h1><p>${htmlEscape(text)}</p>`);
 
     const onRequest = (req, res) => {
       // Its own name and port, exactly: never 127.0.0.1, localhost, ::1 or another name.

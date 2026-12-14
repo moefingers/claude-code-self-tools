@@ -6,7 +6,15 @@
 // can say what the key reached, read from the answer ("reached" in the
 // profile: a template of dotted paths into its JSON), of which at most
 // MAX_BODY is read. A command check that runs out of time is ended with
-// every process it started.
+// every process it started. A check never follows a redirect: a 3xx
+// answer fails it, naming the host it pointed to, and the value goes
+// nowhere else.
+//
+// Where an HTTP check may send the value: this machine (LOOPBACK), a
+// vendor's API host built in here (VENDOR_HOSTS), or a host the person
+// listed (CHECK_HOSTS, in their own profiles file), unless the check is in
+// that file itself (profiles.mjs decides which). A host is matched exactly,
+// as the URL parser reads the check's address.
 //
 // A command check's process, and the taskkill that ends one, get the
 // caller's environment less the value variables (env.mjs): in a run without
@@ -33,6 +41,165 @@ const codeOf = (err) =>
     (code) => typeof code === "string" && /^[A-Z0-9_]{1,40}$/.test(code),
   ) ?? "fetch failed";
 
+/** The key of the person's own profiles file that lists the check hosts; it fails PROFILE_NAME, so it is never a profile. */
+export const CHECK_HOSTS = "$checkHosts";
+
+/**
+ * The headers that address a request to another site than its URL's host, or say it came by way of
+ * one: a check that isn't from the person's own file may set none of them (an edge that serves many
+ * sites could hand the request, the key in it, to the one a Host header names). Compared trimmed and
+ * in lower case.
+ */
+export const ADDRESSING_HEADERS = Object.freeze([
+  "host",
+  ":authority",
+  "forwarded",
+  "x-forwarded-host",
+  "x-original-host",
+  "x-host",
+]);
+
+/**
+ * The first of the check's headers that is an addressing one (ADDRESSING_HEADERS) or has an empty
+ * name, as it is written, or null. Pure.
+ */
+export function addressingHeader(check) {
+  for (const name of Object.keys(check?.headers ?? {})) {
+    const key = name.trim().toLowerCase();
+    if (!key || ADDRESSING_HEADERS.includes(key)) return name;
+  }
+  return null;
+}
+
+/**
+ * The variables that can send a check's request through another machine, or have it trust another's
+ * certificate: Node's own proxy (NODE_USE_ENV_PROXY, with HTTP_PROXY, HTTPS_PROXY and ALL_PROXY), what
+ * it trusts (NODE_TLS_REJECT_UNAUTHORIZED, NODE_EXTRA_CA_CERTS, SSL_CERT_FILE, SSL_CERT_DIR), and
+ * OpenSSL's own configuration (OPENSSL_CONF, OPENSSL_MODULES), which Node reads as it starts and which
+ * can load a provider of its own. Names compared without case. NO_PROXY alone sends nothing anywhere.
+ */
+export const ROUTING_VARIABLES = Object.freeze([
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NODE_USE_ENV_PROXY",
+  "NODE_TLS_REJECT_UNAUTHORIZED",
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "OPENSSL_CONF",
+  "OPENSSL_MODULES",
+]);
+
+/** Node's options that do the same from NODE_OPTIONS or the command line: its proxy, and its TLS and OpenSSL settings. */
+const ROUTING_OPTION = /(^|\s)--(use-env-proxy|use-openssl-ca|tls-[^\s=]*|openssl-[^\s=]*)(=|\s|$)/;
+
+/**
+ * Options as Node reads them: the double quotes NODE_OPTIONS takes a value in, and the backslashes it
+ * escapes with there, dropped; and `_` read as `-` in each option's name, as Node reads every option
+ * name. Only for matching. Pure.
+ */
+export const asNodeReadsIt = (text) =>
+  String(text)
+    .replace(/["\\]/g, "")
+    .replace(/--[^\s=]+/g, (name) => name.replaceAll("_", "-"));
+
+/**
+ * The first thing in this process's environment (env) or Node's own options (execArgv) that can route
+ * a check's request elsewhere (ROUTING_VARIABLES, ROUTING_OPTION, as Node reads an option: asNodeReadsIt),
+ * by its name alone, never its value; or null. A variable set to nothing is not set. Pure.
+ */
+export function routingSetting(env, execArgv = []) {
+  for (const [name, value] of Object.entries(env)) {
+    if (!value) continue;
+    const upper = name.toUpperCase();
+    if (ROUTING_VARIABLES.includes(upper)) return name;
+    if (upper === "NODE_OPTIONS" && ROUTING_OPTION.test(asNodeReadsIt(value))) return name;
+  }
+  const option = execArgv.find((a) => ROUTING_OPTION.test(asNodeReadsIt(a)));
+  return option === undefined ? null : `Node's option ${asNodeReadsIt(option).split("=")[0]}`;
+}
+
+/** A check's URL as the parser reads it, {value} stood in for. Throws when it is no URL. */
+const parsedCheckUrl = (url) =>
+  new URL(String(url).replaceAll("{value}", MARK));
+
+/**
+ * The host of a parsed URL as a check host is written: its name as the
+ * parser reads it (lower case, punycode), one trailing dot dropped, and
+ * its port when it is not the scheme's default. Pure.
+ */
+const hostKey = (url) =>
+  `${url.hostname.replace(/\.$/, "")}${url.port ? `:${url.port}` : ""}`;
+
+/** The host a check URL sends to, as a check host is written: what the list is matched on and a refusal says. */
+export const checkHost = (url) => hostKey(parsedCheckUrl(url));
+
+/** A check URL's host as the parser reads it (punycode as punycode, its port when not the default): what the form names. */
+export const urlHost = (url) => parsedCheckUrl(url).host;
+
+/** Whether a check URL addresses this machine: 127.0.0.1, localhost or [::1], at any port. */
+export const toThisMachine = (url) =>
+  LOOPBACK.has(parsedCheckUrl(url).hostname);
+
+/**
+ * Why an entry of the check hosts isn't one, or null when it is: a host
+ * name, or one with :port, written as hostKey writes it (lower case,
+ * punycode, no trailing dot, no default port), and nothing else. No
+ * wildcard: one would let any name under a domain take the key. Pure.
+ */
+export function hostEntryProblem(entry) {
+  if (typeof entry !== "string" || !entry) return "it isn't a host name";
+  if (entry.includes("*"))
+    return "a wildcard lets any name under it take the key; list each host";
+  let url;
+  try {
+    url = new URL(`https://${entry}/`);
+  } catch {
+    return "it isn't a host name";
+  }
+  const bare =
+    !url.username &&
+    !url.password &&
+    url.pathname === "/" &&
+    !url.search &&
+    !url.hash &&
+    /^(?:[a-z0-9-]+\.)*[a-z0-9-]+$|^\[[0-9a-f:.]+\]$/.test(
+      url.hostname.replace(/\.$/, ""),
+    );
+  if (!bare) return "it isn't a host name alone";
+  const key = hostKey(url);
+  return key === entry ? null : `write it as ${key}`;
+}
+
+/**
+ * The vendors' API hosts any check may send a value to, built in: each
+ * matched exactly, as a check host is (hostKey), at https's default port
+ * alone, and never a name under it that isn't listed itself. Frozen: no
+ * variable, option or file changes it. The person's own check hosts
+ * (CHECK_HOSTS) add to it.
+ */
+export const VENDOR_HOSTS = Object.freeze([
+  "api.github.com", // GitHub's REST API: a token's own account at /user
+  "console.neon.tech", // Neon's console, whose /api/v2 is Neon's API
+  "ai-gateway.vercel.sh", // Vercel's AI Gateway
+  "api.vercel.com", // Vercel's REST API
+  "api.linear.app", // Linear's GraphQL API
+  "api.cloudflare.com", // Cloudflare's API, under /client/v4
+]);
+
+/**
+ * The host the check would send the value to when it may not, or null when
+ * it may: this machine and a built-in vendor host always may; any other
+ * host only when it is one of hosts, exactly. hosts are well-formed
+ * (hostEntryProblem). Pure.
+ */
+export function unlistedHost(url, hosts) {
+  if (toThisMachine(url)) return null;
+  const host = checkHost(url);
+  return VENDOR_HOSTS.includes(host) || hosts.includes(host) ? null : host;
+}
+
 /**
  * Throws when a check is malformed, or would send the value in the clear
  * to another machine: an HTTP check is https, or addresses this one, and
@@ -53,6 +220,11 @@ export function assertCheckable(check) {
     )
       throw new Error(
         "a check URL takes {value} only in its path or query, never in its host",
+      );
+    // Before the request is built, which can't take one: said in its own words, the URL never said back.
+    if (url.username || url.password)
+      throw new Error(
+        "its check URL has a user name or password in it; give the address alone",
       );
     if (!(
       url.protocol === "https:" ||
@@ -152,6 +324,19 @@ function killTree(child, env) {
   }
 }
 
+/**
+ * What a check says of a redirect: the host that answered, the status, and the host its Location
+ * points to (a relative one is at the same host), never its path or query; or that it gave none.
+ */
+export function redirectReason(host, res, url) {
+  const location = res.headers.get("location");
+  let to = null;
+  if (location !== null && URL.canParse(location, url))
+    to = new URL(location, url).host || null;
+  const where = to ? `sending the check on to ${to}` : "a redirect with no address it names";
+  return `${host} answered ${res.status}, ${where}; a check never follows a redirect, so the key was sent nowhere else`;
+}
+
 async function httpCheck(check, value) {
   const host = new URL(check.url).host;
   const url = check.url.replaceAll("{value}", encodeURIComponent(value));
@@ -192,6 +377,12 @@ async function httpCheck(check, value) {
       ok: false,
       reason: `couldn't reach ${host} (${codeOf(err)})`,
     };
+  }
+  // A redirect is never followed (redirect: "manual"), whatever expectStatus says: the check fails,
+  // naming where it pointed by its host alone, never its path or query.
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel().catch(() => {});
+    return { ok: false, reason: redirectReason(host, res, url) };
   }
   let body = null;
   try {

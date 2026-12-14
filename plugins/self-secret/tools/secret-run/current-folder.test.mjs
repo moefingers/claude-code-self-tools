@@ -31,7 +31,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { SECRET_RUN, assertNoLeak, post, watch, withOpener } from "./testkit.mjs";
+import { assertNoLeak, ownRoot, ownState, post, rootedCli, watch, withOpener } from "./testkit.mjs";
 
 const SKIP =
   process.platform === "win32"
@@ -64,8 +64,11 @@ console.log(r.stdout + (r.error?.code ?? ""));
 let dir;
 let plant;
 let shellPlant;
-let state;
-let profiles;
+/** The runs' state folder, and the environment that puts it there: their profiles are their own (ownState). */
+let own;
+/** The trust roots: the profiles a command check runs from are the person's own (rootedCli). */
+let root;
+let staleRoot;
 let say;
 let bare;
 /** Why the runs can't show anything here, once looked at; null when they can. */
@@ -77,7 +80,7 @@ function plain(set = {}) {
     PATH: `${join(dir, "bin")};${join(process.env.SystemRoot ?? "C:\\Windows", "System32")}`,
     // The stand-in opener as its browser (a Node script run by Node's own path), its own file of addresses.
     ...withOpener(),
-    SELF_SECRET_HOME: state,
+    ...own.env,
     // The home folder, where a hold's broker runs: the planted program is in its current folder too.
     USERPROFILE: plant,
     ...set,
@@ -94,8 +97,9 @@ function plain(set = {}) {
 before(() => {
   if (SKIP) return;
   dir = mkdtempSync(join(tmpdir(), "self-secret-folder-"));
-  [plant, shellPlant, state] = ["plant", "shell-plant", "state"].map((name) => join(dir, name));
-  for (const d of [plant, shellPlant, state, join(dir, "bin")]) mkdirSync(d);
+  [plant, shellPlant] = ["plant", "shell-plant"].map((name) => join(dir, name));
+  own = ownState(join(dir, "local"));
+  for (const d of [plant, shellPlant, join(dir, "bin")]) mkdirSync(d);
   copyFileSync(node, join(plant, "zz-tool.exe"));
   copyFileSync(node, join(dir, "bin", "zz-tool.exe"));
   // Stands in for a planted cmd.exe: whatever it is asked, it isn't a shell.
@@ -109,24 +113,17 @@ before(() => {
   });
   const argv = { type: "command", argv: ["zz-tool", say] };
   const shell = { type: "command", shell: `zz-tool "${say}"` };
-  profiles = join(dir, "profiles.json");
-  writeFileSync(
-    profiles,
-    JSON.stringify({
-      "by-argv": { envVar: "FOLDER_A_KEY", prompt: "Paste it.", check: argv },
-      "by-shell": { envVar: "FOLDER_B_KEY", prompt: "Paste it.", check: shell },
-      // Its check is named by its whole path, so whatever it shows is the command's.
-      "by-path": { envVar: "FOLDER_D_KEY", prompt: "Paste it.", check: { type: "command", argv: [node, "-e", ""] } },
-    }),
-  );
+  root = ownRoot(join(dir, "root"), {
+    "by-argv": { envVar: "FOLDER_A_KEY", prompt: "Paste it.", check: argv },
+    "by-shell": { envVar: "FOLDER_B_KEY", prompt: "Paste it.", check: shell },
+    // Its check is named by its whole path, so whatever it shows is the command's.
+    "by-path": { envVar: "FOLDER_D_KEY", prompt: "Paste it.", check: { type: "command", argv: [node, "-e", ""] } },
+  });
   // The same shell check beside a stale profile whose variable is the one that names the shell.
-  writeFileSync(
-    join(dir, "stale.json"),
-    JSON.stringify({
-      "stale-shell": { envVar: "ComSpec", prompt: "Paste it.", check: argv },
-      "by-stale": { envVar: "FOLDER_C_KEY", prompt: "Paste it.", check: shell },
-    }),
-  );
+  staleRoot = ownRoot(join(dir, "stale-root"), {
+    "stale-shell": { envVar: "ComSpec", prompt: "Paste it.", check: argv },
+    "by-stale": { envVar: "FOLDER_C_KEY", prompt: "Paste it.", check: shell },
+  });
   const seen = spawnSync(node, [bare, say], { cwd: plant, env: plain(), encoding: "utf8" });
   if (!seen.stdout.includes("RAN plant RULE unset VALUE no"))
     cannotShow = `a program started by name here, without ${RULE}, isn't the current folder's (${seen.stdout.trim()}${seen.stderr.trim()}), so nothing here could show secret-run's part`;
@@ -134,7 +131,7 @@ before(() => {
 
 after(() => {
   if (SKIP || dir === undefined) return;
-  const holds = join(state, "secret-run", "holds");
+  const holds = join(own.home, "secret-run", "holds");
   for (const name of existsSync(holds) ? readdirSync(holds) : [])
     try {
       process.kill(JSON.parse(readFileSync(join(holds, name), "utf8")).pid);
@@ -144,10 +141,10 @@ after(() => {
   rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
 });
 
-const start = (args, { cwd = plant, set } = {}) => {
+const start = (args, { cwd = plant, set, from = root } = {}) => {
   const env = plain(set);
   return watch(
-    spawn(node, [SECRET_RUN, ...args], {
+    spawn(node, [rootedCli(from), ...args], {
       cwd,
       env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -183,11 +180,11 @@ for (const profile of ["by-argv", "by-shell"]) {
   test(`a held run named without a folder is PATH's, never the current folder's: the check (${profile}) and the command, with or without another paste`, { skip: SKIP }, async (t) => {
     if (!able(t)) return;
     try {
-      const first = await pasted([profile, "--profiles", profiles, "--hold", "1", "--", "zz-tool", say]);
+      const first = await pasted([profile, "--hold", "1", "--", "zz-tool", say]);
       assert.match(first.stderr, /the key works; it reached RAN bin RULE set VALUE no\./, "the check, in the broker, in the home folder");
       assert.equal(first.code, 0, first.stderr);
       assert.match(first.stdout, /^RAN bin RULE unset VALUE here\r?$/m, "the command, with its caller's own environment");
-      const later = await start([profile, "--profiles", profiles, "--use-hold", "--", "zz-tool", say]).done;
+      const later = await start([profile, "--use-hold", "--", "zz-tool", say]).done;
       assert.equal(later.code, 0, later.stderr);
       assert.match(later.stdout, /^RAN bin RULE unset VALUE here\r?$/m, "a later command");
       assertNoLeak(first.stdout + first.stderr + later.stdout + later.stderr, VALUE);
@@ -198,7 +195,7 @@ for (const profile of ["by-argv", "by-shell"]) {
 
   test(`a run without a hold named without a folder is PATH's, never the current folder's: the check (${profile}) and the command`, { skip: SKIP }, async (t) => {
     if (!able(t)) return;
-    const r = await pasted([profile, "--profiles", profiles, "--", "zz-tool", say]);
+    const r = await pasted([profile, "--", "zz-tool", say]);
     assert.match(r.stderr, /the key works; it reached RAN bin RULE set VALUE no\./, "the check, in secret-run's own folder");
     assert.equal(r.code, 0, r.stderr);
     assert.match(r.stdout, /^RAN bin RULE unset VALUE here\r?$/m, "the command, with its caller's own environment");
@@ -209,7 +206,7 @@ for (const profile of ["by-argv", "by-shell"]) {
 test("a held command named without a folder is PATH's though its check is named by its path: the program that gets the value", { skip: SKIP }, async (t) => {
   if (!able(t)) return;
   try {
-    const r = await pasted(["by-path", "--profiles", profiles, "--hold", "1", "--", "zz-tool", say]);
+    const r = await pasted(["by-path", "--hold", "1", "--", "zz-tool", say]);
     assert.equal(r.code, 0, r.stderr);
     assert.match(r.stdout, /^RAN bin RULE unset VALUE here\r?$/m);
     assertNoLeak(r.stdout + r.stderr, VALUE);
@@ -235,8 +232,9 @@ test("a command named by its path in the current folder still runs", { skip: SKI
 test("a stale profile naming ComSpec leaves a held shell check the machine's own shell, never a cmd.exe planted in its folder", { skip: SKIP }, async (t) => {
   if (!able(t)) return;
   try {
-    const r = await pasted(["by-stale", "--profiles", join(dir, "stale.json"), "--hold", "1", "--", node, "-e", ""], {
+    const r = await pasted(["by-stale", "--hold", "1", "--", node, "-e", ""], {
       set: { USERPROFILE: shellPlant },
+      from: staleRoot,
     });
     assert.match(r.stderr, /the key works; it reached RAN bin RULE set VALUE no\./);
     assert.equal(r.code, 0, r.stderr);

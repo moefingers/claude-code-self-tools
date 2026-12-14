@@ -25,10 +25,12 @@ import {
   SECRET_RUN,
   WRONG,
   cancelUrl,
+  defaultRoot,
   launch,
   page,
   post,
   profilesFile,
+  rootedCli,
   scratch,
   watch,
   withOpener,
@@ -442,7 +444,7 @@ const PROXY_NAMES = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"].flatM
   (name) => [name, name.toLowerCase()],
 );
 
-test("a held check that goes without its caller's proxy adds that to an answer's words, and nothing to a request that can't be built", { timeout: 90_000 }, async () => {
+test("a held check isn't made while its caller's Node uses a proxy, NO_PROXY or not: refused before any form, and nothing reaches the proxy or the check's host", { timeout: 90_000 }, async () => {
   let proxied = 0;
   const proxy = createServer((req, res) => {
     proxied++;
@@ -453,7 +455,11 @@ test("a held check that goes without its caller's proxy adds that to an answer's
     socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
   });
   await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
-  const there = await endpoint((res) => res.writeHead(401).end("{}"));
+  let asked = 0;
+  const there = await endpoint((res) => {
+    asked++;
+    res.writeHead(401).end("{}");
+  });
   const file = join(tmp.dir, "held-direct.json");
   writeFileSync(
     file,
@@ -485,41 +491,23 @@ test("a held check that goes without its caller's proxy adds that to an answer's
   const cli = watch(
     spawn(
       process.execPath,
-      [SECRET_RUN, "held-direct", "--profiles", file, "--hold", "1", "--", process.execPath, "-e", ""],
+      [rootedCli(defaultRoot()), "held-direct", "--profiles", file, "--hold", "1", "--", process.execPath, "-e", ""],
       { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
     ),
     env,
   );
   try {
-    const url = await cli.formUrl();
-    await post(url, { v: WRONG });
-    const answered = (await page(url)).body;
-    const parts = [part(), part()];
-    await post(url, { v: parts.join(String.fromCharCode(0)) });
-    const unbuilt = (await page(url)).body;
-    await post(cancelUrl(url), {});
     const { code, stdout, stderr } = await cli.done;
     assert.deepEqual(
       {
-        answeredDirect: answered.includes(htmlEscape(`; ${HELD_DIRECT}`)),
-        unbuiltWords: unbuilt.includes(htmlEscape(unmade(there.url))),
-        unbuiltDirect: unbuilt.includes(htmlEscape(HELD_DIRECT)),
-        said: stderr.includes(
-          `secret-run: that key didn't work (${unmade(there.url)}); the form asks again.`,
-        ),
-        shown: shows(answered + unbuilt + stdout + stderr, parts),
+        refused: /^secret-run: the held-direct profile's check isn't made while (NODE_USE_ENV_PROXY|HTTP_PROXY) is set: it can send the check's request, the key in it, through another machine, or have it trust another's certificate\. Run secret-run without it, or use --no-check\.$/m.test(stderr),
+        forms: cli.formUrls().length,
         proxied,
+        asked,
+        stdout,
         code,
       },
-      {
-        answeredDirect: true,
-        unbuiltWords: true,
-        unbuiltDirect: false,
-        said: true,
-        shown: false,
-        proxied: 0,
-        code: 1,
-      },
+      { refused: true, forms: 0, proxied: 0, asked: 0, stdout: "", code: 64 },
     );
   } finally {
     if (cli.child.exitCode === null) cli.child.kill();

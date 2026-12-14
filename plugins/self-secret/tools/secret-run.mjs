@@ -15,11 +15,15 @@
  *       [--shape <regex> --shape-says <words>] [--spaces-inside] [--url <https url>]
  *       [--env-var <NAME>] -- <command...>
  *
- * A profile (the person's own secret-profiles.json in the state folder,
+ * A profile (the person's own secret-profiles.json in the trust root,
  * secret-run/where.mjs, or --profiles <file>) names the variable, the form's
  * words, the page where the key is made (--url), the check and the redaction
  * patterns; --redact <regex> adds one for a run. generic is built in: its
- * prompt and check are the command line's, and it runs once. --hold keeps the
+ * prompt and check are the command line's, and it runs once. A check that
+ * isn't in the person's own file goes only to this machine, a built-in
+ * vendor host or a host its check hosts list, and is never a command
+ * (secret-run/profiles.mjs). The
+ * form says where the value goes before it is pasted. --hold keeps the
  * value in a broker's memory for that many minutes (120 at most) after it
  * passes, and later commands run through it with --use-hold.
  *
@@ -35,7 +39,7 @@
 import { existsSync } from "node:fs";
 import { connect } from "node:net";
 import { parseArgs } from "node:util";
-import { runCheck } from "./secret-run/check.mjs";
+import { routingSetting, runCheck } from "./secret-run/check.mjs";
 import {
   closeCurrentFolder,
   commandEnv,
@@ -45,6 +49,7 @@ import {
 import {
   captureSecret,
   openBrowser,
+  routesOf,
   unopenedWords,
 } from "./secret-run/form.mjs";
 import { json } from "./secret-run/frames.mjs";
@@ -112,7 +117,8 @@ secret-run --end-hold <profile>
 secret-run --hold-status
 secret-run --list
 secret-run generic --prompt <text> (--check-url <url> [--check-header "Name: {value}"]... [--check-status <code>]... | --check-cmd <cmd> | --no-check) [--shape <regex> --shape-says <words>] [--spaces-inside] [--url <https url>] [--env-var NAME] -- <command...>
---profiles <file> reads another profiles file than your own.
+--check-url goes only to this machine, a built-in vendor API host (the self-secret README lists them) or a host on the check hosts in your own profiles file.
+--profiles <file> reads another profiles file than your own: its profiles run no command check, and their HTTP checks go only where --check-url may.
 The whole account: the self-secret README`;
 
 /**
@@ -461,6 +467,18 @@ async function main(argv) {
   }
 
   const profile = resolveProfile(name, flags, profilesFile);
+  // An HTTP check's request goes where its URL says, trusting what Node trusts by itself: no proxy or
+  // trust setting of this environment's may route it, the key in it, through another machine
+  // (secret-run/check.mjs, routingSetting). Only the check is held to it; the command gets its
+  // caller's environment as ever.
+  const routed =
+    profile.check?.type === "http"
+      ? routingSetting(process.env, process.execArgv)
+      : null;
+  if (routed !== null)
+    throw new UsageError(
+      `the ${name} profile's check isn't made while ${routed} is set: it can send the check's request, the key in it, through another machine, or have it trust another's certificate. Run secret-run without it, or use --no-check.`,
+    );
   const valueVars = runValueVars(profilesFile);
   const timeoutSec = flags.timeout === undefined ? 300 : Number(flags.timeout);
   if (!(timeoutSec > 0))
@@ -507,6 +525,12 @@ async function main(argv) {
       timeoutSec,
       home,
       note: `Once it passes, it is held in memory for ${duration(minutes)}, so later commands can use it without asking again. It is never written down. End it sooner with secret-run --end-hold ${name}.`,
+      routes: routesOf({
+        check: profile.check,
+        command,
+        heldFor: duration(minutes),
+        from: profile.from,
+      }),
       valueVars,
       onUrl: formOpened(name, valueVars),
       onRejected: rejected,
@@ -532,6 +556,7 @@ async function main(argv) {
     title: profile.title,
     prompt: profile.prompt,
     url: profile.url,
+    routes: routesOf({ check: profile.check, command, from: profile.from }),
     note: "Used once, in memory, by the command that asked for it, and never written down. This page stops answering once a key passes.",
     timeoutSec,
     check: (v) => {

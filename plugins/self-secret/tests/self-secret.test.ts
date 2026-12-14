@@ -130,7 +130,9 @@ test('once: the exact Bash and PowerShell lines, on the copy this session loaded
   expect(text).toContain("It opens a form in the person's browser on this machine")
   expect(text).toContain('Tell the person first what to paste and why')
   expect(text).toContain("you never see it")
-  expect(text).toContain(`The person's profiles are in ${PROFILES} (mode list shows them); generic is built in.`)
+  expect(text).toContain("Mode list shows the person's profiles and the file they come from; generic is built in.")
+  // The person's own file is in the trust root, which secret-run finds from the account: the plugin names no path for it.
+  expect(text).not.toContain(PROFILES)
 })
 
 test('a word with a double quote gets no PowerShell line, which says to use the Bash line, and node.exe by name on Windows alone', OFF, async ($, on) => {
@@ -180,14 +182,13 @@ test('off Windows: the XDG state folder, else ~/.local/state, no Git Bash prefix
   const target = ownCopy(xdg.root(), false)
   expect(text.split('\n')[2]).toBe(`node ${shQuote(target)} --list`)
   expect(text.split('\n')[4]).toMatch(/^From PowerShell 7\.3 or later \(Standard argument passing\): node /)
-  expect(text).toContain("The person's profiles are in /home/u/.state/claude-self-tools/secret-profiles.json")
+  expect(text).not.toContain('secret-profiles.json')
 })
 
 test('off Windows with no XDG_STATE_HOME: ~/.local/state; a relative one is passed over', OFF, async ($, on) => {
-  engine(on, { env: { XDG_STATE_HOME: 'relative/state', HOME: '/home/u/' } })
+  const { logs } = engine(on, { env: { XDG_STATE_HOME: 'relative/state', HOME: '/home/u/' } })
   await $.session.start(start)
-  const text = String((await $.tool.call({ tool: TOOL, mode: 'list' })).result)
-  expect(text).toContain("The person's profiles are in /home/u/.local/state/claude-self-tools/secret-profiles.json")
+  expect(logs[0]).toContain('the stable command at /home/u/.local/state/claude-self-tools/secret-run.mjs is left as it is')
 })
 
 test('SELF_SECRET_HOME moves the state folder, a Git Bash spelling read as Windows reads it', OFF, async ($, on) => {
@@ -195,7 +196,7 @@ test('SELF_SECRET_HOME moves the state folder, a Git Bash spelling read as Windo
   await $.session.start(start)
   expect(slashed(logs[0] ?? '')).toContain('the stable command at D:/keep/secrets/secret-run.mjs is left as it is')
   const text = String((await $.tool.call({ tool: TOOL, mode: 'list' })).result)
-  expect(slashed(text)).toContain("The person's profiles are in D:/keep/secrets/secret-profiles.json")
+  expect(text).not.toContain('secret-profiles.json')
 })
 
 test('without %LOCALAPPDATA% the call is refused, and the start writes nothing', OFF, async ($, on) => {

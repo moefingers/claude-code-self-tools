@@ -51,10 +51,14 @@ import {
   WRONG,
   assertNoLeak,
   cancelUrl,
+  defaultRoot,
   fakeCheck,
   launch,
+  ownRoot,
+  ownState,
   page,
   post,
+  rootedCli,
   scratch,
   watch,
   withOpener,
@@ -146,6 +150,8 @@ let sweep;
 let inner;
 let other;
 let foreign;
+/** The runs' state folder, and the environment that puts it there: their profiles are their roots' own (ownState). */
+let own;
 let state;
 let home;
 let bin;
@@ -166,66 +172,56 @@ before(() => {
   });
   /** A check that passes any value. */
   const any = { type: "command", argv: [node, "-e", ""] };
+  // Each profiles file below is the person's own profiles file of a trust root of its own (rootedCli):
+  // a command check runs only from there.
   // The inner run's profiles file: it names none of HTTPS_PROXY, NO_PROXY and TZ.
-  inner = tmp.file(
-    "inner.json",
-    JSON.stringify({
-      "probe-a": {
-        envVar: "PROBE_A_KEY",
-        prompt: "Paste the probe key.",
-        check: probing("HTTPS_PROXY", "SECRET", FILLED, "PATH"),
-      },
-      "probe-b": {
-        envVar: "PROBE_B_KEY",
-        prompt: "Paste the probe key.",
-        check: probing("NO_PROXY", "SECRET", FILLED, "PATH"),
-      },
-      "probe-c": {
-        envVar: "PROBE_C_KEY",
-        prompt: "Paste the probe key.",
-        check: probing("TZ", "SECRET", FILLED, "PATH"),
-      },
-      // A run without a hold: its check runs in secret-run's own process.
-      "plain-probe": {
-        envVar: "PLAIN_KEY",
-        prompt: "Paste the probe key.",
-        check: probing("OUTER_PLAIN_KEY", "SECRET", "PROBE_A_KEY", "ORDINARY_DUMMY", "PATH"),
-      },
-      // For the held check that fails: a profile of its own, so no other test's hold stands in.
-      "held-probe": {
-        envVar: "HELD_PROBE_KEY",
-        prompt: "Paste the probe key.",
-        check: probing("PATH"),
-      },
-      // For the browser's runs: it passes any value, and none is pasted.
-      "browser-probe": { envVar: "BROWSER_KEY", prompt: "Paste nothing.", check: any },
-    }),
-  );
+  inner = ownRoot(join(tmp.dir, "inner"), {
+    "probe-a": {
+      envVar: "PROBE_A_KEY",
+      prompt: "Paste the probe key.",
+      check: probing("HTTPS_PROXY", "SECRET", FILLED, "PATH"),
+    },
+    "probe-b": {
+      envVar: "PROBE_B_KEY",
+      prompt: "Paste the probe key.",
+      check: probing("NO_PROXY", "SECRET", FILLED, "PATH"),
+    },
+    "probe-c": {
+      envVar: "PROBE_C_KEY",
+      prompt: "Paste the probe key.",
+      check: probing("TZ", "SECRET", FILLED, "PATH"),
+    },
+    // A run without a hold: its check runs in secret-run's own process.
+    "plain-probe": {
+      envVar: "PLAIN_KEY",
+      prompt: "Paste the probe key.",
+      check: probing("OUTER_PLAIN_KEY", "SECRET", "PROBE_A_KEY", "ORDINARY_DUMMY", "PATH"),
+    },
+    // For the held check that fails: a profile of its own, so no other test's hold stands in.
+    "held-probe": {
+      envVar: "HELD_PROBE_KEY",
+      prompt: "Paste the probe key.",
+      check: probing("PATH"),
+    },
+    // For the browser's runs: it passes any value, and none is pasted.
+    "browser-probe": { envVar: "BROWSER_KEY", prompt: "Paste nothing.", check: any },
+  });
   // Another profiles file than the inner run's.
-  other = tmp.file(
-    "other.json",
-    JSON.stringify({
-      "other-outer": { envVar: "NO_PROXY", prompt: "Paste the outer value.", check: any },
-    }),
-  );
+  other = ownRoot(join(tmp.dir, "other"), {
+    "other-outer": { envVar: "NO_PROXY", prompt: "Paste the outer value.", check: any },
+  });
   // The profile of a hold whose profile is in no file the inner run reads.
-  foreign = tmp.file(
-    "foreign.json",
-    JSON.stringify({
-      foreign: { envVar: "TZ", prompt: "Paste the outer value.", check: any },
-    }),
-  );
+  foreign = ownRoot(join(tmp.dir, "foreign"), {
+    foreign: { envVar: "TZ", prompt: "Paste the outer value.", check: any },
+  });
   // A profiles file with a stale entry naming PATH, which no run of this version takes (profiles.mjs),
   // beside probes of its own.
-  stale = tmp.file(
-    "stale.json",
-    JSON.stringify({
-      "stale-path": { envVar: "PATH", prompt: "Paste nothing.", check: any },
-      "stale-held": { envVar: "STALE_HELD_KEY", prompt: "Paste the probe key.", check: probing("PATH") },
-      "stale-plain": { envVar: "STALE_PLAIN_KEY", prompt: "Paste the probe key.", check: probing("PATH") },
-      "stale-browser": { envVar: "STALE_BROWSER_KEY", prompt: "Paste nothing.", check: any },
-    }),
-  );
+  stale = ownRoot(join(tmp.dir, "stale"), {
+    "stale-path": { envVar: "PATH", prompt: "Paste nothing.", check: any },
+    "stale-held": { envVar: "STALE_HELD_KEY", prompt: "Paste the probe key.", check: probing("PATH") },
+    "stale-plain": { envVar: "STALE_PLAIN_KEY", prompt: "Paste the probe key.", check: probing("PATH") },
+    "stale-browser": { envVar: "STALE_BROWSER_KEY", prompt: "Paste nothing.", check: any },
+  });
   // A profile --use-hold must refuse, not pass over: its variable is one Windows puts back.
   refused = tmp.file(
     "refused.json",
@@ -233,7 +229,8 @@ before(() => {
       "temp-key": { envVar: "TEMP", prompt: "Paste the key.", check: any },
     }),
   );
-  state = join(tmp.dir, "state");
+  own = ownState(join(tmp.dir, "local"));
+  state = own.home;
   home = join(state, "secret-run");
   bin = join(tmp.dir, "bin");
   mkdirSync(bin, { mode: 0o700 });
@@ -264,7 +261,9 @@ after(() => {
   tmp.cleanup();
 });
 
-const run = (args, env = {}) => launch(SECRET_RUN, args, { home: state, env });
+/** secret-run with this trust root (an empty one when none is named), its profiles its own, its state folder state. */
+const run = (args, env = {}, root = defaultRoot()) =>
+  launch(SECRET_RUN, args, { root, env: { ...own.env, ...env } });
 const node = process.execPath;
 
 /** The next form a run opened (its address given to the stand-in opener or browser), of those not yet seen; seen takes it. */
@@ -544,9 +543,10 @@ test("a profile may not put its value in a variable Windows puts back, one a pro
     JSON.stringify(
       Object.fromEntries(
         [...RESTORED, ...LOOKUP, ...PLACES, "SystemRoot", "Path", FILLED, "secret_run_filled", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "TZ", "Self_Secret_Home", "localappdata", "xdg_state_home", "Home"].map(
+          // A check of this machine, which a profile of any file may have: the variable is what is asked here.
           (envVar, i) => [
             `p${i}`,
-            { envVar, prompt: "Paste it.", check: { type: "command", argv: [node, "-e", ""] } },
+            { envVar, prompt: "Paste it.", check: { type: "http", url: "http://127.0.0.1:9/" } },
           ],
         ),
       ),
@@ -657,11 +657,12 @@ const clean = (name) =>
 
 describe("a nested run strips a name an outer run filled, even when that name isn't in the inner run's profiles file", () => {
   /**
-   * Runs `<outer...> -- secret-run <probe> --profiles inner.json --hold 1 -- sweep <name> <probe's
-   * variable>`, answering the outer form (when there is one) and then the inner. Checks the inner
-   * broker's own check (its probe) and what the command through the inner hold had.
+   * Runs `<outer...> -- secret-run <probe> --hold 1 -- sweep <name> <probe's variable>`, the outer run
+   * with outerRoot's profiles and the inner with inner's, answering the outer form (when there is one)
+   * and then the inner. Checks the inner broker's own check (its probe) and what the command through
+   * the inner hold had.
    */
-  async function nested({ outer, outerValue, name, probe, probeVar, outerForm = true }) {
+  async function nested({ outer, outerRoot, outerValue, name, probe, probeVar, outerForm = true }) {
     // The name is on the broker's list: the list alone would have let it through.
     assert.ok(BROKER_ENV.includes(name), `${name} is on BROKER_ENV`);
     const cli = run(
@@ -669,10 +670,8 @@ describe("a nested run strips a name an outer run filled, even when that name is
         ...outer,
         "--",
         node,
-        SECRET_RUN,
+        rootedCli(inner),
         probe,
-        "--profiles",
-        inner,
         "--hold",
         "1",
         "--",
@@ -683,6 +682,7 @@ describe("a nested run strips a name an outer run filled, even when that name is
         probeVar,
       ],
       { SECRET: IN_SECRET },
+      outerRoot,
     );
     try {
       const seen = new Set();
@@ -724,9 +724,10 @@ describe("a nested run strips a name an outer run filled, even when that name is
     });
   });
 
-  test("an outer profile from --profiles other.json", async () => {
+  test("an outer profile from another profiles file than the inner run's", async () => {
     await nested({
-      outer: ["other-outer", "--profiles", other],
+      outer: ["other-outer"],
+      outerRoot: other,
       outerValue: OUTER_NO_PROXY,
       name: "NO_PROXY",
       probe: "probe-b",
@@ -736,7 +737,7 @@ describe("a nested run strips a name an outer run filled, even when that name is
 
   test("an outer --use-hold of a hold whose profile isn't in the inner run's file", async () => {
     try {
-      const held = run(["foreign", "--profiles", foreign, "--hold", "1", "--", node, "-e", ""]);
+      const held = run(["foreign", "--hold", "1", "--", node, "-e", ""], {}, foreign);
       await answer(held, new Set(), OUTER_TZ);
       const started = await held.done;
       assert.equal(started.code, 0, started.stderr);
@@ -757,7 +758,7 @@ describe("a nested run strips a name an outer run filled, even when that name is
 test("a run without a hold: its check's command has none of the value variables and every other variable, and its command has the marker", async () => {
   const ordinary = `ordinary-${randomBytes(4).toString("hex")}`;
   const cli = run(
-    ["plain-probe", "--profiles", inner, "--", node, sweep, values, "OUTER_PLAIN_KEY", "PLAIN_KEY", "ORDINARY_DUMMY"],
+    ["plain-probe", "--", node, sweep, values, "OUTER_PLAIN_KEY", "PLAIN_KEY", "ORDINARY_DUMMY"],
     {
       [FILLED]: "OUTER_PLAIN_KEY,,not a name,PLAIN_KEY",
       OUTER_PLAIN_KEY: OUTER_PLAIN,
@@ -765,6 +766,7 @@ test("a run without a hold: its check's command has none of the value variables 
       PROBE_A_KEY: IN_PROFILE_VAR,
       ORDINARY_DUMMY: ordinary,
     },
+    inner,
   );
   await answer(cli, new Set(), PROBE_VALUE);
   const { code, stdout, stderr } = await cli.done;
@@ -785,7 +787,7 @@ test("a run without a hold: its check's command has none of the value variables 
 });
 
 test("a held command check that fails says that a held check has only the broker's list", async () => {
-  const cli = run(["held-probe", "--profiles", inner, "--hold", "1", "--", node, "-e", ""]);
+  const cli = run(["held-probe", "--hold", "1", "--", node, "-e", ""], {}, inner);
   const url = await nextForm(cli, new Set());
   await post(url, { v: WRONG });
   const refused = (await page(url)).body;
@@ -800,16 +802,20 @@ test(
   { skip: noStandIn },
   async () => {
     for (const how of [[], ["--hold", "1"]]) {
-      const cli = run(["browser-probe", "--profiles", inner, ...how, "--", node, "-e", ""], {
-        // The testkit's stand-in opener stands aside: this test opens the platform's own.
-        SECRET_PASTE_OPENER: "",
-        PATH: `${bin}${delimiter}${process.env.PATH}`,
-        DISPLAY: ":99",
-        [FILLED]: "OUTER_BROWSER_KEY",
-        OUTER_BROWSER_KEY: OUTER_BROWSER,
-        SECRET: IN_SECRET,
-        PROBE_A_KEY: IN_PROFILE_VAR,
-      });
+      const cli = run(
+        ["browser-probe", ...how, "--", node, "-e", ""],
+        {
+          // The testkit's stand-in opener stands aside: this test opens the platform's own.
+          SECRET_PASTE_OPENER: "",
+          PATH: `${bin}${delimiter}${process.env.PATH}`,
+          DISPLAY: ":99",
+          [FILLED]: "OUTER_BROWSER_KEY",
+          OUTER_BROWSER_KEY: OUTER_BROWSER,
+          SECRET: IN_SECRET,
+          PROBE_A_KEY: IN_PROFILE_VAR,
+        },
+        inner,
+      );
       const { got, text } = await browserSaw(cli, how.join(" ") || "no hold");
       const names = ["OUTER_BROWSER_KEY", "SECRET", "PROBE_A_KEY", "DISPLAY", FILLED];
       assert.deepEqual(
@@ -839,7 +845,7 @@ test("a stale profile or marker naming PATH leaves PATH in the broker's, a plain
   // PATH, in the caller's environment, starts with the stand-in's folder: the browser's run finds
   // xdg-open there only if PATH reaches it.
   const env = { [FILLED]: "PATH,Temp", PATH: `${bin}${delimiter}${process.env.PATH}` };
-  const held = run(["stale-held", "--profiles", stale, "--hold", "1", "--", node, "-e", ""], env);
+  const held = run(["stale-held", "--hold", "1", "--", node, "-e", ""], env, stale);
   try {
     await answer(held, new Set(), PROBE_VALUE);
     const { code, stderr } = await held.done;
@@ -853,7 +859,7 @@ test("a stale profile or marker naming PATH leaves PATH in the broker's, a plain
     await held.done;
     await endHolds("stale-held");
   }
-  const plain = run(["stale-plain", "--profiles", stale, "--", node, "-e", ""], env);
+  const plain = run(["stale-plain", "--", node, "-e", ""], env, stale);
   await answer(plain, new Set(), PROBE_VALUE);
   const ran = await plain.done;
   assert.equal(ran.code, 0, ran.stderr);
@@ -862,10 +868,7 @@ test("a stale profile or marker naming PATH leaves PATH in the broker's, a plain
     `a plain check's command has PATH:\n${ran.stderr}`,
   );
   await t.test("the browser", { skip: noStandIn }, async () => {
-    const cli = run(["stale-browser", "--profiles", stale, "--", node, "-e", ""], {
-      ...env,
-      SECRET_PASTE_OPENER: "",
-    });
+    const cli = run(["stale-browser", "--", node, "-e", ""], { ...env, SECRET_PASTE_OPENER: "" }, stale);
     const { got } = await browserSaw(cli, "a stale PATH");
     assert.equal(got.PATH, env.PATH, "the browser has the caller's PATH");
   });
@@ -946,21 +949,24 @@ const profilesOf = (name, profiles) => tmp.file(name, JSON.stringify(profiles));
 function runWith(args, set, drop) {
   const env = withOpener({ ...process.env, SELF_SECRET_HOME: state, ...set });
   for (const name of drop) if (!Object.hasOwn(set, name)) delete env[name];
-  return watch(spawn(node, [SECRET_RUN, ...args], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true }), env);
+  return watch(spawn(node, [rootedCli(defaultRoot()), ...args], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true }), env);
 }
 
 test("the broker isn't given NODE_V8_COVERAGE, which Node would otherwise hand on to it", async () => {
   const probe = join(tmp.dir, "probe.mjs");
-  const file = profilesOf("coverage.json", {
+  // The person's own profiles file of a root of its own: a command check runs only from there.
+  const root = ownRoot(join(tmp.dir, "coverage"), {
     "coverage-held": {
       envVar: "COVERAGE_KEY",
       prompt: "Paste the probe key.",
       check: { type: "command", argv: [node, probe, values, "NODE_V8_COVERAGE", "PATH"] },
     },
   });
-  const cli = run(["coverage-held", "--profiles", file, "--hold", "1", "--", node, "-e", ""], {
-    NODE_V8_COVERAGE: join(tmp.dir, "coverage"),
-  });
+  const cli = run(
+    ["coverage-held", "--hold", "1", "--", node, "-e", ""],
+    { NODE_V8_COVERAGE: join(tmp.dir, "coverage-out") },
+    root,
+  );
   try {
     await answer(cli, new Set(), PROBE_VALUE);
     const { code, stderr } = await cli.done;
@@ -979,7 +985,7 @@ test("the broker isn't given NODE_V8_COVERAGE, which Node would otherwise hand o
 /** The proxy variables, in both cases: what a test sets, it sets alone. */
 const PROXY_NAMES = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"].flatMap((n) => [n, n.toLowerCase()]);
 
-test("a profile in NO_PROXY never sends a held check of this machine to the caller's proxy", async () => {
+test("a profile in NO_PROXY never sends a held check of this machine to the caller's proxy: no check is made while it is set", async () => {
   const seen = [];
   const proxy = createServer((req, res) => {
     seen.push(`${req.method} ${req.url} ${req.headers.authorization ?? ""}`);
@@ -1009,15 +1015,19 @@ test("a profile in NO_PROXY never sends a held check of this machine to the call
     PROXY_NAMES,
   );
   try {
-    const url = await nextForm(cli, new Set());
-    await post(url, { v: WRONG });
-    const refused = (await page(url)).body;
-    assert.match(refused, /answered 401 Unauthorized: authorization failed/, "the check reached this machine's endpoint");
-    assert.ok(refused.includes(htmlEscape(`; ${HELD_DIRECT}`)), refused);
-    const accepted = await post(url, { v: FAKE });
-    assert.deepEqual(seen, [], "nothing of the check went to the proxy");
-    assert.match(accepted.body, /Received\. The key reached project stand-in\./, "the check reached this machine itself");
-    assert.equal((await cli.done).code, 0, cli.stderr);
+    // While the caller's Node uses a proxy, no check is made at all (check.mjs, routingSetting): refused
+    // before any form, so nothing of it reaches the proxy, or this machine's endpoint.
+    const { code, stderr } = await cli.done;
+    assert.deepEqual(
+      {
+        code,
+        refused: /the beside-no-proxy profile's check isn't made while (NODE_USE_ENV_PROXY|HTTP_PROXY) is set/.test(stderr),
+        forms: cli.formUrls().length,
+        proxied: seen,
+        asked: check.hits.length,
+      },
+      { code: 64, refused: true, forms: 0, proxied: [], asked: 0 },
+    );
   } finally {
     if (cli.child.exitCode === null) cli.child.kill();
     await cli.done;
@@ -1030,7 +1040,7 @@ test("a profile in NO_PROXY never sends a held check of this machine to the call
 
 test("a request whose environment isn't an object of strings is refused, nothing runs, and the hold goes on", async () => {
   const ran = join(tmp.dir, "ran-with-a-bad-environment");
-  const cli = run(["held-probe", "--profiles", inner, "--hold", "1", "--", node, "-e", ""]);
+  const cli = run(["held-probe", "--hold", "1", "--", node, "-e", ""], {}, inner);
   try {
     await answer(cli, new Set(), PROBE_VALUE);
     assert.equal((await cli.done).code, 0, cli.stderr);
@@ -1143,7 +1153,7 @@ Object.defineProperty(process, "versions", { value: { ...process.versions, uv: $
   // A state folder that isn't there: nothing in it to look at, on this stand-in for Windows.
   const env = { ...process.env, SECRET_PASTE_NO_BROWSER: "1", SELF_SECRET_HOME: join(tmp.dir, "no-state") };
   const started = (uv, args) =>
-    watch(spawn(node, ["--require", as(uv), SECRET_RUN, ...args], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true })).done;
+    watch(spawn(node, ["--require", as(uv), rootedCli(defaultRoot()), ...args], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true })).done;
   const command = ["--", node, "-e", ""];
   const runs = [
     // A second at most for a form, so that one that opened would fail this and not hold it up.

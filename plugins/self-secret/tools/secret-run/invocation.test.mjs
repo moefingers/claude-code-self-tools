@@ -14,7 +14,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { ARGV, FAKE, SECRET_RUN, assertNoLeak, post, scratch, watch, withOpener } from "./testkit.mjs";
+import { ARGV, FAKE, SECRET_RUN, assertNoLeak, defaultRoot, post, rootedCli, scratch, watch, withOpener } from "./testkit.mjs";
 import { stateFolder } from "./where.mjs";
 
 const typescript = Boolean(process.features?.typescript);
@@ -278,12 +278,12 @@ test("each mode's words are secret-run's own: the lines the plugin builds are ta
     [{ mode: "use-hold", profile: "nothing-held", command: ["node", "-e", ""] }, /no active hold for nothing-held/],
   ]) {
     const asked = shim.askedOf(input);
-    const r = await child(process.execPath, [SECRET_RUN, ...asked.args]).done;
+    const r = await child(process.execPath, [rootedCli(defaultRoot()), ...asked.args]).done;
     assert.match(r.stdout + r.stderr, says, JSON.stringify(input));
     assert.notEqual(r.code, 64, `${JSON.stringify(input)} is no usage mistake`);
   }
   const hold = shim.askedOf({ mode: "hold", profile: "generic", minutes: 5, options: ["--prompt", "x", "--no-check"], command: ["node"] });
-  const refused = await child(process.execPath, [SECRET_RUN, ...hold.args]).done;
+  const refused = await child(process.execPath, [rootedCli(defaultRoot()), ...hold.args]).done;
   assert.equal(refused.code, 64);
   assert.match(refused.stderr, /a hold is for a named profile/, "secret-run judges what the words mean");
 });

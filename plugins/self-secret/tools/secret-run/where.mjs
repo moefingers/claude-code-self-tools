@@ -1,30 +1,96 @@
-// Where secret-run keeps what is the person's own: one folder, the state folder, which holds the
-// profiles file (secret-profiles.json), the holds (secret-run/holds/) and the stable copy of the
-// command the self-secret plugin writes (secret-run.mjs). It is the folder the self-tools plugins keep
-// their state in, so it stays where it is across the plugin's updates:
+// Where secret-run keeps what is the person's own. Two folders, which on most machines are one:
+//
+// The trust root holds the person's own profiles file (secret-profiles.json), and in it the check
+// hosts, the hosts a check that isn't from that file may send a value to (profiles.mjs). It is found
+// from the account secret-run runs as, never from the environment: the home folder the system keeps
+// for that account (os.userInfo: on Windows the profile folder of the process's token, elsewhere the
+// passwd entry's), and under it
+//
+//   on Windows, AppData\Local\claude-self-tools;
+//   elsewhere, .local/state/claude-self-tools.
+//
+// No variable moves it: not SELF_SECRET_HOME, LOCALAPPDATA, APPDATA, USERPROFILE, XDG_STATE_HOME or
+// HOME. A test gives a run a root of its own through useTrustRoot alone, in its own process.
+//
+// The state folder holds the holds (secret-run/holds/) and the stable copy of the command the
+// self-secret plugin writes (secret-run.mjs). It is the folder the self-tools plugins keep their state
+// in, so it stays where it is across the plugin's updates:
 //
 //   SELF_SECRET_HOME, when it is set (tests, or a person who keeps them elsewhere);
 //   on Windows, %LOCALAPPDATA%\claude-self-tools;
 //   elsewhere, $XDG_STATE_HOME/claude-self-tools when that is an absolute path, else
 //   ~/.local/state/claude-self-tools.
 //
-// The plugin works the folder out by the same rule (hooks/shim.ts, from the engine's environment);
-// invocation.test.mjs holds the two together.
+// The plugin works the state folder out by the same rule (hooks/shim.ts, from the engine's
+// environment); invocation.test.mjs holds the two together. A profiles file in a folder that
+// SELF_SECRET_HOME names is read, but is not the person's own (profiles.mjs).
 //
-// What is in it decides where a paste goes (a profile's check) and what runs (a check's command), so
-// secret-run uses the folder, and a profiles file, only when no other account can change them
+// What is in them decides where a paste goes (a profile's check) and what runs (a check's command), so
+// secret-run uses a folder, and a profiles file, only when no other account can change them
 // (trustRefusal): on POSIX, owned by this user (or root) and writable by neither its group nor others,
 // as OpenSSH holds its own files; on Windows, owned by this user (or SYSTEM, or Administrators, which
 // control the machine already), and writable by no other account.
 
 import { spawnSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { join, posix, win32 } from "node:path";
 import { valueVarsOf, withoutValues } from "./env.mjs";
 
-/** The profiles file's name, in the state folder. */
+/** The profiles file's name, in the trust root or the state folder. */
 export const PROFILES_NAME = "secret-profiles.json";
+
+/**
+ * The trust root under an account's home folder (home, as the system keeps it for the account), or
+ * null when home is no absolute path. Pure.
+ */
+export function trustRootOf(platform, home) {
+  if (typeof home !== "string") return null;
+  if (platform === "win32")
+    return win32.isAbsolute(home) && /^([A-Za-z]:|\\\\)/.test(home)
+      ? win32.join(home, "AppData", "Local", "claude-self-tools")
+      : null;
+  return home.startsWith("/") && home !== "/"
+    ? posix.join(home, ".local", "state", "claude-self-tools")
+    : null;
+}
+
+/** The trust root a test gave this process (useTrustRoot), or undefined: then the account's own. */
+let givenRoot;
+
+/**
+ * For tests: the trust root of every run in this process from now on, in place of the account's own
+ * (null: none, as for an account whose home folder can't be read); undefined gives the account's own
+ * back. Only code in this process can call it: secret-run never does, and no variable or option
+ * reaches it.
+ */
+export function useTrustRoot(path) {
+  givenRoot = path === undefined || path === null ? path : String(path);
+}
+
+/**
+ * The trust root: where the person's own profiles file, and its check hosts, are. From the account
+ * (os.userInfo().homedir, which Node's documentation says the operating system provides, unlike
+ * os.homedir(), which reads HOME or USERPROFILE first), unless a test gave one (useTrustRoot); null
+ * when the account's home folder can't be read.
+ */
+export function trustRoot() {
+  if (givenRoot !== undefined) return givenRoot;
+  let home;
+  try {
+    home = userInfo().homedir;
+  } catch {
+    // An account with no home folder the system will say: no root, so nothing is the person's own.
+    return null;
+  }
+  return trustRootOf(process.platform, home);
+}
+
+/** The person's own profiles file, in the trust root, or null when there is none. */
+export function ownProfilesPath() {
+  const root = trustRoot();
+  return root === null ? null : join(root, PROFILES_NAME);
+}
 
 /** A path as Git Bash writes it (/c/Users/...) in the form Node's file APIs read. */
 export function nativePath(p, platform = process.platform) {
