@@ -1,5 +1,6 @@
 {
-  "$comment": "An example of secret-profiles.json, the profiles file that is your own. Copy what fits into the profiles file in the state folder (on Windows %LOCALAPPDATA%\\claude-self-tools\\secret-profiles.json; secret-run --list names it) and make each entry yours. A profile holds no secret: it names the variable a command reads the secret from, what the form says, where the key is made, the check the value must pass before anything runs, and what else to redact from what the command prints. Keys that start with $ are notes. The self-secret README, Profiles, says what each field does.",
+  "$comment": "An example of secret-profiles.json, the profiles file that is your own. Copy what fits into your own profiles file (on Windows <your home folder>\\AppData\\Local\\claude-self-tools\\secret-profiles.json, elsewhere ~/.local/state/claude-self-tools/secret-profiles.json; secret-run --list names it) and make each entry yours. A profile holds no secret: it names the variable a command reads the secret from, what the form says, where the key is made, the check the value must pass before anything runs, and what else to redact from what the command prints. Keys that start with $ are notes, but for $checkHosts: the hosts a check that isn't from this file (generic's --check-url, or a profile of another file) may send a value to, each written as the URL parser writes it. The self-secret README, Profiles, says what each field does.",
+  "$checkHosts": ["api.github.com"],
   "github-token": {
     "title": "GitHub token",
     "envVar": "GH_TOKEN",

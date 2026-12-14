@@ -26,6 +26,7 @@ import {
   stateFolder,
   system32,
   trustRefusal,
+  useTrustRoot,
 } from "./where.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -167,17 +168,32 @@ test("the example that ships lists, and each of its profiles resolves whole", as
   const example = tmp.file("example-profiles.json", text);
   const names = Object.keys(JSON.parse(text)).filter((n) => !n.startsWith("$"));
   assert.deepEqual(names, ["github-token", "example-service", "signing-passphrase"]);
-  for (const name of names) {
-    const p = resolveProfile(name, {}, example);
-    assert.equal(p.name, name);
-    assert.ok(p.check, `${name} has a check`);
-    assert.equal(p.fromCommandLine, false);
+  assert.deepEqual(JSON.parse(text).$checkHosts, ["api.github.com"], "its check hosts, which are no profile");
+  // Each resolves as the person's own file, in a trust root of this test's own: one of its checks is a
+  // command, which runs only from there.
+  const root = join(tmp.dir, "example-root");
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  writeFileSync(join(root, "secret-profiles.json"), text, { mode: 0o600 });
+  const kept = process.env.SELF_SECRET_HOME;
+  delete process.env.SELF_SECRET_HOME;
+  useTrustRoot(root);
+  try {
+    for (const name of names) {
+      const p = resolveProfile(name);
+      assert.equal(p.name, name);
+      assert.ok(p.check, `${name} has a check`);
+      assert.equal(p.fromCommandLine, false);
+      assert.equal(p.from, null, `${name} is the person's own`);
+    }
+    assert.equal(
+      resolveProfile("github-token").shape.says,
+      "start with ghp_, gho_, ghu_, ghs_, ghr_ or github_pat_ and have no spaces",
+      "its pattern gives its shape",
+    );
+  } finally {
+    useTrustRoot(undefined);
+    if (kept !== undefined) process.env.SELF_SECRET_HOME = kept;
   }
-  assert.equal(
-    resolveProfile("github-token", {}, example).shape.says,
-    "start with ghp_, gho_, ghu_, ghs_, ghr_ or github_pat_ and have no spaces",
-    "its pattern gives its shape",
-  );
   const listed = await run(["--list", "--profiles", example]).done;
   assert.equal(listed.code, 0);
   assert.match(listed.stdout, /^github-token {2}GH_TOKEN {2}GitHub token$/m);

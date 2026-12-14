@@ -35,7 +35,9 @@ A line for a one-off key, with no profile:
 MSYS_NO_PATHCONV=1 node C:/path/to/.claude/plugins/cache/claude-code-self-tools/self-secret/0.2.1/tools/secret-run.mjs generic --prompt 'Paste a token that can set repository secrets' --check-url https://api.github.com/user --check-header 'Authorization: Bearer {value}' -- gh secret set DEPLOY_TOKEN
 ```
 
-`MSYS_NO_PATHCONV=1` is there on Windows so that Git Bash hands every word over as written; it would rewrite a word that starts with a slash as a Windows path. Its check goes to `api.github.com`, so it runs only once that host is on your check hosts ([Where a check may send the value](#where-a-check-may-send-the-value)); until then it is refused, naming the host, before any form opens.
+`MSYS_NO_PATHCONV=1` is there on Windows so that Git Bash hands every word over as written; it would rewrite a word that starts with a slash as a Windows path.
+
+Its check goes to `api.github.com`, which must be on the check hosts in your own profiles file (`"$checkHosts": ["api.github.com"]`), or the run is refused before the form opens ([Where a check may send the value](#where-a-check-may-send-the-value)).
 
 ## What you do at the machine
 
@@ -157,10 +159,11 @@ A profile names what a secret is for. Your profiles are your own: they live in y
 
 So `SELF_SECRET_HOME` must name a folder only you can write. On Windows that rules out a folder on a second drive whose root lets every signed-in user change what is under it, as such drives often do; `%LOCALAPPDATA%` is yours alone. The same holds for a file named with `--profiles`.
 
-A profile holds no secret. The file is a JSON object of profiles by name (lowercase letters, digits and hyphens, at most 64; keys that start with `$` are notes, and `$checkHosts` is the check hosts, below; `generic` is built in and can't be redefined):
+A profile holds no secret. The file is a JSON object of profiles by name (lowercase letters, digits and hyphens, at most 64; keys that start with `$` are notes, and `$checkHosts` is the check hosts, below; `generic` is built in and can't be redefined). Here `$checkHosts` lets `generic`'s `--check-url https://api.github.com/...` run; the `github-token` profile, being in your own file, needs no entry:
 
 ```json
 {
+  "$checkHosts": ["api.github.com"],
   "github-token": {
     "title": "GitHub token",
     "envVar": "GH_TOKEN",

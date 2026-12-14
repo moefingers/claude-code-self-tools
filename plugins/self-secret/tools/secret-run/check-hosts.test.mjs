@@ -340,7 +340,7 @@ test("the refusals say the routes, name the host alone, and the person's own fil
     ],
     [
       `the generic profile's check goes to evil.example.invalid:8443, which isn't this machine or a host on your list: add evil.example.invalid:8443 to the check hosts in your profiles file (${own}), use one of your own profiles, or run with --no-check`,
-      `the file-command profile comes from ${fromFile}, not from your own profiles file, and its check is a command, which runs only from your own: put the profile in your own profiles file (${own}); ask the person on your coordinator card`,
+      `the file-command profile comes from ${fromFile}, not from your own profiles file, and its check is a command, which runs only from your own: put the profile in your own profiles file (${own}), or ask the person to`,
       "the generic profile's check goes to evil.example.invalid, which isn't this machine or a host on your list: add evil.example.invalid to the check hosts in your profiles file (none: your account's home folder couldn't be read, so there is no profiles file of your own), use one of your own profiles, or run with --no-check",
     ],
   );
@@ -587,7 +587,7 @@ test("secret-run refuses before any form opens: an unlisted host, named alone, a
   assert.deepEqual(
     [
       [host.code, host.forms, host.stderr.includes(`secret-run: the generic profile's check goes to evil.example.invalid, which isn't this machine or a host on your list: add evil.example.invalid to the check hosts in your profiles file (${own}), use one of your own profiles, or run with --no-check\n`), /a\/path|token=/.test(host.stderr), host.stderr.includes(VALUE)],
-      [command.code, command.forms, command.stderr.includes(`secret-run: the file-command profile comes from ${fromFile}, not from your own profiles file, and its check is a command, which runs only from your own: put the profile in your own profiles file (${own}); ask the person on your coordinator card\n`)],
+      [command.code, command.forms, command.stderr.includes(`secret-run: the file-command profile comes from ${fromFile}, not from your own profiles file, and its check is a command, which runs only from your own: put the profile in your own profiles file (${own}), or ask the person to\n`)],
     ],
     [
       [64, 0, true, false, false],

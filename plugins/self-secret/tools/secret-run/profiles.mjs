@@ -362,7 +362,7 @@ export function resolveProfile(name, flags = {}, file) {
   const own = source.own && !p.fromCommandLine;
   if (!own && !p.fromCommandLine && profile.check?.type === "command")
     throw new UsageError(
-      `the ${name} profile comes from ${source.path}, not from your own profiles file, and its check is a command, which runs only from your own: put the profile in your own profiles file (${ownFileWords()}); ask the person on your coordinator card`,
+      `the ${name} profile comes from ${source.path}, not from your own profiles file, and its check is a command, which runs only from your own: put the profile in your own profiles file (${ownFileWords()}), or ask the person to`,
     );
   // Its HTTP check, and generic's --check-url, go only to this machine or a host the person listed.
   if (!own && profile.check?.type === "http" && !toThisMachine(profile.check.url)) {
