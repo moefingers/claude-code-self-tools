@@ -28,9 +28,11 @@ import {
   MARKER,
   SECRET_RUN,
   cancelUrl,
+  defaultRoot,
   launch,
   page,
   post,
+  rootedCli,
   scratch,
   watch,
   withOpener,
@@ -467,7 +469,7 @@ const piped = (args, { home = state, plain = false } = {}) => {
     ...(plain ? {} : { NODE_OPTIONS: `--import ${standIn}` }),
   });
   return watch(
-    spawn(node, [SECRET_RUN, ...args], {
+    spawn(node, [rootedCli(defaultRoot()), ...args], {
       env,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,

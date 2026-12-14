@@ -14,7 +14,7 @@
 // (cloud-start.ts, #126: SystemRoot read, one fixed Windows PowerShell script run), which writes no shim.
 import type { EngineInterface, Register } from 'claude-code'
 import { configureCloudStart, isCloudStart } from './cloud-start'
-import { askedOf, BASH_TIMEOUT_MS, bashLine, inFolder, installedVersion, powershellLine, PROFILES_NAME, SHIM_NAME, shimText, shimWrite, stateFolder } from './shim'
+import { askedOf, BASH_TIMEOUT_MS, bashLine, inFolder, installedVersion, powershellLine, SHIM_NAME, shimText, shimWrite, stateFolder } from './shim'
 import type { Asked } from './shim'
 import { configureUpdateCheck, isVersion, loadUpdateCheck, withUpdateNotice } from './update-check'
 
@@ -25,8 +25,8 @@ const DESCRIPTION = [
   'Gives the exact command line that runs a command with a secret (an API key, a token, a password) the person pastes at this machine, which you never see: secret-run, the local paste.',
   'Call it when a command needs a secret you do not have and must not see. Never ask the person to paste a secret into the chat, and never put one in a command yourself.',
   `Run the line it returns with the Bash tool, in the foreground, with timeout ${BASH_TIMEOUT_MS}: it opens a form in the person's browser on this machine, checks the value before anything runs, hands it to the command in an environment variable, and masks it in everything the command prints.`,
-  'Tell the person first what to paste and why: the form shows only its title and prompt.',
-  'profile: one of the person\'s profiles (mode list shows them) or generic, which takes options --prompt <text> and one of --check-url <url>, --check-cmd <shell command> or --no-check, and gives the value in SECRET unless --env-var names another variable.',
+  'Tell the person first what to paste and why: the form shows its title, its prompt and where the value goes, not what it is for.',
+  'profile: one of the person\'s profiles (mode list shows them) or generic, which takes options --prompt <text> and one of --check-url <url> (only to a host on the person\'s check hosts, or to this machine), --check-cmd <shell command> or --no-check, and gives the value in SECRET unless --env-var names another variable.',
   'mode hold keeps the value in memory for up to 120 minutes, so later commands run with mode use-hold without another paste; end-hold ends it, hold-status lists the holds.',
   'It runs nothing itself, and its answer never holds a value.',
 ].join(' ')
@@ -34,8 +34,12 @@ const DESCRIPTION = [
 const SUBAGENT =
   "A subagent doesn't ask for secrets: the person pastes at the main session's request, and should know which session asks. Finish your piece and return your result, saying which command needs which secret; the main session asks for it."
 
-/** Where the plugin's files go on this machine: the state folder, the shim and profiles file in it, and the plugin's own copy of the command. */
-type Where = { isWindows: boolean; shim: string; profiles: string; target: string }
+/**
+ * Where the plugin's files go on this machine: the shim in the state folder, and the plugin's own copy of the
+ * command. The person's own profiles file is in the trust root, which secret-run finds from the account and never
+ * from the environment (tools/secret-run/where.mjs), so the plugin names no path for it: mode list names the file.
+ */
+type Where = { isWindows: boolean; shim: string; target: string }
 
 /** The state folder, from the engine's environment, by the rule tools/secret-run/where.mjs keeps; or why there is none. */
 async function where($: EngineInterface): Promise<Where | { refusal: string }> {
@@ -51,7 +55,7 @@ async function where($: EngineInterface): Promise<Where | { refusal: string }> {
     return { refusal: isWindows ? 'self-secret: %LOCALAPPDATA% is not set, so there is no state folder for secret-run.' : 'self-secret: $HOME is not set, so there is no state folder for secret-run.' }
   }
   const tools = inFolder($.plugin.root, 'tools', isWindows)
-  return { isWindows, shim: inFolder(state, SHIM_NAME, isWindows), profiles: inFolder(state, PROFILES_NAME, isWindows), target: inFolder(tools, 'secret-run.mjs', isWindows) }
+  return { isWindows, shim: inFolder(state, SHIM_NAME, isWindows), target: inFolder(tools, 'secret-run.mjs', isWindows) }
 }
 
 const why = (err: unknown): string => (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').trim().slice(0, 300)
@@ -98,7 +102,7 @@ function whatHappens(asked: Asked): string {
         asked.mode === 'hold'
           ? ` Once it passes, the value stays held in memory for ${asked.minutes} ${asked.minutes === 1 ? 'minute' : 'minutes'}: later commands for ${asked.profile} run with mode use-hold, without another paste, until it ends (end-hold ends it sooner).`
           : ''
-      return `It opens a form in the person's browser on this machine and waits for the paste: 300 seconds, unless --timeout <seconds> says otherwise. Tell the person first what to paste and why: the form shows only its title and prompt. The value is checked before anything runs, handed to the command in its variable, and masked as [redacted] in everything the command prints; you never see it.${held} ${after}`
+      return `It opens a form in the person's browser on this machine and waits for the paste: 300 seconds, unless --timeout <seconds> says otherwise. Tell the person first what to paste and why: the form shows its title, its prompt and where the value goes, not what it is for. The value is checked before anything runs, handed to the command in its variable, and masked as [redacted] in everything the command prints; you never see it.${held} ${after}`
     }
     case 'use-hold':
       return `It runs the command through the live hold for ${asked.profile}: no form, no paste. ${after}`
@@ -125,7 +129,7 @@ function answer(asked: Asked, at: Where): string {
     '',
     whatHappens(asked),
     '',
-    `The person's profiles are in ${at.profiles} (mode list shows them); generic is built in.`,
+    "Mode list shows the person's profiles and the file they come from; generic is built in.",
   ].join('\n')
 }
 

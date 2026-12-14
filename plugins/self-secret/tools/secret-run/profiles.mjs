@@ -2,22 +2,50 @@
 // from, the form's words, the page where the key is made, the check it must
 // pass, and what else to redact.
 //
-// The profiles are the person's own: secret-profiles.json in the state
-// folder (where.mjs), or the file a run names with --profiles. Nothing of
-// anyone's ships with the plugin but `generic` and an example
+// A run reads one profiles file: the one it names with --profiles; else,
+// when SELF_SECRET_HOME is set, secret-profiles.json in that folder; else
+// the person's own, secret-profiles.json in the trust root (where.mjs).
+// Nothing of anyone's ships with the plugin but `generic` and an example
 // (profiles.example.json, beside this file). `generic` is built in: it takes
 // its prompt and check from the command line, and a file can't redefine it.
 // A profile may take its shape, spacesInside and redaction patterns from a
 // pattern (patterns.mjs) by naming it.
+//
+// Only the person's own file says where a value may go without asking.
+// A profile from any other file (--profiles, or a folder SELF_SECRET_HOME
+// names) may have no command check, and its HTTP check, like generic's
+// --check-url, goes only to this machine or to a host on the check hosts
+// of the person's own file (CHECK_HOSTS, check.mjs). The list is read from
+// that file alone, never from the file the run reads.
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { assertCheckable } from "./check.mjs";
-import { FILLED, isLookup, isPlace, isRestored, windowsName } from "./env.mjs";
+import {
+  CHECK_HOSTS,
+  assertCheckable,
+  hostEntryProblem,
+  toThisMachine,
+  unlistedHost,
+} from "./check.mjs";
+import {
+  FILLED,
+  isLookup,
+  isPlace,
+  isRestored,
+  valueVarsOf,
+  windowsName,
+} from "./env.mjs";
 import { assertShape, resolvePattern } from "./patterns.mjs";
 import { redactor } from "./redact.mjs";
-import { PROFILES_NAME, assertOwn, nativePath, stateFolder } from "./where.mjs";
+import {
+  PROFILES_NAME,
+  assertOwn,
+  nativePath,
+  ownProfilesPath,
+  stateFolder,
+  trustRoot,
+} from "./where.mjs";
 
 export { nativePath };
 
@@ -41,36 +69,53 @@ const BUILT_IN = {
 /** A profile's name: also the name of its hold's file, so nothing but these. */
 export const PROFILE_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
+/** Why the trust root can't be found: said where the person's own file would be named. */
+const NO_ROOT =
+  "your account's home folder couldn't be read, so there is no profiles file of your own";
+
+/** The person's own profiles file, as a refusal names it. */
+const ownFileWords = () => ownProfilesPath() ?? `none: ${NO_ROOT}`;
+
 /**
- * The profiles file: the one --profiles names, else secret-profiles.json in
- * the state folder.
+ * The profiles file a run reads: { path, folder, own }. The one --profiles
+ * names (file); else, when SELF_SECRET_HOME is set (env), secret-profiles.json
+ * in that folder; else the person's own, in the trust root. own is true for
+ * the last alone; folder is the one checked with the file (none for
+ * --profiles).
  */
+export function profilesSource(file, env = process.env) {
+  if (file !== undefined)
+    return { path: nativePath(file), folder: null, own: false };
+  if (env.SELF_SECRET_HOME) {
+    const folder = stateFolder(env);
+    return { path: join(folder, PROFILES_NAME), folder, own: false };
+  }
+  const root = trustRoot();
+  if (root === null)
+    throw new UsageError(`${NO_ROOT}; name one with --profiles <file>`);
+  return { path: join(root, PROFILES_NAME), folder: root, own: true };
+}
+
+/** The profiles file a run reads (profilesSource). */
 export function profilesPath(file) {
-  if (file !== undefined) return nativePath(file);
-  const state = stateFolder();
-  if (state === null)
-    throw new UsageError(
-      "%LOCALAPPDATA% is not set, so there is no state folder for the profiles file; name one with --profiles <file>",
-    );
-  return join(state, PROFILES_NAME);
+  return profilesSource(file).path;
 }
 
 /**
- * Every profile, by name: the built-in generic, then the file's. The
- * person's own file, before they make it, holds none; a file named with
- * --profiles must be there. A profile says where a paste goes and what
- * runs, so the file, and the state folder it is in, must be the person's
- * own to change (where.mjs, trustRefusal), or none is read.
+ * The file's JSON object, after its folder and it are found the person's
+ * own to change (where.mjs, trustRefusal). A file that isn't there is {}
+ * when missing is true, else a refusal. valueVars are what Windows
+ * PowerShell's environment leaves out (assertOwn).
  */
-export function loadProfiles(file) {
-  const path = profilesPath(file);
+function readOwned({ path, folder }, { missing, valueVars, what = "the profiles" } = {}) {
   try {
-    assertOwn([
-      ...(file === undefined
-        ? [{ path: stateFolder(), what: "the state folder" }]
-        : []),
-      { path, what: "the profiles file" },
-    ]);
+    assertOwn(
+      [
+        ...(folder ? [{ path: folder, what: "the state folder" }] : []),
+        { path, what: "the profiles file" },
+      ],
+      { valueVars },
+    );
   } catch (err) {
     throw new UsageError(err.message);
   }
@@ -78,21 +123,70 @@ export function loadProfiles(file) {
   try {
     raw = JSON.parse(readFileSync(path, "utf8"));
   } catch (err) {
-    if (!(err.code === "ENOENT" && file === undefined))
-      throw new UsageError(
-        `couldn't read the profiles in ${path}: ${err.message}`,
-      );
+    if (!(err.code === "ENOENT" && missing))
+      throw new UsageError(`couldn't read ${what} in ${path}: ${err.message}`);
   }
   if (raw === null || typeof raw !== "object" || Array.isArray(raw))
     throw new UsageError(
       `the profiles in ${path} are not an object of profiles by name`,
     );
-  const own = Object.entries(raw).filter(([name]) => !name.startsWith("$"));
-  if (own.some(([name]) => name === GENERIC))
+  return raw;
+}
+
+/**
+ * Every profile, by name: the built-in generic, then the file's. The
+ * person's own file, or one in a folder SELF_SECRET_HOME names, before they
+ * make it, holds none; a file named with --profiles must be there. A profile
+ * says where a paste goes and what runs, so the file, and the folder it is
+ * in, must be the person's own to change (where.mjs, trustRefusal), or none
+ * is read.
+ */
+export function loadProfiles(file) {
+  const source = profilesSource(file);
+  const { path } = source;
+  const raw = readOwned(source, { missing: file === undefined });
+  // Keys that start with $ are notes, and the check hosts (CHECK_HOSTS): never a profile.
+  const named = Object.entries(raw).filter(([name]) => !name.startsWith("$"));
+  if (named.some(([name]) => name === GENERIC))
     throw new UsageError(
       `${path} has a profile named ${GENERIC}, which is built in; give yours another name`,
     );
-  return { ...BUILT_IN, ...Object.fromEntries(own) };
+  return { ...BUILT_IN, ...Object.fromEntries(named) };
+}
+
+/**
+ * The check hosts: the list under CHECK_HOSTS in the person's own profiles
+ * file (the trust root's), never in any other. None when there is no root,
+ * no file or no list. A list that isn't one of host names (hostEntryProblem)
+ * is refused, naming each entry that isn't and why. valueVars are what
+ * Windows PowerShell's environment leaves out (assertOwn).
+ */
+export function checkHosts({ valueVars } = {}) {
+  const root = trustRoot();
+  if (root === null) return [];
+  const path = join(root, PROFILES_NAME);
+  const raw = readOwned(
+    { path, folder: root },
+    { missing: true, valueVars, what: "the check hosts" },
+  );
+  const list = raw[CHECK_HOSTS];
+  if (list === undefined) return [];
+  if (!Array.isArray(list))
+    throw new UsageError(
+      `the check hosts in ${path} (${CHECK_HOSTS}) are not a list of host names`,
+    );
+  const wrong = list
+    .map((entry, i) => [entry, hostEntryProblem(entry), i])
+    .filter(([, problem]) => problem !== null)
+    .map(
+      ([entry, problem, i]) =>
+        `${typeof entry === "string" ? JSON.stringify(entry.slice(0, 80)) : `entry ${i + 1}`} (${problem})`,
+    );
+  if (wrong.length)
+    throw new UsageError(
+      `the check hosts in ${path} (${CHECK_HOSTS}) hold what isn't a host name: ${wrong.join(", ")}`,
+    );
+  return list;
 }
 
 /** "Name: value" pairs from --check-header, as headers. */
@@ -262,6 +356,30 @@ export function resolveProfile(name, flags = {}, file) {
   } catch (err) {
     throw new UsageError(`the ${name} profile: ${err.message}`);
   }
+  const source = profilesSource(file);
+  // Where the value may go is the person's own file's to say: a profile from any other file may run no
+  // command with it, and only generic, from the command line, has a command check of no file's.
+  const own = source.own && !p.fromCommandLine;
+  if (!own && !p.fromCommandLine && profile.check?.type === "command")
+    throw new UsageError(
+      `the ${name} profile comes from ${source.path}, not from your own profiles file, and its check is a command, which runs only from your own: put the profile in your own profiles file (${ownFileWords()}); ask the person on your coordinator card`,
+    );
+  // Its HTTP check, and generic's --check-url, go only to this machine or a host the person listed.
+  if (!own && profile.check?.type === "http" && !toThisMachine(profile.check.url)) {
+    const hosts = checkHosts({
+      valueVars: valueVarsOf(
+        process.env,
+        Object.values(all).map((q) => q?.envVar),
+      ),
+    });
+    const host = unlistedHost(profile.check.url, hosts);
+    if (host !== null)
+      throw new UsageError(
+        `the ${name} profile's check goes to ${host}, which isn't this machine or a host on your list: add ${host} to the check hosts in your profiles file (${ownFileWords()}), use one of your own profiles, or run with --no-check`,
+      );
+  }
+  // The file it comes from, when that isn't the person's own: the form says so. generic is built in.
+  profile.from = own || p.fromCommandLine ? null : source.path;
   profile.fromCommandLine = Boolean(p.fromCommandLine);
   // What a hold of this profile is held for: its variable, its check, the
   // shape a value must have and its own patterns. A hold serves only callers

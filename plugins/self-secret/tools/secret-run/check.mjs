@@ -6,7 +6,14 @@
 // can say what the key reached, read from the answer ("reached" in the
 // profile: a template of dotted paths into its JSON), of which at most
 // MAX_BODY is read. A command check that runs out of time is ended with
-// every process it started.
+// every process it started. A check never follows a redirect: a 3xx
+// answer fails it, naming the host it pointed to, and the value goes
+// nowhere else.
+//
+// Where an HTTP check may send the value: this machine (LOOPBACK), or a
+// host the person listed (CHECK_HOSTS, in their own profiles file), unless
+// the check is in that file itself (profiles.mjs decides which). A listed
+// host is matched exactly, as the URL parser reads the check's address.
 //
 // A command check's process, and the taskkill that ends one, get the
 // caller's environment less the value variables (env.mjs): in a run without
@@ -32,6 +39,72 @@ const codeOf = (err) =>
   [err?.code, err?.cause?.code].find(
     (code) => typeof code === "string" && /^[A-Z0-9_]{1,40}$/.test(code),
   ) ?? "fetch failed";
+
+/** The key of the person's own profiles file that lists the check hosts; it fails PROFILE_NAME, so it is never a profile. */
+export const CHECK_HOSTS = "$checkHosts";
+
+/** A check's URL as the parser reads it, {value} stood in for. Throws when it is no URL. */
+const parsedCheckUrl = (url) =>
+  new URL(String(url).replaceAll("{value}", MARK));
+
+/**
+ * The host of a parsed URL as a check host is written: its name as the
+ * parser reads it (lower case, punycode), one trailing dot dropped, and
+ * its port when it is not the scheme's default. Pure.
+ */
+const hostKey = (url) =>
+  `${url.hostname.replace(/\.$/, "")}${url.port ? `:${url.port}` : ""}`;
+
+/** The host a check URL sends to, as a check host is written: what the list is matched on and a refusal says. */
+export const checkHost = (url) => hostKey(parsedCheckUrl(url));
+
+/** A check URL's host as the parser reads it (punycode as punycode, its port when not the default): what the form names. */
+export const urlHost = (url) => parsedCheckUrl(url).host;
+
+/** Whether a check URL addresses this machine: 127.0.0.1, localhost or [::1], at any port. */
+export const toThisMachine = (url) =>
+  LOOPBACK.has(parsedCheckUrl(url).hostname);
+
+/**
+ * Why an entry of the check hosts isn't one, or null when it is: a host
+ * name, or one with :port, written as hostKey writes it (lower case,
+ * punycode, no trailing dot, no default port), and nothing else. No
+ * wildcard: one would let any name under a domain take the key. Pure.
+ */
+export function hostEntryProblem(entry) {
+  if (typeof entry !== "string" || !entry) return "it isn't a host name";
+  if (entry.includes("*"))
+    return "a wildcard lets any name under it take the key; list each host";
+  let url;
+  try {
+    url = new URL(`https://${entry}/`);
+  } catch {
+    return "it isn't a host name";
+  }
+  const bare =
+    !url.username &&
+    !url.password &&
+    url.pathname === "/" &&
+    !url.search &&
+    !url.hash &&
+    /^(?:[a-z0-9-]+\.)*[a-z0-9-]+$|^\[[0-9a-f:.]+\]$/.test(
+      url.hostname.replace(/\.$/, ""),
+    );
+  if (!bare) return "it isn't a host name alone";
+  const key = hostKey(url);
+  return key === entry ? null : `write it as ${key}`;
+}
+
+/**
+ * Why the check may not send the value to its host, or null when it may:
+ * this machine always may; any other host only when it is one of hosts,
+ * exactly. hosts are well-formed (hostEntryProblem). Pure.
+ */
+export function unlistedHost(url, hosts) {
+  if (toThisMachine(url)) return null;
+  const host = checkHost(url);
+  return hosts.includes(host) ? null : host;
+}
 
 /**
  * Throws when a check is malformed, or would send the value in the clear
@@ -152,6 +225,19 @@ function killTree(child, env) {
   }
 }
 
+/**
+ * What a check says of a redirect: the host that answered, the status, and the host its Location
+ * points to (a relative one is at the same host), never its path or query; or that it gave none.
+ */
+export function redirectReason(host, res, url) {
+  const location = res.headers.get("location");
+  let to = null;
+  if (location !== null && URL.canParse(location, url))
+    to = new URL(location, url).host || null;
+  const where = to ? `sending the check on to ${to}` : "a redirect with no address it names";
+  return `${host} answered ${res.status}, ${where}; a check never follows a redirect, so the key was sent nowhere else`;
+}
+
 async function httpCheck(check, value) {
   const host = new URL(check.url).host;
   const url = check.url.replaceAll("{value}", encodeURIComponent(value));
@@ -192,6 +278,12 @@ async function httpCheck(check, value) {
       ok: false,
       reason: `couldn't reach ${host} (${codeOf(err)})`,
     };
+  }
+  // A redirect is never followed (redirect: "manual"), whatever expectStatus says: the check fails,
+  // naming where it pointed by its host alone, never its path or query.
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel().catch(() => {});
+    return { ok: false, reason: redirectReason(host, res, url) };
   }
   let body = null;
   try {

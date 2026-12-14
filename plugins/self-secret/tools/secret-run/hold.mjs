@@ -433,7 +433,8 @@ export async function liveHolds(home) {
 
 /**
  * Starts a broker that serves the form for this profile and, once a value
- * passes, holds it. valueVars is the run's value variables (env.mjs,
+ * passes, holds it; its form says where the value goes (routes, form.mjs
+ * routesOf). valueVars is the run's value variables (env.mjs,
  * valueVarsOf): the broker takes none of them from this process's
  * environment (brokerEnv). onUrl(address) opens the form's address, which
  * comes over the IPC channel alone; when it resolves { opened: false, why },
@@ -447,6 +448,7 @@ export function startHold({
   timeoutSec,
   home,
   note,
+  routes = [],
   valueVars = valueVarsOf(process.env),
   onUrl,
   onRejected,
@@ -509,6 +511,7 @@ export function startHold({
       timeoutSec,
       home,
       note,
+      routes,
       // The broker can't tell: the names it goes by aren't in its environment.
       direct: losesProxy(process.env, valueVars),
     });

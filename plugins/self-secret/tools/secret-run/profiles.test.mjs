@@ -1,6 +1,7 @@
-// The profiles are the person's own, in one place that stays put across the
-// plugin's updates; generic is built in; the example that ships resolves;
-// and nothing of the remote paste is left to call.
+// The person's own profiles are in the trust root, which stays put across the
+// plugin's updates; a folder SELF_SECRET_HOME names holds a profiles file
+// too; generic is built in; the example that ships resolves; and nothing of
+// the remote paste is left to call.
 //
 //   node --test plugins/self-secret/tools/secret-run/profiles.test.mjs
 
@@ -18,7 +19,7 @@ import { dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { resolveProfile } from "./profiles.mjs";
-import { SECRET_RUN, launch, scratch } from "./testkit.mjs";
+import { SECRET_RUN, launch, ownRoot, ownState, scratch } from "./testkit.mjs";
 import {
   PROFILES_NAME,
   nativePath,
@@ -93,7 +94,21 @@ test("with no profiles file yet: generic alone, and --list says where the file g
   assert.equal(existsSync(state), false, "listing makes nothing");
 });
 
-test("the person's own file, in the state folder, is read with generic first", async () => {
+test("the person's own file, in the trust root, is read with generic first, whatever LOCALAPPDATA and XDG_STATE_HOME say", async () => {
+  const root = ownRoot(join(tmp.dir, "root"), {
+    "root-key": { title: "Root key", envVar: "ROOT_KEY", prompt: "Paste it.", check: { type: "http", url: "https://api.example.com/me" } },
+  });
+  const own = ownState(join(tmp.dir, "elsewhere"));
+  const { code, stdout, stderr } = await launch(SECRET_RUN, ["--list"], { root, env: own.env }).done;
+  assert.equal(code, 0, stderr);
+  assert.deepEqual(stdout.trim().split("\n"), [
+    "generic  SECRET  A secret for one command",
+    "root-key  ROOT_KEY  Root key",
+    `(from ${join(root, "secret-profiles.json")}; generic is built in)`,
+  ]);
+});
+
+test("a profiles file in the folder SELF_SECRET_HOME names is read with generic first", async () => {
   const mine = join(tmp.dir, "mine");
   mkdirSync(mine, { recursive: true, mode: 0o700 });
   writeFileSync(

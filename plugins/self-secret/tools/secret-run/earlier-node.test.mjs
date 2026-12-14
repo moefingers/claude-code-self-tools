@@ -13,7 +13,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { SECRET_RUN, cancelUrl, post, scratch, watch, withOpener } from "./testkit.mjs";
+import { cancelUrl, laidOver, ownRoot, ownState, post, rootedCli, scratch, watch, withOpener } from "./testkit.mjs";
 
 const WINDOWS = process.platform === "win32";
 const MAJOR = Number(process.versions.node.split(".")[0]);
@@ -25,29 +25,28 @@ const RULE = "NoDefaultCurrentDirectoryInExePath";
 const node = process.execPath;
 
 let tmp;
-let state;
-let profiles;
+/** The run's state folder, and the environment that puts it there: its profiles are its own (ownState). */
+let own;
+/** The trust root, whose own profiles file holds the named profile: a command check runs only from there. */
+let root;
 /** What a command that ran would leave. */
 let ran;
 before(() => {
   tmp = scratch();
-  state = join(tmp.dir, "state");
+  own = ownState(join(tmp.dir, "local"));
   ran = join(tmp.dir, "ran");
-  profiles = tmp.file(
-    "profiles.json",
-    JSON.stringify({
-      named: { envVar: "EARLIER_NODE_KEY", prompt: "Paste it.", check: { type: "command", argv: [node, "-e", ""] } },
-    }),
-  );
+  root = ownRoot(join(tmp.dir, "root"), {
+    named: { envVar: "EARLIER_NODE_KEY", prompt: "Paste it.", check: { type: "command", argv: [node, "-e", ""] } },
+  });
 });
 after(() => tmp.cleanup());
 
 /** secret-run as it is, with the variable set in its environment or not there in any spelling; watched. */
 function start(args, rule) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toUpperCase() !== RULE.toUpperCase()));
-  const all = withOpener({ ...env, ...(rule ? { [RULE]: "1" } : {}), SELF_SECRET_HOME: state });
+  const all = withOpener(laidOver(env, { ...(rule ? { [RULE]: "1" } : {}), ...own.env }));
   return watch(
-    spawn(node, [SECRET_RUN, ...args], {
+    spawn(node, [rootedCli(root), ...args], {
       env: all,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
@@ -79,9 +78,9 @@ for (const rule of [false, true])
     const command = ["--", node, "-e", `require("node:fs").writeFileSync(${JSON.stringify(ran)}, "")`];
     for (const [args, form] of [
       [["generic", "--prompt", "x", "--no-check", ...command], "generic"],
-      [["named", "--profiles", profiles, ...command], "named"],
-      [["named", "--profiles", profiles, "--hold", "1", ...command], "named"],
-      [["named", "--profiles", profiles, "--use-hold", ...command], null],
+      [["named", ...command], "named"],
+      [["named", "--hold", "1", ...command], "named"],
+      [["named", "--use-hold", ...command], null],
     ]) {
       const says = args.slice(0, args.indexOf("--")).join(" ");
       const r = await ended(args, rule);
@@ -95,7 +94,7 @@ for (const rule of [false, true])
 
 test("what runs nothing answers on any platform and Node", { skip: SKIP }, async () => {
   for (const [args, says] of [
-    [["--list", "--profiles", profiles], /^named  EARLIER_NODE_KEY/m],
+    [["--list"], /^named  EARLIER_NODE_KEY/m],
     [["--hold-status"], /^No active holds\.$/m],
     [["--end-hold", "named"], /^No active hold for named\.$/m],
     [["--help"], /^secret-run <profile>/],

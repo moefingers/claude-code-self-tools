@@ -423,13 +423,14 @@ export function serveBroker() {
   });
 
   process.once("message", async (m) => {
-    const { profile, minutes, timeoutSec, note, direct } = m;
+    const { profile, minutes, timeoutSec, note, direct, routes = [] } = m;
     // Set up before each value is checked, for that value: the hold uses it only for the value that passed (beginHold).
     let masking = null;
     const result = await captureSecret({
       title: profile.title,
       prompt: profile.prompt,
       url: profile.url,
+      routes,
       note,
       timeoutSec,
       check: (v) => {

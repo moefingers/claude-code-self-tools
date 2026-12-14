@@ -41,12 +41,15 @@ import {
   cancelUrl,
   fakeCheck,
   launch,
+  ownRoot,
+  ownState,
   page,
   post,
   profilesFile,
   raw,
   scratch,
   scriptPost,
+  standInProfile,
   tokensIn,
 } from "./testkit.mjs";
 
@@ -678,21 +681,12 @@ test("a command check reads the value on stdin", async () => {
        console.error("refused " + s); process.exit(3);
      });`,
   );
-  const path = profilesFile(
-    tmp.dir,
-    check.url,
-    { check: { type: "command", argv: [process.execPath, checker] } },
-    "profiles-command.json",
-  );
-  const cli = launch(SECRET_RUN, [
-    "stand-in",
-    "--profiles",
-    path,
-    "--",
-    process.execPath,
-    "-e",
-    "",
-  ]);
+  // A command check runs only from the person's own profiles file: the trust root's (rootedCli).
+  const root = ownRoot(join(tmp.dir, "root-command"), {
+    "stand-in": standInProfile(check.url, { check: { type: "command", argv: [process.execPath, checker] } }),
+  });
+  const own = ownState(join(tmp.dir, "local-command"));
+  const cli = launch(SECRET_RUN, ["stand-in", "--", process.execPath, "-e", ""], { root, env: own.env });
   const url = await cli.formUrl();
   await post(url, { v: WRONG });
   const refused = (await page(url)).body;
@@ -792,27 +786,13 @@ test("a command check that runs out of time is ended with everything it started"
      spawn(process.execPath, [${JSON.stringify(grandchild)}], { stdio: "ignore" });
      setInterval(() => {}, 1000);`,
   );
-  const path = profilesFile(
-    tmp.dir,
-    check.url,
-    {
-      check: {
-        type: "command",
-        argv: [process.execPath, parent],
-        timeoutSeconds: 1,
-      },
-    },
-    "profiles-slow.json",
-  );
-  const cli = launch(SECRET_RUN, [
-    "stand-in",
-    "--profiles",
-    path,
-    "--",
-    process.execPath,
-    "-e",
-    "",
-  ]);
+  const root = ownRoot(join(tmp.dir, "root-slow"), {
+    "stand-in": standInProfile(check.url, {
+      check: { type: "command", argv: [process.execPath, parent], timeoutSeconds: 1 },
+    }),
+  });
+  const own = ownState(join(tmp.dir, "local-slow"));
+  const cli = launch(SECRET_RUN, ["stand-in", "--", process.execPath, "-e", ""], { root, env: own.env });
   const url = await cli.formUrl();
   await post(url, { v: FAKE });
   assert.match((await page(url)).body, /did not finish within 1 s/);

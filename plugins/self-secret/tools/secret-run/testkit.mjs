@@ -1,12 +1,18 @@
 // What the secret-run tests share: made-up values, a stand-in for a check
-// endpoint, and the CLI run as a child with a stand-in browser and its state
-// folder a temporary one.
+// endpoint, and the CLI run as a child with a stand-in browser, its state
+// folder a temporary one and its trust root one of the test's own.
 //
 // Every value here is made up, and the ones shaped like a secret are built
 // when the tests run, so none sits in the repository. The tests never see a
-// real key, never read the person's own profiles or holds (SELF_SECRET_HOME
-// is always a folder of the test's own), and drive the form over HTTP, the
-// way a browser would post it. secret-run hands a form's address to the
+// real key, never read the person's own profiles, check hosts or holds, and
+// drive the form over HTTP, the way a browser would post it. A run's state
+// folder is a folder of the test's own (SELF_SECRET_HOME, or for a run whose
+// profiles are its own, LOCALAPPDATA and XDG_STATE_HOME: ownState). Its
+// trust root, where its own profiles file is, is a folder of the test's own
+// too, given the one way there is: secret-run is started through a script
+// that hands where.mjs that folder (useTrustRoot) and then imports
+// secret-run.mjs, as the stable command does (rootedCli). No variable or
+// option moves the trust root. secret-run hands a form's address to the
 // program that opens it and to nothing else; here that program is the
 // stand-in opener (SECRET_PASTE_OPENER), which writes each address it is
 // given to a file of the test's own, where formUrl() reads it.
@@ -19,6 +25,7 @@ import { request } from "node:http";
 import { createServer } from "node:http";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -27,9 +34,10 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
+/** secret-run's own file: what a test reads as text. A test runs it through rootedCli (launch does). */
 export const SECRET_RUN = join(here, "..", "secret-run.mjs");
 
 /** A made-up value whose URL and base64 forms differ from it, new each run. */
@@ -219,6 +227,81 @@ export function withOpener(env = {}) {
   };
 }
 
+/** Where the scripts that give a run its trust root are kept: one folder per test process. */
+let rootedHome = null;
+/** Each root's script, by root. */
+const rootedScripts = new Map();
+
+/**
+ * The script that runs secret-run with this trust root: it hands where.mjs the root (useTrustRoot), in
+ * its own process, then imports secret-run.mjs, as the stable command does, so secret-run reads its
+ * words as its own. Start it in secret-run's place: node <script> <secret-run's words>. One per root.
+ */
+export function rootedCli(root) {
+  const kept = rootedScripts.get(root);
+  if (kept) return kept;
+  rootedHome ??= ownFolder("self-secret-rooted-");
+  const script = join(rootedHome, `rooted-${rootedScripts.size + 1}.mjs`);
+  writeFileSync(
+    script,
+    [
+      `import { useTrustRoot } from ${JSON.stringify(pathToFileURL(join(here, "where.mjs")).href)};`,
+      `useTrustRoot(${JSON.stringify(root)});`,
+      `await import(${JSON.stringify(pathToFileURL(SECRET_RUN).href)});`,
+      "",
+    ].join("\n"),
+    { mode: 0o600 },
+  );
+  rootedScripts.set(root, script);
+  return script;
+}
+
+/** The trust root a run gets when its test names none: an empty folder of the test process's own. */
+let emptyRoot = null;
+export function defaultRoot() {
+  emptyRoot ??= ownFolder("self-secret-root-");
+  return emptyRoot;
+}
+
+/**
+ * A trust root of the test's own at root (made, this user's alone), its own profiles file holding
+ * these profiles and, when hosts is given, those check hosts. Returns root.
+ */
+export function ownRoot(root, profiles = {}, hosts) {
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  writeFileSync(
+    join(root, "secret-profiles.json"),
+    JSON.stringify({ ...profiles, ...(hosts === undefined ? {} : { $checkHosts: hosts }) }),
+    { mode: 0o600 },
+  );
+  return root;
+}
+
+/**
+ * For a run whose profiles are its own (no --profiles, and no SELF_SECRET_HOME, which would make them
+ * another folder's): a state folder of the test's own all the same, home, <dir>/claude-self-tools,
+ * where LOCALAPPDATA (Windows) and XDG_STATE_HOME (elsewhere) put it. env is what launch lays over the
+ * run's environment (SELF_SECRET_HOME undefined: left out).
+ */
+export function ownState(dir) {
+  return {
+    home: join(dir, "claude-self-tools"),
+    env: { SELF_SECRET_HOME: undefined, LOCALAPPDATA: dir, XDG_STATE_HOME: dir },
+  };
+}
+
+/**
+ * base with over laid on it. On Windows a name matches in any case, so a name of base that over
+ * spells another way is dropped first, and the child never gets two of one variable.
+ */
+export function laidOver(base, over) {
+  const names = new Set(Object.keys(over).map((k) => (process.platform === "win32" ? k.toUpperCase() : k)));
+  const kept = Object.entries(base).filter(
+    ([k]) => !names.has(process.platform === "win32" ? k.toUpperCase() : k),
+  );
+  return { ...Object.fromEntries(kept), ...over };
+}
+
 /** The addresses the stand-in opener was given under that environment (withOpener), in order. */
 export function openedUnder(env) {
   const file = env?.SECRET_PASTE_TEST_OPENED;
@@ -230,21 +313,20 @@ export function openedUnder(env) {
 /**
  * Run a script as a child with the stand-in opener as its browser
  * (withOpener) and the state folder the given home (or the test process's
- * own), collecting what it prints. formUrl() resolves with the form's
- * address once the opener has been given it.
+ * own), collecting what it prints. secret-run (SECRET_RUN) runs with root
+ * as its trust root, or an empty one of the test process's own (rootedCli).
+ * formUrl() resolves with the form's address once the opener has been given
+ * it.
  */
-export function launch(script, args, { env = {}, home } = {}) {
+export function launch(script, args, { env = {}, home, root } = {}) {
   const own = home ?? ownHome();
-  const all = withOpener({
-    ...process.env,
-    SELF_SECRET_HOME: own,
-    ...env,
-  });
+  const all = withOpener(laidOver({ ...process.env, SELF_SECRET_HOME: own }, env));
   // A test that names these itself keeps its own.
   for (const name of ["SECRET_PASTE_NO_BROWSER", "SECRET_PASTE_OPENER"])
     if (Object.hasOwn(env, name)) all[name] = env[name];
+  const started = script === SECRET_RUN ? rootedCli(root ?? defaultRoot()) : script;
   return watch(
-    spawn(process.execPath, [script, ...args], {
+    spawn(process.execPath, [started, ...args], {
       env: all,
       stdio: ["ignore", "pipe", "pipe"],
     }),
@@ -596,6 +678,22 @@ export function cancelUrl(formUrl) {
   return `${u.origin}/cancel${u.search}`;
 }
 
+/** The stand-in profile: checked by the stand-in at checkUrl, with extra laid over it. */
+export const standInProfile = (checkUrl, extra = {}) => ({
+  title: "Stand-in key",
+  envVar: "STAND_IN_KEY",
+  prompt: "Paste the stand-in key.",
+  check: {
+    type: "http",
+    url: checkUrl,
+    headers: { Authorization: "Bearer {value}" },
+    expectStatus: [200],
+    reached: "project {project.name} ({project.id})",
+  },
+  redact: ["napi_[A-Za-z0-9]+", "postgres(ql)?://\\S+"],
+  ...extra,
+});
+
 /** A profiles file with one profile checked by the stand-in. */
 export function profilesFile(
   dir,
@@ -604,25 +702,8 @@ export function profilesFile(
   name = "profiles.json",
 ) {
   const path = join(dir, name);
-  writeFileSync(
-    path,
-    JSON.stringify({
-      "stand-in": {
-        title: "Stand-in key",
-        envVar: "STAND_IN_KEY",
-        prompt: "Paste the stand-in key.",
-        check: {
-          type: "http",
-          url: checkUrl,
-          headers: { Authorization: "Bearer {value}" },
-          expectStatus: [200],
-          reached: "project {project.name} ({project.id})",
-        },
-        redact: ["napi_[A-Za-z0-9]+", "postgres(ql)?://\\S+"],
-        ...extra,
-      },
-    }),
-    { mode: 0o600 },
-  );
+  writeFileSync(path, JSON.stringify({ "stand-in": standInProfile(checkUrl, extra) }), {
+    mode: 0o600,
+  });
   return path;
 }

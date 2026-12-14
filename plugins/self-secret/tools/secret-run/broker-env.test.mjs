@@ -19,7 +19,10 @@ import {
   assertNoLeak,
   fakeCheck,
   launch,
+  ownRoot,
+  ownState,
   post,
+  rootedCli,
   scratch,
 } from "./testkit.mjs";
 
@@ -91,8 +94,10 @@ let tmp;
 let check;
 let values;
 let sweep;
-let nest;
-let state;
+/** The trust root, whose own profiles file holds the nested profiles: their command checks run only from there. */
+let root;
+/** The runs' state folder, and the environment that puts it there (ownState). */
+let own;
 let home;
 
 before(async () => {
@@ -108,9 +113,9 @@ before(async () => {
     expectStatus: [200],
     reached: "project {project.name} ({project.id})",
   };
-  nest = tmp.file(
-    "nest.json",
-    JSON.stringify({
+  root = ownRoot(
+    join(tmp.dir, "root"),
+    {
       // The outer secret, checked by the stand-in (a URL check).
       outer: { envVar: "OUTER_KEY", prompt: "Paste the outer key.", check: standIn },
       // The hold started inside the outer one's run: its check is the probe, run in its broker.
@@ -141,10 +146,10 @@ before(async () => {
         prompt: "Paste the shelled key.",
         check: { type: "command", shell: `node "${probe}" "${values}" PATH STRAY_DUMMY SECRET TZ` },
       },
-    }),
+    },
   );
-  state = join(tmp.dir, "state");
-  home = join(state, "secret-run");
+  own = ownState(join(tmp.dir, "local"));
+  home = join(own.home, "secret-run");
 });
 
 after(async () => {
@@ -163,8 +168,10 @@ after(async () => {
   tmp.cleanup();
 });
 
-const run = (args, env = {}) => launch(SECRET_RUN, args, { home: state, env });
+const run = (args, env = {}) => launch(SECRET_RUN, args, { root, env: { ...own.env, ...env } });
 const node = process.execPath;
+/** secret-run as a command inside a hold's starts it: with the same trust root, or it would be the account's. */
+const inner = () => rootedCli(root);
 
 /**
  * The form a run opened, answered with the value, which it takes. A form opened by a run inside a
@@ -178,7 +185,7 @@ async function answer(cli, value) {
 
 /** Holds the outer secret, its first command an empty one; resolves what that run printed. */
 async function holdOuter() {
-  const cli = run(["outer", "--profiles", nest, "--hold", "1", "--", node, "-e", ""]);
+  const cli = run(["outer", "--hold", "1", "--", node, "-e", ""]);
   await answer(cli, FAKE);
   const result = await cli.done;
   assert.equal(result.code, 0, result.stderr);
@@ -408,10 +415,8 @@ test("a hold started inside another secret's run: its broker takes none of the c
       "--use-hold",
       "--",
       node,
-      SECRET_RUN,
+      inner(),
       "probe",
-      "--profiles",
-      nest,
       "--hold",
       "1",
       "--",
@@ -492,13 +497,11 @@ test("the reversed nesting: both values seen, neither leaked, and each command's
     const reversed = run(
       [
         "probe",
-        "--profiles",
-        nest,
         "--hold",
         "1",
         "--",
         node,
-        SECRET_RUN,
+        inner(),
         "outer",
         "--use-hold",
         "--",
@@ -538,7 +541,7 @@ test("the reversed nesting: both values seen, neither leaked, and each command's
 
 test("a shell command check in the broker has none of its caller's values, and finds its program by PATH", async () => {
   try {
-    const cli = run(["shelled", "--profiles", nest, "--hold", "1", "--", node, "-e", ""], DUMMIES);
+    const cli = run(["shelled", "--hold", "1", "--", node, "-e", ""], DUMMIES);
     await answer(cli, PROBE_VALUE);
     const { code, stderr } = await cli.done;
     assert.equal(code, 0, stderr);

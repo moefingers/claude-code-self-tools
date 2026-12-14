@@ -25,10 +25,12 @@ import {
   SECRET_RUN,
   WRONG,
   cancelUrl,
+  defaultRoot,
   launch,
   page,
   post,
   profilesFile,
+  rootedCli,
   scratch,
   watch,
   withOpener,
@@ -485,7 +487,7 @@ test("a held check that goes without its caller's proxy adds that to an answer's
   const cli = watch(
     spawn(
       process.execPath,
-      [SECRET_RUN, "held-direct", "--profiles", file, "--hold", "1", "--", process.execPath, "-e", ""],
+      [rootedCli(defaultRoot()), "held-direct", "--profiles", file, "--hold", "1", "--", process.execPath, "-e", ""],
       { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
     ),
     env,
