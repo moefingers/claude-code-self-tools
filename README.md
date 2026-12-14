@@ -429,7 +429,7 @@ Each plugin's `tsconfig.json` extends `.claude-plugin/types/tsconfig.json` insid
 Not plugins: scripts a session runs on the machine, and a workflow for GitHub.
 
 - [dev-run](tools/dev-run): runs a dev server in place of a `next dev` started by hand. It restarts the server every 10 minutes, starts it only at a free-memory floor, stops it under a lower one, stops it for good when idle, and claims a [heavy-slot](tools/dev-run#heavy-slots) slot for each first compile. Its tests run in `node scripts/test-all.mjs`.
-- [comment-guard](tools/comment-guard): a reusable GitHub Actions workflow (`.github/workflows/comment-guard.yml`) for public repositories. It hides an issue or discussion comment that asks readers to download code and run it unread, or lures them to a download behind a password, then posts one reply that warns readers and notifies the owner. This repository runs it on its own issues and discussions; another repository adds it from its caller template, pinned to a commit. Its tests run in `node scripts/test-all.mjs`.
+- [comment-guard](tools/comment-guard): a reusable GitHub Actions workflow (`.github/workflows/comment-guard.yml`) for public repositories. It hides a comment on an issue, a pull request or a discussion that asks readers to download code and run it unread, or lures them to a download behind a password, then posts one reply that warns readers and notifies the owner. This repository runs it on its own issues and discussions; another repository adds it from its caller template, pinned to a commit. Its tests run in `node scripts/test-all.mjs`.
 
 ## License
 

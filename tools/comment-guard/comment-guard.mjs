@@ -681,38 +681,49 @@ const GUARD_MARKER = '<!-- comment-guard -->'
 const GUARD_NOTIFY = '@moefingers'
 /** The label a flagged issue or discussion gets. */
 const GUARD_LABEL = { name: 'suspected-malware', color: 'b60205', description: 'Closed or locked by the comment guard: it asked readers to download and run code' }
-/** At most this many replies on one thread; past it, the job summary alone records what was hidden. */
-const GUARD_REPLY_CAP = 3
-/** The logins the guard's own replies come from: REST names the Actions bot with [bot], GraphQL without. */
-const GUARD_SELF = ['github-actions[bot]', 'github-actions']
 
 const GUARD_MINIMIZE = 'mutation($id: ID!) { minimizeComment(input: { subjectId: $id, classifier: SPAM }) { minimizedComment { isMinimized } } }'
 const GUARD_LOCK = 'mutation($id: ID!) { lockLockable(input: { lockableId: $id, lockReason: SPAM }) { lockedRecord { locked } } }'
 const GUARD_ADD_LABELS = 'mutation($id: ID!, $labels: [ID!]!) { addLabelsToLabelable(input: { labelableId: $id, labelIds: $labels }) { clientMutationId } }'
 const GUARD_DISCUSSION_REPLY = 'mutation($id: ID!, $body: String!) { addDiscussionComment(input: { discussionId: $id, body: $body }) { comment { id } } }'
-const GUARD_DISCUSSION_COMMENTS = 'query($owner: String!, $repo: String!, $number: Int!, $after: String) { repository(owner: $owner, name: $repo) { discussion(number: $number) { comments(first: 100, after: $after) { nodes { body author { login __typename } } pageInfo { hasNextPage endCursor } } } } }'
 
 /** A string from the payload, or ''. */
 function guardString(value) {
   return typeof value === 'string' ? value : ''
 }
 
-/** What an event asks the guard to judge: the subject, or null for an event or an action it doesn't judge. */
+/** What an edit replaced, from the event's own `changes`: the earlier title and body; null for a new subject. */
+function guardBefore(p, title, body) {
+  if (p.action !== 'edited') return null
+  return { title: typeof p.changes?.title?.from === 'string' ? p.changes.title.from : title, body: typeof p.changes?.body?.from === 'string' ? p.changes.body.from : body }
+}
+
+/**
+ * What an event asks the guard to judge: the subject, or null for an event or an action it doesn't judge. An
+ * `issues` event never names a pull request; one that did would be refused here, so a pull request itself is
+ * never labelled, closed or locked: on a pull request only its conversation's comments are judged.
+ */
 function guardSubject(context) {
   const p = context.payload ?? {}
   const action = p.action
   const comment = p.comment ?? null
   if (context.eventName === 'issue_comment' && (action === 'created' || action === 'edited') && comment !== null && p.issue) {
-    return { kind: 'issue-comment', nodeId: comment.node_id, url: comment.html_url, body: guardString(comment.body), title: '', association: comment.author_association, login: comment.user?.login, issueNumber: p.issue.number, pullRequest: Boolean(p.issue.pull_request) }
+    const body = guardString(comment.body)
+    return { kind: 'issue-comment', nodeId: comment.node_id, url: comment.html_url, body, title: '', before: guardBefore(p, '', body), association: comment.author_association, login: comment.user?.login, issueNumber: p.issue.number, pullRequest: Boolean(p.issue.pull_request) }
   }
-  if (context.eventName === 'issues' && (action === 'opened' || action === 'edited') && p.issue) {
-    return { kind: 'issue', nodeId: p.issue.node_id, url: p.issue.html_url, body: guardString(p.issue.body), title: guardString(p.issue.title), association: p.issue.author_association, login: p.issue.user?.login, issueNumber: p.issue.number, pullRequest: Boolean(p.issue.pull_request) }
+  if (context.eventName === 'issues' && (action === 'opened' || action === 'edited') && p.issue && !p.issue.pull_request) {
+    const body = guardString(p.issue.body)
+    const title = guardString(p.issue.title)
+    return { kind: 'issue', nodeId: p.issue.node_id, url: p.issue.html_url, body, title, before: guardBefore(p, title, body), association: p.issue.author_association, login: p.issue.user?.login, issueNumber: p.issue.number, pullRequest: false }
   }
   if (context.eventName === 'discussion' && (action === 'created' || action === 'edited') && p.discussion) {
-    return { kind: 'discussion', nodeId: p.discussion.node_id, url: p.discussion.html_url, body: guardString(p.discussion.body), title: guardString(p.discussion.title), association: p.discussion.author_association, login: p.discussion.user?.login, discussionId: p.discussion.node_id, discussionNumber: p.discussion.number, pullRequest: false }
+    const body = guardString(p.discussion.body)
+    const title = guardString(p.discussion.title)
+    return { kind: 'discussion', nodeId: p.discussion.node_id, url: p.discussion.html_url, body, title, before: guardBefore(p, title, body), association: p.discussion.author_association, login: p.discussion.user?.login, discussionId: p.discussion.node_id, discussionNumber: p.discussion.number, pullRequest: false }
   }
   if (context.eventName === 'discussion_comment' && (action === 'created' || action === 'edited') && comment !== null && p.discussion) {
-    return { kind: 'discussion-comment', nodeId: comment.node_id, url: comment.html_url, body: guardString(comment.body), title: '', association: comment.author_association, login: comment.user?.login, discussionId: p.discussion.node_id, discussionNumber: p.discussion.number, pullRequest: false }
+    const body = guardString(comment.body)
+    return { kind: 'discussion-comment', nodeId: comment.node_id, url: comment.html_url, body, title: '', before: guardBefore(p, '', body), association: comment.author_association, login: comment.user?.login, discussionId: p.discussion.node_id, discussionNumber: p.discussion.number, pullRequest: false }
   }
   return null
 }
@@ -722,10 +733,10 @@ function guardJudged(subject) {
   return !GUARD_TRUSTED.includes(String(subject.association ?? '').toUpperCase()) && !GUARD_SKIPPED_BOTS.includes(String(subject.login ?? '').toLowerCase())
 }
 
-/** The findings for a subject: its body judged, and its title for download-and-run alone. */
-function guardFindings(subject, owner) {
-  const findings = judge(subject.body, { owner })
-  for (const found of judge(subject.title, { owner })) {
+/** The findings for a subject's text: its body judged, and its title for download-and-run alone. */
+function guardFindings(text, owner) {
+  const findings = judge(text.body, { owner })
+  for (const found of judge(text.title, { owner })) {
     if (found.class === GUARD_RUN && !findings.some(f => f.class === found.class && f.rule === found.rule)) findings.push(found)
   }
   return findings
@@ -785,30 +796,13 @@ async function guardLabel(github, owner, repo) {
   }
 }
 
-/** The bodies of the guard's own replies on the subject's thread. */
-async function guardOwnReplies(github, owner, repo, subject) {
-  const bodies = []
-  if (subject.kind === 'issue' || subject.kind === 'issue-comment') {
-    const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: subject.issueNumber, per_page: 100 })
-    for (const c of comments) if (GUARD_SELF.includes(c.user?.login) && typeof c.body === 'string' && c.body.startsWith(GUARD_MARKER)) bodies.push(c.body)
-    return bodies
-  }
-  let after = null
-  for (let page = 0; page < 30; page += 1) {
-    const data = await github.graphql(GUARD_DISCUSSION_COMMENTS, { owner, repo, number: subject.discussionNumber, after })
-    const comments = data?.repository?.discussion?.comments
-    for (const c of comments?.nodes ?? []) if (c?.author?.__typename === 'Bot' && GUARD_SELF.includes(c.author.login) && typeof c.body === 'string' && c.body.startsWith(GUARD_MARKER)) bodies.push(c.body)
-    if (!comments?.pageInfo?.hasNextPage) break
-    after = comments.pageInfo.endCursor
-  }
-  return bodies
-}
-
-/** Posts the one reply, unless the thread has one for this subject already, or has GUARD_REPLY_CAP. */
+/**
+ * Posts the one reply, unless this is an edit of a text that was flagged already: the event's own `changes`
+ * hold the earlier text, and when it flags too, the guard replied when it was first flagged. No call reads the
+ * thread, so on a pull request the guard makes exactly two calls: the hide and this reply.
+ */
 async function guardReply(github, owner, repo, subject, findings) {
-  const own = await guardOwnReplies(github, owner, repo, subject)
-  if (own.some(body => body.includes(guardSubjectMarker(subject)))) return 'already replied'
-  if (own.length >= GUARD_REPLY_CAP) return 'not posted: the thread has ' + GUARD_REPLY_CAP + ' replies from the guard'
+  if (subject.before !== null && guardFindings(subject.before, owner).length > 0) return 'not posted: the text was flagged before this edit, and replied to then'
   const body = guardReplyBody(subject, findings)
   if (subject.kind === 'issue' || subject.kind === 'issue-comment') await github.rest.issues.createComment({ owner, repo, issue_number: subject.issueNumber, body })
   else await github.graphql(GUARD_DISCUSSION_REPLY, { id: subject.discussionId, body })
@@ -843,6 +837,8 @@ async function guard({ github, context, core }) {
   }
   const { owner, repo } = context.repo
   const findings = guardFindings(subject, owner)
+  // On a pull request's conversation, the comment is hidden and replied to, and nothing else: the pull request
+  // itself is never labelled, closed, locked, edited or reviewed (guardSubject never makes it a subject).
   if (findings.length === 0) {
     core.info('comment guard: nothing flagged')
     return
@@ -910,7 +906,6 @@ export {
   GUARD_MARKER,
   GUARD_NOTIFY,
   GUARD_PROGRAMS,
-  GUARD_REPLY_CAP,
   GUARD_RUN,
   GUARD_SKIPPED_BOTS,
   GUARD_TRUSTED,

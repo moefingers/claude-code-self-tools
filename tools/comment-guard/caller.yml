@@ -2,8 +2,8 @@
 # Copied from tools/comment-guard/caller.yml as .github/workflows/comment-guard.yml.
 #
 # It calls the guard at one commit of claude-code-self-tools: <SHA> is that commit's full 40-character SHA, never
-# a branch or a tag, so nothing changes here until this line does. The job gets these three permissions and no
-# secret.
+# a branch or a tag, so nothing changes here until this line does. The job gets these four permissions and no
+# secret (the README beside the template says why each is there).
 name: Comment guard
 
 on:
@@ -21,5 +21,6 @@ jobs:
     permissions:
       issues: write
       discussions: write
+      pull-requests: write
       contents: read
     uses: moefingers/claude-code-self-tools/.github/workflows/comment-guard.yml@<SHA>
