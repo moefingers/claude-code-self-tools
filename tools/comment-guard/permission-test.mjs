@@ -80,7 +80,9 @@ async function permissionCheck({ github, context, core }) {
  * One job of the test: with the comment and the thread the check passed on (`env.GUARD_TEST_COMMENT`,
  * `env.GUARD_TEST_THREAD`), hides the comment (SPAM) and, if that was allowed, shows it again; posts one reply
  * and, if that was allowed, hides it as outdated; and writes whether GitHub allowed each step to the job summary.
- * It fails the job only when it leaves something it changed: the comment hidden, or its reply in view.
+ * A reply it leaves in view is its output `left`; given the first job's (`env.GUARD_TEST_LEFT`), the second job
+ * hides that one as outdated too. It fails the job only when it leaves something it changed: the comment hidden,
+ * or a reply in view.
  */
 async function permissionTest({ github, context, core, job, env }) {
   const comment = String(env?.GUARD_TEST_COMMENT ?? '')
@@ -109,18 +111,22 @@ async function permissionTest({ github, context, core, job, env }) {
   const reply = await attempt('post the reply', () => github.rest.issues.createComment({ owner, repo, issue_number: Number(thread), body: testReplyBody(job) }))
   if (reply.ok) {
     const id = reply.value?.data?.node_id
-    if (TEST_NODE_ID.test(String(id))) leftInView = !(await attempt('hide the reply (OUTDATED)', () => github.graphql(TEST_MINIMIZE, { id, classifier: 'OUTDATED' }))).ok
-    else {
+    if (TEST_NODE_ID.test(String(id))) {
+      leftInView = !(await attempt('hide the reply (OUTDATED)', () => github.graphql(TEST_MINIMIZE, { id, classifier: 'OUTDATED' }))).ok
+      if (leftInView) core.setOutput('left', id)
+    } else {
       results.push(['hide the reply (OUTDATED)', 'not tried: the reply has no node id'])
       leftInView = true
     }
   } else results.push(['hide the reply (OUTDATED)', 'not tried: there is no reply'])
+  const left = String(env?.GUARD_TEST_LEFT ?? '')
+  if (TEST_NODE_ID.test(left) && !(await attempt("hide the first job's reply (OUTDATED)", () => github.graphql(TEST_MINIMIZE, { id: left, classifier: 'OUTDATED' }))).ok) leftInView = true
   await core.summary
     .addHeading('Comment guard permission test: ' + testEscape(job), 2)
     .addTable([[{ data: 'step', header: true }, { data: 'GitHub', header: true }], ...results.map(([step, said]) => [testEscape(step), testEscape(said)])])
     .write()
   if (leftHidden) core.setFailed('permission test: the comment is still hidden; show it again by hand')
-  if (leftInView) core.setFailed('permission test: its reply is still in view; hide it by hand')
+  if (leftInView) core.setFailed('permission test: a reply is still in view; hide it by hand')
   return results
 }
 // permission-test: inline end
