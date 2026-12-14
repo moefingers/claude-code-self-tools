@@ -608,21 +608,26 @@ test("secret-run's stdout and stderr never carry the form's address, its name or
   // With a hold: the broker hands the address to secret-run, which opens it and says nothing of it.
   {
     const cli = launch(SECRET_RUN, ["stand-in", "--profiles", profiles, "--hold", "1", "--", process.execPath, "-e", ""], { home: state });
-    const address = await cli.formUrl();
-    const form = await personOpens(address);
-    assert.equal((await postTo(form.origin, "/", sameOrigin(form.origin, form.cookie), { v: FAKE, ...form.tokens })).status, 200);
-    const { code, stdout, stderr } = await cli.done;
-    assert.equal(code, 0, stderr);
-    assert.match(stderr, /the form for stand-in is opening in your browser\./);
-    names.push(labelOf(address));
-    // Nor does the hold's record, the one file the run writes.
-    const record = readFileSync(holdFile(join(state, "secret-run"), "stand-in"), "utf8");
-    for (const text of [stdout, stderr, record]) {
-      assert.ok(!text.includes(nonceOf(address)), "no nonce, with a hold");
-      assert.ok(!text.includes(labelOf(address)), "no name, with a hold");
-      assert.doesNotMatch(text, /\?n=|\.localhost/);
+    let ended = null;
+    try {
+      const address = await cli.formUrl();
+      const form = await personOpens(address);
+      assert.equal((await postTo(form.origin, "/", sameOrigin(form.origin, form.cookie), { v: FAKE, ...form.tokens })).status, 200);
+      const { code, stdout, stderr } = await cli.done;
+      assert.equal(code, 0, stderr);
+      assert.match(stderr, /the form for stand-in is opening in your browser\./);
+      names.push(labelOf(address));
+      // Nor does the hold's record, the one file the run writes.
+      const record = readFileSync(holdFile(join(state, "secret-run"), "stand-in"), "utf8");
+      for (const text of [stdout, stderr, record]) {
+        assert.ok(!text.includes(nonceOf(address)), "no nonce, with a hold");
+        assert.ok(!text.includes(labelOf(address)), "no name, with a hold");
+        assert.doesNotMatch(text, /\?n=|\.localhost/);
+      }
+    } finally {
+      // Ended pass or fail, so no later run finds this hold.
+      ended = await launch(SECRET_RUN, ["--end-hold", "stand-in"], { home: state }).done;
     }
-    const ended = await launch(SECRET_RUN, ["--end-hold", "stand-in"], { home: state }).done;
     assert.equal(ended.code, 0, ended.stderr);
   }
   // Cancelled: nothing of it said either.

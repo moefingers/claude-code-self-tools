@@ -1,0 +1,57 @@
+# self-secret's checks that aren't Windows' alone, on a Linux machine that GitHub hosts, for each pull request to
+# main: secret-run's Node tests, whose POSIX paths (the trust root under the passwd entry's home, ownership by mode,
+# the xdg-open browser) run nowhere else, and the plugin's manifest and hooks module, as `node scripts/test-all.mjs`
+# checks them. The rest of the repository's checks drive Windows, and run in check-windows.yml.
+#
+# A pull request from a fork runs its own copy of this file, so the job holds nothing to lose: a machine GitHub
+# hosts and throws away, a token that only reads this public repository, no secret, no cache, and nothing kept
+# after it.
+name: Check (Linux)
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One run at a time for each pull request: a newer push to it cancels the run before it.
+concurrency:
+  group: check-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: check (linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Node's current LTS, as check-windows.yml has it: the repository pins no version, and `node --test` expands
+      # its own patterns (21 or later).
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+
+      # For `claude plugin validate` and `claude plugin test`, which need no sign-in and no network: Claude Code
+      # from its stable channel, its version in the log.
+      - name: Claude Code
+        run: |
+          npm install --global @anthropic-ai/claude-code@stable
+          claude --version
+
+      - name: secret-run's tests
+        run: node --test "plugins/self-secret/tools/secret-run/*.test.mjs"
+
+      - name: self-secret's manifest and hooks module
+        run: |
+          claude plugin validate plugins/self-secret --strict
+          claude plugin test plugins/self-secret

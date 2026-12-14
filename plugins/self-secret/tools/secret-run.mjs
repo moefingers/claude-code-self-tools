@@ -39,7 +39,7 @@
 import { existsSync } from "node:fs";
 import { connect } from "node:net";
 import { parseArgs } from "node:util";
-import { runCheck } from "./secret-run/check.mjs";
+import { routingSetting, runCheck } from "./secret-run/check.mjs";
 import {
   closeCurrentFolder,
   commandEnv,
@@ -467,6 +467,18 @@ async function main(argv) {
   }
 
   const profile = resolveProfile(name, flags, profilesFile);
+  // An HTTP check's request goes where its URL says, trusting what Node trusts by itself: no proxy or
+  // trust setting of this environment's may route it, the key in it, through another machine
+  // (secret-run/check.mjs, routingSetting). Only the check is held to it; the command gets its
+  // caller's environment as ever.
+  const routed =
+    profile.check?.type === "http"
+      ? routingSetting(process.env, process.execArgv)
+      : null;
+  if (routed !== null)
+    throw new UsageError(
+      `the ${name} profile's check isn't made while ${routed} is set: it can send the check's request, the key in it, through another machine, or have it trust another's certificate. Run secret-run without it, or use --no-check.`,
+    );
   const valueVars = runValueVars(profilesFile);
   const timeoutSec = flags.timeout === undefined ? 300 : Number(flags.timeout);
   if (!(timeoutSec > 0))

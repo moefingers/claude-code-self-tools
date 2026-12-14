@@ -130,11 +130,13 @@
 // checked; the command that then gets it, and for a hold the later
 // commands; and the file the profile comes from when that isn't the
 // person's own. What of that comes from the command line or a file is
-// text, never markup: HTML-escaped, each character that can't be seen
-// (controls, bidi and zero-width marks, separators) shown as <U+XXXX>, cut
-// at SHOWN_LENGTH with an ellipsis, and set on one line that scrolls and
-// never wraps, in an element whose direction is its own, so it can't pass
-// for the form's own words.
+// text, never markup: HTML-escaped, each run of whitespace shown by its
+// length and each other character that can't be seen (controls, bidi and
+// zero-width marks, separators) as <U+XXXX>, past SHOWN_LENGTH its start
+// and its end with its length (shownText), and set on one line that
+// scrolls and never wraps, in an element whose direction is its own, so it
+// can't pass for the form's own words. The title and the prompt are shown
+// by the same rule.
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
@@ -408,8 +410,25 @@ export function htmlEscape(s) {
   );
 }
 
-/** How many characters of a text from the command line or a file a route shows: past it, an ellipsis. */
+/** How many characters of a text from the command line or a file a line shows whole: past it, its start and its end. */
 export const SHOWN_LENGTH = 200;
+
+/** Of a text past SHOWN_LENGTH, how many characters of its start, and of its end, are shown. */
+export const SHOWN_END = 100;
+
+/** A run of two or more whitespace characters: shown by its length, so padding can't push a command's tail out of view. */
+const WHITE_RUN = /\s{2,}/gu;
+
+/** The words for a run of whitespace: how many, and of what. */
+function runWords(run) {
+  const n = Array.from(run).length;
+  const kind = /^ +$/.test(run)
+    ? "spaces"
+    : /^\t+$/.test(run)
+      ? "tabs"
+      : "whitespace characters";
+  return `⟨${n} ${kind}⟩`;
+}
 
 /**
  * The characters a route shows by number: controls, format characters (the bidi marks, the zero-width
@@ -422,19 +441,23 @@ const UNSEEN =
   /[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]|(?! )\p{Zs}/gu;
 
 /**
- * Text as a route shows it, before it is escaped: each character that can't be seen as <U+XXXX>,
- * then at most SHOWN_LENGTH characters, the last an ellipsis when it was cut. Pure.
+ * Text as the form shows it, before it is escaped: each run of two or more whitespace characters as
+ * its length (WHITE_RUN), each other character that can't be seen as <U+XXXX>; and, past SHOWN_LENGTH
+ * characters, its first SHOWN_END and its last SHOWN_END with an ellipsis between and its whole
+ * length after, so the end of a command always shows. Pure.
  */
 export function shownText(text, max = SHOWN_LENGTH) {
-  const marked = String(text).replace(
-    UNSEEN,
-    (c) =>
-      `<U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}>`,
-  );
+  const original = String(text);
+  const marked = original
+    .replace(WHITE_RUN, runWords)
+    .replace(
+      UNSEEN,
+      (c) =>
+        `<U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}>`,
+    );
   const points = Array.from(marked);
-  return points.length > max
-    ? `${points.slice(0, max - 1).join("")}…`
-    : marked;
+  if (points.length <= max) return marked;
+  return `${points.slice(0, SHOWN_END).join("")} … ${points.slice(-SHOWN_END).join("")} (${Array.from(original).length} characters)`;
 }
 
 /** A command's words as a route shows them: each as given, in double quotes when it isn't plain. Pure. */
@@ -485,7 +508,7 @@ const routesHtml = (routes) =>
     : "";
 
 const page = (title, inner) =>
-  `<!doctype html><html lang=en><head><meta charset=utf-8><title>${htmlEscape(title)}</title>
+  `<!doctype html><html lang=en><head><meta charset=utf-8><title>${htmlEscape(shownText(title))}</title>
 <meta name=viewport content="width=device-width,initial-scale=1"><style>${STYLE}</style></head>
 <body>${inner}</body></html>`;
 
@@ -1107,11 +1130,11 @@ export function captureSecret({
     const formPage = () =>
       page(
         title,
-        `<h1>${htmlEscape(title)}</h1>
-<p>${htmlEscape(prompt)}</p>
+        `<h1>${htmlEscape(shownText(title))}</h1>
+<p>${htmlEscape(shownText(prompt))}</p>
 ${url ? `<p><a href="${htmlEscape(url)}" target=_blank rel="noopener noreferrer">Make one at ${htmlEscape(new URL(url).host)}</a> (opens in a new tab)</p>\n` : ""}${routesHtml(routes)}<p id=error class=error role=alert${lastError ? `>${htmlEscape(lastError)}` : " hidden>"}</p>
 <form method=post action="/">
-<input name=v type=text aria-label="${htmlEscape(title)}" autocomplete=off autocapitalize=off autocorrect=off spellcheck=false autofocus required aria-describedby=status data-left=${Math.max(0, deadline - Date.now())}${trim ? ` data-trim=1${shape ? ` data-pattern="${htmlEscape(shape.pattern)}" data-says="${htmlEscape(shape.says)}"` : ""}${spacesInside ? " data-spaces=1" : ""}` : ""}>
+<input name=v type=text aria-label="${htmlEscape(shownText(title))}" autocomplete=off autocapitalize=off autocorrect=off spellcheck=false autofocus required aria-describedby=status data-left=${Math.max(0, deadline - Date.now())}${trim ? ` data-trim=1${shape ? ` data-pattern="${htmlEscape(shape.pattern)}" data-says="${htmlEscape(shape.says)}"` : ""}${spacesInside ? " data-spaces=1" : ""}` : ""}>
 <input type=hidden name=t value="${submitToken}">
 <input type=hidden name=c value="${cancelToken}">
 <p id=status class=status role=status aria-live=polite></p>
@@ -1121,7 +1144,7 @@ ${note ? `<p class=note>${htmlEscape(note)}</p>` : ""}
 <script>${SCRIPT}</script>`,
       );
     const endPage = (text) =>
-      page(title, `<h1>${htmlEscape(title)}</h1><p>${htmlEscape(text)}</p>`);
+      page(title, `<h1>${htmlEscape(shownText(title))}</h1><p>${htmlEscape(text)}</p>`);
 
     const onRequest = (req, res) => {
       // Its own name and port, exactly: never 127.0.0.1, localhost, ::1 or another name.

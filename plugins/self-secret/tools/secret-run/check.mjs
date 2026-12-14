@@ -44,6 +44,69 @@ const codeOf = (err) =>
 /** The key of the person's own profiles file that lists the check hosts; it fails PROFILE_NAME, so it is never a profile. */
 export const CHECK_HOSTS = "$checkHosts";
 
+/**
+ * The headers that address a request to another site than its URL's host, or say it came by way of
+ * one: a check that isn't from the person's own file may set none of them (an edge that serves many
+ * sites could hand the request, the key in it, to the one a Host header names). Compared trimmed and
+ * in lower case.
+ */
+export const ADDRESSING_HEADERS = Object.freeze([
+  "host",
+  ":authority",
+  "forwarded",
+  "x-forwarded-host",
+  "x-original-host",
+  "x-host",
+]);
+
+/**
+ * The first of the check's headers that is an addressing one (ADDRESSING_HEADERS) or has an empty
+ * name, as it is written, or null. Pure.
+ */
+export function addressingHeader(check) {
+  for (const name of Object.keys(check?.headers ?? {})) {
+    const key = name.trim().toLowerCase();
+    if (!key || ADDRESSING_HEADERS.includes(key)) return name;
+  }
+  return null;
+}
+
+/**
+ * The variables that can send a check's request through another machine, or have it trust another's
+ * certificate: Node's own proxy (NODE_USE_ENV_PROXY, with HTTP_PROXY, HTTPS_PROXY and ALL_PROXY) and
+ * what it trusts (NODE_TLS_REJECT_UNAUTHORIZED, NODE_EXTRA_CA_CERTS, SSL_CERT_FILE, SSL_CERT_DIR).
+ * Names compared without case. NO_PROXY alone sends nothing anywhere.
+ */
+export const ROUTING_VARIABLES = Object.freeze([
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NODE_USE_ENV_PROXY",
+  "NODE_TLS_REJECT_UNAUTHORIZED",
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+]);
+
+/** Node's options that do the same from NODE_OPTIONS or the command line: its proxy, and its TLS and OpenSSL settings. */
+const ROUTING_OPTION = /(^|\s)--(use-env-proxy|use-openssl-ca|tls-[^\s=]*|openssl-[^\s=]*)(=|\s|$)/;
+
+/**
+ * The first thing in this process's environment (env) or Node's own options (execArgv) that can route
+ * a check's request elsewhere (ROUTING_VARIABLES, ROUTING_OPTION), by its name alone, never its value;
+ * or null. A variable set to nothing is not set. Pure.
+ */
+export function routingSetting(env, execArgv = []) {
+  for (const [name, value] of Object.entries(env)) {
+    if (!value) continue;
+    const upper = name.toUpperCase();
+    if (ROUTING_VARIABLES.includes(upper)) return name;
+    if (upper === "NODE_OPTIONS" && ROUTING_OPTION.test(value)) return name;
+  }
+  const option = execArgv.find((a) => ROUTING_OPTION.test(a));
+  return option === undefined ? null : `Node's option ${option.split("=")[0]}`;
+}
+
 /** A check's URL as the parser reads it, {value} stood in for. Throws when it is no URL. */
 const parsedCheckUrl = (url) =>
   new URL(String(url).replaceAll("{value}", MARK));
@@ -144,6 +207,11 @@ export function assertCheckable(check) {
     )
       throw new Error(
         "a check URL takes {value} only in its path or query, never in its host",
+      );
+    // Before the request is built, which can't take one: said in its own words, the URL never said back.
+    if (url.username || url.password)
+      throw new Error(
+        "its check URL has a user name or password in it; give the address alone",
       );
     if (!(
       url.protocol === "https:" ||

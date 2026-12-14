@@ -16,14 +16,18 @@
 // names) may have no command check, and its HTTP check, like generic's
 // --check-url, goes only to this machine, a built-in vendor host
 // (VENDOR_HOSTS, check.mjs) or a host on the check hosts of the person's
-// own file (CHECK_HOSTS). The list is read from that file alone, never from
-// the file the run reads.
+// own file (CHECK_HOSTS), and sets no header that names a site
+// (ADDRESSING_HEADERS). The list is read from that file alone, never from
+// the file the run reads. Only the built-in generic takes its prompt and
+// check from the command line: a file's profile that says fromCommandLine
+// is refused.
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   CHECK_HOSTS,
+  addressingHeader,
   assertCheckable,
   hostEntryProblem,
   unlistedHost,
@@ -194,9 +198,10 @@ function headersFrom(lines = []) {
   const headers = {};
   for (const line of lines) {
     const at = line.indexOf(":");
-    if (at < 1)
+    const name = at < 0 ? "" : line.slice(0, at).trim();
+    if (!name)
       throw new UsageError(`--check-header takes "Name: value", not ${line}`);
-    headers[line.slice(0, at).trim()] = line.slice(at + 1).trim();
+    headers[name] = line.slice(at + 1).trim();
   }
   return headers;
 }
@@ -250,6 +255,12 @@ export function resolveProfile(name, flags = {}, file) {
   const p = all[name];
   if (p === null || typeof p !== "object" || Array.isArray(p))
     throw new UsageError(`the ${name} profile is not an object`);
+  // Only the built-in generic takes its prompt and check from the command line: never a file's profile.
+  const fromCommandLine = p === BUILT_IN[GENERIC];
+  if (!fromCommandLine && p.fromCommandLine)
+    throw new UsageError(
+      `the ${name} profile says fromCommandLine, which only the built-in ${GENERIC} is: give the profile its own prompt and check, or use ${GENERIC}`,
+    );
   // A pattern named: its shape, spacesInside and redaction patterns are the
   // profile's, which then gives no shape or spacesInside of its own.
   let pattern = null;
@@ -279,7 +290,7 @@ export function resolveProfile(name, flags = {}, file) {
     redact: [...ownRedact, ...(flags.redact ?? [])],
   };
 
-  if (p.fromCommandLine) {
+  if (fromCommandLine) {
     if (!flags.prompt)
       throw new UsageError(`the ${name} profile needs --prompt <text>`);
     profile.prompt = flags.prompt;
@@ -348,6 +359,22 @@ export function resolveProfile(name, flags = {}, file) {
     );
   if (typeof profile.prompt !== "string" || !profile.prompt)
     throw new UsageError(`the ${name} profile has no prompt`);
+  const source = profilesSource(file);
+  // Where the value may go is the person's own file's to say: a profile from any other file may run no
+  // command with it, and only generic, from the command line, has a command check of no file's. Said
+  // before the check is held to its form, so the words are these.
+  const own = source.own && !fromCommandLine;
+  if (!own && !fromCommandLine && profile.check?.type === "command")
+    throw new UsageError(
+      `the ${name} profile comes from ${source.path}, not from your own profiles file, and its check is a command, which runs only from your own: put the profile in your own profiles file (${ownFileWords()}), or ask the person to`,
+    );
+  // Nor may its HTTP check name the site it goes to in a header, which an edge serving many sites
+  // could route by in place of the URL's host (check.mjs, ADDRESSING_HEADERS).
+  const addressing = !own && profile.check?.type === "http" ? addressingHeader(profile.check) : null;
+  if (addressing !== null)
+    throw new UsageError(
+      `the ${name} profile's check sets a ${JSON.stringify(addressing.slice(0, 40))} header, which only a check from your own profiles file may: it can send the request to another site than the one its URL names. Leave it out, or put the profile in your own profiles file (${ownFileWords()})`,
+    );
   try {
     assertCheckable(profile.check);
     assertShape(profile.shape);
@@ -356,14 +383,6 @@ export function resolveProfile(name, flags = {}, file) {
   } catch (err) {
     throw new UsageError(`the ${name} profile: ${err.message}`);
   }
-  const source = profilesSource(file);
-  // Where the value may go is the person's own file's to say: a profile from any other file may run no
-  // command with it, and only generic, from the command line, has a command check of no file's.
-  const own = source.own && !p.fromCommandLine;
-  if (!own && !p.fromCommandLine && profile.check?.type === "command")
-    throw new UsageError(
-      `the ${name} profile comes from ${source.path}, not from your own profiles file, and its check is a command, which runs only from your own: put the profile in your own profiles file (${ownFileWords()}), or ask the person to`,
-    );
   // Its HTTP check, and generic's --check-url, go only to this machine, a built-in vendor host (check.mjs,
   // VENDOR_HOSTS) or a host the person listed; the list is read only when it is the last of those left.
   if (!own && profile.check?.type === "http" && unlistedHost(profile.check.url, []) !== null) {
@@ -380,8 +399,8 @@ export function resolveProfile(name, flags = {}, file) {
       );
   }
   // The file it comes from, when that isn't the person's own: the form says so. generic is built in.
-  profile.from = own || p.fromCommandLine ? null : source.path;
-  profile.fromCommandLine = Boolean(p.fromCommandLine);
+  profile.from = own || fromCommandLine ? null : source.path;
+  profile.fromCommandLine = fromCommandLine;
   // What a hold of this profile is held for: its variable, its check, the
   // shape a value must have and its own patterns. A hold serves only callers
   // whose profile matches. The title, prompt and url are only what the form

@@ -15,7 +15,7 @@ import {
   statSync,
 } from "node:fs";
 import { userInfo } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -27,11 +27,13 @@ import {
   SECRET_RUN,
   WHERE,
   assertNoLeak,
+  defaultRoot,
   fakeCheck,
   launch,
   page,
   post,
   profilesFile,
+  rootedCli,
   scratch,
 } from "./testkit.mjs";
 
@@ -56,10 +58,19 @@ before(async () => {
   home = join(state, "secret-run");
 });
 
+/** The state folders of the tests that keep a hold of their own, so that no hold crosses between tests. */
+const ownStates = [];
+/** A state folder of one test's own. */
+function stateOf(name) {
+  const at = join(tmp.dir, `state-${name}`);
+  ownStates.push(at);
+  return at;
+}
+
 after(async () => {
   // Whatever a failed test left running ends here: the brokers this file started, by their own records.
-  const dir = holdsDir(home);
-  if (existsSync(dir))
+  for (const dir of [home, ...ownStates.map((s) => join(s, "secret-run"))].map(holdsDir)) {
+    if (!existsSync(dir)) continue;
     for (const name of readdirSync(dir)) {
       try {
         const { pid } = JSON.parse(readFileSync(join(dir, name), "utf8"));
@@ -68,6 +79,7 @@ after(async () => {
         // already gone
       }
     }
+  }
   await check.close();
   tmp.cleanup();
 });
@@ -76,8 +88,12 @@ const run = (args) => launch(SECRET_RUN, args, { home: state });
 const record = (profile) =>
   JSON.parse(readFileSync(holdFile(home, profile), "utf8"));
 
-/** Starts a hold on the stand-in profile and runs one command through it. */
+/**
+ * Starts a hold on the stand-in profile and runs one command through it. A hold of it that an earlier
+ * test left (one that failed before its end) is ended first, so it never stands in for this one.
+ */
 async function startHold(minutes, command) {
+  await run(["--end-hold", "stand-in"]).done;
   const cli = run([
     "stand-in",
     "--profiles",
@@ -360,104 +376,127 @@ test("--redact reaches a command run through a hold", async () => {
   assert.equal(generic.code, 64, "a flag the hold would ignore is refused");
 });
 
+/** Ends whatever hold of stand-in is left: each test that holds it ends its hold this way, pass or fail. */
+const endStandIn = () => run(["--end-hold", "stand-in"]).done;
+
 test("--end-hold ends it at once", async () => {
-  const { pid } = record("stand-in");
-  const ended = await run(["--end-hold", "stand-in"]).done;
-  assert.equal(ended.code, 0);
-  assert.match(ended.stdout, /Ended the hold for stand-in/);
-  assert.equal(existsSync(holdFile(home, "stand-in")), false);
-  const status = await run(["--hold-status"]).done;
-  assert.match(status.stdout, /No active holds/);
-  const ran = join(tmp.dir, "ran-after-end");
-  const refused = await run([
-    "stand-in",
-    "--use-hold",
-    "--",
-    process.execPath,
-    marker,
-    ran,
-  ]).done;
-  assert.equal(refused.code, 1);
-  assert.match(refused.stderr, /no active hold for stand-in/);
-  assert.equal(existsSync(ran), false, "nothing ran");
-  assert.ok(await gone(pid), "the broker exited");
-  const again = await run(["--end-hold", "stand-in"]).done;
-  assert.equal(again.code, 0);
-  assert.match(again.stdout, /No active hold for stand-in/);
+  try {
+    const { pid } = record("stand-in");
+    const ended = await run(["--end-hold", "stand-in"]).done;
+    assert.equal(ended.code, 0);
+    assert.match(ended.stdout, /Ended the hold for stand-in/);
+    assert.equal(existsSync(holdFile(home, "stand-in")), false);
+    const status = await run(["--hold-status"]).done;
+    assert.match(status.stdout, /No active holds/);
+    const ran = join(tmp.dir, "ran-after-end");
+    const refused = await run([
+      "stand-in",
+      "--use-hold",
+      "--",
+      process.execPath,
+      marker,
+      ran,
+    ]).done;
+    assert.equal(refused.code, 1);
+    assert.match(refused.stderr, /no active hold for stand-in/);
+    assert.equal(existsSync(ran), false, "nothing ran");
+    assert.ok(await gone(pid), "the broker exited");
+    const again = await run(["--end-hold", "stand-in"]).done;
+    assert.equal(again.code, 0);
+    assert.match(again.stdout, /No active hold for stand-in/);
+  } finally {
+    await endStandIn();
+  }
 });
 
 test("a hold ends by itself when its time is up", async () => {
-  const { form, result } = await startHold("0.05", [process.execPath, "-e", ""]);
-  assert.match(form.body, /held in memory for 3 seconds/);
-  assert.equal(result.code, 0);
-  const { pid } = record("stand-in");
-  assert.ok(await gone(pid, 8000), "the broker exited at expiry");
-  assert.equal(existsSync(holdFile(home, "stand-in")), false);
-  const ran = join(tmp.dir, "ran-after-expiry");
-  const refused = await run([
-    "stand-in",
-    "--use-hold",
-    "--",
-    process.execPath,
-    marker,
-    ran,
-  ]).done;
-  assert.equal(refused.code, 1);
-  assert.equal(existsSync(ran), false);
+  try {
+    const { form, result } = await startHold("0.05", [process.execPath, "-e", ""]);
+    assert.match(form.body, /held in memory for 3 seconds/);
+    assert.equal(result.code, 0);
+    const { pid } = record("stand-in");
+    assert.ok(await gone(pid, 8000), "the broker exited at expiry");
+    assert.equal(existsSync(holdFile(home, "stand-in")), false);
+    const ran = join(tmp.dir, "ran-after-expiry");
+    const refused = await run([
+      "stand-in",
+      "--use-hold",
+      "--",
+      process.execPath,
+      marker,
+      ran,
+    ]).done;
+    assert.equal(refused.code, 1);
+    assert.equal(existsSync(ran), false);
+  } finally {
+    await endStandIn();
+  }
 });
 
 test("a hold ends by the clock, not a timer alone: past its expiry nothing runs", async () => {
   // A machine that slept past expiresAt wakes with the timer still pending;
   // every request and the two-second watch read the clock. A record whose
   // expiry is earlier than the broker's own shortens the hold the same way.
-  await startHold("1", [process.execPath, "-e", ""]);
-  const rec = record("stand-in");
-  writeHold(home, {
-    ...rec,
-    expiresAt: new Date(Date.now() - 1000).toISOString(),
-  });
-  const ran = join(tmp.dir, "ran-past-expiry");
-  const refused = await run([
-    "stand-in",
-    "--use-hold",
-    "--",
-    process.execPath,
-    marker,
-    ran,
-  ]).done;
-  assert.equal(refused.code, 1);
-  assert.equal(existsSync(ran), false);
-  assert.ok(await gone(rec.pid, 4000), "the broker ended");
+  try {
+    await startHold("1", [process.execPath, "-e", ""]);
+    const rec = record("stand-in");
+    writeHold(home, {
+      ...rec,
+      expiresAt: new Date(Date.now() - 1000).toISOString(),
+    });
+    const ran = join(tmp.dir, "ran-past-expiry");
+    const refused = await run([
+      "stand-in",
+      "--use-hold",
+      "--",
+      process.execPath,
+      marker,
+      ran,
+    ]).done;
+    assert.equal(refused.code, 1);
+    assert.equal(existsSync(ran), false);
+    assert.ok(await gone(rec.pid, 4000), "the broker ended");
+  } finally {
+    await endStandIn();
+  }
 });
 
 test("a hold whose broker is gone (the session ended) is cleared, not used", async () => {
-  await startHold("1", [process.execPath, "-e", ""]);
-  const { pid } = record("stand-in");
-  process.kill(pid);
-  assert.ok(await gone(pid));
-  const status = await run(["--hold-status"]).done;
-  assert.match(status.stdout, /No active holds/);
-  assert.equal(
-    existsSync(holdFile(home, "stand-in")),
-    false,
-    "the stale file is removed",
-  );
-  const refused = await run([
-    "stand-in",
-    "--use-hold",
-    "--",
-    process.execPath,
-    "-e",
-    "",
-  ]).done;
-  assert.equal(refused.code, 1);
+  try {
+    await startHold("1", [process.execPath, "-e", ""]);
+    const { pid } = record("stand-in");
+    process.kill(pid);
+    assert.ok(await gone(pid));
+    const status = await run(["--hold-status"]).done;
+    assert.match(status.stdout, /No active holds/);
+    assert.equal(
+      existsSync(holdFile(home, "stand-in")),
+      false,
+      "the stale file is removed",
+    );
+    const refused = await run([
+      "stand-in",
+      "--use-hold",
+      "--",
+      process.execPath,
+      "-e",
+      "",
+    ]).done;
+    assert.equal(refused.code, 1);
+  } finally {
+    await endStandIn();
+  }
 });
 
 test("a hold whose record is deleted ends", async () => {
-  await startHold("1", [process.execPath, "-e", ""]);
-  const { pid } = record("stand-in");
-  rmSync(holdFile(home, "stand-in"));
-  assert.ok(await gone(pid, 6000), "the broker noticed and exited");
+  try {
+    await startHold("1", [process.execPath, "-e", ""]);
+    const { pid } = record("stand-in");
+    rmSync(holdFile(home, "stand-in"));
+    assert.ok(await gone(pid, 6000), "the broker noticed and exited");
+  } finally {
+    await endStandIn();
+  }
 });
 
 test("without --hold nothing is held", async () => {
@@ -482,6 +521,8 @@ test("the broker does not take the caller's NODE_OPTIONS (an --inspect there wou
     "hook.cjs",
     `require("node:fs").appendFileSync(${JSON.stringify(seen)}, require("node:path").basename(process.argv[1] ?? "-") + "\\n");`,
   );
+  // A state folder of its own: its hold crosses into no other test's.
+  const own = stateOf("node-options");
   const cli = launch(
     SECRET_RUN,
     [
@@ -495,14 +536,21 @@ test("the broker does not take the caller's NODE_OPTIONS (an --inspect there wou
       "-e",
       "",
     ],
-    { home: state, env: { NODE_OPTIONS: `--require "${hook.replace(/\\/g, "/")}"` } },
+    { home: own, env: { NODE_OPTIONS: `--require "${hook.replace(/\\/g, "/")}"` } },
   );
-  await post(await cli.formUrl(), { v: FAKE });
-  assert.equal((await cli.done).code, 0);
-  const loaded = readFileSync(seen, "utf8");
-  assert.match(loaded, /secret-run\.mjs/, "the caller took them");
-  assert.doesNotMatch(loaded, /broker\.mjs/, "the broker did not");
-  await run(["--end-hold", "stand-in"]).done;
+  try {
+    await post(await cli.formUrl(), { v: FAKE });
+    assert.equal((await cli.done).code, 0);
+    // Each process the hook loaded into, by the script it ran: secret-run runs as the testkit's script
+    // that gives it a trust root and imports it (rootedCli), the opener as opener.mjs, the command as -.
+    const loaded = readFileSync(seen, "utf8").split("\n").filter(Boolean);
+    assert.ok(loaded.includes(basename(rootedCli(defaultRoot()))), `the caller took them: ${loaded.join(", ")}`);
+    assert.ok(!loaded.includes("broker.mjs"), `the broker did not: ${loaded.join(", ")}`);
+    // The broker did run: its hold took the command.
+    assert.match(cli.stderr, /holding stand-in for 1 minute/);
+  } finally {
+    await launch(SECRET_RUN, ["--end-hold", "stand-in"], { home: own }).done;
+  }
 });
 
 test("--hold is limited to 120 minutes", async () => {
@@ -577,7 +625,10 @@ test("a hold's form links to its profile's url, and a profile that differs by it
     { url: "https://keys.example.com/new" },
     "profiles-linked.json",
   );
-  const cli = run([
+  // A state folder of its own: no other test's hold of stand-in stands in for this one's.
+  const own = stateOf("linked");
+  const here = (args) => launch(SECRET_RUN, args, { home: own });
+  const cli = here([
     "stand-in",
     "--profiles",
     linked,
@@ -588,36 +639,39 @@ test("a hold's form links to its profile's url, and a profile that differs by it
     "-e",
     "",
   ]);
-  const url = await cli.formUrl();
-  assert.match(
-    (await page(url)).body,
-    /<a href="https:\/\/keys\.example\.com\/new" target=_blank rel="noopener noreferrer">Make one at keys\.example\.com<\/a>/,
-  );
-  await post(url, { v: FAKE });
-  assert.equal((await cli.done).code, 0);
-  const ran = join(tmp.dir, "ran-without-url");
-  const r = await run([
-    "stand-in",
-    "--profiles",
-    profiles,
-    "--use-hold",
-    "--",
-    process.execPath,
-    marker,
-    ran,
-  ]).done;
-  assert.equal(r.code, 0, r.stderr);
-  assert.equal(existsSync(ran), true, "the url is not in the fingerprint");
-  const flag = await run([
-    "stand-in",
-    "--use-hold",
-    "--url",
-    "https://keys.example.com/new",
-    "--",
-    "node",
-  ]).done;
-  assert.equal(flag.code, 64, "--url means nothing with --use-hold");
-  await run(["--end-hold", "stand-in"]).done;
+  try {
+    const url = await cli.formUrl();
+    assert.match(
+      (await page(url)).body,
+      /<a href="https:\/\/keys\.example\.com\/new" target=_blank rel="noopener noreferrer">Make one at keys\.example\.com<\/a>/,
+    );
+    await post(url, { v: FAKE });
+    assert.equal((await cli.done).code, 0);
+    const ran = join(tmp.dir, "ran-without-url");
+    const r = await here([
+      "stand-in",
+      "--profiles",
+      profiles,
+      "--use-hold",
+      "--",
+      process.execPath,
+      marker,
+      ran,
+    ]).done;
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(existsSync(ran), true, "the url is not in the fingerprint");
+    const flag = await here([
+      "stand-in",
+      "--use-hold",
+      "--url",
+      "https://keys.example.com/new",
+      "--",
+      "node",
+    ]).done;
+    assert.equal(flag.code, 64, "--url means nothing with --use-hold");
+  } finally {
+    await here(["--end-hold", "stand-in"]).done;
+  }
 });
 
 /** True once the process is gone, false if it outlives the wait. */

@@ -985,7 +985,7 @@ test("the broker isn't given NODE_V8_COVERAGE, which Node would otherwise hand o
 /** The proxy variables, in both cases: what a test sets, it sets alone. */
 const PROXY_NAMES = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"].flatMap((n) => [n, n.toLowerCase()]);
 
-test("a profile in NO_PROXY never sends a held check of this machine to the caller's proxy", async () => {
+test("a profile in NO_PROXY never sends a held check of this machine to the caller's proxy: no check is made while it is set", async () => {
   const seen = [];
   const proxy = createServer((req, res) => {
     seen.push(`${req.method} ${req.url} ${req.headers.authorization ?? ""}`);
@@ -1015,15 +1015,19 @@ test("a profile in NO_PROXY never sends a held check of this machine to the call
     PROXY_NAMES,
   );
   try {
-    const url = await nextForm(cli, new Set());
-    await post(url, { v: WRONG });
-    const refused = (await page(url)).body;
-    assert.match(refused, /answered 401 Unauthorized: authorization failed/, "the check reached this machine's endpoint");
-    assert.ok(refused.includes(htmlEscape(`; ${HELD_DIRECT}`)), refused);
-    const accepted = await post(url, { v: FAKE });
-    assert.deepEqual(seen, [], "nothing of the check went to the proxy");
-    assert.match(accepted.body, /Received\. The key reached project stand-in\./, "the check reached this machine itself");
-    assert.equal((await cli.done).code, 0, cli.stderr);
+    // While the caller's Node uses a proxy, no check is made at all (check.mjs, routingSetting): refused
+    // before any form, so nothing of it reaches the proxy, or this machine's endpoint.
+    const { code, stderr } = await cli.done;
+    assert.deepEqual(
+      {
+        code,
+        refused: /the beside-no-proxy profile's check isn't made while (NODE_USE_ENV_PROXY|HTTP_PROXY) is set/.test(stderr),
+        forms: cli.formUrls().length,
+        proxied: seen,
+        asked: check.hits.length,
+      },
+      { code: 64, refused: true, forms: 0, proxied: [], asked: 0 },
+    );
   } finally {
     if (cli.child.exitCode === null) cli.child.kill();
     await cli.done;

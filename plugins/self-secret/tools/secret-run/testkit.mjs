@@ -35,6 +35,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { routingSetting } from "./check.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 /** secret-run's own file: what a test reads as text. A test runs it through rootedCli (launch does). */
@@ -311,6 +312,16 @@ export function openedUnder(env) {
 }
 
 /**
+ * This process's environment less what would route a check's request elsewhere (check.mjs,
+ * routingSetting): a proxy or trust setting of the machine the tests run on, which secret-run would
+ * refuse a check for. A test that means one sets it itself.
+ */
+export const inherited = () =>
+  Object.fromEntries(
+    Object.entries(process.env).filter(([k, v]) => routingSetting({ [k]: v }) === null),
+  );
+
+/**
  * Run a script as a child with the stand-in opener as its browser
  * (withOpener) and the state folder the given home (or the test process's
  * own), collecting what it prints. secret-run (SECRET_RUN) runs with root
@@ -320,7 +331,7 @@ export function openedUnder(env) {
  */
 export function launch(script, args, { env = {}, home, root } = {}) {
   const own = home ?? ownHome();
-  const all = withOpener(laidOver({ ...process.env, SELF_SECRET_HOME: own }, env));
+  const all = withOpener(laidOver({ ...inherited(), SELF_SECRET_HOME: own }, env));
   // A test that names these itself keeps its own.
   for (const name of ["SECRET_PASTE_NO_BROWSER", "SECRET_PASTE_OPENER"])
     if (Object.hasOwn(env, name)) all[name] = env[name];
