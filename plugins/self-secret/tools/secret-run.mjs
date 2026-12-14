@@ -20,8 +20,9 @@
  * words, the page where the key is made (--url), the check and the redaction
  * patterns; --redact <regex> adds one for a run. generic is built in: its
  * prompt and check are the command line's, and it runs once. A check that
- * isn't in the person's own file goes only to this machine or a host its
- * check hosts list, and is never a command (secret-run/profiles.mjs). The
+ * isn't in the person's own file goes only to this machine, a built-in
+ * vendor host or a host its check hosts list, and is never a command
+ * (secret-run/profiles.mjs). The
  * form says where the value goes before it is pasted. --hold keeps the
  * value in a broker's memory for that many minutes (120 at most) after it
  * passes, and later commands run through it with --use-hold.
@@ -116,7 +117,7 @@ secret-run --end-hold <profile>
 secret-run --hold-status
 secret-run --list
 secret-run generic --prompt <text> (--check-url <url> [--check-header "Name: {value}"]... [--check-status <code>]... | --check-cmd <cmd> | --no-check) [--shape <regex> --shape-says <words>] [--spaces-inside] [--url <https url>] [--env-var NAME] -- <command...>
---check-url goes only to this machine or to a host on the check hosts in your own profiles file.
+--check-url goes only to this machine, a built-in vendor API host (the self-secret README lists them) or a host on the check hosts in your own profiles file.
 --profiles <file> reads another profiles file than your own: its profiles run no command check, and their HTTP checks go only where --check-url may.
 The whole account: the self-secret README`;
 

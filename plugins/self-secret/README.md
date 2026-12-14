@@ -37,7 +37,7 @@ MSYS_NO_PATHCONV=1 node C:/path/to/.claude/plugins/cache/claude-code-self-tools/
 
 `MSYS_NO_PATHCONV=1` is there on Windows so that Git Bash hands every word over as written; it would rewrite a word that starts with a slash as a Windows path.
 
-Its check goes to `api.github.com`, which must be on the check hosts in your own profiles file (`"$checkHosts": ["api.github.com"]`), or the run is refused before the form opens ([Where a check may send the value](#where-a-check-may-send-the-value)).
+Its check goes to `api.github.com`, one of the built-in vendor hosts, so it runs as it is. A `--check-url` of any other host must be on the check hosts in your own profiles file (`"$checkHosts": ["api.example.com"]`), or the run is refused before the form opens ([Where a check may send the value](#where-a-check-may-send-the-value)).
 
 ## What you do at the machine
 
@@ -139,7 +139,7 @@ secret-run generic --prompt <text> (--check-url <url> [--check-header "Name: {va
 
 - A command, or a check's program, named without a folder is looked for on `PATH` alone (0.2.1 or later, its holds included). On Windows that keeps out the current folder, which comes before `PATH` otherwise: name a program there by its path (`.\tool.exe`).
 - `--redact <regex>` masks more of what this run prints. `--timeout <s>` is how long the form waits (300 by default). `--profiles <file>` reads another profiles file than your own: its profiles run no command check, and their HTTP checks go only where `--check-url` may ([Where a check may send the value](#where-a-check-may-send-the-value)).
-- `generic`: `--prompt` and exactly one of `--check-url` (with `--check-header` and `--check-status` as it needs; 200 by default), `--check-cmd` (a shell command that reads the value on its stdin and exits 0 when it is right) or `--no-check`. `--check-url` goes only to this machine or a host on the check hosts in your own profiles file. The value is in `SECRET` unless `--env-var` names another variable. It runs once and is never held.
+- `generic`: `--prompt` and exactly one of `--check-url` (with `--check-header` and `--check-status` as it needs; 200 by default), `--check-cmd` (a shell command that reads the value on its stdin and exits 0 when it is right) or `--no-check`. `--check-url` goes only to this machine, a built-in vendor host or a host on the check hosts in your own profiles file. The value is in `SECRET` unless `--env-var` names another variable. It runs once and is never held.
 - Exit codes: the command's own; 1 nothing was run (cancelled, timed out, no browser opened the form, no hold), or, as its words then say, a hold took the command or stopped answering and it may be running; 4 the form couldn't listen; 64 a usage mistake, said on stderr, and nothing run; 127 the command couldn't start; 128 a signal ended it, its output couldn't be read, or its output couldn't be shown safely, which its words then say (with a hold, that ends the hold, as does masking that can't be set up for a command).
 
 The plugin does nothing in a `claude --cloud` start process, which creates a cloud session and exits without running a turn here: its start writes no stable command. It is known by its own command line (`--cloud` among its arguments), read by one fixed Windows PowerShell script only when the stable command is due to be written, the one process the plugin starts; where that can't be read, it is written as above.
@@ -159,11 +159,11 @@ A profile names what a secret is for. Your profiles are your own: they live in y
 
 So `SELF_SECRET_HOME` must name a folder only you can write. On Windows that rules out a folder on a second drive whose root lets every signed-in user change what is under it, as such drives often do; `%LOCALAPPDATA%` is yours alone. The same holds for a file named with `--profiles`.
 
-A profile holds no secret. The file is a JSON object of profiles by name (lowercase letters, digits and hyphens, at most 64; keys that start with `$` are notes, and `$checkHosts` is the check hosts, below; `generic` is built in and can't be redefined). Here `$checkHosts` lets `generic`'s `--check-url https://api.github.com/...` run; the `github-token` profile, being in your own file, needs no entry:
+A profile holds no secret. The file is a JSON object of profiles by name (lowercase letters, digits and hyphens, at most 64; keys that start with `$` are notes, and `$checkHosts` is the check hosts, below; `generic` is built in and can't be redefined). Here `$checkHosts` lets `generic`'s `--check-url https://api.example.com/...` run; the `github-token` profile, being in your own file, needs no entry, and `api.github.com` is built in:
 
 ```json
 {
-  "$checkHosts": ["api.github.com"],
+  "$checkHosts": ["api.example.com"],
   "github-token": {
     "title": "GitHub token",
     "envVar": "GH_TOKEN",
@@ -202,21 +202,23 @@ What a check, or its command, says is scrubbed of the value before the form show
 
 ### Where a check may send the value
 
-A profile of your own profiles file sends the value where its check says: you wrote it. Any other check goes only to this machine (`127.0.0.1`, `localhost` or `[::1]`, at any port) or to a host on your check hosts: `generic`'s `--check-url`, and the HTTP check of a profile from another file (`--profiles`, or a folder `SELF_SECRET_HOME` names). A profile from another file may have no command check at all. Either is refused before the form opens (exit 64), naming the host alone, never the URL's path or query, and the ways on: add the host to your check hosts, use one of your own profiles, or run `generic` with `--no-check`; for a command check, put the profile in your own profiles file.
+A profile of your own profiles file sends the value where its check says: you wrote it. Any other check goes only to this machine (`127.0.0.1`, `localhost` or `[::1]`, at any port), to a built-in vendor host, or to a host on your check hosts: `generic`'s `--check-url`, and the HTTP check of a profile from another file (`--profiles`, or a folder `SELF_SECRET_HOME` names). A profile from another file may have no command check at all. Either is refused before the form opens (exit 64), naming the host alone, never the URL's path or query, and the ways on: add the host to your check hosts, use one of your own profiles, or run `generic` with `--no-check`; for a command check, put the profile in your own profiles file.
 
-The check hosts are a list in your own profiles file, under `$checkHosts`, which you add a host to yourself; the list in any other file is never read:
+The built-in vendor hosts are `api.github.com`, `console.neon.tech`, `ai-gateway.vercel.sh`, `api.vercel.com`, `api.linear.app` and `api.cloudflare.com`, so a `generic` check to one of these vendors works as it is. Each matches exactly, at https's default port alone, and no name under it matches unless it is listed itself (`uploads.github.com` doesn't). The list is in the code (`VENDOR_HOSTS` in `tools/secret-run/check.mjs`), frozen, and no variable, option or file changes it. A check to any other host needs a named profile of your own, `--no-check`, or you adding the host to your check hosts.
+
+The check hosts are a list in your own profiles file, under `$checkHosts`, which you add a host to yourself, and which adds to the built-in ones; the list in any other file is never read:
 
 ```json
 {
-  "$checkHosts": ["api.github.com", "keys.example.com:8443"],
+  "$checkHosts": ["api.example.com", "keys.example.com:8443"],
   "github-token": { "...": "..." }
 }
 ```
 
 - An entry is a host name, written as the URL parser writes it: lower case, an international name in its punycode form (`xn--...`), no trailing dot, and no port unless it isn't 443. An entry written otherwise is refused, saying how to write it, and so is the whole list while it holds one.
-- It matches exactly. A host listed with no port matches only https's default port; `host:port` matches only that port. `https://api.github.com.evil.example/`, `https://api.github.com@evil.example/` and `https://evil.example/?api.github.com` go to `evil.example`, which matches nothing but itself.
+- It matches exactly. A host listed with no port matches only https's default port; `host:port` matches only that port. `https://api.example.com.evil.example/`, `https://api.example.com@evil.example/` and `https://evil.example/?api.example.com` go to `evil.example`, which matches nothing but itself.
 - No wildcards: one would let any name under a domain take the key.
-- A file with no list lets no host but this machine take a check that isn't your own.
+- A file with no list lets no host but this machine and the built-in ones take a check that isn't your own.
 
 ## Threat model
 
@@ -232,7 +234,7 @@ The check hosts are a list in your own profiles file, under `$checkHosts`, which
 - **A wrong or mistyped key.** It is trimmed, held to its shape, then checked, before anything runs; the check's HTTP request is https or this machine.
 - **A value left behind.** It is never written down. A hold keeps it in one process's memory for at most 120 minutes (the broker caps it itself), though a command already running through it keeps its copy until it ends (Holds, above). No process secret-run starts but the command gets a value variable, with one exception, Windows PowerShell's first run ([The value variables](#the-value-variables), above, with what that can't see): so a secret another run put in the caller's environment isn't kept in the broker for the hold, nor in a browser that wasn't running and keeps its environment for as long as it runs, nor in a check's command, nor, on Windows, in `reg.exe` or `taskkill.exe`. Windows PowerShell gets neither `SECRET` nor the marker's names; its first run comes before the profiles file is read, so it does get any profile's variable that is in the caller's environment. The broker's environment is a short list of its caller's variables, and `NODE_OPTIONS` isn't on it. On a Node that offers `--disable-sigusr1` (22.14 or later; on 23, 23.7 or later), no inspector signal reaches the broker either; on an older Node, a process of your own user could switch its inspector on. Its folder of records (port, pid, a random token, never the value) is yours alone (`icacls` on Windows, mode 700 elsewhere).
 - **Profiles another account planted.** A state folder, trust root or profiles file another account owns or can write is refused before any profile in it is read (Profiles, above), so no one else can point a profile's check at their own server or command.
-- **A check that sends the value where you didn't choose.** A session that names its own check (`generic`'s `--check-url`, or a `--profiles` file of its own) can send the value only to this machine or to a host on your check hosts, which only your own profiles file holds and no variable moves, and can run no command check from a file of its own ([Where a check may send the value](#where-a-check-may-send-the-value)). A check never follows a redirect. The form names where the value is checked and the command it goes to before you paste.
+- **A check that sends the value where you didn't choose.** A session that names its own check (`generic`'s `--check-url`, or a `--profiles` file of its own) can send the value only to this machine, a built-in vendor host or a host on your check hosts, which only your own profiles file holds and no variable moves, and can run no command check from a file of its own ([Where a check may send the value](#where-a-check-may-send-the-value)). A check never follows a redirect. The form names where the value is checked and the command it goes to before you paste.
 - **Another local process at a hold's port.** Each side proves it holds the hold's token (an HMAC of the other's nonce) before the other acts: a caller sends nothing but a nonce until the broker has proved itself, and a broker runs nothing for a caller that hasn't. What either can't read it refuses or hangs up on: a broker's hold goes on, and a caller takes what answered for no broker, or, once it has proved itself, for one that isn't answering. A record whose broker is gone is cleared, not used.
 - **A program planted in the folder you work in.** On Windows a program started by name is looked for in the current folder first. secret-run never does that for a command or a check, held or not (0.2.1 or later, its holds included), whether or not its caller's terminal does. What the command itself then looks up is its own affair: it has its caller's environment (Claude Code sets `NoDefaultCurrentDirectoryInExePath` in it; a plain terminal doesn't). Nor can it cover the shell that starts it: in `cmd.exe`, from a terminal without that variable, `node` itself is looked for in the current folder first, so give its full path there. A folder on `PATH` that isn't a full path is still looked in, and a hold an older secret-run started looks in the current folder first until it ends, unless its terminal had that variable and its Node.js is 22 or later (libuv 1.48 or later).
 - **The value in argv.** It is in the one variable of the one command, and in no command line: not secret-run's, not the broker's, not the command's, not the browser's (which holds the form's address alone).
@@ -246,7 +248,7 @@ The check hosts are a list in your own profiles file, under `$checkHosts`, which
 - **An opener you didn't choose.** The form's address goes to the program that opens the browser: the platform's own (found on `PATH`, or in the folders Windows names), or the script `SECRET_PASTE_OPENER` names ([Opening the form](#opening-the-form)). A command line that changes which program that is hands the address to that program. It may pass the address on, and open your window too; the address opens the form once, so only one of them gets the form. The Bash permission prompt shows it.
 - **Anything running as you.** A process of your user can read the hold records (the token), talk to a broker, or read a process's memory. secret-run keeps the value from the session's view, not from your own account.
 - **Your browser and clipboard.** An extension with access to the page can read the field; a clipboard history keeps what you copied.
-- **The check's endpoint.** It receives the value: that is the check. Name only the vendor's own API, and list only such hosts in your check hosts: a listed host receives whatever value a session's `generic` check sends it. `generic`'s own `--check-cmd` is a command the session chose, as the command after `--` is.
+- **The check's endpoint.** It receives the value: that is the check. Name only the vendor's own API, and list only such hosts in your check hosts: a built-in or listed host receives whatever value a session's `generic` check sends it. `generic`'s own `--check-cmd` is a command the session chose, as the command after `--` is.
 - **The partial forms redaction misses:** hex with spaces between its bytes, a value with a colour code inside it or wrapped at some other width, the first part of a value alone, rot13, and its letters in a mix of cases of their own (all upper and all lower case are caught).
 - **Memory written to disk** by the system (a swap file, a crash dump) while a hold is live.
 - **A process that leaves the command's process tree keeps the value.** When masking fails, secret-run ends the command and the processes it finds the command started; one outside that tree isn't found, and keeps running with the value.

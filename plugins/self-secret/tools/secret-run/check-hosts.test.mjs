@@ -1,13 +1,14 @@
 // Where a pasted value may go. The trust root (where.mjs) is the account's own, and no variable moves
 // it; the person's own profiles file is in it, and so are the check hosts (CHECK_HOSTS). A check from
 // any other place (generic's --check-url, a --profiles file, a folder SELF_SECRET_HOME names) goes only
-// to this machine or to a host on that list, matched exactly as the URL parser reads it, and a command
-// check runs only from the person's own file. A check never follows a redirect. The form says, before
+// to this machine, a built-in vendor host (VENDOR_HOSTS) or a host on that list, matched exactly as the
+// URL parser reads it, and a command check runs only from the person's own file. A check never follows a redirect. The form says, before
 // the paste, every place the value goes, as text that can't pass for the form's own words.
 //
 // The trust root of each run here is a folder of the test's own, given through where.mjs's
 // useTrustRoot alone: in this process, and in a child through the testkit's rootedCli. Every host is
-// made up, under example.invalid; none is ever asked.
+// made up, under example.invalid, but the vendors' own names the built-in list is held to; none is
+// ever asked.
 //
 //   node --test plugins/self-secret/tools/secret-run/check-hosts.test.mjs
 
@@ -18,7 +19,7 @@ import { createServer } from "node:http";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { CHECK_HOSTS, checkHost, hostEntryProblem, runCheck, unlistedHost } from "./check.mjs";
+import { CHECK_HOSTS, VENDOR_HOSTS, checkHost, hostEntryProblem, runCheck, unlistedHost } from "./check.mjs";
 import {
   FORM_POLICY,
   SHOWN_LENGTH,
@@ -62,6 +63,8 @@ let listing;
 let moved;
 /** An empty --profiles file. */
 let empty;
+/** A --profiles file whose check goes to a built-in vendor host. */
+let vendorFile;
 
 before(() => {
   tmp = scratch();
@@ -109,6 +112,12 @@ before(() => {
     { mode: 0o600 },
   );
   empty = tmp.file("empty.json", "{}");
+  vendorFile = tmp.file(
+    "to-vendor.json",
+    JSON.stringify({
+      "to-vendor": { envVar: "TO_VENDOR_KEY", prompt: "Paste it.", check: { type: "http", url: "https://api.vercel.com/v2/user" } },
+    }),
+  );
 });
 
 after(() => {
@@ -145,7 +154,7 @@ function outcome(run) {
     return "allowed";
   } catch (err) {
     if (!(err instanceof UsageError)) throw err;
-    const host = /check goes to (\S+), which isn't this machine or a host on your list/.exec(err.message)?.[1];
+    const host = /check goes to (\S+), which isn't this machine, a built-in vendor host or a host on your list/.exec(err.message)?.[1];
     if (host) return `refused: ${host}`;
     if (/must be https unless it is this machine/.test(err.message)) return "refused: not https";
     if (/its check is a command, which runs only from your own/.test(err.message)) return "refused: a command";
@@ -306,6 +315,43 @@ test("a check that isn't from the person's own file goes only to this machine or
   useTrustRoot(undefined);
 });
 
+test("the built-in vendor hosts: exactly these, frozen; each passes as it is, beside the person's list or with none; nothing that only looks like one", () => {
+  // Every host by name, so that a change to the list shows in review.
+  assert.deepEqual(
+    { hosts: [...VENDOR_HOSTS], frozen: Object.isFrozen(VENDOR_HOSTS) },
+    {
+      hosts: ["api.github.com", "console.neon.tech", "ai-gateway.vercel.sh", "api.vercel.com", "api.linear.app", "api.cloudflare.com"],
+      frozen: true,
+    },
+  );
+  /** api.github.com with a Ukrainian i in its second label, built by number. */
+  const idn = `https://api.g${ch(0x456)}thub.com/user`;
+  const rows = [
+    ...VENDOR_HOSTS.map((host) => [`${host}, and no list`, rooted(unlisted, generic(`https://${host}/x`)), "allowed"]),
+    ...VENDOR_HOSTS.map((host) => [`${host}, and no trust root at all`, rooted(null, generic(`https://${host}/x`, empty)), "allowed"]),
+    ["a built-in host beside the person's list", rooted(listed, generic("https://api.github.com/user")), "allowed"],
+    ["a listed host beside the built-in ones", rooted(listed, generic("https://listed.example.invalid/")), "allowed"],
+    ["a built-in host in capitals, with a trailing dot", rooted(unlisted, generic("https://API.GitHub.com./user")), "allowed"],
+    ["a built-in host at the default port, named", rooted(unlisted, generic("https://api.github.com:443/user")), "allowed"],
+    ["a --profiles file's check to a built-in host", rooted(unlisted, () => resolveProfile("to-vendor", {}, vendorFile)), "allowed"],
+    ["a built-in name under another", rooted(unlisted, generic("https://api.github.com.example.invalid/user")), "refused: api.github.com.example.invalid"],
+    ["a hyphen for its dot", rooted(unlisted, generic("https://api-github.com/user")), "refused: api-github.com"],
+    ["without its dot", rooted(unlisted, generic("https://apigithub.com/user")), "refused: apigithub.com"],
+    ["a look-alike IDN", rooted(unlisted, generic(idn)), `refused: ${new URL(idn).hostname}`],
+    ["another host of the vendor's", rooted(unlisted, generic("https://uploads.github.com/x")), "refused: uploads.github.com"],
+    ["a host under the vendor's domain", rooted(unlisted, generic("https://ep-x.us-east-2.aws.neon.tech/x")), "refused: ep-x.us-east-2.aws.neon.tech"],
+    ["a name under a built-in host", rooted(unlisted, generic("https://x.ai-gateway.vercel.sh/x")), "refused: x.ai-gateway.vercel.sh"],
+    ["a built-in host at another port", rooted(unlisted, generic("https://api.github.com:8443/user")), "refused: api.github.com:8443"],
+    ["a built-in host over http", rooted(unlisted, generic("http://api.github.com/user")), "refused: not https"],
+  ];
+  assert.deepEqual(
+    rows.map(([what, run]) => [what, outcome(run)]),
+    rows.map(([what, , want]) => [what, want]),
+  );
+  assert.match(new URL(idn).hostname, /^api\.xn--/, "the look-alike is read as punycode");
+  useTrustRoot(undefined);
+});
+
 test("a command check runs only from the person's own file; generic's own --check-cmd stands", () => {
   const rows = [
     ["a command check of the person's own file", rooted(listed, () => resolveProfile("own-command")), "allowed"],
@@ -339,9 +385,9 @@ test("the refusals say the routes, name the host alone, and the person's own fil
       said(rooted(null, generic("https://evil.example.invalid/", empty))),
     ],
     [
-      `the generic profile's check goes to evil.example.invalid:8443, which isn't this machine or a host on your list: add evil.example.invalid:8443 to the check hosts in your profiles file (${own}), use one of your own profiles, or run with --no-check`,
+      `the generic profile's check goes to evil.example.invalid:8443, which isn't this machine, a built-in vendor host or a host on your list: add evil.example.invalid:8443 to the check hosts in your profiles file (${own}), use one of your own profiles, or run with --no-check`,
       `the file-command profile comes from ${fromFile}, not from your own profiles file, and its check is a command, which runs only from your own: put the profile in your own profiles file (${own}), or ask the person to`,
-      "the generic profile's check goes to evil.example.invalid, which isn't this machine or a host on your list: add evil.example.invalid to the check hosts in your profiles file (none: your account's home folder couldn't be read, so there is no profiles file of your own), use one of your own profiles, or run with --no-check",
+      "the generic profile's check goes to evil.example.invalid, which isn't this machine, a built-in vendor host or a host on your list: add evil.example.invalid to the check hosts in your profiles file (none: your account's home folder couldn't be read, so there is no profiles file of your own), use one of your own profiles, or run with --no-check",
     ],
   );
   useTrustRoot(undefined);
@@ -586,7 +632,7 @@ test("secret-run refuses before any form opens: an unlisted host, named alone, a
   const command = await ended(launch(SECRET_RUN, ["file-command", "--profiles", fromFile, "--", process.execPath, "-e", ""], { root }));
   assert.deepEqual(
     [
-      [host.code, host.forms, host.stderr.includes(`secret-run: the generic profile's check goes to evil.example.invalid, which isn't this machine or a host on your list: add evil.example.invalid to the check hosts in your profiles file (${own}), use one of your own profiles, or run with --no-check\n`), /a\/path|token=/.test(host.stderr), host.stderr.includes(VALUE)],
+      [host.code, host.forms, host.stderr.includes(`secret-run: the generic profile's check goes to evil.example.invalid, which isn't this machine, a built-in vendor host or a host on your list: add evil.example.invalid to the check hosts in your profiles file (${own}), use one of your own profiles, or run with --no-check\n`), /a\/path|token=/.test(host.stderr), host.stderr.includes(VALUE)],
       [command.code, command.forms, command.stderr.includes(`secret-run: the file-command profile comes from ${fromFile}, not from your own profiles file, and its check is a command, which runs only from your own: put the profile in your own profiles file (${own}), or ask the person to\n`)],
     ],
     [

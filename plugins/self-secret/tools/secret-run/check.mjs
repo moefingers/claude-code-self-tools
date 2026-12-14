@@ -10,10 +10,11 @@
 // answer fails it, naming the host it pointed to, and the value goes
 // nowhere else.
 //
-// Where an HTTP check may send the value: this machine (LOOPBACK), or a
-// host the person listed (CHECK_HOSTS, in their own profiles file), unless
-// the check is in that file itself (profiles.mjs decides which). A listed
-// host is matched exactly, as the URL parser reads the check's address.
+// Where an HTTP check may send the value: this machine (LOOPBACK), a
+// vendor's API host built in here (VENDOR_HOSTS), or a host the person
+// listed (CHECK_HOSTS, in their own profiles file), unless the check is in
+// that file itself (profiles.mjs decides which). A host is matched exactly,
+// as the URL parser reads the check's address.
 //
 // A command check's process, and the taskkill that ends one, get the
 // caller's environment less the value variables (env.mjs): in a run without
@@ -96,14 +97,31 @@ export function hostEntryProblem(entry) {
 }
 
 /**
- * Why the check may not send the value to its host, or null when it may:
- * this machine always may; any other host only when it is one of hosts,
- * exactly. hosts are well-formed (hostEntryProblem). Pure.
+ * The vendors' API hosts any check may send a value to, built in: each
+ * matched exactly, as a check host is (hostKey), at https's default port
+ * alone, and never a name under it that isn't listed itself. Frozen: no
+ * variable, option or file changes it. The person's own check hosts
+ * (CHECK_HOSTS) add to it.
+ */
+export const VENDOR_HOSTS = Object.freeze([
+  "api.github.com", // GitHub's REST API: a token's own account at /user
+  "console.neon.tech", // Neon's console, whose /api/v2 is Neon's API
+  "ai-gateway.vercel.sh", // Vercel's AI Gateway
+  "api.vercel.com", // Vercel's REST API
+  "api.linear.app", // Linear's GraphQL API
+  "api.cloudflare.com", // Cloudflare's API, under /client/v4
+]);
+
+/**
+ * The host the check would send the value to when it may not, or null when
+ * it may: this machine and a built-in vendor host always may; any other
+ * host only when it is one of hosts, exactly. hosts are well-formed
+ * (hostEntryProblem). Pure.
  */
 export function unlistedHost(url, hosts) {
   if (toThisMachine(url)) return null;
   const host = checkHost(url);
-  return hosts.includes(host) ? null : host;
+  return VENDOR_HOSTS.includes(host) || hosts.includes(host) ? null : host;
 }
 
 /**

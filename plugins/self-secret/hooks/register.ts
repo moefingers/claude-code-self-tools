@@ -26,7 +26,7 @@ const DESCRIPTION = [
   'Call it when a command needs a secret you do not have and must not see. Never ask the person to paste a secret into the chat, and never put one in a command yourself.',
   `Run the line it returns with the Bash tool, in the foreground, with timeout ${BASH_TIMEOUT_MS}: it opens a form in the person's browser on this machine, checks the value before anything runs, hands it to the command in an environment variable, and masks it in everything the command prints.`,
   'Tell the person first what to paste and why: the form shows its title, its prompt and where the value goes, not what it is for.',
-  'profile: one of the person\'s profiles (mode list shows them) or generic, which takes options --prompt <text> and one of --check-url <url> (only to a host on the person\'s check hosts, or to this machine), --check-cmd <shell command> or --no-check, and gives the value in SECRET unless --env-var names another variable.',
+  'profile: one of the person\'s profiles (mode list shows them) or generic, which takes options --prompt <text> and one of --check-url <url> (only to a built-in vendor API host, a host on the person\'s check hosts, or this machine), --check-cmd <shell command> or --no-check, and gives the value in SECRET unless --env-var names another variable.',
   'mode hold keeps the value in memory for up to 120 minutes, so later commands run with mode use-hold without another paste; end-hold ends it, hold-status lists the holds.',
   'It runs nothing itself, and its answer never holds a value.',
 ].join(' ')

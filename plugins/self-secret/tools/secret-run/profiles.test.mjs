@@ -168,7 +168,7 @@ test("the example that ships lists, and each of its profiles resolves whole", as
   const example = tmp.file("example-profiles.json", text);
   const names = Object.keys(JSON.parse(text)).filter((n) => !n.startsWith("$"));
   assert.deepEqual(names, ["github-token", "example-service", "signing-passphrase"]);
-  assert.deepEqual(JSON.parse(text).$checkHosts, ["api.github.com"], "its check hosts, which are no profile");
+  assert.deepEqual(JSON.parse(text).$checkHosts, ["api.example.com"], "its check hosts, which are no profile");
   // Each resolves as the person's own file, in a trust root of this test's own: one of its checks is a
   // command, which runs only from there.
   const root = join(tmp.dir, "example-root");

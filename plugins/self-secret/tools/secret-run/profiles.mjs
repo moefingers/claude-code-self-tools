@@ -14,9 +14,10 @@
 // Only the person's own file says where a value may go without asking.
 // A profile from any other file (--profiles, or a folder SELF_SECRET_HOME
 // names) may have no command check, and its HTTP check, like generic's
-// --check-url, goes only to this machine or to a host on the check hosts
-// of the person's own file (CHECK_HOSTS, check.mjs). The list is read from
-// that file alone, never from the file the run reads.
+// --check-url, goes only to this machine, a built-in vendor host
+// (VENDOR_HOSTS, check.mjs) or a host on the check hosts of the person's
+// own file (CHECK_HOSTS). The list is read from that file alone, never from
+// the file the run reads.
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -25,7 +26,6 @@ import {
   CHECK_HOSTS,
   assertCheckable,
   hostEntryProblem,
-  toThisMachine,
   unlistedHost,
 } from "./check.mjs";
 import {
@@ -364,8 +364,9 @@ export function resolveProfile(name, flags = {}, file) {
     throw new UsageError(
       `the ${name} profile comes from ${source.path}, not from your own profiles file, and its check is a command, which runs only from your own: put the profile in your own profiles file (${ownFileWords()}), or ask the person to`,
     );
-  // Its HTTP check, and generic's --check-url, go only to this machine or a host the person listed.
-  if (!own && profile.check?.type === "http" && !toThisMachine(profile.check.url)) {
+  // Its HTTP check, and generic's --check-url, go only to this machine, a built-in vendor host (check.mjs,
+  // VENDOR_HOSTS) or a host the person listed; the list is read only when it is the last of those left.
+  if (!own && profile.check?.type === "http" && unlistedHost(profile.check.url, []) !== null) {
     const hosts = checkHosts({
       valueVars: valueVarsOf(
         process.env,
@@ -375,7 +376,7 @@ export function resolveProfile(name, flags = {}, file) {
     const host = unlistedHost(profile.check.url, hosts);
     if (host !== null)
       throw new UsageError(
-        `the ${name} profile's check goes to ${host}, which isn't this machine or a host on your list: add ${host} to the check hosts in your profiles file (${ownFileWords()}), use one of your own profiles, or run with --no-check`,
+        `the ${name} profile's check goes to ${host}, which isn't this machine, a built-in vendor host or a host on your list: add ${host} to the check hosts in your profiles file (${ownFileWords()}), use one of your own profiles, or run with --no-check`,
       );
   }
   // The file it comes from, when that isn't the person's own: the form says so. generic is built in.
