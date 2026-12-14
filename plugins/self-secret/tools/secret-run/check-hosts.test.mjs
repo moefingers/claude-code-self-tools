@@ -498,6 +498,20 @@ test("what can route a check's request elsewhere, by name alone: each proxy and 
     ["NODE_OPTIONS --openssl-config=", { NODE_OPTIONS: "--openssl-config=/x/openssl.cnf" }, [], "NODE_OPTIONS"],
     ["Node's own --use-env-proxy", {}, ["--use-env-proxy"], "Node's option --use-env-proxy"],
     ["Node's own --tls-max-v1.2", {}, ["--tls-max-v1.2"], "Node's option --tls-max-v1.2"],
+    // Node reads `_` as `-` in an option's name, and NODE_OPTIONS drops the double quotes around a value.
+    ["NODE_OPTIONS --use_env_proxy", { NODE_OPTIONS: "--use_env_proxy" }, [], "NODE_OPTIONS"],
+    ["NODE_OPTIONS --use_openssl_ca", { NODE_OPTIONS: "--use_openssl_ca" }, [], "NODE_OPTIONS"],
+    ["NODE_OPTIONS --openssl_config=", { NODE_OPTIONS: "--openssl_config=/x/openssl.cnf" }, [], "NODE_OPTIONS"],
+    ["NODE_OPTIONS --tls_keylog=", { NODE_OPTIONS: "--tls_keylog=/x/keys.log" }, [], "NODE_OPTIONS"],
+    ["NODE_OPTIONS \"--openssl-config=\" in quotes", { NODE_OPTIONS: '"--openssl-config=/x/openssl.cnf"' }, [], "NODE_OPTIONS"],
+    ["NODE_OPTIONS --\"tls-keylog\"=, its name in quotes", { NODE_OPTIONS: '--max-old-space-size=64 --"tls-keylog"=/x/keys.log' }, [], "NODE_OPTIONS"],
+    ["Node's own --use_env_proxy", {}, ["--use_env_proxy"], "Node's option --use-env-proxy"],
+    ["Node's own --tls_keylog=", {}, ["--tls_keylog=/x/keys.log"], "Node's option --tls-keylog"],
+    ["Node's own --openssl_config=", {}, ["--openssl_config=/x/openssl.cnf"], "Node's option --openssl-config"],
+    ["OPENSSL_CONF", { OPENSSL_CONF: "/x/openssl.cnf" }, [], "OPENSSL_CONF"],
+    ["openssl_conf", { openssl_conf: "/x/openssl.cnf" }, [], "openssl_conf"],
+    ["OPENSSL_MODULES", { OPENSSL_MODULES: "/x/modules" }, [], "OPENSSL_MODULES"],
+    ["NODE_OPTIONS --max_old_space_size=, another option with `_`", { NODE_OPTIONS: "--max_old_space_size=64" }, [], null],
     ["NO_PROXY alone", { NO_PROXY: "127.0.0.1", no_proxy: "localhost" }, [], null],
     ["a proxy variable set to nothing", { HTTPS_PROXY: "" }, [], null],
     ["NODE_OPTIONS of another kind", { NODE_OPTIONS: "--max-old-space-size=64 --require ./x.cjs" }, [], null],
@@ -510,7 +524,7 @@ test("what can route a check's request elsewhere, by name alone: each proxy and 
   );
   assert.deepEqual(
     [...ROUTING_VARIABLES],
-    ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NODE_USE_ENV_PROXY", "NODE_TLS_REJECT_UNAUTHORIZED", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR"],
+    ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NODE_USE_ENV_PROXY", "NODE_TLS_REJECT_UNAUTHORIZED", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "OPENSSL_CONF", "OPENSSL_MODULES"],
   );
   assert.deepEqual(
     [...ADDRESSING_HEADERS],

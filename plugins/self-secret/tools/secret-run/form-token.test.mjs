@@ -129,7 +129,14 @@ const postTo = (origin, path, headers, fields) =>
  * sent, which send(headers, fields) completes later: its status, headers (by
  * lower-case name) and raw body, once the connection closes. The form reads
  * a request only once its headers are all there, so one completed after the
- * form's end is a request after the end, on a connection that outlived it.
+ * form's end is a request after the end, on a connection that outlived it;
+ * or, where the system lets the form's end close it first (Linux does), on
+ * one it hung up: hungUp, with nothing come.
+ *
+ * A hang-up is an answer: what came before it is the answer. A write or read
+ * that fails because of it (ECONNRESET, EPIPE) only ends the connection, as
+ * the hang-up does, and is never thrown: the close is waited for, never an
+ * error (events.once would reject on one).
  */
 async function begun(origin, method, path) {
   const { host, port } = new URL(origin);
@@ -142,7 +149,7 @@ async function begun(origin, method, path) {
   sock.on("error", () => {
     // hung up on: what came is the answer
   });
-  const closed = once(sock, "close");
+  const closed = new Promise((resolve) => sock.once("close", resolve));
   sock.write(`${method} ${path} HTTP/1.1\r\nHost: ${host}\r\n`);
   return {
     async send(headers, fields = null) {
@@ -153,11 +160,14 @@ async function begun(origin, method, path) {
         "Content-Length": Buffer.byteLength(body),
         Connection: "close",
       };
-      sock.write(`${Object.entries(all).map(([k, v]) => `${k}: ${v}\r\n`).join("")}\r\n${body}`);
+      // A connection already hung up on takes nothing more.
+      if (sock.writable)
+        sock.write(`${Object.entries(all).map(([k, v]) => `${k}: ${v}\r\n`).join("")}\r\n${body}`);
       await closed;
       const [head, ...rest] = text.split("\r\n\r\n");
       const [line, ...fieldLines] = head.split("\r\n");
       return {
+        hungUp: text === "",
         status: Number(/^HTTP\/1\.1 (\d{3}) /.exec(line)?.[1]),
         headers: Object.fromEntries(
           fieldLines.map((l) => [l.slice(0, l.indexOf(":")).toLowerCase(), l.slice(l.indexOf(":") + 1).trim()]),
@@ -166,6 +176,18 @@ async function begun(origin, method, path) {
       };
     },
   };
+}
+
+/**
+ * Whether an answer came on a begun connection (begun). A hang-up with nothing come is an answer
+ * everywhere but Windows: elsewhere (Linux) the form's end can close a connection under the request
+ * it waits to finish, and a reset can take what was on its way. On Windows, where every such request
+ * is answered, each one still must be.
+ */
+function came(r, what) {
+  if (!r.hungUp) return true;
+  assert.notEqual(process.platform, "win32", `${what}: hung up with no answer, on Windows`);
+  return false;
 }
 
 /** Whether a page's policy is a sandbox with no allow- token at all, and loads nothing (default-src 'none'). */
@@ -290,8 +312,12 @@ test("the form's token, used again after a submit and after a cancel, is refused
     assert.equal(accepted.status, 200);
     assert.deepEqual(await form.done, { status: "ok", value: FAKE, reached: null });
     const again = await replay.send(headers, { v: FAKE, t: next });
-    assert.equal(again.status, 410, "the token that passed, again");
-    assert.ok(again.body.includes('"state":"closed"'), again.body);
+    // Answered, the form says it closed; or its end hung up the waiting connection. Either way the
+    // token that passed is taken no more: nothing more was checked.
+    if (came(again, "the token that passed, again")) {
+      assert.equal(again.status, 410, "the token that passed, again");
+      assert.ok(again.body.includes('"state":"closed"'), again.body);
+    }
     assert.deepEqual(form.asked, [WRONG, FAKE], "nothing more was checked");
   }
   // Without script: the refusal draws the form again, with new tokens; the first page's are spent.
@@ -323,6 +349,8 @@ test("the form's token, used again after a submit and after a cancel, is refused
     assert.deepEqual(await form.done, { status: "cancelled" });
     for (const [path, replay, fields] of replays) {
       const again = await replay.send(headers, fields);
+      // Answered, the form says it closed; or its end hung up the waiting connection.
+      if (!came(again, `${path} again`)) continue;
       assert.equal(again.status, 410, `${path} again`);
       assert.ok(again.body.includes('"state":"closed"'), again.body);
     }
@@ -435,9 +463,11 @@ test("every answer says no-store; the drawn form alone has the form's policy; ev
   look("no token", await postTo(origin, "/", { Cookie: cookie }, { v: WRONG }));
   // What Node would answer on its own: a request it can't read, and an Expect it doesn't know.
   const unreadable = await begun(origin, "GET", "/");
-  look("a request that can't be read", await unreadable.send({ "Bad header line": "x" }));
+  const unread = await unreadable.send({ "Bad header line": "x" });
+  if (came(unread, "a request that can't be read")) look("a request that can't be read", unread);
   const expecting = await begun(origin, "POST", "/");
-  look("an Expect it doesn't know", await expecting.send({ Cookie: cookie, Expect: "something" }, { v: WRONG }));
+  const expected = await expecting.send({ Cookie: cookie, Expect: "something" }, { v: WRONG });
+  if (came(expected, "an Expect it doesn't know")) look("an Expect it doesn't know", expected);
   const refusedJson = await postTo(origin, "/", { Cookie: cookie, Accept: "application/json" }, { v: WRONG, t: tokens.t });
   assert.equal(refusedJson.status, 422);
   look("a refusal as JSON", refusedJson);
@@ -451,14 +481,19 @@ test("every answer says no-store; the drawn form alone has the form's policy; ev
   assert.equal(ended.status, 200);
   look("the end, without script", ended);
   await form.done;
+  // A connection the form's end hung up (Linux does) got no answer: every answer that comes is held
+  // to the rules.
   const json = await late[0].send({ Cookie: cookie, Accept: "application/json" }, { v: FAKE });
-  assert.equal(json.status, 410);
-  assert.equal(json.headers["content-security-policy"], SANDBOX_POLICY, "after the end, as JSON");
-  assert.equal(json.headers["cache-control"], "no-store", "after the end, as JSON");
+  if (came(json, "after the end, as JSON")) {
+    assert.equal(json.status, 410);
+    assert.equal(json.headers["content-security-policy"], SANDBOX_POLICY, "after the end, as JSON");
+    assert.equal(json.headers["cache-control"], "no-store", "after the end, as JSON");
+  }
   for (const [what, r] of [
     ["a POST after the end", await late[1].send({ Cookie: cookie }, { v: FAKE })],
     ["a GET after the end", await late[2].send({ Cookie: cookie })],
   ]) {
+    if (!came(r, what)) continue;
     assert.equal(r.status, 404, what);
     assert.equal(r.headers["content-security-policy"], SANDBOX_POLICY, what);
     assert.equal(r.headers["cache-control"], "no-store", what);

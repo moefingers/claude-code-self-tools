@@ -73,9 +73,10 @@ export function addressingHeader(check) {
 
 /**
  * The variables that can send a check's request through another machine, or have it trust another's
- * certificate: Node's own proxy (NODE_USE_ENV_PROXY, with HTTP_PROXY, HTTPS_PROXY and ALL_PROXY) and
- * what it trusts (NODE_TLS_REJECT_UNAUTHORIZED, NODE_EXTRA_CA_CERTS, SSL_CERT_FILE, SSL_CERT_DIR).
- * Names compared without case. NO_PROXY alone sends nothing anywhere.
+ * certificate: Node's own proxy (NODE_USE_ENV_PROXY, with HTTP_PROXY, HTTPS_PROXY and ALL_PROXY), what
+ * it trusts (NODE_TLS_REJECT_UNAUTHORIZED, NODE_EXTRA_CA_CERTS, SSL_CERT_FILE, SSL_CERT_DIR), and
+ * OpenSSL's own configuration (OPENSSL_CONF, OPENSSL_MODULES), which Node reads as it starts and which
+ * can load a provider of its own. Names compared without case. NO_PROXY alone sends nothing anywhere.
  */
 export const ROUTING_VARIABLES = Object.freeze([
   "HTTP_PROXY",
@@ -86,25 +87,37 @@ export const ROUTING_VARIABLES = Object.freeze([
   "NODE_EXTRA_CA_CERTS",
   "SSL_CERT_FILE",
   "SSL_CERT_DIR",
+  "OPENSSL_CONF",
+  "OPENSSL_MODULES",
 ]);
 
 /** Node's options that do the same from NODE_OPTIONS or the command line: its proxy, and its TLS and OpenSSL settings. */
 const ROUTING_OPTION = /(^|\s)--(use-env-proxy|use-openssl-ca|tls-[^\s=]*|openssl-[^\s=]*)(=|\s|$)/;
 
 /**
+ * Options as Node reads them: the double quotes NODE_OPTIONS takes a value in, and the backslashes it
+ * escapes with there, dropped; and `_` read as `-` in each option's name, as Node reads every option
+ * name. Only for matching. Pure.
+ */
+export const asNodeReadsIt = (text) =>
+  String(text)
+    .replace(/["\\]/g, "")
+    .replace(/--[^\s=]+/g, (name) => name.replaceAll("_", "-"));
+
+/**
  * The first thing in this process's environment (env) or Node's own options (execArgv) that can route
- * a check's request elsewhere (ROUTING_VARIABLES, ROUTING_OPTION), by its name alone, never its value;
- * or null. A variable set to nothing is not set. Pure.
+ * a check's request elsewhere (ROUTING_VARIABLES, ROUTING_OPTION, as Node reads an option: asNodeReadsIt),
+ * by its name alone, never its value; or null. A variable set to nothing is not set. Pure.
  */
 export function routingSetting(env, execArgv = []) {
   for (const [name, value] of Object.entries(env)) {
     if (!value) continue;
     const upper = name.toUpperCase();
     if (ROUTING_VARIABLES.includes(upper)) return name;
-    if (upper === "NODE_OPTIONS" && ROUTING_OPTION.test(value)) return name;
+    if (upper === "NODE_OPTIONS" && ROUTING_OPTION.test(asNodeReadsIt(value))) return name;
   }
-  const option = execArgv.find((a) => ROUTING_OPTION.test(a));
-  return option === undefined ? null : `Node's option ${option.split("=")[0]}`;
+  const option = execArgv.find((a) => ROUTING_OPTION.test(asNodeReadsIt(a)));
+  return option === undefined ? null : `Node's option ${asNodeReadsIt(option).split("=")[0]}`;
 }
 
 /** A check's URL as the parser reads it, {value} stood in for. Throws when it is no URL. */
