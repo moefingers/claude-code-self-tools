@@ -64,6 +64,8 @@ In this repository, **Actions**, **Comment guard**, **Run workflow**, with the t
 1. Copy [`caller.yml`](caller.yml) to the repository as `.github/workflows/comment-guard.yml`.
 2. Replace `<SHA>` with the full 40-character SHA of a commit on claude-code-self-tools' main branch that has the workflow, never a branch or a tag. GitHub also resolves a fork's commit under this repository's path, so check that the SHA is on main.
 
+Run by hand (**Actions**, **Comment guard**, **Run workflow**, with the text to judge), the caller is a dry run that writes what it finds to the job summary and acts on nothing; only people with write access to the repository can start it.
+
 The caller passes no secret, and gives the job four permissions:
 
 | Permission | Why |
