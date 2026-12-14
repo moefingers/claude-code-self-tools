@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Every check the repository has, in one run: the shared-copies test, the tools' tests (self-secret's secret-run
-// and self-chrome's aim.py among them), then for each plugin
+// Every check the repository has, in one run: the shared-copies test, the tools' tests (the comment guard's,
+// self-secret's secret-run and self-chrome's aim.py among them), then for each plugin
 // `claude plugin validate --strict` and, for each mod, `claude plugin test`, then the marketplace file. Exits 1
 // when any of them fails. A plugin of skills alone (no hooks/ folder) has no hooks module for `test` to
 // load, and `test` refuses one, so it is validated only. A plugin with a hooks/ folder but no
@@ -21,6 +21,8 @@ export function steps(root = ROOT) {
   return [
     ['node', ['--test', 'scripts/*.test.mjs']],
     ['node', ['--test', 'tools/dev-run/dev-run.test.mjs']],
+    // The comment guard's detector and workflow (tools/comment-guard): pure Node, no process started.
+    ['node', ['--test', 'tools/comment-guard/*.test.mjs']],
     // self-secret's secret-run is a Node script beside its hooks module: its tests run under Node, not `claude plugin test`.
     ['node', ['--test', 'plugins/self-secret/tools/secret-run/*.test.mjs']],
     // self-chrome's aim.py is a Python script in its skill's folder: its Node tests run it with Python, and
