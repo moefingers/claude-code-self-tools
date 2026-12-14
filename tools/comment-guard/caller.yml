@@ -4,6 +4,9 @@
 # It calls the guard at one commit of claude-code-self-tools: <SHA> is that commit's full 40-character SHA, never
 # a branch or a tag, so nothing changes here until this line does. The job gets these four permissions and no
 # secret (the README beside the template says why each is there).
+#
+# Run by hand (workflow_dispatch), it is a dry run: the guard judges the text given, writes what it finds to the
+# job summary, and acts on nothing. Only people with write access to this repository can start it.
 name: Comment guard
 
 on:
@@ -15,6 +18,12 @@ on:
     types: [created, edited]
   discussion_comment:
     types: [created, edited]
+  workflow_dispatch:
+    inputs:
+      text:
+        description: Text to judge, as a comment would hold it. A dry run; it acts on nothing.
+        required: true
+        type: string
 
 jobs:
   guard:

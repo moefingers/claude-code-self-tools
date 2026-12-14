@@ -349,17 +349,20 @@ export const CHECKS = [
     assert.match(read(WORKFLOW), /^ {12}await guardDryRun\(\{ context, core \}\)$/m)
   }],
 
-  ['the caller template: the four events, the pinned call, four permissions, no secret', () => {
+  ['the caller template: the four events and a dry-run dispatch, the pinned call, four permissions, no secret', () => {
     const text = read(CALLER)
     const lines = text.split('\n')
     const on = block(lines, 'on')
     for (const [event, types] of Object.entries(EVENTS)) assert.deepEqual(block(on, event).map(line => line.trim()), [`${event}:`, `types: ${types}`], event)
-    assert.equal(on.filter(line => /^ {2}\S/.test(line)).length, 4, 'four events and no other')
+    assert.deepEqual(on.filter(line => /^ {2}\S/.test(line)).map(line => line.trim()), [...Object.keys(EVENTS).map(event => `${event}:`), 'workflow_dispatch:'], 'the four events and the dispatch, no other')
+    // The dispatch takes one input, `text`, which the reusable workflow's dry run reads from the payload.
+    assert.deepEqual(block(on, 'workflow_dispatch').map(line => line.trim()), ['workflow_dispatch:', 'inputs:', 'text:', 'description: Text to judge, as a comment would hold it. A dry run; it acts on nothing.', 'required: true', 'type: string'])
+    assert.ok(read(GUARD_PIECE.source).includes('const text = guardString(context.payload?.inputs?.text)'), 'the dry run reads `text` from the payload')
     const uses = lines.filter(line => /^\s*uses:/.test(line)).map(line => line.trim())
     assert.deepEqual(uses, ['uses: moefingers/claude-code-self-tools/.github/workflows/comment-guard.yml@<SHA>'])
     assert.deepEqual(block(lines, 'permissions').map(line => line.trim()), FOUR)
     const code = lines.filter(line => !line.trim().startsWith('#'))
-    assert.ok(!code.some(line => /secrets|\$\{\{|^\s*(?:-\s+)?run:|^\s*steps:/.test(line)))
+    assert.ok(!code.some(line => /secrets|\$\{\{|^\s*(?:-\s+)?run:|^\s*steps:|^\s*with:/.test(line)), 'no secrets, expressions, steps or with')
   }],
 
   ['the permission test workflow: a dispatch alone, three jobs one after another, each its permissions, no expression in a script', () => {
