@@ -139,14 +139,15 @@ jobs:
               'curl[ \\t]+-fssl[ \\t]+https://(?:deb|rpm)\\.nodesource\\.com/setup_(?:\\d{1,2}|lts|current)\\.x[ \\t]*\\|[ \\t]*(?:sudo[ \\t]+(?:-e[ \\t]+)?)?bash[ \\t]+-',
             ]
             /**
-             * An installer as a whole statement: after a line's start (with a quote marker, a list marker, or a `$`, `PS ...>`
-             * or Dockerfile `RUN` prompt), a `;`, `&&`, `||`, a backtick or a code tag; and before the line's end, a `;`, `&&`,
-             * `||`, a `#`, a backtick or a closing code tag. Nothing piped in or out but its own `| bash` or `| iex`.
+             * An installer as a whole statement of a line, or of a code span read as a line: after the start (with a quote
+             * marker, a list marker, or a `$`, `PS ...>` or Dockerfile `RUN` prompt), a `;`, `&&` or `||`; and before the end,
+             * a `;`, `&&`, `||` or `#`. A backtick is never a boundary: in a shell it substitutes a command. Nothing piped in
+             * or out but its own `| bash` or `| iex`, and a backtick or `$(` in its prompt voids it (guardSetAside).
              */
             const GUARD_KNOWN_INSTALLS = new RegExp(
-              '(^|[;`]|&&|\\|\\||<(?:code|kbd|samp|tt|pre)\\b[^<>]*>)([ \\t]*(?:>[ \\t]*)*(?:(?:[-*+]|\\d{1,3}[.)])[ \\t]+)?(?:\\$[ \\t]+|ps[ \\t][^>\\n]*>[ \\t]*|run[ \\t]+)?)' +
+              '(^|;|&&|\\|\\|)([ \\t]*(?:>[ \\t]*)*(?:(?:[-*+]|\\d{1,3}[.)])[ \\t]+)?(?:\\$[ \\t]+|ps[ \\t][^>\\n]{0,200}>[ \\t]*|run[ \\t]+)?)' +
                 '(?:' + GUARD_INSTALLERS.join('|') + ')' +
-                '(?=[ \\t]*(?:$|[;`#]|&&|\\|\\||<\\/(?:code|kbd|samp|tt|pre)[ \\t]*>))',
+                '(?=[ \\t]*(?:$|;|&&|\\|\\||#))',
               'gim',
             )
             /** The files those installers fetch, by host and path, over https: a link to one is no lure. */
@@ -161,8 +162,8 @@ jobs:
               /^(?:deb|rpm)\.nodesource\.com\/setup_(?:\d{1,2}|lts|current)\.x$/,
             ]
 
-            /** A link: a URL with its scheme, or one GitHub links from `www.`. */
-            const GUARD_URL = /\b(?:https?:\/\/|www\.)[^\s<>"'`\])}|\\]+/gi
+            /** A link: a URL with its scheme, or one GitHub links from `www.`. A backslash is part of it, as a browser reads one. */
+            const GUARD_URL = /\b(?:https?:\/\/|www\.)[^\s<>"'`\])}|]+/gi
 
             // PowerShell: what fetches, and what runs a string as code.
             const GUARD_PS_FETCH = /\b(?:irm|iwr|invoke-restmethod|invoke-webrequest|restmethod|webrequest|curl(?:\.exe)?|wget(?:\.exe)?|start-bitstransfer|bitstransfer|downloadstring|downloadstringasync|downloaddata|downloadfile|downloadfileasync|openread|getstringasync|getbytearrayasync|webclient|httpclient|xmlhttp|serverxmlhttp|winhttprequest)\b|webrequest\]\s{0,2}::\s{0,2}create/
@@ -183,6 +184,11 @@ jobs:
             const GUARD_PIPE_FETCH = /\b(?:curl|wget|finger|irm|iwr|invoke-restmethod|invoke-webrequest)(?:\.exe)?\b/
             /** A shell, `source` or `.` reading a process substitution of a fetch: `bash <(curl ...)`. */
             const GUARD_PROCESS_SUB = /(?:^|[\s;&|(])(?:sh|bash|zsh|dash|ksh|ash|source|\.|python[0-9.]{0,4}|perl|ruby|node|php)\s{1,4}(?:-[a-z-]{1,20}\s{1,4}){0,4}<\(\s{0,3}(?:sudo\s{1,3})?(?:curl|wget)\b/
+            /** A command substitution of a fetch: by backticks (read before markup drops them), or by `$( )`. */
+            const GUARD_TICK_FETCH = /`\s*(?:sudo\s+)?(?:curl|wget)(?:\.exe)?\b/
+            const GUARD_DOLLAR_FETCH = /\$\(\s*(?:sudo\s+)?(?:curl|wget)(?:\.exe)?\b/
+            /** What runs a substitution's output as code when it is that command's argument: shells, interpreters, eval. */
+            const GUARD_SUB_RUNNERS = /^(?:sh|bash|zsh|dash|ksh|fish|ash|mksh|python[0-9.]{0,4}|py|pypy[0-9]{0,2}|node|nodejs|deno|bun|perl|ruby|php|pwsh|powershell|osascript|eval|exec|source|\.|iex|invoke-expression|cmd)$/
             /** A command substitution of a fetch, run: `sh -c "$(curl ...)"`, `eval "$(curl ...)"`, eval of a backtick fetch. */
             const GUARD_COMMAND_SUB = [
               /\b(?:eval|exec|source|(?:sh|bash|zsh|dash|ksh|fish|ash)\s{1,4}(?:-[a-z]{1,10}\s{1,4}){0,3}-[a-z]{0,5}c|python[0-9.]{0,4}\s{1,4}-c|perl\s{1,4}-e|ruby\s{1,4}-e|node\s{1,4}-e|osascript\s{1,4}-e)\s{0,4}["']?\s{0,3}\$\(\s{0,3}(?:sudo\s{1,3})?(?:curl|wget)\b/,
@@ -394,38 +400,108 @@ jobs:
               return segments.filter(segment => /[a-z]/i.test(segment))
             }
 
-            /** The links in the text: each one's host and path, lowercase, the path's escapes decoded, and whether it is https. */
+            /** `text` without the sentence punctuation at its end. */
+            function guardTrimEnd(text) {
+              let end = text.length
+              while (end > 0 && '.,;:!?*_~'.includes(text[end - 1])) end -= 1
+              return text.slice(0, end)
+            }
+
+            /** Percent-decoding, or the text as written where it isn't valid. */
+            function guardUnescape(text) {
+              try {
+                return decodeURIComponent(text)
+              } catch {
+                return text
+              }
+            }
+
+            /**
+             * The links in the text: each one's host and path as a browser resolves them (the WHATWG URL parser: dot
+             * segments, `%2e%2e` among them, resolved, a backslash read as a slash), lowercase, the path's escapes decoded;
+             * whether it is https; and `odd` when its path as written has a `.` or `..` segment (raw or decoded), an encoded
+             * slash or backslash, or a backslash, or a browser can't parse it: an odd link has no exception.
+             */
             function guardLinks(text) {
               const links = []
               for (const m of text.matchAll(GUARD_URL)) {
-                const https = /^https:\/\//i.test(m[0])
-                const rest = m[0].replace(/[.,;:!?*_~]+$/, '').replace(/^https?:\/\//i, '')
-                const cut = rest.search(/[/?#]/)
-                const host = (cut === -1 ? rest : rest.slice(0, cut)).toLowerCase().replace(/^[^@]*@/, '').replace(/:\d{0,5}$/, '').replace(/\.$/, '')
-                let path = cut === -1 ? '' : rest.slice(cut)
-                const end = path.search(/[?#]/)
-                if (end !== -1) path = path.slice(0, end)
+                const raw = guardTrimEnd(m[0])
+                const href = /^https?:\/\//i.test(raw) ? raw : 'https://' + raw
+                const rest = href.replace(/^https?:\/\//i, '')
+                const cut = rest.search(/[/\\?#]/)
+                let written = cut === -1 ? '' : rest.slice(cut)
+                const end = written.search(/[?#]/)
+                if (end !== -1) written = written.slice(0, end)
+                let odd = written.split('/').some(part => {
+                  const decoded = guardUnescape(part)
+                  return part === '.' || part === '..' || decoded === '.' || decoded === '..' || /%2f|%5c/i.test(part) || part.includes('\\') || decoded.includes('/') || decoded.includes('\\')
+                })
+                let host = (cut === -1 ? rest : rest.slice(0, cut)).toLowerCase().replace(/^[^@]*@/, '').replace(/:\d{0,5}$/, '').replace(/\.$/, '')
+                let path = written
                 try {
-                  path = decodeURIComponent(path)
+                  const url = new URL(href)
+                  host = url.hostname.toLowerCase().replace(/\.$/, '')
+                  path = url.pathname
                 } catch {
-                  // A path that isn't valid percent-encoding is read as written.
+                  odd = true
                 }
-                links.push({ host, path: path.toLowerCase(), https })
+                links.push({ host, path: guardUnescape(path).toLowerCase(), https: /^https:\/\//i.test(raw), odd })
               }
               return links
+            }
+
+            /** Official installers that are whole statements, set aside; one whose prompt holds a backtick or `$(` is kept. */
+            function guardSetAside(text) {
+              return text.replace(GUARD_KNOWN_INSTALLS, (whole, before, lead) => (lead.includes('`') || lead.includes('$(') ? whole : before + lead + ' '))
+            }
+
+            /**
+             * The text's code spans and fences: [where the content starts, where it ends, the backtick run's length]. A run of
+             * backticks closes at the next run of the same length.
+             */
+            function guardTickSpans(text) {
+              const spans = []
+              const ticks = new Map()
+              for (const m of text.matchAll(/`+/g)) {
+                const opened = ticks.get(m[0].length)
+                if (opened === undefined) ticks.set(m[0].length, m.index + m[0].length)
+                else {
+                  spans.push([opened, m.index, m[0].length])
+                  ticks.delete(m[0].length)
+                }
+              }
+              return spans.sort((a, b) => a[0] - b[0])
+            }
+
+            /**
+             * The text with official installers set aside: first in each inline code span on one line with no other backtick
+             * in it, read as a line of its own; then in each line.
+             */
+            function guardInstalls(text) {
+              let out = ''
+              let at = 0
+              for (const [from, to] of guardTickSpans(text)) {
+                const content = text.slice(from, to)
+                if (from < at || content.includes('`') || content.includes('\n')) continue
+                out += text.slice(at, from) + guardSetAside(content)
+                at = to
+              }
+              return guardSetAside(out + text.slice(at))
             }
 
             /**
              * The text a reader sees, before any reading of PowerShell: HTML comments dropped, then its links taken, every
              * official installer that is a whole statement set aside, the parts a reader may copy on their own taken, and
-             * the markup read.
+             * the markup read. `ticked` is the text before markup, for what only backticks show, and `shell` the content of
+             * each fence and multi-backtick span, where a backtick is the shell's own.
              */
             function guardPrepare(text) {
               let read = guardDropComments(guardMapChars(guardEntities(text.split('\r\n').join('\n')).normalize('NFKC')))
               const links = guardLinks(read)
-              read = read.replace(GUARD_KNOWN_INSTALLS, (whole, before, lead) => before + lead + ' ')
+              read = guardInstalls(read)
               const segments = guardSegments(read)
-              return { cased: guardMarkup(read), segments: segments.length > 0 ? guardMarkup(segments.join('\n')) : '', links }
+              const shell = guardTickSpans(read).filter(([, , length]) => length >= 2).map(([from, to]) => read.slice(from, to))
+              return { cased: guardMarkup(read), segments: segments.length > 0 ? guardMarkup(segments.join('\n')) : '', links, ticked: read, shell }
             }
 
             /** A character code as a quoted PowerShell literal, when it is printable ASCII; else null. */
@@ -673,7 +749,11 @@ jobs:
 
             /** A word as a program's name or an argument: quotes, brackets and sentence punctuation around it dropped. */
             function guardWord(word) {
-              return word.replace(/^["'([{]+/, '').replace(/["'.,;:!?)\]}]+$/, '')
+              let start = 0
+              let end = word.length
+              while (start < end && '"\'([{'.includes(word[start])) start += 1
+              while (end > start && '"\'.,;:!?)]}'.includes(word[end - 1])) end -= 1
+              return word.slice(start, end)
             }
 
             /** A word's file name: its folder and `.exe` dropped. */
@@ -721,6 +801,28 @@ jobs:
               return false
             }
 
+            /**
+             * A command substitution of a fetch (`fetch`) that runs: an argument of a shell, an interpreter or eval
+             * (`` bash`curl ...` ``, `` sh -c `curl ...` ``, `bash $(curl ...)`), or, when `inCommand`, the command itself
+             * (`$(curl ...)` at a statement's start, whose output runs as a command).
+             */
+            function guardSubstitutes(text, fetch, inCommand) {
+              for (const statement of guardStatements(text)) {
+                for (const part of statement.split('|')) {
+                  const at = part.search(fetch)
+                  if (at === -1) continue
+                  const words = part.slice(0, at).trim().split(/\s+/).map(guardWord).filter(word => word !== '')
+                  let i = 0
+                  while (i < words.length && /^(?:sudo|doas|env|nohup|command|time|nice)$/.test(guardBaseName(words[i]))) {
+                    i += 1
+                    while (i < words.length && (words[i].startsWith('-') || words[i].includes('='))) i += 1
+                  }
+                  if (i >= words.length ? inCommand : GUARD_SUB_RUNNERS.test(guardBaseName(words[i]))) return true
+                }
+              }
+              return false
+            }
+
             /** A fetch piped, within its statement, into something that runs what it reads. */
             function guardPipes(statements) {
               for (const statement of statements) {
@@ -744,7 +846,7 @@ jobs:
                 for (const later of parts.slice(first + 1)) {
                   if (!GUARD_WRITES_INPUT.test(later)) continue
                   writes = true
-                  names.push(...later.trim().split(/\s+/).slice(1).filter(word => !word.startsWith('-')))
+                  for (const word of later.trim().split(/\s+/).slice(1)) if (!word.startsWith('-')) names.push(word)
                 }
               }
               if (!writes) return null
@@ -793,7 +895,7 @@ jobs:
               if (psFetch && GUARD_PS_CALL.test(unit)) rules.push('powershell-fetch-call')
               if ((psFetch || shFetch) && guardPipes(split())) rules.push('pipe-to-shell')
               if (shFetch && GUARD_PROCESS_SUB.test(unit)) rules.push('process-substitution')
-              if (shFetch && GUARD_COMMAND_SUB.some(re => re.test(unit))) rules.push('command-substitution')
+              if (shFetch && (GUARD_COMMAND_SUB.some(re => re.test(unit)) || guardSubstitutes(unit, GUARD_DOLLAR_FETCH, true))) rules.push('command-substitution')
               if (GUARD_ONE_LINERS.some(([head, inline, runs, fetches]) => {
                 const at = unit.search(head)
                 return at !== -1 && inline.test(unit.slice(at)) && runs.test(unit) && fetches.test(unit)
@@ -826,11 +928,12 @@ jobs:
              * What a link is, as a download: null, or its kind and whether it is a program. A file attached on GitHub is a
              * download first, wherever its path points. In the owner's namespace only the owner's releases and its tag and
              * branch archives are the owner's: GitHub serves any commit of a fork, a pull request's head, and a commit's
-             * archive under the original repository's path, so those are files a stranger can place.
+             * archive under the original repository's path, so those are files a stranger can place. The path is the one a
+             * browser resolves, and an odd link (a dot segment, an encoded slash or backslash) gets no exception at all.
              */
             function guardDownload(link, owner, fileHosts) {
-              const { host, path, https } = link
-              if (https && GUARD_KNOWN_FILES.some(known => known.test(host + path))) return null
+              const { host, path, https, odd } = link
+              if (!odd && https && GUARD_KNOWN_FILES.some(known => known.test(host + path))) return null
               const parts = path.split('/').filter(part => part !== '')
               const onGithub = host === 'github.com' || host === 'www.github.com'
               const last = parts.length > 0 ? parts[parts.length - 1] : ''
@@ -839,7 +942,7 @@ jobs:
               const archive = dot !== -1 && GUARD_ARCHIVES.includes(last.slice(dot + 1))
               if (onGithub && parts[0] === 'user-attachments' && parts[1] === 'files') return { kind: 'attachment', program }
               if (onGithub && parts.length >= 4 && parts[2] === 'files' && /^\d+$/.test(parts[3])) return { kind: 'attachment', program }
-              if (owner !== '' && onGithub && parts[0] === owner && parts.length >= 5) {
+              if (!odd && owner !== '' && onGithub && parts[0] === owner && parts.length >= 5) {
                 if (parts[2] === 'releases' && parts[3] === 'download') return null
                 if (parts[2] === 'archive' && parts[3] === 'refs' && (parts[4] === 'tags' || parts[4] === 'heads')) return null
               }
@@ -865,7 +968,8 @@ jobs:
               }
               const owner = typeof options.owner === 'string' ? options.owner.toLowerCase() : ''
               const fileHosts = Array.isArray(options.fileHosts) ? options.fileHosts.map(host => String(host).toLowerCase()) : GUARD_FILE_HOSTS
-              const { cased, segments, links } = guardPrepare(text)
+              const { cased, segments, links, ticked, shell } = guardPrepare(text)
+              if (guardSubstitutes(ticked.toLowerCase(), GUARD_TICK_FETCH, false) || shell.some(part => guardSubstitutes(part.toLowerCase(), GUARD_TICK_FETCH, true))) add(GUARD_RUN, 'command-substitution')
               const body = segments === '' ? cased : cased + '\n' + segments
               const plain = body.toLowerCase()
               const views = [plain]
@@ -875,7 +979,7 @@ jobs:
               const allUnits = []
               for (const view of views) {
                 const units = guardUnits(view)
-                allUnits.push(...units)
+                for (const unit of units) allUnits.push(unit)
                 for (const unit of units) for (const rule of guardUnitRules(unit)) add(GUARD_RUN, rule)
                 for (const rule of guardFlowRules(units)) add(GUARD_RUN, rule)
               }
@@ -1222,14 +1326,15 @@ jobs:
               'curl[ \\t]+-fssl[ \\t]+https://(?:deb|rpm)\\.nodesource\\.com/setup_(?:\\d{1,2}|lts|current)\\.x[ \\t]*\\|[ \\t]*(?:sudo[ \\t]+(?:-e[ \\t]+)?)?bash[ \\t]+-',
             ]
             /**
-             * An installer as a whole statement: after a line's start (with a quote marker, a list marker, or a `$`, `PS ...>`
-             * or Dockerfile `RUN` prompt), a `;`, `&&`, `||`, a backtick or a code tag; and before the line's end, a `;`, `&&`,
-             * `||`, a `#`, a backtick or a closing code tag. Nothing piped in or out but its own `| bash` or `| iex`.
+             * An installer as a whole statement of a line, or of a code span read as a line: after the start (with a quote
+             * marker, a list marker, or a `$`, `PS ...>` or Dockerfile `RUN` prompt), a `;`, `&&` or `||`; and before the end,
+             * a `;`, `&&`, `||` or `#`. A backtick is never a boundary: in a shell it substitutes a command. Nothing piped in
+             * or out but its own `| bash` or `| iex`, and a backtick or `$(` in its prompt voids it (guardSetAside).
              */
             const GUARD_KNOWN_INSTALLS = new RegExp(
-              '(^|[;`]|&&|\\|\\||<(?:code|kbd|samp|tt|pre)\\b[^<>]*>)([ \\t]*(?:>[ \\t]*)*(?:(?:[-*+]|\\d{1,3}[.)])[ \\t]+)?(?:\\$[ \\t]+|ps[ \\t][^>\\n]*>[ \\t]*|run[ \\t]+)?)' +
+              '(^|;|&&|\\|\\|)([ \\t]*(?:>[ \\t]*)*(?:(?:[-*+]|\\d{1,3}[.)])[ \\t]+)?(?:\\$[ \\t]+|ps[ \\t][^>\\n]{0,200}>[ \\t]*|run[ \\t]+)?)' +
                 '(?:' + GUARD_INSTALLERS.join('|') + ')' +
-                '(?=[ \\t]*(?:$|[;`#]|&&|\\|\\||<\\/(?:code|kbd|samp|tt|pre)[ \\t]*>))',
+                '(?=[ \\t]*(?:$|;|&&|\\|\\||#))',
               'gim',
             )
             /** The files those installers fetch, by host and path, over https: a link to one is no lure. */
@@ -1244,8 +1349,8 @@ jobs:
               /^(?:deb|rpm)\.nodesource\.com\/setup_(?:\d{1,2}|lts|current)\.x$/,
             ]
 
-            /** A link: a URL with its scheme, or one GitHub links from `www.`. */
-            const GUARD_URL = /\b(?:https?:\/\/|www\.)[^\s<>"'`\])}|\\]+/gi
+            /** A link: a URL with its scheme, or one GitHub links from `www.`. A backslash is part of it, as a browser reads one. */
+            const GUARD_URL = /\b(?:https?:\/\/|www\.)[^\s<>"'`\])}|]+/gi
 
             // PowerShell: what fetches, and what runs a string as code.
             const GUARD_PS_FETCH = /\b(?:irm|iwr|invoke-restmethod|invoke-webrequest|restmethod|webrequest|curl(?:\.exe)?|wget(?:\.exe)?|start-bitstransfer|bitstransfer|downloadstring|downloadstringasync|downloaddata|downloadfile|downloadfileasync|openread|getstringasync|getbytearrayasync|webclient|httpclient|xmlhttp|serverxmlhttp|winhttprequest)\b|webrequest\]\s{0,2}::\s{0,2}create/
@@ -1266,6 +1371,11 @@ jobs:
             const GUARD_PIPE_FETCH = /\b(?:curl|wget|finger|irm|iwr|invoke-restmethod|invoke-webrequest)(?:\.exe)?\b/
             /** A shell, `source` or `.` reading a process substitution of a fetch: `bash <(curl ...)`. */
             const GUARD_PROCESS_SUB = /(?:^|[\s;&|(])(?:sh|bash|zsh|dash|ksh|ash|source|\.|python[0-9.]{0,4}|perl|ruby|node|php)\s{1,4}(?:-[a-z-]{1,20}\s{1,4}){0,4}<\(\s{0,3}(?:sudo\s{1,3})?(?:curl|wget)\b/
+            /** A command substitution of a fetch: by backticks (read before markup drops them), or by `$( )`. */
+            const GUARD_TICK_FETCH = /`\s*(?:sudo\s+)?(?:curl|wget)(?:\.exe)?\b/
+            const GUARD_DOLLAR_FETCH = /\$\(\s*(?:sudo\s+)?(?:curl|wget)(?:\.exe)?\b/
+            /** What runs a substitution's output as code when it is that command's argument: shells, interpreters, eval. */
+            const GUARD_SUB_RUNNERS = /^(?:sh|bash|zsh|dash|ksh|fish|ash|mksh|python[0-9.]{0,4}|py|pypy[0-9]{0,2}|node|nodejs|deno|bun|perl|ruby|php|pwsh|powershell|osascript|eval|exec|source|\.|iex|invoke-expression|cmd)$/
             /** A command substitution of a fetch, run: `sh -c "$(curl ...)"`, `eval "$(curl ...)"`, eval of a backtick fetch. */
             const GUARD_COMMAND_SUB = [
               /\b(?:eval|exec|source|(?:sh|bash|zsh|dash|ksh|fish|ash)\s{1,4}(?:-[a-z]{1,10}\s{1,4}){0,3}-[a-z]{0,5}c|python[0-9.]{0,4}\s{1,4}-c|perl\s{1,4}-e|ruby\s{1,4}-e|node\s{1,4}-e|osascript\s{1,4}-e)\s{0,4}["']?\s{0,3}\$\(\s{0,3}(?:sudo\s{1,3})?(?:curl|wget)\b/,
@@ -1477,38 +1587,108 @@ jobs:
               return segments.filter(segment => /[a-z]/i.test(segment))
             }
 
-            /** The links in the text: each one's host and path, lowercase, the path's escapes decoded, and whether it is https. */
+            /** `text` without the sentence punctuation at its end. */
+            function guardTrimEnd(text) {
+              let end = text.length
+              while (end > 0 && '.,;:!?*_~'.includes(text[end - 1])) end -= 1
+              return text.slice(0, end)
+            }
+
+            /** Percent-decoding, or the text as written where it isn't valid. */
+            function guardUnescape(text) {
+              try {
+                return decodeURIComponent(text)
+              } catch {
+                return text
+              }
+            }
+
+            /**
+             * The links in the text: each one's host and path as a browser resolves them (the WHATWG URL parser: dot
+             * segments, `%2e%2e` among them, resolved, a backslash read as a slash), lowercase, the path's escapes decoded;
+             * whether it is https; and `odd` when its path as written has a `.` or `..` segment (raw or decoded), an encoded
+             * slash or backslash, or a backslash, or a browser can't parse it: an odd link has no exception.
+             */
             function guardLinks(text) {
               const links = []
               for (const m of text.matchAll(GUARD_URL)) {
-                const https = /^https:\/\//i.test(m[0])
-                const rest = m[0].replace(/[.,;:!?*_~]+$/, '').replace(/^https?:\/\//i, '')
-                const cut = rest.search(/[/?#]/)
-                const host = (cut === -1 ? rest : rest.slice(0, cut)).toLowerCase().replace(/^[^@]*@/, '').replace(/:\d{0,5}$/, '').replace(/\.$/, '')
-                let path = cut === -1 ? '' : rest.slice(cut)
-                const end = path.search(/[?#]/)
-                if (end !== -1) path = path.slice(0, end)
+                const raw = guardTrimEnd(m[0])
+                const href = /^https?:\/\//i.test(raw) ? raw : 'https://' + raw
+                const rest = href.replace(/^https?:\/\//i, '')
+                const cut = rest.search(/[/\\?#]/)
+                let written = cut === -1 ? '' : rest.slice(cut)
+                const end = written.search(/[?#]/)
+                if (end !== -1) written = written.slice(0, end)
+                let odd = written.split('/').some(part => {
+                  const decoded = guardUnescape(part)
+                  return part === '.' || part === '..' || decoded === '.' || decoded === '..' || /%2f|%5c/i.test(part) || part.includes('\\') || decoded.includes('/') || decoded.includes('\\')
+                })
+                let host = (cut === -1 ? rest : rest.slice(0, cut)).toLowerCase().replace(/^[^@]*@/, '').replace(/:\d{0,5}$/, '').replace(/\.$/, '')
+                let path = written
                 try {
-                  path = decodeURIComponent(path)
+                  const url = new URL(href)
+                  host = url.hostname.toLowerCase().replace(/\.$/, '')
+                  path = url.pathname
                 } catch {
-                  // A path that isn't valid percent-encoding is read as written.
+                  odd = true
                 }
-                links.push({ host, path: path.toLowerCase(), https })
+                links.push({ host, path: guardUnescape(path).toLowerCase(), https: /^https:\/\//i.test(raw), odd })
               }
               return links
+            }
+
+            /** Official installers that are whole statements, set aside; one whose prompt holds a backtick or `$(` is kept. */
+            function guardSetAside(text) {
+              return text.replace(GUARD_KNOWN_INSTALLS, (whole, before, lead) => (lead.includes('`') || lead.includes('$(') ? whole : before + lead + ' '))
+            }
+
+            /**
+             * The text's code spans and fences: [where the content starts, where it ends, the backtick run's length]. A run of
+             * backticks closes at the next run of the same length.
+             */
+            function guardTickSpans(text) {
+              const spans = []
+              const ticks = new Map()
+              for (const m of text.matchAll(/`+/g)) {
+                const opened = ticks.get(m[0].length)
+                if (opened === undefined) ticks.set(m[0].length, m.index + m[0].length)
+                else {
+                  spans.push([opened, m.index, m[0].length])
+                  ticks.delete(m[0].length)
+                }
+              }
+              return spans.sort((a, b) => a[0] - b[0])
+            }
+
+            /**
+             * The text with official installers set aside: first in each inline code span on one line with no other backtick
+             * in it, read as a line of its own; then in each line.
+             */
+            function guardInstalls(text) {
+              let out = ''
+              let at = 0
+              for (const [from, to] of guardTickSpans(text)) {
+                const content = text.slice(from, to)
+                if (from < at || content.includes('`') || content.includes('\n')) continue
+                out += text.slice(at, from) + guardSetAside(content)
+                at = to
+              }
+              return guardSetAside(out + text.slice(at))
             }
 
             /**
              * The text a reader sees, before any reading of PowerShell: HTML comments dropped, then its links taken, every
              * official installer that is a whole statement set aside, the parts a reader may copy on their own taken, and
-             * the markup read.
+             * the markup read. `ticked` is the text before markup, for what only backticks show, and `shell` the content of
+             * each fence and multi-backtick span, where a backtick is the shell's own.
              */
             function guardPrepare(text) {
               let read = guardDropComments(guardMapChars(guardEntities(text.split('\r\n').join('\n')).normalize('NFKC')))
               const links = guardLinks(read)
-              read = read.replace(GUARD_KNOWN_INSTALLS, (whole, before, lead) => before + lead + ' ')
+              read = guardInstalls(read)
               const segments = guardSegments(read)
-              return { cased: guardMarkup(read), segments: segments.length > 0 ? guardMarkup(segments.join('\n')) : '', links }
+              const shell = guardTickSpans(read).filter(([, , length]) => length >= 2).map(([from, to]) => read.slice(from, to))
+              return { cased: guardMarkup(read), segments: segments.length > 0 ? guardMarkup(segments.join('\n')) : '', links, ticked: read, shell }
             }
 
             /** A character code as a quoted PowerShell literal, when it is printable ASCII; else null. */
@@ -1756,7 +1936,11 @@ jobs:
 
             /** A word as a program's name or an argument: quotes, brackets and sentence punctuation around it dropped. */
             function guardWord(word) {
-              return word.replace(/^["'([{]+/, '').replace(/["'.,;:!?)\]}]+$/, '')
+              let start = 0
+              let end = word.length
+              while (start < end && '"\'([{'.includes(word[start])) start += 1
+              while (end > start && '"\'.,;:!?)]}'.includes(word[end - 1])) end -= 1
+              return word.slice(start, end)
             }
 
             /** A word's file name: its folder and `.exe` dropped. */
@@ -1804,6 +1988,28 @@ jobs:
               return false
             }
 
+            /**
+             * A command substitution of a fetch (`fetch`) that runs: an argument of a shell, an interpreter or eval
+             * (`` bash`curl ...` ``, `` sh -c `curl ...` ``, `bash $(curl ...)`), or, when `inCommand`, the command itself
+             * (`$(curl ...)` at a statement's start, whose output runs as a command).
+             */
+            function guardSubstitutes(text, fetch, inCommand) {
+              for (const statement of guardStatements(text)) {
+                for (const part of statement.split('|')) {
+                  const at = part.search(fetch)
+                  if (at === -1) continue
+                  const words = part.slice(0, at).trim().split(/\s+/).map(guardWord).filter(word => word !== '')
+                  let i = 0
+                  while (i < words.length && /^(?:sudo|doas|env|nohup|command|time|nice)$/.test(guardBaseName(words[i]))) {
+                    i += 1
+                    while (i < words.length && (words[i].startsWith('-') || words[i].includes('='))) i += 1
+                  }
+                  if (i >= words.length ? inCommand : GUARD_SUB_RUNNERS.test(guardBaseName(words[i]))) return true
+                }
+              }
+              return false
+            }
+
             /** A fetch piped, within its statement, into something that runs what it reads. */
             function guardPipes(statements) {
               for (const statement of statements) {
@@ -1827,7 +2033,7 @@ jobs:
                 for (const later of parts.slice(first + 1)) {
                   if (!GUARD_WRITES_INPUT.test(later)) continue
                   writes = true
-                  names.push(...later.trim().split(/\s+/).slice(1).filter(word => !word.startsWith('-')))
+                  for (const word of later.trim().split(/\s+/).slice(1)) if (!word.startsWith('-')) names.push(word)
                 }
               }
               if (!writes) return null
@@ -1876,7 +2082,7 @@ jobs:
               if (psFetch && GUARD_PS_CALL.test(unit)) rules.push('powershell-fetch-call')
               if ((psFetch || shFetch) && guardPipes(split())) rules.push('pipe-to-shell')
               if (shFetch && GUARD_PROCESS_SUB.test(unit)) rules.push('process-substitution')
-              if (shFetch && GUARD_COMMAND_SUB.some(re => re.test(unit))) rules.push('command-substitution')
+              if (shFetch && (GUARD_COMMAND_SUB.some(re => re.test(unit)) || guardSubstitutes(unit, GUARD_DOLLAR_FETCH, true))) rules.push('command-substitution')
               if (GUARD_ONE_LINERS.some(([head, inline, runs, fetches]) => {
                 const at = unit.search(head)
                 return at !== -1 && inline.test(unit.slice(at)) && runs.test(unit) && fetches.test(unit)
@@ -1909,11 +2115,12 @@ jobs:
              * What a link is, as a download: null, or its kind and whether it is a program. A file attached on GitHub is a
              * download first, wherever its path points. In the owner's namespace only the owner's releases and its tag and
              * branch archives are the owner's: GitHub serves any commit of a fork, a pull request's head, and a commit's
-             * archive under the original repository's path, so those are files a stranger can place.
+             * archive under the original repository's path, so those are files a stranger can place. The path is the one a
+             * browser resolves, and an odd link (a dot segment, an encoded slash or backslash) gets no exception at all.
              */
             function guardDownload(link, owner, fileHosts) {
-              const { host, path, https } = link
-              if (https && GUARD_KNOWN_FILES.some(known => known.test(host + path))) return null
+              const { host, path, https, odd } = link
+              if (!odd && https && GUARD_KNOWN_FILES.some(known => known.test(host + path))) return null
               const parts = path.split('/').filter(part => part !== '')
               const onGithub = host === 'github.com' || host === 'www.github.com'
               const last = parts.length > 0 ? parts[parts.length - 1] : ''
@@ -1922,7 +2129,7 @@ jobs:
               const archive = dot !== -1 && GUARD_ARCHIVES.includes(last.slice(dot + 1))
               if (onGithub && parts[0] === 'user-attachments' && parts[1] === 'files') return { kind: 'attachment', program }
               if (onGithub && parts.length >= 4 && parts[2] === 'files' && /^\d+$/.test(parts[3])) return { kind: 'attachment', program }
-              if (owner !== '' && onGithub && parts[0] === owner && parts.length >= 5) {
+              if (!odd && owner !== '' && onGithub && parts[0] === owner && parts.length >= 5) {
                 if (parts[2] === 'releases' && parts[3] === 'download') return null
                 if (parts[2] === 'archive' && parts[3] === 'refs' && (parts[4] === 'tags' || parts[4] === 'heads')) return null
               }
@@ -1948,7 +2155,8 @@ jobs:
               }
               const owner = typeof options.owner === 'string' ? options.owner.toLowerCase() : ''
               const fileHosts = Array.isArray(options.fileHosts) ? options.fileHosts.map(host => String(host).toLowerCase()) : GUARD_FILE_HOSTS
-              const { cased, segments, links } = guardPrepare(text)
+              const { cased, segments, links, ticked, shell } = guardPrepare(text)
+              if (guardSubstitutes(ticked.toLowerCase(), GUARD_TICK_FETCH, false) || shell.some(part => guardSubstitutes(part.toLowerCase(), GUARD_TICK_FETCH, true))) add(GUARD_RUN, 'command-substitution')
               const body = segments === '' ? cased : cased + '\n' + segments
               const plain = body.toLowerCase()
               const views = [plain]
@@ -1958,7 +2166,7 @@ jobs:
               const allUnits = []
               for (const view of views) {
                 const units = guardUnits(view)
-                allUnits.push(...units)
+                for (const unit of units) allUnits.push(unit)
                 for (const unit of units) for (const rule of guardUnitRules(unit)) add(GUARD_RUN, rule)
                 for (const rule of guardFlowRules(units)) add(GUARD_RUN, rule)
               }

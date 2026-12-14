@@ -239,6 +239,31 @@ export const CHECKS = [
     }
   }],
 
+  ['the shapes that were slow, at 64 KB and at the largest text judged (262,144 characters), in time', () => {
+    for (const size of [65536, 262144]) {
+      const fill = piece => piece.repeat(Math.ceil(size / piece.length)).slice(0, size)
+      const ticks = (() => {
+        let k = 1
+        while ((k + 1) * (k + 2) <= size / 2) k += 1
+        const open = Array.from({ length: k }, (_, i) => '`'.repeat(i + 1)).join(' ')
+        const close = Array.from({ length: k }, (_, i) => '`'.repeat(k - i)).join(' ')
+        return (open + ' ' + 'curl x '.repeat(Math.floor(size / 7)) + ' ' + close).slice(0, size)
+      })()
+      const texts = [
+        'https://' + '.'.repeat(size - 10) + 'a', 'https://a' + '.'.repeat(size - 12) + 'a b', 'curl x | bash' + '.'.repeat(size - 13),
+        fill(';ps '), fill('`ps '), fill('&&ps '), 'ps ' + 'a'.repeat(size - 3), fill('\n1. $ '), ticks,
+        fill('```\nbash`curl x`\n'), fill('sh -c `curl x` '), fill('$(curl x) '), fill('bash $(curl x) '), fill('a/../'),
+        fill('https://x/%2e%2e/'), fill('`` a ``'), fill('[curl x](y) '), fill('**curl x | sh** '),
+      ]
+      for (const text of texts) {
+        const started = Date.now()
+        judge(text)
+        const ms = Date.now() - started
+        assert.ok(ms < 5000, `${size}: ${JSON.stringify(text.slice(0, 12))}...: ${ms} ms`)
+      }
+    }
+  }],
+
   ['the shipped files are printable ASCII with LF line ends', () => {
     const own = ['comment-guard.mjs', 'permission-test.mjs', 'embed.mjs', 'checks.mjs', 'rows.mjs', 'comment-guard.test.mjs', 'README.md', 'caller.yml'].map(name => join(HERE, name))
     for (const path of [...own, WORKFLOW, TEST_WORKFLOW]) plain(path, read(path))
