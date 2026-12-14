@@ -35,7 +35,7 @@ A line for a one-off key, with no profile:
 MSYS_NO_PATHCONV=1 node C:/path/to/.claude/plugins/cache/claude-code-self-tools/self-secret/0.2.1/tools/secret-run.mjs generic --prompt 'Paste a token that can set repository secrets' --check-url https://api.github.com/user --check-header 'Authorization: Bearer {value}' -- gh secret set DEPLOY_TOKEN
 ```
 
-`MSYS_NO_PATHCONV=1` is there on Windows so that Git Bash hands every word over as written; it would rewrite a word that starts with a slash as a Windows path.
+`MSYS_NO_PATHCONV=1` is there on Windows so that Git Bash hands every word over as written; it would rewrite a word that starts with a slash as a Windows path. Its check goes to `api.github.com`, so it runs only once that host is on your check hosts ([Where a check may send the value](#where-a-check-may-send-the-value)); until then it is refused, naming the host, before any form opens.
 
 ## What you do at the machine
 
