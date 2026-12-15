@@ -24,12 +24,10 @@ test("the hash the plugins check is the runner's own, and the runner is plain AS
 })
 
 /**
- * The module path line claude-slot.ps1 and claude-layout.ps1 keep this release, their pins unchanged
- * since 5b4f138: one path made of three, harmless in Windows PowerShell 5.1, which loads its core modules
- * from $PSHOME whatever the path. PSMODULEPATH_RESET is the fixed line; these two take it in a release that
- * re-vendors the coordinator.
+ * The module path line of claude-slot.ps1 and claude-layout.ps1: PSMODULEPATH_RESET, in Windows PowerShell 5.1 alone,
+ * as claude-launch.ps1 and a window's script set it. In PowerShell 7 it would load 5.1's copies of 7's own modules.
  */
-const KEPT_RESET = '$env:PSModulePath = @([Environment]::GetFolderPath("MyDocuments") + "\\WindowsPowerShell\\Modules", [Environment]::GetFolderPath("ProgramFiles") + "\\WindowsPowerShell\\Modules", [Environment]::GetFolderPath("System") + "\\WindowsPowerShell\\v1.0\\Modules") -join ";"'
+const EDITION_RESET = `if ($PSVersionTable.PSEdition -ne 'Core') { ${machine.PSMODULEPATH_RESET} }`
 
 /** Every check of the runner, each problem found. */
 function runnerProblems(text) {
@@ -71,7 +69,8 @@ function runnerProblems(text) {
   need(refusedAt > text.indexOf('function Get-Asked {') && refusedAt < text.indexOf('function Get-NewestLauncher'), 'the prompt file deleted when the tab refuses')
   const hashAt = text.indexOf("    if ($run.ContainsKey('PromptFile')) { Remove-Prompt $run.PromptFile }; return\n")
   need(hashAt > text.indexOf('if ($actual -cne $sha) {') && hashAt < text.indexOf('try { & $launcherPath @run }'), 'the prompt file deleted when the launcher has another hash')
-  need(text.indexOf(KEPT_RESET) > 0 && text.indexOf(KEPT_RESET) < text.indexOf('$me = Get-CimInstance'), 'PSModulePath reset at the top')
+  need(text.indexOf(EDITION_RESET) > 0 && text.indexOf(EDITION_RESET) < text.indexOf('$me = Get-CimInstance'), 'PSModulePath reset at the top, in Windows PowerShell alone')
+  need((code.match(/\$env:PSModulePath\s*=/g) ?? []).length === 1, 'no other PSModulePath line')
   need(!code.includes('Get-FileHash') && !/\bbash\b|\bmsys\b|\/proc\//i.test(code), 'no Get-FileHash, no bash')
   for (const flag of ['--permission-mode', '--dangerously-skip-permissions', 'bypassPermissions', '--allow-dangerously', 'acceptEdits']) need(!has(flag), `no ${flag}`)
   need(has('$slotId = \'{0}-{1}\' -f $PID, $me.CreationDate.ToFileTimeUtc()'), 'its id')
@@ -179,7 +178,8 @@ function runnerProblems(text) {
   need(has('if ($null -eq $why) { $why = Get-FloorWhy $isStart }'), 'a start record its floor and cap; a resume record the cap only')
   need(has('if ($null -eq $why) { $why = Get-FloorWhy $true }'), '-Start and -Resume, the floor and the cap')
   need(has('$DefaultMinFreeGb = 5') && has('$DefaultMaxSessions = 12'), 'the defaults')
-  need(has('if ($given.minFreeGb -is [int] -and $given.minFreeGb -ge 1 -and $given.minFreeGb -le 64)') && has('if ($given.maxSessions -is [int] -and $given.maxSessions -ge 1 -and $given.maxSessions -le 40)'), 'limits checked as readPlacement checks them')
+  need(has('if (Test-WholeIn $given.minFreeGb 1 64) {') && has('if (Test-WholeIn $given.maxSessions 1 40) {'), 'limits checked as readPlacement checks them')
+  need(has('function Test-WholeIn($value, $low, $high) { return (($value -is [int] -or $value -is [long]) -and $value -ge $low -and $value -le $high) }'), 'a whole number as either PowerShell reads one: Int32 in 5.1, Int64 in 7')
   need(has('if ($freeKb -lt ([long]$limits.minFreeGb * 1024 * 1024))') && has('if ($count -ge $limits.maxSessions)'), 'each compared')
 
   // Beacons.
@@ -250,6 +250,8 @@ for (const [name, from, to, expect] of [
   ['a start record without its claim check', "if ($null -eq $why -and -not (Test-Claim $id ('slot:' + $slotId))) {", 'if ($false) {', /names this slot/],
   ['the record deleted after it is judged', '    [IO.File]::Delete($recordPath)\n', '', /deleted before anything/],
   ['the left look removed from a resume record', 'if ($null -eq $why -and $leftArgs.Count -gt 0) {', 'if ($false) {', /left record's stat in both/],
+  ['#145: the module path reset in PowerShell 7 too', "if ($PSVersionTable.PSEdition -ne 'Core') { $env:PSModulePath = ", 'if ($true) { $env:PSModulePath = ', /in Windows PowerShell alone/],
+  ["#145: PowerShell 7's Int64 limits read as none", '($value -is [int] -or $value -is [long])', '($value -is [int])', /Int32 in 5.1, Int64 in 7/],
   ['Get-FileHash used', '$me = Get-CimInstance', '$x = Get-FileHash $PSCommandPath; $me = Get-CimInstance', /Get-FileHash/],
   ['a bash call added', '$me = Get-CimInstance', 'bash -c true; $me = Get-CimInstance', /no bash/],
   ['claude started by the runner itself', 'try { & $launcherPath @run }', 'try { & $exe --resume $run.Resume }', /no claude itself|through claude-launch/],

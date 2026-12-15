@@ -6,6 +6,11 @@
 #
 #   powershell.exe -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File "%LOCALAPPDATA%\claude-self-tools\claude-slot.ps1" -Idle
 #
+# or the same line with PowerShell 7 at its standard path, "%ProgramFiles%\PowerShell\7\pwsh.exe", in place of
+# powershell.exe: the plugins use a slot in either, and in no other pwsh.exe. The tabs a launch or the layout script
+# opens run in PowerShell 7 there when its Group Policy execution policy runs an unsigned script file, else in Windows
+# PowerShell 5.1.
+#
 # -Idle starts in the waiting loop: Enter starts a session here, so opening the tab starts nothing.
 # Without -Idle, it starts claude at once. -ExecutionPolicy RemoteSigned lets this unsigned local script
 # run where the policy is Restricted, Windows' default; claude-launch.ps1 clears it again before claude
@@ -84,7 +89,10 @@ param([switch]$Idle, [string]$Start, [string]$Name, [string]$Resume, [string]$Wa
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$env:PSModulePath = @([Environment]::GetFolderPath("MyDocuments") + "\WindowsPowerShell\Modules", [Environment]::GetFolderPath("ProgramFiles") + "\WindowsPowerShell\Modules", [Environment]::GetFolderPath("System") + "\WindowsPowerShell\v1.0\Modules") -join ";"
+# Windows PowerShell 5.1's own module folders, in 5.1 alone (PSMODULEPATH_RESET in the plugins' machine code): in a
+# tab whose environment puts PowerShell 7's first, 5.1 loads 7's modules and loses cmdlets; in 7 they would load
+# 5.1's copies of 7's own modules.
+if ($PSVersionTable.PSEdition -ne 'Core') { $env:PSModulePath = @(([Environment]::GetFolderPath("MyDocuments") + "\WindowsPowerShell\Modules"), ([Environment]::GetFolderPath("ProgramFiles") + "\WindowsPowerShell\Modules"), ([Environment]::GetFolderPath("System") + "\WindowsPowerShell\v1.0\Modules")) -join ";" }
 
 $SessionId = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z'
 $AreaName = '^[a-z0-9][a-z0-9-]{0,39}\z'
@@ -301,15 +309,17 @@ function Get-Cli($p) {
 }
 
 # The limits this runner holds a start to: placement.json's, each value checked as readPlacement checks
-# it; absent, or not of its shape, the default.
+# it; absent, or not of its shape, the default. A whole number as ConvertFrom-Json gives one: Int32 in Windows
+# PowerShell 5.1, Int64 in PowerShell 7.
+function Test-WholeIn($value, $low, $high) { return (($value -is [int] -or $value -is [long]) -and $value -ge $low -and $value -le $high) }
 function Get-Limits {
   $limits = @{ minFreeGb = $DefaultMinFreeGb; maxSessions = $DefaultMaxSessions }
   try {
     if (Test-Path -LiteralPath $placementPath -PathType Leaf) {
       $doc = [IO.File]::ReadAllText($placementPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
       $given = $doc.limits
-      if ($given.minFreeGb -is [int] -and $given.minFreeGb -ge 1 -and $given.minFreeGb -le 64) { $limits.minFreeGb = $given.minFreeGb }
-      if ($given.maxSessions -is [int] -and $given.maxSessions -ge 1 -and $given.maxSessions -le 40) { $limits.maxSessions = $given.maxSessions }
+      if (Test-WholeIn $given.minFreeGb 1 64) { $limits.minFreeGb = [int]$given.minFreeGb }
+      if (Test-WholeIn $given.maxSessions 1 40) { $limits.maxSessions = [int]$given.maxSessions }
     }
   } catch { }
   return $limits

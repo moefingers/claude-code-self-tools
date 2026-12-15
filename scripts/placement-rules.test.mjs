@@ -79,7 +79,18 @@ const scriptsOf = m => ({
   named: m.launchScriptText(launchInput({ where: { window: { name: 'claude-overflow', pos: [1920, 0], size: [140, 60] } } })),
   plain: m.launchScriptText(launchInput({ claim: `launch:${FRESH}` })),
 })
-const wtLineOf = script => /^\s*\$wtLine = '(.*)'\r?$/m.exec(script)?.[1]?.split("''").join("'")
+/** PowerShell 7 at its standard path, as the interpreter rule finds it on a machine whose Program Files is C:\Program Files. */
+const PWSH = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'
+/**
+ * A tab's line as its launch script builds it (machine.wtTabLines): the head, the PowerShell the interpreter rule chose
+ * (`shell`: Windows PowerShell, or PowerShell 7 when the rule takes it) as one wt argument, then the tail.
+ */
+const wtLineOf = (script, shell = POWERSHELL) => {
+  const built = /^\s*\$wtLine = '((?:[^']|'')*)' \+ ' ' \+ \$wtShell \+ ' ' \+ '((?:[^']|'')*)'\r?$/m.exec(script)
+  if (built === null) return undefined
+  const text = literal => literal.split("''").join("'")
+  return `${text(built[1])} ${/\s/.test(shell) ? `"${shell}"` : shell} ${text(built[2])}`
+}
 
 /** Where the window's own script sits in a launch script: its single-quoted literal's first character and its closing quote. */
 function innerAt(script) {
@@ -972,9 +983,15 @@ const CHECKS = {
     assert.ok(s.includes("if ($defer -is [int] -and $defer -eq 1) { $key.Dispose(); $key = $null; $key = $root.OpenSubKey('Software\\Policies\\Microsoft\\Windows\\PowerShell') }"), "PowerShell 7's key defers to Windows PowerShell's")
     assert.ok(s.includes("} catch { $policy = 'Undefined' } finally {"), 'a read that fails is Undefined, never refused on')
     const auto = m.launchScriptText(launchInput({ claim: `launch:${FRESH}`, where: 'auto' }))
-    assert.ok(auto.includes("\r\nif ($transport -eq 'window') {\r\n  try { $pwsh = "), "'auto' reads it only when it goes to the window")
-    assert.ok(scriptsOf(m).named.includes('\r\nif ($null -ne $slotFallback) {\r\n  try { $pwsh = '), 'a named window reads it only when it falls back to the plain one')
+    assert.ok(auto.includes("\r\nif ($transport -eq 'window') {\r\n  $pwshPolicy = $null\r\n"), "'auto' reads it only when it goes to the window")
+    assert.ok(auto.includes("\r\nif ($transport -eq 'window') {\r\n  if (-not $pwshOk) { $windowsPolicy = "), "'auto' refuses for it only when it goes to the window")
+    // A named window chooses its PowerShell whichever way it opens (its tab runs in it too), and refuses only for its plain fallback.
+    assert.ok(!scriptsOf(m).named.includes('\r\nif ($null -ne $slotFallback) {\r\n  $pwshPolicy = $null'), "a named window's choice is not held to its fallback")
+    assert.ok(scriptsOf(m).named.includes('\r\nif ($null -ne $slotFallback) {\r\n  if (-not $pwshOk) { $windowsPolicy = '), 'a named window refuses for it only when it falls back to the plain one')
     for (const [name, script] of Object.entries(scriptsOf(m)).filter(([name]) => name.startsWith('slot') || name.startsWith('tab'))) assert.ok(!script.includes("Refuse 'policy'"), `${name} opens no window and is never refused for it`)
+    // A tab reads PowerShell 7's own policy for its PowerShell; a slot's record reads none.
+    for (const name of ['tabStart', 'tabResume']) assert.ok(scriptsOf(m)[name].includes("if ($pwshOk) { $pwshPolicy = Read-GroupPolicy 'Software\\Policies\\Microsoft\\PowerShellCore' $true;"), `${name} reads PowerShell 7's policy`)
+    for (const name of ['slotStart', 'slotResume']) assert.ok(!scriptsOf(m)[name].includes('Read-GroupPolicy'), `${name} reads none`)
   },
   windowSignal(m) {
     // WF-M-1: the window's start signal, which nothing but the window can give: an event created for this launch
@@ -1227,8 +1244,9 @@ const CHECKS = {
     assert.ok(p.includes(`$promptText = '${PROMPT.split("'").join("''")}'`), 'the text as a single-quoted literal on standard input')
     // Created new (CreateNew), as the window's file is: never over a file already there, which is no file of this run's.
     const wrote = p.indexOf('$promptStream = [IO.File]::Open($promptFile, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None); $promptMade = $promptFile')
-    const checked = p.indexOf('$promptRead = Read-Prompt $promptFile $true')
-    assert.ok(wrote > 0 && wrote < checked && checked < p.indexOf('function New-Claim('), 'written, then read back as Windows PowerShell hands it on, before the claim')
+    const checked = p.indexOf('$promptRead = Read-Prompt $promptFile (-not $pwshOk)')
+    assert.ok(wrote > 0 && wrote < checked && checked < p.indexOf('function New-Claim('), "written, then read back as the tab's PowerShell hands it on, before the claim")
+    assert.ok(p.indexOf('if ($pwshOk) { $windowShell = $pwsh }') < checked, 'its PowerShell chosen first')
     assert.ok(p.includes('  if ($null -ne $promptMade) { try { [IO.File]::Delete($promptMade) } catch { } }'), 'a refusal deletes the file it wrote')
     assert.ok(p.includes("[IO.Path]::GetFileName($staleFile) -cmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.txt\\z'"), 'old prompt files swept, by their shape')
     assert.ok(!s.includes('$promptText') && !s.includes('$promptMade'), 'no prompt: none of it')
@@ -1571,7 +1589,7 @@ const FAULTS = [
   ['#91: the wait for the place past the deadline', 'tabPlace', '[math]::Max(0, ${v.deadline} - ${PLACE_DEADLINE_MARGIN_MS} - [DateTimeOffset]', '[math]::Max(0, ${v.deadline} - [DateTimeOffset]'],
   ['#91: a joining tab told to place its window', 'tabPlace', 'run: tabRun(tab.rect) })', 'run: tabRun(tab.rect ?? [0, 0, 800, 600]) })'],
   ['#91: a prompt on the tab\'s line', 'tabPlace', "...(r.prompt === true ? ['-Prompt'] : [])", "...(r.prompt === true ? ['-Prompt', 'x'] : [])"],
-  ['#91: a prompt read as 7 reads it, not 5.1', 'tabPlace', "'$promptRead = Read-Prompt $promptFile $true',", "'$promptRead = Read-Prompt $promptFile $false',"],
+  ["#91: a tab's prompt read as 7 reads it, whatever its PowerShell", 'tabPlace', "'$promptRead = Read-Prompt $promptFile (-not $pwshOk)',\n          \"if ($null -ne $promptRead.why) { Refuse 'prompt' ($tool + ': the first prompt ' + $promptRead.why) }\",", "'$promptRead = Read-Prompt $promptFile $false',\n          \"if ($null -ne $promptRead.why) { Refuse 'prompt' ($tool + ': the first prompt ' + $promptRead.why) }\","],
   ['#91: a refusal leaving the prompt file', 'tabPlace', "['  if ($null -ne $promptMade) { try { [IO.File]::Delete($promptMade) } catch { } }']", '[]'],
   ['#91: a prompt to a plain window as text', 'tabPlace', "if (typeof where !== 'object' || !('tab' in where)) throw new Error(\"a first prompt's text", "if (false) throw new Error(\"a first prompt's text"],
   ['#91: a slash command let through as a prompt', 'tabPlace', "if (lead.startsWith('/') || lead.startsWith('!')) return", "if (lead.startsWith('!')) return"],

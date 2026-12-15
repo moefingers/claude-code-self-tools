@@ -45,6 +45,8 @@ import {
   type TreeState,
   SLOT_NOT_RECOGNISED,
   SLOT_SCRIPT_SHA256,
+  SLOT_SHELL,
+  PWSH_RULE,
   safePoint,
   checkPaneTicket,
   PANE_TICKET_MS,
@@ -1133,7 +1135,28 @@ describe('the scripts, as text', () => {
       expect(script).toContain(seen)
     }
     expect(probe).toContain('if ($slotSeen) { $result["slotSeen"] = $true }')
-    expect(restart).toContain('if ($slotSeen) { $slotFallback = "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, powershell.exe -File with the script" + [char]39 + "s absolute path), so it is no slot" }')
+    expect(restart).toContain('if ($slotSeen) { $slotFallback = "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, or PowerShell 7 at its standard path, with -File and the script" + [char]39 + "s absolute path), so it is no slot" }')
+  })
+
+  test('#145: a slot runner counts in Windows PowerShell, or in PowerShell 7 at its standard path alone, by the path Windows gives the process; the probe and the launch read PowerShell 7 once, before the slot look', () => {
+    // The rows: which parent is a slot runner (Test-SlotShell), as fixed text; scripts/tab-shell.test.mjs runs them in PowerShell.
+    expect(SLOT_SHELL).toEqual([
+      '$slotPwsh = $null',
+      'if ($pwshOk) { $slotPwsh = $pwsh }',
+      'function Test-SlotShell($p) { return ($p.Name -eq "powershell.exe" -or ($p.Name -eq "pwsh.exe" -and $null -ne $slotPwsh -and "$($p.ExecutablePath)" -ieq $slotPwsh)) }',
+    ])
+    for (const [name, script] of [
+      ['the probe', probe],
+      ['the restart', restart],
+    ] as const) {
+      const lines = script.split('\r\n')
+      const rule = lines.indexOf(PWSH_RULE[0] ?? '')
+      const shell = lines.indexOf(SLOT_SHELL[2] ?? '')
+      const look = lines.findIndex(line => line.startsWith('if ($null -ne $session -and $null -ne $up -and (Test-SlotShell $up) -and "$($up.CommandLine)" -match "-File'))
+      expect([name, rule > 0, shell > rule, look > shell, lines.filter(line => line === PWSH_RULE[0]).length]).toEqual([name, true, true, true, 1])
+      // The process table carries the path Windows gives each process.
+      expect([name, lines.some(line => line.startsWith('foreach ($p in (Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, Name, CreationDate, CommandLine, ExecutablePath'))]).toEqual([name, true])
+    }
   })
 
   test('the restart launch says why it passed over a slot runner, on a line of its own after the claim', () => {

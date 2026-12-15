@@ -6,7 +6,8 @@
 // WRAPPER_SCRIPT_TEXT (right after wrapperScriptPath), so a change to the wrapper is a change to the
 // launcher too. It writes PLACE_CS into the slot runner's `$PlaceCs` line (#91), imported from the machine code. It
 // pins the slot runner too: its SHA-256 into claude-layout.ps1's `$SlotSha`, and
-// into SLOT_SCRIPT_SHA256; then the layout script's own into LAYOUT_SCRIPT_SHA256. Run after any edit to
+// into SLOT_SCRIPT_SHA256; it writes the interpreter rule (READ_GROUP_POLICY, WINDOW_SHELL_RULE) into the layout
+// script between its marker lines; then the layout script's own SHA-256 into LAYOUT_SCRIPT_SHA256. Run after any edit to
 // one of the four, with claude-launch's version line one higher if it changed (an edit to the wrapper
 // changes it), then `node scripts/sync-shared.mjs`; scripts/claude-launch.test.mjs and
 // scripts/slot-runner.test.mjs hold them equal.
@@ -93,7 +94,13 @@ const layoutFile = join(SLOT_FOLDER, 'claude-layout.ps1')
 const layoutLine = /^\$SlotSha = '[^']*'$/m
 const oldLayout = plain('claude-layout.ps1', readFileSync(layoutFile, 'utf8'))
 if (!layoutLine.test(oldLayout)) throw new Error('claude-layout.ps1 has no $SlotSha line')
-const layout = oldLayout.replace(layoutLine, () => `$SlotSha = '${slotSha}'`)
+// The layout's tabs take the launch's interpreter rule, line for line (READ_GROUP_POLICY, WINDOW_SHELL_RULE), between
+// its two marker lines: written here from the machine code before the layout's hash is taken, never by hand.
+const { READ_GROUP_POLICY, WINDOW_SHELL_RULE } = await import(pathToFileURL(file).href)
+const ruleBlock = /^# The interpreter rule begins\.\n(?:.*\n)*?# The interpreter rule ends\.$/m
+if (!ruleBlock.test(oldLayout)) throw new Error('claude-layout.ps1 has no interpreter rule block')
+const rule = plain('the interpreter rule', [...READ_GROUP_POLICY, ...WINDOW_SHELL_RULE].join('\n'))
+const layout = oldLayout.replace(layoutLine, () => `$SlotSha = '${slotSha}'`).replace(ruleBlock, () => `# The interpreter rule begins.\n${rule}\n# The interpreter rule ends.`)
 writeFileSync(layoutFile, layout)
 const layoutSha = sha256(layout)
 

@@ -42,8 +42,8 @@
 //   <name> when the launch turns Remote Control on (at any place: the window hands it to
 //   claude-launch.ps1, a slot's record and a tab's line to the slot runner, which hands it on, and the
 //   claude wrapper's ticket to the wrapper's own resume); and, when a plain window's launch asks, a
-//   first prompt read from a file; never a permission flag, and never --name beside --resume. A window runs in PowerShell 7 when it is at its standard path (PWSH_PATH) and no
-//   Group Policy execution policy stops its file, else in Windows PowerShell, and runs claude through
+//   first prompt read from a file; never a permission flag, and never --name beside --resume. A window, and a tab's slot runner, runs in PowerShell 7 when it is at its standard path (PWSH_PATH) and no
+//   Group Policy execution policy stops its file, else in Windows PowerShell (WINDOW_SHELL_RULE); a window runs claude through
 //   the claude wrapper's verified copy (WRAPPER_SCRIPT_TEXT, wrapperScriptPath, claude-launch.ps1
 //   -Wrapper), so the session's later moves come back in that window.
 // - Remote Control at a move (readRemoteControl, remoteTitle, remoteAtMove): a restart or a switch turns it
@@ -595,13 +595,13 @@ export const REGISTRY_VERSION_MARKERS = ['v', 'schema', 'schemaVersion', 'format
 export const LAUNCH_LINE_TRUSTED_AFTER_MS = 60_000
 
 /** The SHA-256 of plugins/self-switch/slot/claude-slot.ps1, as it is committed. */
-export const SLOT_SCRIPT_SHA256 = '752d2b07f53b1a361f4d4c9892abc4a916f0db714d5015369ef4a23e5c7b0744'
+export const SLOT_SCRIPT_SHA256 = '8a1717863a6a7e073a1cab90f801dd0fc2846456e5e87a3fc39c0140b6efd824'
 
 /**
  * The SHA-256 of plugins/self-switch/slot/claude-layout.ps1, as it is committed: a release pin, tested and
  * printed in the README for the person to compare. Nothing runs that script but the person, by hand.
  */
-export const LAYOUT_SCRIPT_SHA256 = '99d0f931327123ae685d31de59b7e8a630c1471105c0f071c1aae9b38aa146c3'
+export const LAYOUT_SCRIPT_SHA256 = '95af0eb3818904d03cdb1397a97e5a563dcc26ce1f78237369a37f7f209781f7'
 
 /**
  * The input check of a launch of another process (PM2), so its new window never opens under someone typing: the whole
@@ -1464,8 +1464,9 @@ export const WRAPPER_SCRIPT_TEXT = [
 
 /**
  * PowerShell 7 by its standard install path, `%ProgramFiles%\PowerShell\7\pwsh.exe`, as powershellPath
- * names Windows PowerShell: a drive, one plain folder, the fixed rest. A launch's window runs in it when
- * it is there, else in Windows PowerShell 5.1 (the window's interpreter rule).
+ * names Windows PowerShell: a drive, one plain folder, the fixed rest. A launch's window and tab run in it
+ * when it is there and allowed, else in Windows PowerShell 5.1 (the interpreter rule, WINDOW_SHELL_RULE);
+ * a slot runner counts in it there alone (SLOT_SHELL).
  */
 export const PWSH_PATH = /^[A-Za-z]:\\[A-Za-z0-9_ -]{1,64}\\PowerShell\\7\\pwsh\.exe$/
 
@@ -1473,16 +1474,39 @@ export const PWSH_PATH = /^[A-Za-z]:\\[A-Za-z0-9_ -]{1,64}\\PowerShell\\7\\pwsh\
 export const pwshPath = (programFiles: string): string => `${programFiles.replace(/\\+$/, '')}\\PowerShell\\7\\pwsh.exe`
 
 /**
+ * Whether PowerShell 7 is at its standard path: `$pwshOk`, with its path in `$pwsh`. Its standard path under the
+ * Program Files folder as Windows names it (never the ProgramFiles variable, which a process can set to anything), of
+ * PWSH_PATH's shape, there, and a program of version 7 or later. The interpreter rule (WINDOW_SHELL_RULE) adds its
+ * Group Policy; the slot look (SLOT_SHELL) takes it as it is. A script runs it once.
+ */
+export const PWSH_RULE = [
+  String.raw`try { $pwsh = [Environment]::GetFolderPath('ProgramFiles').TrimEnd([char]92) + '\PowerShell\7\pwsh.exe' } catch { $pwsh = $null }`,
+  `$pwshOk = $null -ne $pwsh -and $pwsh -cmatch '${PWSH_PATH.source.replace(/\$$/, '\\z')}' -and (Test-Path -LiteralPath $pwsh -PathType Leaf)`,
+  'if ($pwshOk) { try { $pwshOk = [Diagnostics.FileVersionInfo]::GetVersionInfo($pwsh).FileMajorPart -ge 7 } catch { $pwshOk = $false } }',
+]
+
+/**
+ * The PowerShell a slot runner runs in (Test-SlotShell): Windows PowerShell (powershell.exe, by its name), or
+ * PowerShell 7 at its standard path (`$slotPwsh`: PWSH_RULE's path when it passes; its Group Policy is not read, since a
+ * runner already running has passed it), by the path Windows gives the process (ExecutablePath), compared whole,
+ * ignoring case. A pwsh.exe anywhere else (the Store's, scoop's, a preview) runs no slot this code uses. Needs
+ * PWSH_RULE's `$pwsh` and `$pwshOk` just before, and ExecutablePath in the process table.
+ */
+export const SLOT_SHELL = [
+  '$slotPwsh = $null',
+  'if ($pwshOk) { $slotPwsh = $pwsh }',
+  'function Test-SlotShell($p) { return ($p.Name -eq "powershell.exe" -or ($p.Name -eq "pwsh.exe" -and $null -ne $slotPwsh -and "$($p.ExecutablePath)" -ieq $slotPwsh)) }',
+]
+
+/**
  * The first line of every generated script: $env:PSModulePath set to Windows PowerShell 5.1's own
  * module folders (the user's, Program Files', System32's). In a Windows Terminal tab whose environment
  * puts PowerShell 7's folders first, 5.1 loads 7's modules and loses cmdlets (Get-FileHash, live-checks
  * bug 2). Double quotes only, and no variable in them: the line goes inside a single-quoted string too.
  * Each element in parentheses: PowerShell's comma binds tighter than +, so without them the three made
- * one path (a test holds it to three). The window's script, which PowerShell 7 may run, sets it only in
- * Windows PowerShell, as claude-launch.ps1 does: in 7 it would load 5.1's copies of 7's own modules through
- * a hidden Windows PowerShell. claude-slot.ps1 and claude-layout.ps1 keep their one-path line, and their
- * pins, until a release that re-vendors the coordinator: harmless in 5.1, which loads its core modules from
- * $PSHOME whatever the path.
+ * one path (a test holds it to three). The window's script, claude-slot.ps1 and claude-layout.ps1, which
+ * PowerShell 7 may run, set it only in Windows PowerShell, as claude-launch.ps1 does: in 7 it would load
+ * 5.1's copies of 7's own modules through a hidden Windows PowerShell.
  */
 export const PSMODULEPATH_RESET =
   '$env:PSModulePath = @(([Environment]::GetFolderPath("MyDocuments") + "\\WindowsPowerShell\\Modules"), ([Environment]::GetFolderPath("ProgramFiles") + "\\WindowsPowerShell\\Modules"), ([Environment]::GetFolderPath("System") + "\\WindowsPowerShell\\v1.0\\Modules")) -join ";"'
@@ -1592,21 +1616,22 @@ const GET_CREATED = ['function Get-Created($p) { if ($null -eq $p.CreationDate) 
 
 /**
  * The slot runner this session's claude.exe runs under, when its parent is one: `$up` is that parent
- * (from the walk), and it counts only when it is Windows PowerShell running `-File ...\claude-slot.ps1`.
+ * (from the walk), and it counts only when it is Windows PowerShell, or PowerShell 7 at its standard path
+ * (Test-SlotShell, SLOT_SHELL), running `-File ...\claude-slot.ps1`.
  * Sets `$slot` (pid, created, id = `<pid>-<created>`, path, sha256, and hashError when it couldn't be
  * hashed; created and id strings) and `$slotOk` (its script has the shipped hash). The hash is .NET's,
  * never Get-FileHash: in a Windows Terminal tab whose PSModulePath puts PowerShell 7's folders first,
  * Windows PowerShell 5.1 loads 7's Utility module, which has no Get-FileHash. A file over 64 KB isn't
  * read: it is no slot runner, and its hash error says so. `$slotSeen`: the parent runs claude-slot.ps1
- * some other way (pwsh.exe, -f, a path the match doesn't take), so it is no slot this code uses, and the
- * fallback says so.
+ * some other way (a pwsh.exe elsewhere than its standard path, -f, a path the match doesn't take), so it is
+ * no slot this code uses, and the fallback says so. Needs SLOT_SHELL.
  */
 const FIND_SLOT = [
   '$slot = $null',
   '$slotOk = $false',
   '$slotStale = $false',
   '$slotSeen = $false',
-  String.raw`if ($null -ne $session -and $null -ne $up -and $up.Name -eq "powershell.exe" -and "$($up.CommandLine)" -match "-File\s+(\x22?)(?<path>[A-Za-z]:\\[^\x22]*?\\claude-slot\.ps1)\1(\s|\z)") {`,
+  String.raw`if ($null -ne $session -and $null -ne $up -and (Test-SlotShell $up) -and "$($up.CommandLine)" -match "-File\s+(\x22?)(?<path>[A-Za-z]:\\[^\x22]*?\\claude-slot\.ps1)\1(\s|\z)") {`,
   '  $slotPath = $Matches["path"]',
   '  $slotHash = $null',
   '  $slotHashError = $null',
@@ -2132,11 +2157,11 @@ const GET_BEACON = [
 ]
 
 /**
- * Every slot runner on the machine: each powershell.exe whose command line runs `-File <absolute>\claude-slot.ps1`
- * (its path stays here, read to be hashed, one .NET SHA-256 per distinct path), with its id, the claude.exe
- * it runs now, and its beacon, read only for a runner found running, by its own pid and creation time, so
- * a closed tab's beacon is never read. `$slotsOut`. Needs `$table`, `$state`, Get-Created, Get-Parent,
- * Get-Sha256 and Get-Beacon.
+ * Every slot runner on the machine: each powershell.exe, or pwsh.exe at its standard path (Test-SlotShell), whose
+ * command line runs `-File <absolute>\claude-slot.ps1` (its path stays here, read to be hashed, one .NET SHA-256 per
+ * distinct path), with its id, the claude.exe it runs now, and its beacon, read only for a runner found running, by
+ * its own pid and creation time, so a closed tab's beacon is never read. `$slotsOut`. Needs `$table`, `$state`,
+ * Get-Created, Get-Parent, Get-Sha256, Get-Beacon and SLOT_SHELL.
  */
 const READ_SLOTS = [
   '$slotsOut = New-Object System.Collections.ArrayList',
@@ -2144,7 +2169,7 @@ const READ_SLOTS = [
   '$childOf = @{}',
   'foreach ($p in @($table.Values)) { if ($p.Name -eq "claude.exe") { $above = Get-Parent $p; if ($null -ne $above) { $childOf[[int]$above.ProcessId] = [long]$p.ProcessId } } }',
   'foreach ($p in @($table.Values)) {',
-  String.raw`  if ($p.Name -ne "powershell.exe" -or "$($p.CommandLine)" -notmatch "-File\s+(\x22?)(?<path>[A-Za-z]:\\[^\x22]*?\\claude-slot\.ps1)\1(\s|\z)") { continue }`,
+  String.raw`  if (-not (Test-SlotShell $p) -or "$($p.CommandLine)" -notmatch "-File\s+(\x22?)(?<path>[A-Za-z]:\\[^\x22]*?\\claude-slot\.ps1)\1(\s|\z)") { continue }`,
   '  $slotPath = $Matches["path"]',
   '  if (-not $hashes.ContainsKey($slotPath)) { $slotHash = $null; try { $slotHash = Get-Sha256 $slotPath } catch { $slotHash = $null }; $hashes[$slotPath] = $slotHash }',
   '  $runnerCreated = Get-Created $p',
@@ -2419,6 +2444,8 @@ export function probeScript(input: ProbeInput): string {
     '  }',
     '}',
     ...READ_SHELL_AGAIN,
+    ...PWSH_RULE,
+    ...SLOT_SHELL,
     ...FIND_SLOT,
     // Each process: its id, parent, creation time, name, class, whether it is a Claude Code command
     // (Get-Cli), and which asked-about ids its command line names after --resume, -r or --session-id.
@@ -3752,7 +3779,7 @@ export type Transport =
 
 /** Why a parent that runs claude-slot.ps1 some other way isn't used as a slot. */
 export const SLOT_NOT_RECOGNISED =
-  "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, powershell.exe -File with the script's absolute path), so it is no slot"
+  "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, or PowerShell 7 at its standard path, with -File and the script's absolute path), so it is no slot"
 
 /** Why a slot runner found under this session isn't used, as the leaving row and the toast say it. */
 export const SLOT_NOT_LIVE = "this pane's slot runner doesn't say it reads records at the shipped hash: it was left with Ctrl+C, or it runs an older copy (restart the pane)"
@@ -4164,7 +4191,8 @@ export const paneAfter = (legs: readonly LaunchWhere[], n: number): boolean => l
  * script file under Windows PowerShell (`policy`): the next place that is this tab's ticket, alone. The claude
  * wrapper there runs claude.exe itself (`& $exe --resume`) inside the PowerShell already running, never a
  * script file. Every other place runs one by its path under Windows PowerShell, which the same policy stops:
- * a window, plain or named (its own script by -File); a tab (wt runs `powershell.exe -File claude-slot.ps1`);
+ * a window, plain or named (its own script by -File); a tab (wt runs `powershell.exe -File claude-slot.ps1`, when
+ * PowerShell 7 isn't there or allowed);
  * a slot's record (its runner runs `& $launcherPath`, claude-launch.ps1); and 'auto' (this pane's slot or a
  * window). Any other refusal stands.
  */
@@ -4446,17 +4474,6 @@ export const PROMPT_CHECK = [
   '}',
 ]
 
-/**
- * Whether a launch's window can run in PowerShell 7: `$pwshOk`, with its path in `$pwsh`. Its standard path under the
- * Program Files folder as Windows names it (never the ProgramFiles variable, which a process can set to anything), of
- * PWSH_PATH's shape, there, and a program of version 7 or later.
- */
-const PWSH_RULE = [
-  String.raw`try { $pwsh = [Environment]::GetFolderPath('ProgramFiles').TrimEnd([char]92) + '\PowerShell\7\pwsh.exe' } catch { $pwsh = $null }`,
-  `$pwshOk = $null -ne $pwsh -and $pwsh -cmatch '${PWSH_PATH.source.replace(/\$$/, '\\z')}' -and (Test-Path -LiteralPath $pwsh -PathType Leaf)`,
-  'if ($pwshOk) { try { $pwshOk = [Diagnostics.FileVersionInfo]::GetVersionInfo($pwsh).FileMajorPart -ge 7 } catch { $pwshOk = $false } }',
-]
-
 /** claude-launch.ps1's exit code for a first prompt it refused (PROMPT_CHECK, or its path's shape), with `$ClaudeLaunchPromptRefused` saying why in the same process: never the last look's 2. */
 export const PROMPT_REFUSED_EXIT = 4
 
@@ -4570,14 +4587,30 @@ export function placeArgument(rect: PixelRect): string {
  * The one string wt.exe is given for a tab (Start-Process's -ArgumentList, which joins an array with
  * spaces and quotes nothing): the window by name, its place when it isn't there yet (`-M`, maximized, then
  * `--pos` and `--size`: wt ignores all three for a window that is there already, #5's table), `nt` with the
- * title and the folder, `--`, then Windows PowerShell by its known path running the slot script from its one
- * place, and what the tab is opened to do, each value pattern-checked, with the launcher it runs by this
- * release's pin. Nothing else: no prompt, no assignment, no permission flag. `-M` is `--maximized`, "Launches
- * the terminal maximized" (https://learn.microsoft.com/en-us/windows/terminal/command-line-arguments); with
- * `--pos`, maximized on the monitor that holds that point (measured in #5 on Windows Terminal 1.24, two monitors).
+ * title and the folder, `--`, then the tab's PowerShell (`powershell`: PowerShell 7 at its standard path, PWSH_PATH,
+ * or Windows PowerShell by its known path; any other refused) running the slot script from its one place, and what
+ * the tab is opened to do, each value pattern-checked, with the launcher it runs by this release's pin. Nothing else:
+ * no prompt, no assignment, no permission flag. `-M` is `--maximized`, "Launches the terminal maximized"
+ * (https://learn.microsoft.com/en-us/windows/terminal/command-line-arguments); with `--pos`, maximized on the monitor
+ * that holds that point (measured in #5 on Windows Terminal 1.24, two monitors). The line is wtTabParts' head, the
+ * PowerShell as one wt argument (wtArgument), and its tail: a launch script builds it the same way (wtTabLines), from
+ * the PowerShell its interpreter rule chose.
  */
-export function wtTabLine(input: { readonly powershell: string; readonly stateDir: string; readonly window: string; readonly title: string; readonly pos?: readonly [number, number]; readonly size?: readonly [number, number]; readonly maximized?: true; readonly folder: string; readonly run: TabRun }): string {
-  if (!POWERSHELL_PATH.test(input.powershell)) throw new Error(`not Windows PowerShell by its known path: ${JSON.stringify(input.powershell)}`)
+export function wtTabLine(input: WtTabInput & { readonly powershell: string }): string {
+  if (!POWERSHELL_PATH.test(input.powershell) && !PWSH_PATH.test(input.powershell)) throw new Error(`not PowerShell 7 at its standard path, or Windows PowerShell by its known path: ${JSON.stringify(input.powershell)}`)
+  const parts = wtTabParts(input)
+  return `${parts.head} ${wtArgument(input.powershell)} ${parts.tail}`
+}
+
+/** What a tab's line is built from, but its PowerShell (wtTabLine). */
+export type WtTabInput = { readonly stateDir: string; readonly window: string; readonly title: string; readonly pos?: readonly [number, number]; readonly size?: readonly [number, number]; readonly maximized?: true; readonly folder: string; readonly run: TabRun }
+
+/**
+ * A tab's line (wtTabLine) on either side of its PowerShell: `head`, the window, its place, `nt`, the title, the
+ * folder and `--`; `tail`, the slot script and what the tab is opened to do. Each element checked and quoted as
+ * wtArgument does; throws on anything that isn't what it must be.
+ */
+export function wtTabParts(input: WtTabInput): { readonly head: string; readonly tail: string } {
   if (!isWindowName(input.window)) throw new Error(`not a window Windows Terminal takes by name: ${JSON.stringify(input.window)}`)
   if (!TAB_LABEL.test(input.title)) throw new Error(`not a tab's label: ${JSON.stringify(input.title)}`)
   for (const [what, path] of [['the folder', input.folder], ['the state folder', input.stateDir]] as const) {
@@ -4621,7 +4654,7 @@ export function wtTabLine(input: { readonly powershell: string; readonly stateDi
   if (input.maximized !== undefined && input.maximized !== true) throw new Error(`maximized is true or left out: ${JSON.stringify(input.maximized)}`)
   // A window placed by its first tab takes wt's place of no other kind: one place, set one way.
   if (!('idle' in run) && run.place !== undefined && (input.pos !== undefined || input.size !== undefined || input.maximized !== undefined)) throw new Error("a tab that places its own window (-Place) takes no pos, size or maximized for wt")
-  return [
+  const head = [
     '-w',
     input.window,
     ...(input.maximized === true ? ['-M'] : []),
@@ -4634,7 +4667,8 @@ export function wtTabLine(input: { readonly powershell: string; readonly stateDi
     '-d',
     wtFolder(input.folder),
     '--',
-    input.powershell,
+  ]
+  const tail = [
     '-NoExit',
     '-NoProfile',
     '-ExecutionPolicy',
@@ -4643,9 +4677,19 @@ export function wtTabLine(input: { readonly powershell: string; readonly stateDi
     slotScriptPath(input.stateDir),
     ...doing,
   ]
-    .map(wtArgument)
-    .join(' ')
+  return { head: head.map(wtArgument).join(' '), tail: tail.map(wtArgument).join(' ') }
 }
+
+/**
+ * A tab's line in a launch script (`$wtLine`): wtTabParts' head, the PowerShell the interpreter rule chose
+ * (`$windowShell`: Windows PowerShell by its known path, checked here, or PWSH_RULE's path, checked there) as one wt
+ * argument, quoted as wtArgument quotes it (neither path can hold a quote, a semicolon or a percent sign, and each ends
+ * in .exe), and the tail. wtTabLine with that PowerShell, built where the choice is made.
+ */
+export const wtTabLines = (parts: { readonly head: string; readonly tail: string }): string[] => [
+  String.raw`$wtShell = $(if ($windowShell -match '\s') { [char]34 + $windowShell + [char]34 } else { $windowShell })`,
+  `$wtLine = ${literal(parts.head)} + ' ' + $wtShell + ' ' + ${literal(parts.tail)}`,
+]
 
 /** A launch's input, checked; throws on anything that isn't what it must be, so nothing else is spliced in. */
 function checkLaunch(input: LaunchInput) {
@@ -4695,8 +4739,8 @@ function checkLaunch(input: LaunchInput) {
   const rcName = remoteControl === undefined ? undefined : remoteControl === true ? (input.name as string) : remoteControl
   let label: string | undefined
   let ticket: string | undefined
-  /** The string wt.exe is given, for a tab or a named window. */
-  let wtLine: string | undefined
+  /** The string wt.exe is given, for a tab or a named window, on either side of its PowerShell (wtTabParts). */
+  let wtParts: { readonly head: string; readonly tail: string } | undefined
   /** The tab's stamp, for a tab or a named window. */
   let stamp: { readonly window: string; readonly tab: string } | undefined
   // #91: a tab's own window's place (a grid window's rect) and its first prompt ride on its line; and Remote Control's name.
@@ -4705,10 +4749,10 @@ function checkLaunch(input: LaunchInput) {
     input.kind === 'start'
       ? { start: id, name: input.name as string, claim: input.claim, configDirs, ...tabExtra(place) }
       : { resume: id, claim: input.claim, ...(waitFor === undefined ? {} : { waitFor }), configDirs, ...(input.left === undefined ? {} : { left: input.left }), ...tabExtra(place) }
-  const tabOf = (tab: WtTab): string => {
+  const tabOf = (tab: WtTab): { readonly head: string; readonly tail: string } => {
     if (!LAUNCH_CLAIM.test(input.claim)) throw new Error("a tab's or a named window's slot runner takes only a launch's own claim, launch:<uuid>")
     if (tab.rect !== undefined && !isRect(tab.rect)) throw new Error(`a tab's window's rect is not four whole numbers [x, y, width, height] in RECT_LIMITS: ${JSON.stringify(tab.rect)}`)
-    return wtTabLine({ powershell: input.powershell, stateDir: state, window: tab.window, title: tab.title, ...(tab.pos === undefined ? {} : { pos: tab.pos }), ...(tab.size === undefined ? {} : { size: tab.size }), ...(tab.maximized === undefined ? {} : { maximized: tab.maximized }), folder, run: tabRun(tab.rect) })
+    return wtTabParts({ stateDir: state, window: tab.window, title: tab.title, ...(tab.pos === undefined ? {} : { pos: tab.pos }), ...(tab.size === undefined ? {} : { size: tab.size }), ...(tab.maximized === undefined ? {} : { maximized: tab.maximized }), folder, run: tabRun(tab.rect) })
   }
   /** The plain window's place, checked again here (readPlacement checked it): only checked numbers reach its script. */
   let place: PlainPlace | undefined
@@ -4716,7 +4760,7 @@ function checkLaunch(input: LaunchInput) {
     if (waitFor === undefined) throw new Error("'auto' is for a launch that replaces its caller (waitForExit)")
     if (!input.claim.startsWith('launch:')) throw new Error("'auto' names a launch's claim; the slot's is its own")
   } else if ('tab' in where) {
-    wtLine = tabOf(where.tab)
+    wtParts = tabOf(where.tab)
     stamp = { window: where.tab.window, tab: where.tab.title }
     label = where.tab.window
   } else if ('pane' in where) {
@@ -4738,7 +4782,7 @@ function checkLaunch(input: LaunchInput) {
       const named = where.window
       // A named window's rect is not built: a tab in it places it ({ tab: { window, title, rect } }, #91).
       if ('rect' in named) throw new Error('a named window takes no rect (not built): a tab in it takes one, { tab: { window, title, rect } }')
-      wtLine = tabOf({ window: named.name, title: input.name ?? `resume-${id.slice(0, 8)}`, ...(named.pos === undefined ? {} : { pos: named.pos }), ...(named.size === undefined ? {} : { size: named.size }), ...(named.maximized === undefined ? {} : { maximized: named.maximized }) })
+      wtParts = tabOf({ window: named.name, title: input.name ?? `resume-${id.slice(0, 8)}`, ...(named.pos === undefined ? {} : { pos: named.pos }), ...(named.size === undefined ? {} : { size: named.size }), ...(named.maximized === undefined ? {} : { maximized: named.maximized }) })
       stamp = { window: named.name, tab: input.name ?? `resume-${id.slice(0, 8)}` }
       label = named.name
     } else if (where.window !== true) place = checkPlainPlace(where.window)
@@ -4763,7 +4807,7 @@ function checkLaunch(input: LaunchInput) {
   }
   /** A tab's own window's place (#91): the first tab of a new window sets it, and the launch waits for its word. */
   const tabPlace = typeof where === 'object' && 'tab' in where ? where.tab.rect : undefined
-  return { id, folder, state, configDirs, tool, checks, where, waitFor, label, ticket, wtLine, stamp, maxSessions, heavyRoot, deadline: input.deadline, remoteControl: rcName, promptFile, place, prompt, tabPlace }
+  return { id, folder, state, configDirs, tool, checks, where, waitFor, label, ticket, wtParts, stamp, maxSessions, heavyRoot, deadline: input.deadline, remoteControl: rcName, promptFile, place, prompt, tabPlace }
 }
 
 /** A plain window's place, checked: a rect within RECT_LIMITS, maximized true, at least one, nothing else. Throws otherwise. */
@@ -4850,9 +4894,10 @@ export const INPUT_LINES: readonly string[] = [
 ]
 
 /**
- * An idle slot elsewhere, in the launch script's own run: the runner by its id is running with that start,
- * runs `-File ...\claude-slot.ps1` of the shipped hash, has no claude.exe under it, and its beacon has said
- * idle for at least 10 s. Sets `$slot`. Needs `$table`, Get-Created, Get-Sha256, Get-Beacon, Refuse.
+ * An idle slot elsewhere, in the launch script's own run: the runner by its id is running with that start, in
+ * Windows PowerShell or PowerShell 7 at its standard path (Test-SlotShell), runs `-File ...\claude-slot.ps1` of the
+ * shipped hash, has no claude.exe under it, and its beacon has said idle for at least 10 s. Sets `$slot`. Needs
+ * `$table`, Get-Created, Get-Sha256, Get-Beacon, SLOT_SHELL, Refuse.
  */
 function slotIdleLines(state: string, slot: string): string[] {
   const dash = slot.indexOf('-')
@@ -4860,7 +4905,7 @@ function slotIdleLines(state: string, slot: string): string[] {
   const created = slot.slice(dash + 1)
   return [
     `$runner = $table[[int]${pid}]`,
-    `if ($null -eq $runner -or $runner.Name -ne 'powershell.exe' -or (Get-Created $runner) -cne '${created}') { Refuse 'slot' 'that slot runner is no longer running' }`,
+    `if ($null -eq $runner -or -not (Test-SlotShell $runner) -or (Get-Created $runner) -cne '${created}') { Refuse 'slot' 'that slot runner is no longer running' }`,
     String.raw`if ("$($runner.CommandLine)" -notmatch "-File\s+(\x22?)(?<path>[A-Za-z]:\\[^\x22]*?\\claude-slot\.ps1)\1(\s|\z)") { Refuse 'slot' 'that process runs no slot runner' }`,
     `if ((Get-Sha256 $Matches["path"]) -cne '${SLOT_SCRIPT_SHA256}') { Refuse 'slot' 'that slot runner has another SHA-256 than the one shipped' }`,
     `foreach ($p in @($table.Values)) { if ($p.Name -eq 'claude.exe' -and [long]$p.ParentProcessId -eq ${pid}) { Refuse 'slot' 'that slot runs a Claude Code already' } }`,
@@ -5417,17 +5462,23 @@ export const READ_GROUP_POLICY = [
 ]
 
 /**
- * The window's interpreter rule, the lines a launch runs where a window opens: `$windowShell` (Windows PowerShell by
- * its known path, set first) becomes PowerShell 7 when PWSH_RULE finds it and its own Group Policy execution policy
- * runs an unsigned script file. Needs READ_GROUP_POLICY's Read-GroupPolicy. Exported for the live tests, which run
- * their windows in the shell a launch would give them by these very lines.
+ * The interpreter rule after PWSH_RULE: PowerShell 7 stays chosen only while its own Group Policy execution policy runs
+ * an unsigned script file, and `$windowShell` becomes its path. Needs READ_GROUP_POLICY's Read-GroupPolicy.
  */
-export const WINDOW_SHELL_RULE = [
-  ...PWSH_RULE,
+export const SHELL_POLICY_RULE = [
   '$pwshPolicy = $null',
   `if ($pwshOk) { $pwshPolicy = Read-GroupPolicy '${PWSH_POLICY_KEY}' $true; if ($pwshPolicy -eq 'AllSigned' -or $pwshPolicy -eq 'Restricted') { $pwshOk = $false } }`,
   'if ($pwshOk) { $windowShell = $pwsh }',
 ]
+
+/**
+ * The interpreter rule, the lines a launch runs where a window or a tab opens, and the layout script carries for its
+ * tabs: `$windowShell` (Windows PowerShell by its known path, set first) becomes PowerShell 7 when PWSH_RULE finds it
+ * and its own Group Policy execution policy runs an unsigned script file (SHELL_POLICY_RULE). Needs READ_GROUP_POLICY's
+ * Read-GroupPolicy. Exported for the live tests, which run their windows in the shell a launch would give them by these
+ * very lines.
+ */
+export const WINDOW_SHELL_RULE = [...PWSH_RULE, ...SHELL_POLICY_RULE]
 
 /**
  * Deletes the window scripts no window ran from `$windowDir` (one left by a launch whose caller's timeout killed
@@ -5559,24 +5610,29 @@ export function launchScriptText(input: LaunchInput): string {
    * window opens one only when it falls back to the plain window ($slotFallback says why); 'auto' only when
    * it doesn't go to this pane's slot. A ticket, a slot's record and a tab open none.
    */
-  const opensWindow = transport === 'auto' ? "$transport -eq 'window'" : transport === 'window' && v.wtLine !== undefined ? '$null -ne $slotFallback' : undefined
+  const opensWindow = transport === 'auto' ? "$transport -eq 'window'" : transport === 'window' && v.wtParts !== undefined ? '$null -ne $slotFallback' : undefined
   /** Lines that run only where a window opens: as they are for a plain window's launch, else inside the script's own test (opensWindow). */
   const whereWindowOpens = (body: readonly string[]): string[] => (opensWindow === undefined ? [...body] : [`if (${opensWindow}) {`, ...body.map(line => `  ${line}`), '}'])
+  /** Whether this launch looks at a slot runner (this pane's, 'auto''s, or an idle one elsewhere): PWSH_RULE and SLOT_SHELL run first, once. */
+  const looksAtSlot = transport === 'slot' || transport === 'auto'
+  /** Whether this launch may start a PowerShell of its own: a window (plain, named or 'auto''s) or a tab. */
+  const picksShell = windowed !== undefined || v.wtParts !== undefined
   /**
-   * The window's interpreter, chosen before anything is written or claimed, and only where a window opens:
+   * The interpreter of a window or a tab, chosen before anything is written or claimed (WINDOW_SHELL_RULE):
    * PowerShell 7 by its standard path when it is there (PWSH_RULE) and its own Group Policy execution policy
    * lets an unsigned script file run; else Windows PowerShell by its known path. -File runs under the
    * execution policy, and a Group Policy one wins over -ExecutionPolicy Bypass. The window script,
-   * claude-launch.ps1 and the claude wrapper run in either; the wrapper's pane file names it. A first
-   * prompt's checks read `$pwshOk` as chosen here.
+   * claude-launch.ps1, the claude wrapper and the slot runner run in either; the wrapper's pane file names it.
+   * A tab and a named window choose always (a named window's tab and its plain fallback both run in it); 'auto'
+   * only where its window opens, from the PWSH_RULE its slot look ran. A first prompt's checks read `$pwshOk` as
+   * chosen here.
    */
-  const chooseShell =
-    windowed === undefined
-      ? []
-      : [
-          '$windowShell = ' + literal(input.powershell),
-          ...whereWindowOpens(WINDOW_SHELL_RULE),
-        ]
+  const chooseShell = !picksShell
+    ? []
+    : [
+        '$windowShell = ' + literal(input.powershell),
+        ...(transport === 'auto' ? whereWindowOpens(SHELL_POLICY_RULE) : WINDOW_SHELL_RULE),
+      ]
   /**
    * The refusal `policy`, where a window opens: the window would run in Windows PowerShell, and its Group
    * Policy execution policy runs no unsigned script file (AllSigned, Restricted), which would close the window
@@ -5657,12 +5713,12 @@ export function launchScriptText(input: LaunchInput): string {
           '$placedSignal.Dispose()',
           '$unplacedSignal.Dispose()',
         ]
-  /** A tab or a named window: its stamp set first (wt forwards it), the slot script's hash checked right before, then wt.exe with one string. */
+  /** A tab or a named window: its line in the PowerShell chosen (wtTabLines), its stamp set first (wt forwards it), the slot script's hash checked right before, then wt.exe with one string. */
   const openWt =
-    v.wtLine === undefined || v.stamp === undefined
+    v.wtParts === undefined || v.stamp === undefined
       ? []
       : [
-          `$wtLine = ${literal(v.wtLine)}`,
+          ...wtTabLines(v.wtParts),
           `$env:CLAUDE_SELF_TOOLS_WT_WINDOW = ${literal(v.stamp.window)}`,
           `$env:CLAUDE_SELF_TOOLS_WT_TAB = ${literal(v.stamp.tab)}`,
           ...makePlaceEvents,
@@ -5707,7 +5763,7 @@ export function launchScriptText(input: LaunchInput): string {
     ...FIND_SLOT,
     '$slotFallback = $null',
     'if ($null -ne $slot -and -not $slotOk) { if ($null -ne $slotHashError) { $slotFallback = "slot hash unreadable: " + $slotHashError } elseif ($slotStale) { $slotFallback = "this pane" + [char]39 + "s slot runner does not say it reads records at the shipped hash: it was left with Ctrl+C, or it runs an older copy (restart the pane)" } else { $slotFallback = "this pane" + [char]39 + "s claude-slot.ps1 has another SHA-256 than the one shipped" } }',
-    'if ($slotSeen) { $slotFallback = "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, powershell.exe -File with the script" + [char]39 + "s absolute path), so it is no slot" }',
+    'if ($slotSeen) { $slotFallback = "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, or PowerShell 7 at its standard path, with -File and the script" + [char]39 + "s absolute path), so it is no slot" }',
     ...(input.kind === 'start'
       ? []
       : [
@@ -5721,7 +5777,7 @@ export function launchScriptText(input: LaunchInput): string {
   ]
   /** A tab or a named window: Windows Terminal new enough for a stamp, read after the module path's reset, and the slot script in its one place with the shipped hash. */
   const wtCheck =
-    v.wtLine === undefined
+    v.wtParts === undefined
       ? []
       : [
           ...READ_WT_VERSION,
@@ -5777,9 +5833,9 @@ export function launchScriptText(input: LaunchInput): string {
     '  exit 0',
     '}',
     ...GET_SHA256,
-    // Every process once, by id: the walk up and the checks read only this table.
+    // Every process once, by id: the walk up and the checks read only this table (ExecutablePath: which PowerShell a slot runner runs in).
     '$table = @{}',
-    `foreach ($p in (Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, Name, CreationDate, CommandLine${v.checks.floor === true ? ', PrivatePageCount' : ''})) { $table[[int]$p.ProcessId] = $p }`,
+    `foreach ($p in (Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, Name, CreationDate, CommandLine, ExecutablePath${v.checks.floor === true ? ', PrivatePageCount' : ''})) { $table[[int]$p.ProcessId] = $p }`,
     ...GET_PARENT,
     ...GET_CREATED,
     ...FIND_SESSION,
@@ -5793,6 +5849,8 @@ export function launchScriptText(input: LaunchInput): string {
     // The floor and the cap, read here, in the run that writes the record or opens the tab (the same-run
     // must-check): never a probe a moment before. The input check comes last, below.
     ...(v.checks.floor === true ? [...GET_CLI, ...floorLines(v.heavyRoot, v.maxSessions)] : []),
+    // The PowerShell a slot runner may run in (SLOT_SHELL), from PowerShell 7's standard path (PWSH_RULE), read once.
+    ...(looksAtSlot ? [...PWSH_RULE, ...SLOT_SHELL] : []),
     ...(elsewhere ? [...GET_BEACON, ...slotIdleLines(v.state, where.slot), "$transport = 'slot'"] : []),
     ...((transport === 'slot' && !elsewhere) || transport === 'auto' ? slotCheck : []),
     ...(transport === 'slot' && !elsewhere
@@ -5826,9 +5884,9 @@ export function launchScriptText(input: LaunchInput): string {
             : `if ($null -eq $paneV -or $paneV -lt ${PANE_VERSION}) { Refuse 'pane' ($tool + ': this tab' + [char]39 + 's claude wrapper is not of pane file version ${PANE_VERSION}, which passes the Remote Control name beside its resume, and this move turns Remote Control on under one: copy the current claude-wrapper.ps1 into place') }`,
         ]
       : []),
-    // A window's interpreter, and a Group Policy execution policy that would stop its script's file: refused
-    // here, before anything is written or claimed, and only where a window opens.
-    ...(windowed === undefined ? [] : READ_GROUP_POLICY),
+    // A window's or a tab's interpreter; and a Group Policy execution policy that would stop a window's script's
+    // file: refused here, before anything is written or claimed, and only where a window opens.
+    ...(picksShell ? READ_GROUP_POLICY : []),
     ...chooseShell,
     ...refusePolicy,
     // claude-launch.ps1 in place at its own name, with the shipped hash, before anything is taken or
@@ -5883,8 +5941,8 @@ export function launchScriptText(input: LaunchInput): string {
         ]),
     // #91: a tab's first prompt as text: written whole to this launch's own file (promptPath, by its claim's uuid; its
     // folder swept above, in every tab's launch), created new (CreateNew: never over a file already there, which is no
-    // file of this run's), then read back by claude-launch.ps1's own checks as Windows PowerShell will hand it on (the
-    // tab's slot runner runs in it). A prompt the tab would refuse opens no tab, and says why; a refusal after this
+    // file of this run's), then read back by claude-launch.ps1's own checks as the tab's PowerShell will hand it on (the
+    // interpreter rule's choice: its slot runner runs in it). A prompt the tab would refuse opens no tab, and says why; a refusal after this
     // deletes the file (Refuse). The text travels on this script's standard input, on no wt or PowerShell command line;
     // claude-launch.ps1 gives it to claude after `--`, as -PromptFile does, so it is in claude.exe's command line.
     ...(v.prompt === undefined || launchUuid === undefined
@@ -5894,7 +5952,7 @@ export function launchScriptText(input: LaunchInput): string {
           `$promptText = ${literal(v.prompt)}`,
           "try { [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($promptFile)); [byte[]]$promptBytes = [Text.UTF8Encoding]::new($false).GetBytes($promptText); $promptStream = [IO.File]::Open($promptFile, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None); $promptMade = $promptFile; try { $promptStream.Write($promptBytes, 0, $promptBytes.Length); $promptStream.Flush($true) } finally { $promptStream.Dispose() } } catch { Refuse 'prompt' ($tool + ': the first prompt could not be written to ' + $promptFile + ': ' + $_.Exception.Message) }",
           ...PROMPT_CHECK,
-          '$promptRead = Read-Prompt $promptFile $true',
+          '$promptRead = Read-Prompt $promptFile (-not $pwshOk)',
           "if ($null -ne $promptRead.why) { Refuse 'prompt' ($tool + ': the first prompt ' + $promptRead.why) }",
           ...FIND_CLAUDE,
           "if ($null -ne $exe) { $exeWhy = Get-PromptExeFault $exe; if ($null -ne $exeWhy) { Refuse 'prompt' ($tool + ': the first prompt ' + $exeWhy) } }",
@@ -5910,8 +5968,8 @@ export function launchScriptText(input: LaunchInput): string {
     "if (-not $taken) { Refuse 'claim' ($tool + ': another switch, restart or launch holds the claim on this conversation') }",
     say('"claim " + $by'),
     'try {',
-    ...(transport === 'pane' ? writeTicket : transport === 'slot' ? writeRecord : transport === 'tab' ? openWt : transport === 'window' && v.wtLine === undefined ? openWindow : []).map(line => `  ${line}`),
-    ...(transport === 'window' && v.wtLine !== undefined
+    ...(transport === 'pane' ? writeTicket : transport === 'slot' ? writeRecord : transport === 'tab' ? openWt : transport === 'window' && v.wtParts === undefined ? openWindow : []).map(line => `  ${line}`),
+    ...(transport === 'window' && v.wtParts !== undefined
       ? ['  if ($null -eq $slotFallback) {', ...openWt.map(line => `    ${line}`), '  } else {', ...openWindow.map(line => `    ${line}`), '  }']
       : []),
     ...(transport === 'auto'
@@ -5942,7 +6000,7 @@ export function launchScriptText(input: LaunchInput): string {
           "  Refuse 'late' ($tool + ': the launch was placed past its deadline, or its claim was taken back meanwhile, so it is withdrawn')",
           '}',
         ]),
-    ...(transport === 'auto' || (transport === 'window' && v.wtLine !== undefined) ? [`if ($transport -eq 'window' -and $null -ne $slotFallback) { ${say('"fallback " + ($slotFallback -split "\\r?\\n")[0]')} }`] : []),
+    ...(transport === 'auto' || (transport === 'window' && v.wtParts !== undefined) ? [`if ($transport -eq 'window' -and $null -ne $slotFallback) { ${say('"fallback " + ($slotFallback -split "\\r?\\n")[0]')} }`] : []),
     ...(placeEvents === undefined ? [] : [say('"place " + $placeSaid')]),
     say('"launched " + $placed'),
   ]

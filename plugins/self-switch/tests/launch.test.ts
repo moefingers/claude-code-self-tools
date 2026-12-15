@@ -57,6 +57,9 @@ import {
   windowSignalName,
   wrapperScriptPath,
   wtTabLine,
+  wtTabLines,
+  wtTabParts,
+  WINDOW_SHELL_RULE,
   LAUNCH_ID,
   LAUNCH_DEADLINE_MS,
   placeAfter,
@@ -469,19 +472,71 @@ describe('launch(): one powershellCall, the script on standard input', () => {
     const claimed = lines.indexOf('$taken = New-Claim $claimPath $claimText')
     expect([pwshRead > 0, chosen > pwshRead, refused > chosen, installed > refused, claimed > installed]).toEqual([true, true, true, true, true])
     expect(window).not.toContain('Get-ExecutionPolicy')
-    // 'auto': only when it goes to the window, not this pane's slot; a named window: only when it falls back to the plain one.
-    for (const [name, script, after, gate] of [
-      ["'auto'", SCRIPTS[6]?.[1] ?? '', 'if ($slotOk) { $by = "slot:" + $slot["id"]; $transport = "slot" } else { $transport = "window" }', "if ($transport -eq 'window') {"],
-      ['a named window', SCRIPTS[11]?.[1] ?? '', '$slotFallback = $null', 'if ($null -ne $slotFallback) {'],
-      ['a named window refused rather than a plain one', launchScriptText(noWait({ where: { window: { name: 'claude-overflow' } }, claim: `launch:${T}`, checks: ANOTHER, noPlainFallback: true })), "if ($slotAway) { Refuse 'slotscript'", 'if ($null -ne $slotFallback) {'],
+    // 'auto': PowerShell 7's policy read, and Windows PowerShell's refused on, only when it goes to the window, not this
+    // pane's slot (PowerShell 7's path read once, before its slot look).
+    const auto = SCRIPTS[6]?.[1] ?? ''
+    const decided = auto.indexOf('if ($slotOk) { $by = "slot:" + $slot["id"]; $transport = "slot" } else { $transport = "window" }')
+    const autoRead = auto.indexOf("\r\nif ($transport -eq 'window') {\r\n  $pwshPolicy = $null\r\n")
+    const autoRefused = auto.indexOf("\r\nif ($transport -eq 'window') {\r\n  if (-not $pwshOk) { $windowsPolicy = ")
+    expect([autoRead > decided, autoRefused > autoRead, auto.indexOf("Refuse 'policy'") < auto.indexOf('$taken = New-Claim'), auto.split("try { $pwsh = [Environment]::GetFolderPath('ProgramFiles')").length]).toEqual([true, true, true, 2])
+    // A named window chooses its PowerShell whichever way it opens (its tab runs in it, and so does its plain fallback),
+    // and is refused for Windows PowerShell's policy only when it falls back to the plain one.
+    for (const [name, script, after] of [
+      ['a named window', SCRIPTS[11]?.[1] ?? '', '$slotFallback = $null'],
+      ['a named window refused rather than a plain one', launchScriptText(noWait({ where: { window: { name: 'claude-overflow' } }, claim: `launch:${T}`, checks: ANOTHER, noPlainFallback: true })), "if ($slotAway) { Refuse 'slotscript'"],
     ] as const) {
-      const at = script.indexOf(`\r\n${gate}\r\n  try { $pwsh = `)
-      expect([name, at > script.indexOf(after), at < script.indexOf("Refuse 'policy'"), script.indexOf("Refuse 'policy'") < script.indexOf('$taken = New-Claim')]).toEqual([name, true, true, true])
+      const chosen = script.indexOf(`\r\n$windowShell = '${POWERSHELL}'\r\ntry { $pwsh = `)
+      const refused = script.indexOf('\r\nif ($null -ne $slotFallback) {\r\n  if (-not $pwshOk) { $windowsPolicy = ')
+      expect([name, chosen > script.indexOf(after), refused > chosen, script.indexOf("Refuse 'policy'") < script.indexOf('$taken = New-Claim')]).toEqual([name, true, true, true])
     }
-    // A ticket, a slot's record and a tab open no window: no policy is read, none refuses.
-    for (const script of [SCRIPTS[4]?.[1] ?? '', SCRIPTS[5]?.[1] ?? '', SCRIPTS[9]?.[1] ?? '', SCRIPTS[10]?.[1] ?? '']) {
+    // A tab reads PowerShell 7's own policy for the PowerShell it runs in, and is never refused for a policy.
+    for (const script of [SCRIPTS[9]?.[1] ?? '', SCRIPTS[10]?.[1] ?? '']) {
+      expect(script).toContain("if ($pwshOk) { $pwshPolicy = Read-GroupPolicy 'Software\\Policies\\Microsoft\\PowerShellCore' $true;")
+      expect(script).not.toContain("Read-GroupPolicy 'Software\\Policies\\Microsoft\\Windows\\PowerShell' $false")
+      expect(script).not.toContain("Refuse 'policy'")
+    }
+    // A ticket and a slot's record start no PowerShell: no policy is read, none refuses.
+    for (const script of [SCRIPTS[4]?.[1] ?? '', SCRIPTS[5]?.[1] ?? '']) {
       expect(script).not.toContain('Read-GroupPolicy')
       expect(script).not.toContain("Refuse 'policy'")
+    }
+  })
+
+  test("#145: a tab's PowerShell by the one interpreter rule, its line built from it: Windows PowerShell or PowerShell 7 at its standard path, and no other", () => {
+    const PWSH = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'
+    const tab = { stateDir: STATE, window: 'claude-1', title: 'tab one', folder: ELSEWHERE, run: { resume: T, claim: `launch:${T}` } } as const
+    const parts = wtTabParts(tab)
+    // wtTabLine with each PowerShell, compared whole; every other path refused.
+    const rows: [string, string, string][] = [
+      ['Windows PowerShell by its known path', POWERSHELL, `${parts.head} ${POWERSHELL} ${parts.tail}`],
+      ['PowerShell 7 at its standard path, quoted for its space', PWSH, `${parts.head} "${PWSH}" ${parts.tail}`],
+      ['PowerShell 7 under a Program Files folder with no space', 'D:\\Apps\\PowerShell\\7\\pwsh.exe', `${parts.head} D:\\Apps\\PowerShell\\7\\pwsh.exe ${parts.tail}`],
+    ]
+    expect(rows.map(([name, powershell]) => [name, wtTabLine({ ...tab, powershell })])).toEqual(rows.map(([name, , line]) => [name, line]))
+    expect(parts.head).toBe(`-w claude-1 nt --title "tab one" --suppressApplicationTitle -d ${ELSEWHERE} --`)
+    expect(parts.tail).toBe(`-NoExit -NoProfile -ExecutionPolicy RemoteSigned -File ${STATE}\\claude-slot.ps1 -Resume ${T} -Claim launch:${T} -Launcher ${LAUNCH_SCRIPT_SHA256}`)
+    const refused = [
+      ['a pwsh.exe of the Store', 'C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.6.11.0_x64__8wekyb3d8bbwe\\pwsh.exe'],
+      ['a preview', 'C:\\Program Files\\PowerShell\\7-preview\\pwsh.exe'],
+      ["scoop's", 'C:\\Users\\u\\scoop\\apps\\pwsh\\current\\pwsh.exe'],
+      ['PowerShell 6', 'C:\\Program Files\\PowerShell\\6\\pwsh.exe'],
+      ['a bare name', 'pwsh.exe'],
+      ['Windows PowerShell elsewhere', 'C:\\evil\\powershell.exe'],
+      ["32-bit Program Files'", 'C:\\Program Files (x86)\\PowerShell\\7\\pwsh.exe'],
+    ] as const
+    expect(refused.map(([name, powershell]) => [name, (() => { try { wtTabLine({ ...tab, powershell }); return 'taken' } catch { return 'refused' } })()])).toEqual(refused.map(([name]) => [name, 'refused']))
+    // In the launch: the rule's lines in order, then the line built from the PowerShell it chose, then wt.
+    for (const [name, script] of [
+      ['a tab', SCRIPTS[9]?.[1] ?? ''],
+      ['a tab, a start', SCRIPTS[10]?.[1] ?? ''],
+      ['a named window', SCRIPTS[11]?.[1] ?? ''],
+    ] as const) {
+      const lines = script.split('\r\n').map(line => line.trim())
+      const built = lines.findIndex(line => line.startsWith("$wtLine = '-w ") && line.includes("' + ' ' + $wtShell + ' ' + '-NoExit -NoProfile -ExecutionPolicy RemoteSigned -File "))
+      const order = [...[`$windowShell = '${POWERSHELL}'`, ...WINDOW_SHELL_RULE, wtTabLines({ head: '', tail: '' })[0] ?? ''].map(line => lines.indexOf(line)), built, lines.indexOf('$window = Start-Process $wtExe -ArgumentList $wtLine -PassThru')]
+      expect([name, order.every((n, i) => n > 0 && (i === 0 || n > (order[i - 1] ?? 0)))]).toEqual([name, true])
+      // No PowerShell written into the line itself: it is the one the rule chose.
+      expect([name, lines.filter(line => line.startsWith('$wtLine = ')).length, /\$wtLine = [^\r\n]*(powershell|pwsh)\.exe/.test(script)]).toEqual([name, 1, false])
     }
   })
 

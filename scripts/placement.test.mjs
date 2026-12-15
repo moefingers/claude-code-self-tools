@@ -25,10 +25,23 @@ const isWindows = process.platform === 'win32'
 
 let work
 
+/** Where the layout script reads the Program Files folder, for PowerShell 7's standard path: Windows' own name for it. */
+const PROGRAM_FILES = "[Environment]::GetFolderPath('ProgramFiles')"
+/**
+ * The layout script with its tabs held to Windows PowerShell: the one place it reads the Program Files folder made the
+ * Windows folder (of the standard shape, with no PowerShell 7 in it), so a test that compares its wt strings with
+ * wtTabLine's for Windows PowerShell never depends on this machine's PowerShell 7. scripts/tab-shell.test.mjs runs its
+ * choice of PowerShell. Written in `before`.
+ */
+let LAYOUT_51
+
 before(() => {
   work = mkdtempSync(join(tmpdir(), 'placement-'))
   mkdirSync(join(work, 'a folder'), { recursive: true })
   writeFileSync(join(work, 'flt.ps1'), '# nothing\n')
+  assert.equal(layout.split(PROGRAM_FILES).length, 2, 'the layout reads the Program Files folder once')
+  LAYOUT_51 = join(work, 'layout-51.ps1')
+  writeFileSync(LAYOUT_51, layout.split(PROGRAM_FILES).join(`'${process.env.SystemRoot ?? 'C:\\Windows'}'`))
 })
 after(() => rmSync(work, { recursive: true, force: true }))
 
@@ -56,8 +69,8 @@ const rawOf = text => fill(text, join(work, 'a folder'), join(work, 'flt.ps1'))
 /** A raw fixture file's text as written, for readPlacement, as shapedOf. */
 const shapedRawOf = text => fill(text, SHAPED_FOLDER, SHAPED_FILE)
 
-/** The layout script, -WhatIf or as given: hidden, in the temporary folder. Never -Apply. */
-function runLayout(args, script = LAYOUT) {
+/** The layout script (its tabs held to Windows PowerShell, LAYOUT_51, unless a copy is given), -WhatIf or as given: hidden, in the temporary folder. Never -Apply. */
+function runLayout(args, script = LAYOUT_51) {
   assert.ok(!args.includes('-Apply'), 'no test runs the layout script with -Apply')
   const home = join(work, 'home')
   const local = join(work, 'local')
@@ -69,14 +82,14 @@ function runLayout(args, script = LAYOUT) {
 }
 
 /** The PowerShell validator's verdict on a fixture file: whether -WhatIf took it. */
-function psTakes(file, script = LAYOUT, tag = 'case') {
+function psTakes(file, script = LAYOUT_51, tag = 'case') {
   const path = join(work, `${tag}-${createHash('sha256').update(textOf(file)).digest('hex').slice(0, 16)}.json`)
   writeFileSync(path, textOf(file))
   return runLayout(['-WhatIf', '-Placement', path], script)
 }
 
 /** The PowerShell validator's verdict on a raw fixture file's text, written as it is. */
-function psTakesRaw(text, script = LAYOUT, tag = 'raw') {
+function psTakesRaw(text, script = LAYOUT_51, tag = 'raw') {
   const path = join(work, `${tag}-${createHash('sha256').update(rawOf(text)).digest('hex').slice(0, 16)}.json`)
   writeFileSync(path, rawOf(text))
   return runLayout(['-WhatIf', '-Placement', path], script)
@@ -151,7 +164,7 @@ describe('the validator in PowerShell', { skip: !isWindows && 'Windows only', co
   }
   test('a pos and a size written 0.0 and 1.2e2 reach wt as 0 and 120, as wtTabLine writes them', () => {
     const { text } = fixture.raw.find(c => c.name === 'a pos and a size written 0.0, 1.2e2 and 30.0')
-    const ran = psTakesRaw(text, LAYOUT, 'written')
+    const ran = psTakesRaw(text, LAYOUT_51, 'written')
     assert.equal(ran.code, 0, ran.out)
     const line = machine.wtTabLine({ powershell: WINDOWS_POWERSHELL, stateDir: join(work, 'local', 'claude-self-tools'), window: 'a', title: 't', pos: [0, 0], size: [120, 30], folder: join(work, 'a folder'), run: { idle: true } })
     assert.ok(line.includes(' --pos 0,0 --size 120,30 nt '), line)
@@ -202,12 +215,10 @@ describe('-WhatIf, the default, for the design\'s example', { skip: !isWindows &
 })
 
 /**
- * The module path line claude-slot.ps1 and claude-layout.ps1 keep this release, as at 5b4f138 (the layout
- * script's pin moved for #5's keys; its module path line did not): one path made of three, harmless in Windows
- * PowerShell 5.1, which loads its core modules from $PSHOME whatever the path. PSMODULEPATH_RESET is the fixed
- * line; these two take it in a release that re-vendors the coordinator.
+ * The module path line of claude-layout.ps1 and claude-slot.ps1: PSMODULEPATH_RESET, in Windows PowerShell 5.1 alone, as
+ * claude-launch.ps1 and a window's script set it.
  */
-const KEPT_RESET = '$env:PSModulePath = @([Environment]::GetFolderPath("MyDocuments") + "\\WindowsPowerShell\\Modules", [Environment]::GetFolderPath("ProgramFiles") + "\\WindowsPowerShell\\Modules", [Environment]::GetFolderPath("System") + "\\WindowsPowerShell\\v1.0\\Modules") -join ";"'
+const KEPT_RESET = `if ($PSVersionTable.PSEdition -ne 'Core') { ${machine.PSMODULEPATH_RESET} }`
 
 /** What the layout script must be, as text: each problem found. A fault planted in a copy must show up here. */
 function layoutProblems(text) {
@@ -233,6 +244,10 @@ function layoutProblems(text) {
   need(!code.includes('Get-FileHash'), 'no Get-FileHash')
   need(code.includes('Start-Sleep -Seconds 2'), '2 seconds between calls')
   need(code.includes("'-Idle')"), 'every tab -Idle')
+  // #145: each tab in the PowerShell the launch's interpreter rule chooses, its lines the machine code's, before any command is built.
+  const rule = ['$windowShell = $powershell', '# The interpreter rule begins.', ...machine.READ_GROUP_POLICY, ...machine.WINDOW_SHELL_RULE, '# The interpreter rule ends.', '$shell = $windowShell'].join('\n')
+  need(text.includes(`\n${rule}\n`) && text.indexOf(rule) < text.indexOf('$commands = New-Object'), "the interpreter rule, the machine code's lines, before the commands")
+  need(code.includes("'--', $shell, '-NoExit'") && !code.includes("'--', $powershell,"), 'each tab runs the slot runner in the PowerShell chosen')
   // #91: the grid is checked, and nothing is opened from it: the one loop that builds commands reads layout[] alone.
   need(code.includes("Test-Has $doc 'grid'") && !/foreach \(\$\w+ in \$doc\.grid/.test(code) && (code.match(/\$commands\.Add\(/g) ?? []).length === 1, 'the grid checked, never opened')
   need(!/\bclaude\.exe\b/.test(code.replace(/\$p\.Name/g, '')), 'it never starts claude')
@@ -272,6 +287,21 @@ describe('planted faults in the layout script and the validators, each caught', 
   test('the PSModulePath reset removed', () => {
     const { text } = copyWith('reset', KEPT_RESET, '')
     assert.ok(layoutProblems(text).some(p => p.includes('PSModulePath')))
+  })
+
+  test('#145: the PSModulePath reset in PowerShell 7 too', () => {
+    const { text } = copyWith('reset-7', "if ($PSVersionTable.PSEdition -ne 'Core') { $env:PSModulePath", 'if ($true) { $env:PSModulePath')
+    assert.ok(layoutProblems(text).some(p => p.includes('PSModulePath')))
+  })
+
+  test("#145: the interpreter rule's PowerShell 7 left out of the tabs", () => {
+    const { text } = copyWith('rule', 'if ($pwshOk) { $windowShell = $pwsh }', '')
+    assert.ok(layoutProblems(text).some(p => p.includes('interpreter rule')))
+  })
+
+  test('#145: the tabs back on Windows PowerShell whatever the rule chose', () => {
+    const { text } = copyWith('tabs-51', "'--', $shell, '-NoExit'", "'--', $powershell, '-NoExit'")
+    assert.ok(layoutProblems(text).some(p => p.includes('PowerShell chosen')))
   })
 
   test('the slot script\'s hash check removed', () => {
