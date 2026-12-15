@@ -277,7 +277,6 @@ test("-RemoteControl and -PromptFile (#63): checked in step 1, before anything c
 })
 
 test("every PSModulePath reset sets Windows PowerShell 5.1's three module folders, not one path made of them", { skip: process.platform !== 'win32' && 'Windows only' }, () => {
-  const slot = join(ROOT, 'plugins', 'self-switch', 'slot')
   const lineOf = (text, name) => {
     const lines = text.split('\n').filter(line => /^\s*\$env:PSModulePath = /.test(line))
     assert.equal(lines.length, 1, `${name} resets the module path once`)
@@ -287,10 +286,8 @@ test("every PSModulePath reset sets Windows PowerShell 5.1's three module folder
     ['the machine code (PSMODULEPATH_RESET)', machine.PSMODULEPATH_RESET],
     ['claude-launch.ps1', lineOf(script, 'claude-launch.ps1')],
   ]
-  // claude-slot.ps1 and claude-layout.ps1 keep their line this release, as at 5b4f138 (the layout script's pin,
-  // LAYOUT_SCRIPT_SHA256, moved for #5's keys; its line did not): one path made of three, harmless in 5.1, which
-  // loads its core modules from $PSHOME. The fix waits for a release that re-vendors the coordinator.
-  for (const name of ['claude-slot.ps1', 'claude-layout.ps1']) assert.ok(!lineOf(readFileSync(join(slot, name), 'utf8'), name).startsWith('$env:PSModulePath = @(('), `${name} keeps its line this release`)
+  // claude-slot.ps1 and claude-layout.ps1 reset the module path only under Windows PowerShell; tab-shell.test.mjs
+  // runs those lines in 5.1 and in 7, and slot-runner.test.mjs and placement.test.mjs pin their text.
   for (const [name, line] of resets) {
     const ran = spawnSync(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', `${line}; $env:PSModulePath`], { encoding: 'utf8', windowsHide: true })
     const folders = ran.stdout.trim().split(';')
