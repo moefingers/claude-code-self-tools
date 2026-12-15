@@ -2,7 +2,7 @@
 // the pending marker and the self-check record. Pure functions, on fixtures: no process, file or
 // session is read. Every id here was generated for these tests.
 import { describe, expect, test } from 'claude-code/testing'
-import type { ExitBlocker, Probe } from '../hooks/machine'
+import type { ExitBlocker, GitState, Probe } from '../hooks/machine'
 import {
   blockersText,
   cronJobs,
@@ -15,10 +15,12 @@ import {
   pendingPath,
   readPending,
   readSelfcheck,
+  safePoint,
   selfcheckPath,
   selfcheckRecord,
   stopCrons,
   stopTasks,
+  toolParsers,
 } from '../hooks/machine'
 
 const ID = '0f8fad5b-d9cb-469f-a165-70867728950e'
@@ -240,6 +242,83 @@ describe('exitBlockers', () => {
     expect(cronJobs({ jobs: [{ id: 'd1', durable: true }, { id: 'd2', durable: 'yes' }] })).toEqual([{ id: 'd1', durable: true }, { id: 'd2' }])
     for (const bad of [undefined, null, 'jobs', [], {}, { jobs: 'none' }, { jobs: [{}] }, { jobs: [{ id: '' }] }, { jobs: [{ id: 7 }] }, { jobs: [CRON, null] }]) {
       expect(cronJobs(bad)).toBeUndefined()
+    }
+  })
+})
+
+describe("the PowerShell tool's parser, and the shells around it: exit, restart and switch", () => {
+  /** The parser as the probe prints it: right under this session's claude.exe 100, its console host under it. */
+  const PARSER = { pid: 600, ppid: 100, created: ft(600), name: 'pwsh.exe', cls: 'shell', parser: 'exact' }
+  const PARSER_CONSOLE = { pid: 601, ppid: 600, created: ft(601), name: 'conhost.exe' }
+  /** A background PowerShell job as Claude Code runs one: a cmd.exe, its console host, and a pwsh.exe running -Command. */
+  const PS_JOB = [
+    { pid: 610, ppid: 100, created: ft(610), name: 'cmd.exe' },
+    { pid: 611, ppid: 610, created: ft(611), name: 'conhost.exe' },
+    { pid: 612, ppid: 610, created: ft(612), name: 'pwsh.exe', cls: 'shell' },
+  ]
+  const CLEAN: GitState = { isReadable: true, markers: [], trees: [] }
+
+  /** What each refuses on, as the plugins read it: self-exit by exitBlockers, self-restart by exitBlockers then safePoint, self-switch by safePoint. */
+  function verdicts(procs: Record<string, unknown>[]): { exit: string[]; restart: 'hold' | 'clear'; switch: 'hold' | 'clear' } {
+    const probe = probeOf(procs)
+    const exit = exitBlockers({ crons: [], busy: probe, agents: [] })
+    const safe = safePoint(probe, CLEAN, [])
+    return { exit: exit.map(b => b.id ?? ''), restart: exit.length > 0 || safe.verdict === 'hold' ? 'hold' : 'clear', switch: safe.verdict }
+  }
+
+  test('row by row, compared whole: the parser at rest holds nothing; a background PowerShell or Bash job, a shell still there 300 ms later, and a parser-shaped shell that is not at rest each hold', () => {
+    const rows: [string, Record<string, unknown>[], string[], 'hold' | 'clear', 'hold' | 'clear'][] = [
+      ['nothing but the probe and an MCP server', [], [], 'clear', 'clear'],
+      ["the PowerShell tool's parser at rest", [PARSER, PARSER_CONSOLE], [], 'clear', 'clear'],
+      ['a background PowerShell job', PS_JOB, ['612'], 'hold', 'hold'],
+      ['the parser at rest beside a background PowerShell job', [PARSER, PARSER_CONSOLE, ...PS_JOB], ['612'], 'hold', 'hold'],
+      ['a background Bash job', [BASH], ['505'], 'hold', 'hold'],
+      // The probe read it again 300 ms later and found it gone, so its answer leaves it out (READ_SHELL_AGAIN;
+      // scripts/idle-shell.test.mjs runs that read).
+      ['a helper gone within 300 ms', [], [], 'clear', 'clear'],
+      ['a helper still there 300 ms later', [{ pid: 630, ppid: 100, created: ft(630), name: 'powershell.exe', cls: 'shell' }], ['630'], 'hold', 'hold'],
+      ['a parser by its command line alone (another bootstrap)', [{ ...PARSER, parser: 'flags' }, PARSER_CONSOLE], ['600'], 'hold', 'hold'],
+      ['the parser with a process of its own under it', [PARSER, PARSER_CONSOLE, { pid: 602, ppid: 600, created: ft(602), name: 'node.exe' }], ['600'], 'hold', 'hold'],
+      ['a parser under a cmd.exe, not right under the session', [{ pid: 640, ppid: 100, created: ft(640), name: 'cmd.exe' }, { ...PARSER, pid: 641, ppid: 640, created: ft(641) }], ['641'], 'hold', 'hold'],
+      ["another session's parser", [{ pid: 900, ppid: 10, created: ft(1), name: 'claude.exe' }, { ...PARSER, pid: 901, ppid: 900, created: ft(901) }], [], 'clear', 'clear'],
+    ]
+    expect(rows.map(([name, procs]) => ({ name, ...verdicts(procs) }))).toEqual(rows.map(([name, , exit, restart, sw]) => ({ name, exit, restart, switch: sw })))
+  })
+
+  test("one shaped like the parser that still holds says what it likely is, why it holds, and how to end it, by its PID", () => {
+    const likely = (name: string, pid: number, why: string): string =>
+      `${name} ${pid} runs under this session: by its command line it is likely the PowerShell tool's own parser shell, which Claude Code keeps open between PowerShell calls, but ${why}`
+    const way = (pid: number): string => `stop it with TaskStop if a task lists it, else end it by its PID (Stop-Process -Id ${pid}); Claude Code starts another parser when it next needs one`
+    const cases: [Record<string, unknown>[], string, number, string][] = [
+      [[{ ...PARSER, parser: 'flags' }, PARSER_CONSOLE], 'pwsh.exe', 600, "its bootstrap isn't the one these plugins know"],
+      [[PARSER, PARSER_CONSOLE, { pid: 602, ppid: 600, created: ft(602), name: 'node.exe' }], 'pwsh.exe', 600, 'node.exe 602 runs under it'],
+      [[{ pid: 640, ppid: 100, created: ft(640), name: 'cmd.exe' }, { ...PARSER, pid: 641, ppid: 640, created: ft(641), name: 'powershell.exe' }], 'powershell.exe', 641, "it isn't right under this session's claude.exe"],
+    ]
+    for (const [procs, name, pid, why] of cases) {
+      const probe = probeOf(procs)
+      expect(exitBlockers({ crons: [], busy: probe, agents: [] })).toEqual([{ kind: 'shell', id: String(pid), what: likely(name, pid, why), howToStop: way(pid) }])
+      expect(safePoint(probe, CLEAN, []).reasons).toEqual([`S6: ${likely(name, pid, why)}: ${way(pid)}`])
+    }
+    // Any other shell keeps its own words.
+    expect(exitBlockers({ crons: [], busy: probeOf(PS_JOB), agents: [] })[0]?.what).toBe(
+      'the shell pwsh.exe 612 runs under this session (a background job of the Bash, PowerShell or Monitor tool, or a tool call still finishing)',
+    )
+  })
+
+  test('toolParsers: each under this session, null for the one at rest; none when the session is not found', () => {
+    expect([...toolParsers(probeOf([PARSER, PARSER_CONSOLE])).entries()]).toEqual([[600, null]])
+    expect([...toolParsers(probeOf([{ ...PARSER, parser: 'flags' }])).entries()]).toEqual([[600, "its bootstrap isn't the one these plugins know"]])
+    expect([...toolParsers(probeOf(PS_JOB)).entries()]).toEqual([])
+    expect([...toolParsers(probeOf([PARSER], null)).entries()]).toEqual([])
+    // Without the session, nothing is passed over: what runs under it is unknown, and the exit can't tell.
+    expect(exitBlockers({ crons: [], busy: probeOf([PARSER], null), agents: [] }).map(b => b.kind)).toEqual(['unknown'])
+  })
+
+  test("the probe's parser mark reads only as exact or flags, on a pwsh.exe or powershell.exe shell", () => {
+    expect(probeOf([{ ...PARSER, name: 'powershell.exe' }]).procs.find(p => p.pid === 600)?.parser).toBe('exact')
+    expect(probeOf([{ ...PARSER, parser: 'flags' }]).procs.find(p => p.pid === 600)?.parser).toBe('flags')
+    for (const bad of [{ ...PARSER, parser: 'yes' }, { ...PARSER, parser: true }, { ...PARSER, name: 'bash.exe' }, { ...PARSER, name: 'node.exe', cls: 'build' }, { pid: 600, ppid: 100, created: ft(600), name: 'pwsh.exe', parser: 'exact' }]) {
+      expect(() => probeOf([bad])).toThrow(/shaped like the PowerShell tool's parser but is not a pwsh\.exe or powershell\.exe shell/)
     }
   })
 })

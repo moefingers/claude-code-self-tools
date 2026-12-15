@@ -17,7 +17,9 @@
 //   an -EncodedCommand. Its only inputs are session ids (each a UUID, checked here) and folders (each
 //   an absolute path with no quote or control character, checked here, then single-quote escaped).
 //   It answers one JSON line: the process table (ids, parents, creation times, names, and for each a
-//   class from a fixed busy list worked out from its command line, which never leaves the script),
+//   class from a fixed busy list worked out from its command line, which never leaves the script, and
+//   whether a pwsh or powershell is shaped like the PowerShell tool's parser; a shell under the session
+//   read again 300 ms later, and dropped when gone),
 //   the engine's session registry (six fields and the key names of each file; never cwd, name or
 //   socket), the transcripts' project folders and times (never their contents), the claim locks, the
 //   heavy-slot folders, free memory, and the claim lock it took, if asked to.
@@ -1763,7 +1765,8 @@ export const RECHECK = [
  * `git` (git.exe and its helpers), `heavy-slot` (a shell running heavy-slot.sh), `dev` (next dev or
  * start, vite, Playwright, a browser under remote debugging), `build` (pnpm, npm, vitest, eslint, tsc),
  * `shell` (any other bash, sh, pwsh or powershell: a background job of the Bash, PowerShell or Monitor
- * tool). Anything else (an MCP server's node, cmd or conhost) has no class.
+ * tool; the PowerShell tool's parser at rest is a `shell` the rules pass over, toolParsers). Anything else
+ * (an MCP server's node, cmd or conhost) has no class.
  */
 export const PROCESS_CLASSES = ['git', 'heavy-slot', 'dev', 'build', 'shell'] as const
 export type ProcessClass = (typeof PROCESS_CLASSES)[number]
@@ -1839,6 +1842,74 @@ const GET_CLASS = [
   '  }',
   '  if ($n -eq "chrome.exe" -or $n -eq "msedge.exe") { if ($c -match "--remote-debugging|ms-playwright") { return "dev" } return $null }',
   '  return $null',
+  '}',
+]
+
+/**
+ * The PowerShell tool's parser: a pwsh.exe (or powershell.exe) Claude Code starts right under its claude.exe as
+ * `"<path>\pwsh.exe" -NoProfile -NonInteractive -NoLogo -EncodedCommand <bootstrap>` and keeps open between
+ * PowerShell calls. It parses each command for the tool's permission check and runs none: it reads a frame from its
+ * stdin, parses it, writes the answer, and waits for the next. Its only child is its console host (conhost.exe), and
+ * Claude Code starts another when it next needs one. The tool's commands, and its background jobs, run elsewhere:
+ * each in a pwsh.exe of its own (`-Command "$__claudeCodeScript = ..."`) under a cmd.exe under claude.exe.
+ *
+ * Its bootstrap, decoded, begins with PARSER_START and ends with PARSER_END, each read off a live parser (Claude Code
+ * 2.1.347, Windows 11, 2026-12-15); PARSER_END is the same literal in 2.1.346, 2.1.347 and 2.1.348.
+ */
+export const PARSER_START = "trap{exit 1};$env:PSModulePath=$PSHOME+'/Modules';$env:PATH=$PSHOME;$ErrorActionPreference='SilentlyContinue';$parseScript={"
+export const PARSER_END =
+  `$known=[AppDomain]::CurrentDomain.GetAssemblies().Count;while($null -ne ($frame=$realInput.ReadLine())){$part=$frame.Split(' ');if($part.Count -ne 3 -or $part[2].Length -ne [int]$part[1]){exit 3};[Console]::SetIn([IO.StringReader]::new($part[2]));$answer=-join(&$parseScript);$count=[AppDomain]::CurrentDomain.GetAssemblies().Count;[Console]::Out.WriteLine($part[0]+" "+$answer.Length+" "+$answer+" "+($count-$known));[Console]::Out.Flush();$known=$count}`
+
+/** What Get-Parser says of a pwsh.exe or powershell.exe: `exact`, the PowerShell tool's parser; `flags`, its command line alone. */
+export type ParserShape = 'exact' | 'flags'
+
+/**
+ * Get-Parser: whether a pwsh.exe or powershell.exe is shaped like the PowerShell tool's parser (PARSER_START): `exact`
+ * when its command line is the parser's, flag for flag and in that order, and its bootstrap, decoded, begins with
+ * PARSER_START and ends with PARSER_END; `flags` when the command line is but the bootstrap isn't (another version's
+ * parser, or another program started the same way); $null for any other process. Whether it is right under the
+ * session's claude.exe, and alone there but its console host, the rules read off the table (toolParsers). Only the
+ * answer leaves the script.
+ */
+export const GET_PARSER = [
+  'function Get-Parser($p) {',
+  '  $n = "$($p.Name)".ToLowerInvariant()',
+  '  if ($n -ne "pwsh.exe" -and $n -ne "powershell.exe") { return $null }',
+  String.raw`  if ("$($p.CommandLine)" -cnotmatch '^(?:"(?:[^"]*\\)?(?i:pwsh|powershell)\.(?i:exe)"|(?:[^\s"]*\\)?(?i:pwsh|powershell)\.(?i:exe)) -NoProfile -NonInteractive -NoLogo -EncodedCommand (?<b64>[A-Za-z0-9+/]+={0,2})\z') { return $null }`,
+  '  $text = $null',
+  '  try { $text = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($Matches["b64"])) } catch { return "flags" }',
+  `  if ($text.StartsWith(${literal(PARSER_START)}, [StringComparison]::Ordinal) -and $text.EndsWith(${literal(PARSER_END)}, [StringComparison]::Ordinal)) { return "exact" }`,
+  '  return "flags"',
+  '}',
+]
+
+/**
+ * A shell under this session that is gone a moment later is no job: another plugin's probe, a hook's helper. Each
+ * `shell` (Get-Class) under `$session`, but the probe's own line up to it and an `exact` parser right under it
+ * (Get-Parser), is read again, once, 300 ms later, as READ_BLANK_AGAIN reads a blank claude.exe: gone (or its pid
+ * another process's), it is dropped from the table; there, it is read as it is then, and counts. No such shell, no
+ * wait. Needs `$table`, `$session`, Get-Parent, Get-Class and Get-Parser.
+ */
+export const READ_SHELL_AGAIN = [
+  '$againShells = New-Object System.Collections.ArrayList',
+  'if ($null -ne $session) {',
+  '  $againOwn = @{}',
+  '  $againAt = $table[[int]$PID]',
+  '  for ($againN = 0; $againN -lt 32 -and $null -ne $againAt -and [int]$againAt.ProcessId -ne [int]$session.ProcessId; $againN++) { $againOwn[[int]$againAt.ProcessId] = $true; $againAt = Get-Parent $againAt }',
+  '  foreach ($p in @($table.Values)) {',
+  '    if ($againOwn.ContainsKey([int]$p.ProcessId) -or (Get-Class $p) -ne "shell") { continue }',
+  '    if ([int]$p.ParentProcessId -eq [int]$session.ProcessId -and (Get-Parser $p) -eq "exact") { continue }',
+  '    $againAt = Get-Parent $p',
+  '    for ($againN = 0; $againN -lt 32 -and $null -ne $againAt -and [int]$againAt.ProcessId -ne [int]$session.ProcessId; $againN++) { $againAt = Get-Parent $againAt }',
+  '    if ($null -ne $againAt) { [void]$againShells.Add($p) }',
+  '  }',
+  '}',
+  'if ($againShells.Count -gt 0) {',
+  '  Start-Sleep -Milliseconds 300',
+  '  foreach ($s in $againShells) {',
+  '    $again = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $([int]$s.ProcessId)" -Property ProcessId, ParentProcessId, Name, CreationDate, CommandLine, ExecutablePath',
+  '    if ($null -eq $again -or $again.CreationDate -ne $s.CreationDate) { $table.Remove([int]$s.ProcessId) } else { $table[[int]$s.ProcessId] = $again }',
+  '  }',
   '}',
 ]
 
@@ -2326,6 +2397,7 @@ export function probeScript(input: ProbeInput): string {
     ...GET_PARENT,
     ...GET_CREATED,
     ...GET_CLASS,
+    ...GET_PARSER,
     ...GET_CLI,
     ...GET_ASIDE,
     ...GET_BEACON,
@@ -2346,6 +2418,7 @@ export function probeScript(input: ProbeInput): string {
     '    $session = $up',
     '  }',
     '}',
+    ...READ_SHELL_AGAIN,
     ...FIND_SLOT,
     // Each process: its id, parent, creation time, name, class, whether it is a Claude Code command
     // (Get-Cli), and which asked-about ids its command line names after --resume, -r or --session-id.
@@ -2356,6 +2429,8 @@ export function probeScript(input: ProbeInput): string {
     '  $o = [ordered]@{ pid = [long]$p.ProcessId; ppid = [long]$p.ParentProcessId; created = (Get-Created $p); name = "$($p.Name)" }',
     '  $cls = Get-Class $p',
     '  if ($null -ne $cls) { $o["cls"] = $cls }',
+    '  $parser = Get-Parser $p',
+    '  if ($null -ne $parser) { $o["parser"] = $parser }',
     '  if (Get-Cli $p) { $o["cli"] = $true }',
     '  if (Get-Aside $p) { $o["aside"] = $true }',
     ...(slots ? ['  if ($p.Name -eq "claude.exe" -and $null -ne $p.PrivatePageCount) { $o["privateBytes"] = [long]$p.PrivatePageCount }'] : []),
@@ -2505,6 +2580,8 @@ export type ProcessEntry = {
   readonly aside?: true
   /** A claude.exe's private bytes (Win32_Process.PrivatePageCount), from a probe in slots mode. */
   readonly privateBytes?: number
+  /** `parser`: a pwsh.exe or powershell.exe `shell` shaped like the PowerShell tool's parser (Get-Parser); toolParsers judges it. */
+  readonly parser?: ParserShape
 }
 
 /** A registry file, as its shape was judged: `ok` holds what L1 reads; `bad` says what's wrong with it. */
@@ -2778,8 +2855,11 @@ export function parseProbe(stdout: string): Probe | { error: string } {
       }
     }
     const procs = list(top.procs, 'the processes').map((value): ProcessEntry => {
-      const p = fields(value, 'a process', ['pid', 'ppid', 'created', 'name'], ['cls', 'ids', 'cli', 'aside', 'privateBytes'])
+      const p = fields(value, 'a process', ['pid', 'ppid', 'created', 'name'], ['cls', 'ids', 'cli', 'aside', 'privateBytes', 'parser'])
       if ('privateBytes' in p && !isCount(p.privateBytes)) bad("a process's private bytes are not a number")
+      if ('parser' in p && ((p.parser !== 'exact' && p.parser !== 'flags') || p.cls !== 'shell' || typeof p.name !== 'string' || !/^(pwsh|powershell)\.exe$/i.test(p.name))) {
+        bad("a process is shaped like the PowerShell tool's parser but is not a pwsh.exe or powershell.exe shell")
+      }
       if ('cli' in p && (p.cli !== true || typeof p.name !== 'string' || p.name.toLowerCase() !== 'claude.exe')) bad('a process is a Claude Code command but not a claude.exe')
       if ('aside' in p && (p.aside !== true || typeof p.name !== 'string' || p.name.toLowerCase() !== 'claude.exe')) bad("a process is set aside but not a claude.exe")
       if (!isPid(p.pid) || !isPid(p.ppid) || !isTicks(p.created)) bad('a process has no pid, parent or time as a string')
@@ -2797,6 +2877,7 @@ export function parseProbe(stdout: string): Probe | { error: string } {
         ...(p.cli === true ? { cli: true as const } : {}),
         ...(p.aside === true ? { aside: true as const } : {}),
         ...('privateBytes' in p ? { privateBytes: p.privateBytes as number } : {}),
+        ...(p.parser === 'exact' || p.parser === 'flags' ? { parser: p.parser } : {}),
       }
     })
     const registry = list(top.registry, 'the registry').map((value): RegistryEntry => {
@@ -2997,6 +3078,43 @@ export function descendants(probe: Probe): ProcessEntry[] {
   }
   return found
 }
+
+/** Why a process shaped like the PowerShell tool's parser still counts, when nothing runs under it. */
+const PARSER_HELD = {
+  flags: "its bootstrap isn't the one these plugins know",
+  deeper: "it isn't right under this session's claude.exe",
+} as const
+
+/**
+ * Each process under this session shaped like the PowerShell tool's parser (`parser`, Get-Parser), with why it still
+ * counts as a job, or null for the parser at rest, which is no job: its bootstrap the known one (`exact`), right under
+ * this session's claude.exe, and nothing under it but its console host (conhost.exe). It parses each PowerShell
+ * command for the tool's permission check and runs none, and Claude Code keeps it open between calls. A background
+ * PowerShell job is another process: a pwsh.exe running `-Command`, under a cmd.exe, which counts.
+ */
+export function toolParsers(probe: Probe): Map<number, string | null> {
+  const table = byPid(probe)
+  const root = sessionProcess(probe, table)
+  const found = new Map<number, string | null>()
+  if (root === undefined) return found
+  for (const p of descendants(probe)) {
+    if (p.parser === undefined) continue
+    const child = probe.procs.find(c => c.name.toLowerCase() !== 'conhost.exe' && parentOf(table, c)?.pid === p.pid)
+    found.set(
+      p.pid,
+      p.parser !== 'exact' ? PARSER_HELD.flags : parentOf(table, p)?.pid !== root.pid ? PARSER_HELD.deeper : child !== undefined ? `${child.name} ${child.pid} runs under it` : null,
+    )
+  }
+  return found
+}
+
+/** A shell shaped like the PowerShell tool's parser that still counts (`why`, from toolParsers), as a refusal names it. */
+const parserLikely = (p: ProcessEntry, why: string): string =>
+  `${p.name} ${p.pid} runs under this session: by its command line it is likely the PowerShell tool's own parser shell, which Claude Code keeps open between PowerShell calls, but ${why}`
+
+/** How to clear a shell parserLikely names: TaskStop when a task lists it, else its pid. */
+const parserWay = (p: ProcessEntry): string =>
+  `stop it with TaskStop if a task lists it, else end it by its PID (Stop-Process -Id ${p.pid}); Claude Code starts another parser when it next needs one`
 
 // ---------------------------------------------------------------------------------------------
 // Liveness: never two processes on one conversation.
@@ -3354,7 +3472,8 @@ const CHECK: Record<ProcessClass, (p: ProcessEntry) => string> = {
  * - S2: a git process under the session, or a git operation in flight in a worktree of its repos;
  * - S3: a heavy slot whose job's Windows pid runs under the session, or a heavy-slot job under it;
  * - S4: a dev server, Playwright or a debugged browser under it;
- * - S6: a build, test or lint under it, and any shell under it: a background job;
+ * - S6: a build, test or lint under it, and any shell under it: a background job; but the PowerShell tool's parser
+ *   at rest (toolParsers), and a shell the probe found gone 300 ms later (READ_SHELL_AGAIN);
  * - S11: uncommitted changes in a tree `git` read: in a named worktree, or the session's own folder,
  *   any (a worker's own tree must be clean); in the start folder, only once its fingerprint differs
  *   from `baseline`, taken when the conversation started (a shared checkout may carry changes that
@@ -3380,7 +3499,14 @@ export function safePoint(probe: Probe | string, git: GitState, agents: readonly
       const held = (probe.heavy ?? []).filter(h => h.winpid !== null && pids.has(h.winpid))
       for (const h of held) reasons.push(`S3: this session holds heavy slot ${h.slot} (its job, Windows pid ${h.winpid}, runs under it)`)
       const heldPids = new Set(held.map(h => h.winpid))
-      for (const p of under) if (p.cls !== undefined && !(p.cls === 'heavy-slot' && heldPids.has(p.pid))) reasons.push(CHECK[p.cls](p))
+      const parsers = toolParsers(probe)
+      for (const p of under) {
+        if (p.cls === undefined || (p.cls === 'heavy-slot' && heldPids.has(p.pid))) continue
+        const parser = parsers.get(p.pid)
+        // The PowerShell tool's parser at rest is no job; one shaped like it that still counts says what it likely is.
+        if (parser === null) continue
+        reasons.push(parser === undefined ? CHECK[p.cls](p) : `S6: ${parserLikely(p, parser)}: ${parserWay(p)}`)
+      }
     }
   }
   if (!git.isReadable) reasons.push(git.check === 'S11' ? `S11: ${git.why}` : `S2: git's state can't be read (${git.why})`)
@@ -7172,17 +7298,19 @@ const idText = (id: string): string => (/^[A-Za-z0-9_-]{1,64}$/.test(id) ? id : 
  * The top-most background jobs under this session: each process under it of a job class (S6's shell
  * and build, and a heavy-slot run) with no such process above it under the session, so a shell and
  * the build it runs are one job. A git, dev server or browser under the session alone is no job here
- * (Claude Code runs git of its own; an MCP server may be a browser): the safe point holds on those.
+ * (Claude Code runs git of its own; an MCP server may be a browser): the safe point holds on those. The
+ * PowerShell tool's parser at rest (null in `parsers`, toolParsers) is no job either.
  */
-function busyJobs(probe: Probe): ProcessEntry[] {
+function busyJobs(probe: Probe, parsers: ReadonlyMap<number, string | null>): ProcessEntry[] {
   const under = descendants(probe)
   const table = byPid(probe)
   const pids = new Set(under.map(p => p.pid))
+  const isJob = (p: ProcessEntry): boolean => jobClass(p) !== undefined && parsers.get(p.pid) !== null
   return under.filter(p => {
-    if (jobClass(p) === undefined) return false
+    if (!isJob(p)) return false
     let up = parentOf(table, p)
     for (let i = 0; i < 32 && up !== undefined && pids.has(up.pid); i += 1) {
-      if (jobClass(up) !== undefined) return false
+      if (isJob(up)) return false
       up = parentOf(table, up)
     }
     return true
@@ -7214,12 +7342,20 @@ export function exitBlockers(input: ExitInputs): ExitBlocker[] {
     if (typeof input.busy === 'string') unknown(`what runs under this session: the machine probe failed (${oneLine(input.busy, 300)})`)
     else if (sessionProcess(input.busy, byPid(input.busy)) === undefined) unknown("what runs under this session: its own claude.exe wasn't found above the probe")
     else {
-      for (const p of busyJobs(input.busy)) {
+      const parsers = toolParsers(input.busy)
+      for (const p of busyJobs(input.busy, parsers)) {
+        // A shell shaped like the PowerShell tool's parser that still counts says what it likely is, and how to end it.
+        const parser = parsers.get(p.pid)
         found.push({
           kind: 'shell',
           id: String(p.pid),
-          what: JOB_WHAT[jobClass(p) ?? 'shell'](p),
-          howToStop: (jobClass(p) ?? 'shell') === 'shell' ? SHELL_WAY : 'stop it with TaskStop (the task id its Bash, PowerShell or Monitor call gave), or let it finish',
+          what: typeof parser === 'string' ? parserLikely(p, parser) : JOB_WHAT[jobClass(p) ?? 'shell'](p),
+          howToStop:
+            typeof parser === 'string'
+              ? parserWay(p)
+              : (jobClass(p) ?? 'shell') === 'shell'
+                ? SHELL_WAY
+                : 'stop it with TaskStop (the task id its Bash, PowerShell or Monitor call gave), or let it finish',
         })
       }
     }
