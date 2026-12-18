@@ -134,6 +134,7 @@ import { confirmation, idleWords, notDoneLine, queuedLine, RELOADED_FIRST } from
 import { type ClassicIo, classicRuns, classicSeen, configureClassic, keepClassic, type Move, moveBegins, moveLook, movePending, startPartner, type StartSource, takeOwedStart } from './classic'
 import { configureCloudStart, isCloudStart, startCloudStart, unlessCloudStart } from './cloud-start'
 import { go } from './go'
+import { LAYOUT_SCRIPT_TEXT, SLOT_SCRIPT_TEXT } from './slot-text'
 import { runGridSteps, type RunStep, type StepOutcome } from './grid-run'
 import { GO_CODE, GO_ORIGINS, givenBy, goCode, goGivenLine, goRefusalLine, goUsedWords, goVerdict, type InputGo, issueGo, usedFor, waiverLabel } from './input-go'
 import type { AgentLike, GridSession, LaunchChecks, LaunchInput, LaunchWhere, LeftStat, Pane, PlaceSaid, Placement, Probe, ProcessRef, ShellName, ShellOrder, Transport } from './machine'
@@ -148,9 +149,7 @@ import {
   skipOwnersPath,
   skipOwnersText,
   LAYOUT_SCRIPT_SHA256,
-  LAYOUT_SCRIPT_TEXT,
   SLOT_SCRIPT_SHA256,
-  SLOT_SCRIPT_TEXT,
   AREA_NAME,
   COLORS,
   type LaunchColor,
