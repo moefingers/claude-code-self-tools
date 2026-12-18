@@ -940,15 +940,19 @@ describe("a switch names the conversation switched to by lanes.json's name: its 
     expect(foreignReads).toEqual([])
   })
 
-  test("no name in lanes.json for it (none, two, or no file): no --name and no Remote Control name; the conversation keeps its own title", async ($, on) => {
-    for (const text of [JSON.stringify({ v: 1, at: NOW, lanes: { 'lane-me': entry(W) } }), JSON.stringify({ v: 1, at: NOW, lanes: { 'lane-x': entry(T), 'lane-y': entry(T) } }), undefined]) {
+  for (const [name, text] of [
+    ['none', JSON.stringify({ v: 1, at: NOW, lanes: { 'lane-me': entry(W) } })],
+    ['two', JSON.stringify({ v: 1, at: NOW, lanes: { 'lane-x': entry(T), 'lane-y': entry(T) } })],
+    ['no file', undefined],
+  ] as const) {
+    test(`no name in lanes.json for it (${name}): no --name and no Remote Control name; the conversation keeps its own title`, async ($, on) => {
       const { runs, clock, files } = engine(on, { probe: machine(elsewhere), store: THERE, ...ON })
       if (text !== undefined) named(files, text)
       await $.session.start(start)
       await switchNow($, clock)
       expect(runs.find(r => r.kind === 'launcher')?.script).toBe(launchScriptText(launchOf({ window: true }, ELSEWHERE)))
-    }
-  })
+    })
+  }
 
   test("this pane's slot: its record carries the name and rc, which the slot runner hands claude-launch.ps1", async ($, on) => {
     const { runs, clock, files } = engine(on, { probe: machine(p => (elsewhere(p), inSlot(p))), store: THERE, ...ON })
@@ -2520,10 +2524,11 @@ describe("S10w: a wake-up armed with self-wake holds the switch (self-wake's mar
     const line = `${JSON.stringify({ v: 1, at: NOW, from: `${T}.jsonl`, to: `${T}-old.jsonl`, resumed: COPY, dir: true })}\n`
     const { commands, logs, session, clock } = engine(on, {
       renamed: line,
-      // The renamed id has no transcript; its copy has one, in the project the session runs in.
+      // The renamed id has no transcript; its copy has one, in the project the session runs in, quiet for an hour: a
+      // transcript written under TRANSCRIPT_LIVE_MS (10 min, machine.ts) is live evidence (L3) and would hold the switch.
       probe: machine(p => {
         p.transcripts = p.transcripts.filter(t => t.id !== T)
-        p.transcripts.push({ id: COPY, dir: 0, project: PROJECT, mtime: NOW - 30_000 })
+        p.transcripts.push({ id: COPY, dir: 0, project: PROJECT, mtime: NOW - 60 * 60_000 })
       }),
     })
     await $.session.start(start)
