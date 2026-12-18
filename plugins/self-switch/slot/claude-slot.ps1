@@ -1,4 +1,4 @@
-# claude-slot version 1
+# claude-slot version 2
 # claude-slot.ps1: a Windows Terminal pane that runs Claude Code, and runs it again here when told to.
 #
 # Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-slot.ps1). Slot runner
@@ -8,10 +8,10 @@
 #
 #   powershell.exe -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File "%LOCALAPPDATA%\claude-self-tools\claude-slot.ps1" -Idle
 #
-# or the same line with PowerShell 7 at its standard path, "%ProgramFiles%\PowerShell\7\pwsh.exe", in place of
-# powershell.exe: the plugins use a slot in either, and in no other pwsh.exe. The tabs a launch or the layout script
-# opens run in PowerShell 7 there when its Group Policy execution policy runs an unsigned script file, else in Windows
-# PowerShell 5.1.
+# or the same line with PowerShell 7 in place of powershell.exe, at its standard path, "%ProgramFiles%\PowerShell\7\pwsh.exe",
+# or in its Microsoft Store package's folder under %ProgramFiles%\WindowsApps: the plugins use a slot in either, and
+# in no other pwsh.exe. The tabs a launch or the layout script opens run in PowerShell 7 there when its Group Policy
+# execution policy runs an unsigned script file, else in Windows PowerShell 5.1.
 #
 # -Idle starts in the waiting loop: Enter starts a session here, so opening the tab starts nothing.
 # Without -Idle, it starts claude at once. -ExecutionPolicy RemoteSigned lets this unsigned local script

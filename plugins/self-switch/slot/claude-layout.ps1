@@ -1,4 +1,4 @@
-# claude-layout version 1
+# claude-layout version 2
 # claude-layout.ps1: opens the Windows Terminal windows and tabs placement.json names, each tab an idle
 # slot. Nothing runs it but you, by hand, once (or again after Windows Terminal lost its windows).
 #
@@ -34,8 +34,10 @@
 # - Each tab runs the slot runner in the PowerShell a launch's tab gets, by the plugins' own interpreter rule: the
 #   first of the launch shell order (%LOCALAPPDATA%\claude-self-tools\launch-shells.json, which self-switch's
 #   launch_shell tool writes; pwsh7, then powershell, by default) that can run it: PowerShell 7 at its standard path
-#   (%ProgramFiles%\PowerShell\7\pwsh.exe, as Windows names Program Files), of version 7 or later, or Windows
-#   PowerShell, by its full path, each while its own Group Policy execution policy runs an unsigned script file. It
+#   (%ProgramFiles%\PowerShell\7\pwsh.exe, as Windows names Program Files), of version 7 or later, else its Microsoft
+#   Store package for this user (the highest version, then this machine's architecture, in %ProgramFiles%\WindowsApps,
+#   its pwsh.exe of version 7 or later), or Windows PowerShell, by its full path, each while its own Group Policy
+#   execution policy runs an unsigned script file. It
 #   says which. A tab runs the slot runner, which is PowerShell, so cmd never hosts one: with no PowerShell of the
 #   order usable, it stops, naming the order and why each was passed over.
 # - It clears NO_COLOR and the variables Claude Code sets in the processes it starts in its own process
@@ -55,7 +57,7 @@ $ProgressPreference = 'SilentlyContinue'
 if ($PSVersionTable.PSEdition -ne 'Core') { $env:PSModulePath = @(([Environment]::GetFolderPath("MyDocuments") + "\WindowsPowerShell\Modules"), ([Environment]::GetFolderPath("ProgramFiles") + "\WindowsPowerShell\Modules"), ([Environment]::GetFolderPath("System") + "\WindowsPowerShell\v1.0\Modules")) -join ";" }
 
 # The slot runner this release ships.
-$SlotSha = 'd41e16672001abf72dac6e85641a77e9a51487c74e0d12590c73d1a91e6408f3'
+$SlotSha = '6a7c2d62b2573a16b3a3999979b8b7cb844c01ca9dc746fb7661e0182afcec61'
 # Set by Claude Code in the processes it starts, and NO_COLOR: LAUNCH_ENV_CLEAR in the plugins' machine code.
 $Clear = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS', 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', 'NO_COLOR'
 foreach ($n in $Clear) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value, [EnvironmentVariableTarget]::Process) }
@@ -318,6 +320,7 @@ function Read-GroupPolicy($path, $core) {
 try { $pwsh = [Environment]::GetFolderPath('ProgramFiles').TrimEnd([char]92) + '\PowerShell\7\pwsh.exe' } catch { $pwsh = $null }
 $pwshOk = $null -ne $pwsh -and $pwsh -cmatch '^[A-Za-z]:\\[A-Za-z0-9_ -]{1,64}\\PowerShell\\7\\pwsh\.exe\z' -and (Test-Path -LiteralPath $pwsh -PathType Leaf)
 if ($pwshOk) { try { $pwshOk = [Diagnostics.FileVersionInfo]::GetVersionInfo($pwsh).FileMajorPart -ge 7 } catch { $pwshOk = $false } }
+if (-not $pwshOk) { try { $pwshStoreRoot = [Environment]::GetFolderPath('ProgramFiles').TrimEnd([char]92) + '\WindowsApps'; $pwshStoreArch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant(); $pwshStoreRepo = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages'); $pwshStoreFound = @(); if ($null -ne $pwshStoreRepo) { foreach ($pwshStoreName in $pwshStoreRepo.GetSubKeyNames()) { if ($pwshStoreName -cnotmatch '^Microsoft\.PowerShell_(\d+(?:\.\d+){1,3})_(x64|arm64|x86)__8wekyb3d8bbwe\z') { continue }; $pwshStoreFolder = $pwshStoreRoot + '\' + $pwshStoreName; $pwshStoreExe = $pwshStoreFolder + '\pwsh.exe'; $pwshStoreKey = $pwshStoreRepo.OpenSubKey($pwshStoreName); if ($null -eq $pwshStoreKey) { continue }; $pwshStoreRootValue = '' + $pwshStoreKey.GetValue('PackageRootFolder'); $pwshStoreKey.Dispose(); if ($pwshStoreRootValue -ine $pwshStoreFolder -or $pwshStoreRootValue -like '*..*' -or -not (Test-Path -LiteralPath $pwshStoreExe -PathType Leaf)) { continue }; if ([Diagnostics.FileVersionInfo]::GetVersionInfo($pwshStoreExe).FileMajorPart -lt 7) { continue }; $pwshStoreFound += [pscustomobject]@{ Version = [version]$Matches[1]; Host = ($Matches[2] -ceq $pwshStoreArch); Name = $pwshStoreName; Exe = $pwshStoreExe } } }; if ($pwshStoreFound.Count -gt 0) { $pwsh = ($pwshStoreFound | Sort-Object -Property @{ Expression = { $_.Version }; Descending = $true }, @{ Expression = { if ($_.Host) { 0 } else { 1 } } }, Name | Select-Object -First 1).Exe; $pwshOk = $true } } catch { } }
 $shellOrder = @('pwsh7', 'powershell', 'cmd')
 $shellOrderFrom = 'the default order, as there is no launch-shells.json'
 $shellsDoc = $null
@@ -338,7 +341,7 @@ $shellPassed = @()
 foreach ($shellName in $shellOrder) {
   if ($null -ne $windowHost) { break }
   if ($shellName -ceq 'cmd') { $cmdBefore = $true }
-  elseif ($shellName -ceq 'pwsh7' -and -not $pwshOk) { $shellPassed += 'pwsh7: PowerShell 7 is not at its standard path, of version 7 or later' }
+  elseif ($shellName -ceq 'pwsh7' -and -not $pwshOk) { $shellPassed += 'pwsh7: PowerShell 7 is not at its standard path or in its Store package, of version 7 or later' }
   elseif ($shellName -ceq 'pwsh7') {
     $pwshPolicy = Read-GroupPolicy 'Software\Policies\Microsoft\PowerShellCore' $true
     if ($pwshPolicy -eq 'AllSigned' -or $pwshPolicy -eq 'Restricted') { $shellPassed += ('pwsh7: its Group Policy execution policy is ' + $pwshPolicy + ', which runs no unsigned script file') }
