@@ -6,6 +6,8 @@ import { go } from '../hooks/go'
 import type { AgentInfo, AgentStatus, On, PromptOrigin } from 'claude-code'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, lanesPath, launchScriptText, launchShellsPath, placementPath, readShellOrder, shellOrderText, skipOwnersOf, skipOwnersPath, skipOwnersText, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
+import { PLACED_SCRIPTS, shippedCopyNote } from '../hooks/register'
+import { placedVersion } from '../hooks/place'
 import { decode, ELSEWHERE, elsewhere, entry, ft, inSlot, LAUNCH, leftExit, machine, NOW, OTHER, PERMISSION_FLAGS, PROJECT, type RawProbe, REPO, T, under, W, X } from './fixtures'
 
 const TOOL = 'mcp__self-switch__switch_after_turn'
@@ -123,6 +125,12 @@ type Options = {
   storeFails?: (key: string) => boolean
   /** Paths whose file writes fail (a refused write, as the kit fails a call). */
   fsWriteFails?: (path: string) => boolean
+  /** Paths the file layer reports as symbolic links or junctions (fs.stat's isLink). */
+  links?: readonly string[]
+  /** The PowerShell rename of a placed script fails (its exit code is 1). */
+  renameFails?: boolean
+  /** Both placed scripts start at their pins in the state folder (default true): a start then places nothing. */
+  placed?: boolean
   /** What /resume does: switch the session, leave it as it was, or be refused. */
   resume?: 'takes' | 'stays' | 'refused'
   /** What /exit does: end the process (the call never comes back), come back with the session open, or be refused. */
@@ -185,6 +193,23 @@ const listed = (a: { description: string; status: AgentStatus }, i: number): Age
   hasRow: false,
 })
 
+/** A base64 text's bytes, read as UTF-8 (the placement script carries its bytes so; the fake applies them). */
+function decodeBase64(text: string): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+  const bytes: number[] = []
+  let bits = 0
+  let value = 0
+  for (const char of text.replace(/=+$/, '')) {
+    value = (value << 6) | alphabet.indexOf(char)
+    bits += 6
+    if (bits >= 8) {
+      bits -= 8
+      bytes.push((value >> bits) & 0xff)
+    }
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes))
+}
+
 /** The engine beneath the plugin; and what it was asked to run, write and say. */
 function engine(
   on: On,
@@ -206,6 +231,9 @@ function engine(
     onRelease,
     storeFails,
     fsWriteFails,
+    links = [],
+    renameFails = false,
+    placed = true,
     resume = 'takes',
     exit = 'exits',
     perConversation = false,
@@ -231,6 +259,8 @@ function engine(
   const runs: Run[] = []
   /** #126: each answer the `claude --cloud` start check got, in order. */
   const checks: string[] = []
+  /** The targets of each placed script's PowerShell rename (placeScript): one process run each, none when both copies match. */
+  const renames: string[] = []
   /** The commands the plugin registered. */
   const registered: string[] = []
   const commands: { command: string; args?: string }[] = []
@@ -262,6 +292,8 @@ function engine(
   /** The files the scripts wrote (a ticket, a slot's record, a left record) and the plugin wrote over, by path: what fs.read finds. */
   const files = new Map<string, string>()
   if (renamed !== undefined) files.set(`${STATE}\\renamed.jsonl`, renamed)
+  // The placed scripts, at their pins: a start places nothing unless a test takes them away (placed: false).
+  if (placed) for (const script of PLACED_SCRIPTS) files.set(`${STATE}\\${script.name}`, script.text)
   const key = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
   const held = new Map<string, unknown>(Object.entries(store))
   const releases: ReleaseAnswer[] = typeof released === 'string' ? [released] : [...released]
@@ -426,7 +458,7 @@ function engine(
     return answer({ value: undefined })
   })
   // An untracked file's stat is one of a fingerprint's reads: a hash still to come stays to come.
-  on('fs.stat', (_, e) => ({ value: { kind: 'file', size: e.path.length, mtimeMs: world.untrackedTime, isLink: false } }))
+  on('fs.stat', (_, e) => ({ value: { kind: 'file', size: e.path.length, mtimeMs: world.untrackedTime, isLink: links.some(link => asked(link) === asked(e.path)) } }))
   on('fs.list', () => answer({ value: [...(git.names ?? []), 'HEAD', 'config'].map(name => ({ name, kind: 'file', size: 1, mtimeMs: NOW, isLink: false })) }))
   const ok = (stdout: string, exitCode = 0) => ({ value: { exitCode, stdout, stderr: exitCode === 0 ? '' : 'failed', isStdoutTruncated: false, isStderrTruncated: false } })
   on('process.run', (_, e) => {
@@ -434,6 +466,20 @@ function engine(
     if (e.init?.stdin === CLOUD_START_SCRIPT) {
       checks.push(cloud)
       return cloud === 'fails' ? { deny: 'the command was refused' } : { value: { exitCode: 0, stdout: `${cloud}\r\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    // A placement (placeScript in register.ts; its PowerShell is placementScript's, place.ts): the fake applies what the script
+    // would do to the state folder, never runs PowerShell. The real script is run by scripts/placement-script.test.mjs.
+    const placement = typeof e.init?.stdin === 'string' ? e.init.stdin : ''
+    if (placement.includes('function Invoke-Placement')) {
+      const field = (name: string): string => new RegExp(`\\$${name} = '((?:[^']|'')*)'`).exec(placement)?.[1]?.replace(/''/g, "'") ?? ''
+      const state = field('state')
+      const target = `${state}\\${field('name')}`
+      renames.push(asked(target))
+      if (links.some(link => asked(link) === asked(state))) return ok(`failed: ${state} is a symbolic link or junction`)
+      if (links.some(link => asked(link) === asked(target))) return ok(`failed: ${target} is a symbolic link or junction`)
+      if (renameFails) return ok('failed: the rename over it failed')
+      files.set(asked(target), decodeBase64(field('b64')))
+      return ok(`placed none ${field('pin')}\n`)
     }
     hashOut = false
     const argv = [...e.argv]
@@ -573,7 +619,7 @@ function engine(
   // The left record's runs are their own: lefts() (and the tests of the left record) read them.
   const kinds = () => runs.map(r => r.kind).filter(k => k !== 'git' && k !== 'left')
   const lefts = () => runs.filter(r => r.kind === 'left')
-  return { runs, commands, prompts, toasts, logs, screen, writes, files, described, tools, clock, session, world, held, tickets, kinds, lefts, registered, queuedGo, foreignReads, settingReads, checks }
+  return { runs, commands, prompts, toasts, logs, screen, writes, files, described, tools, clock, session, world, held, tickets, kinds, lefts, registered, queuedGo, foreignReads, settingReads, checks, renames }
 }
 
 /** A session id's shape, for the fake's own parsing. */
@@ -4034,6 +4080,16 @@ describe('skipAccountPromptOwners: the person\'s own list, kept for the launch s
     expect(() => skipOwnersText(['nope'])).toThrow(/not a list of owner hashes/)
   })
 
+  test('`*` is every account: a list holding it is that entry alone, whatever else it holds; a blank list is none', () => {
+    expect(skipOwnersOf(['*'])).toEqual(['*'])
+    expect(skipOwnersOf([A, '*'])).toEqual(['*'])
+    expect(skipOwnersOf(['*', '*', A])).toEqual(['*'])
+    expect(skipOwnersOf(['**'])).toEqual([])
+    expect(skipOwnersOf([A, ' *'])).toEqual([])
+    expect(skipOwnersOf([])).toEqual([])
+    expect(skipOwnersText(['*'])).toBe('{"v":1,"owners":["*"]}\n')
+  })
+
   test('an empty or missing setting writes nothing, and the prompt shows (no list, no skip)', async ($, on) => {
     const { writes } = engine(on)
     await $.session.start(start)
@@ -4081,7 +4137,118 @@ describe('skipAccountPromptOwners: the person\'s own list, kept for the launch s
     expect(files.get(FILE)).toBe('{"v":1,"owners":[]}\n')
   })
 
-  test("its place is skip-owners.json in the state folder; the setting is owner only (scripts/settings-manifests.test.mjs: settings_set refuses a field off MAY_SET)", () => {
+  test("its place is skip-owners.json in the state folder; settings_set may set the setting (scripts/settings-manifests.test.mjs: MAY_SET holds its key)", () => {
     expect(skipOwnersPath(STATE)).toBe(`${STATE}\\skip-owners.json`)
+  })
+})
+
+describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the state folder at each start', () => {
+  const SLOT = `${STATE}\\claude-slot.ps1`
+  const LAYOUT = `${STATE}\\claude-layout.ps1`
+  const hex = async (text: string): Promise<string> => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))].map(b => b.toString(16).padStart(2, '0')).join('')
+  const SLOT_V1 = PLACED_SCRIPTS[0]?.text ?? ''
+  const LAYOUT_V1 = PLACED_SCRIPTS[1]?.text ?? ''
+
+  test('placedVersion reads a version line on any line, a CRLF line too, and reads none of a missing line, a 7-digit number or a line that is not whole', () => {
+    expect(placedVersion('# claude-slot version 3\n', '# claude-slot version ')).toBe(3)
+    expect(placedVersion('first\n# claude-slot version 12\nlast\n', '# claude-slot version ')).toBe(12)
+    expect(placedVersion('# claude-slot version 4\r\nmore\r\n', '# claude-slot version ')).toBe(4)
+    expect(placedVersion('no version line here\n', '# claude-slot version ')).toBeUndefined()
+    expect(placedVersion('# claude-slot version 1234567\n', '# claude-slot version ')).toBeUndefined()
+    expect(placedVersion('# claude-slot version 2 trailing\n', '# claude-slot version ')).toBeUndefined()
+    expect(placedVersion('# claude-layout version 5\n', '# claude-slot version ')).toBeUndefined()
+  })
+
+  test('the shipped copies are at their pins, and each says its version line', async () => {
+    for (const script of PLACED_SCRIPTS) expect(await hex(script.text)).toBe(script.pin)
+    expect(PLACED_SCRIPTS.map(script => script.version)).toEqual([1, 1])
+  })
+
+  test('a missing copy: one placement per file (the PowerShell does the write), and the model is told once for each', async ($, on) => {
+    const { files, session, renames } = engine(on, { placed: false })
+    await $.session.start(start)
+    expect(renames).toEqual([SLOT, LAYOUT])
+    expect(files.get(SLOT)).toBe(SLOT_V1)
+    expect(files.get(LAYOUT)).toBe(LAYOUT_V1)
+    expect(texts(session).filter(text => text.includes(`self-switch placed claude-slot.ps1 (${PLACED_SCRIPTS[0]?.pin.slice(0, 12)}) in the state folder.`))).toHaveLength(1)
+    expect(texts(session).filter(text => text.includes('self-switch placed claude-layout.ps1'))).toHaveLength(1)
+  })
+
+  test('a copy with another hash and no version line is replaced by one placement', async ($, on) => {
+    const { files, renames } = engine(on)
+    files.set(SLOT, 'an older slot runner\n')
+    await $.session.start(start)
+    expect(renames).toContain(SLOT)
+    expect(files.get(SLOT)).toBe(SLOT_V1)
+  })
+
+  test('a copy at a higher version stays, whatever its hash, with no placement run', async ($, on) => {
+    const newer = SLOT_V1.replace('# claude-slot version 1', '# claude-slot version 2')
+    const { files, renames } = engine(on)
+    files.set(SLOT, newer)
+    await $.session.start(start)
+    expect(renames).not.toContain(SLOT)
+    expect(files.get(SLOT)).toBe(newer)
+  })
+
+  test('a copy at the same version with other bytes is edited or broken: one placement replaces it', async ($, on) => {
+    const edited = SLOT_V1.replace('# Part of self-switch', '# edited by hand\n# Part of self-switch')
+    const { files, renames } = engine(on)
+    files.set(SLOT, edited)
+    await $.session.start(start)
+    expect(renames).toContain(SLOT)
+    expect(files.get(SLOT)).toBe(SLOT_V1)
+  })
+
+  test('both copies match their pins: no placement process at all, and nothing is written there', async ($, on) => {
+    const { files, writes, renames } = engine(on)
+    files.set(SLOT, SLOT_V1)
+    files.set(LAYOUT, LAYOUT_V1)
+    await $.session.start(start)
+    expect(renames).toEqual([])
+    expect(writes.filter(w => w.path.startsWith(STATE))).toEqual([])
+    expect(files.get(SLOT)).toBe(SLOT_V1)
+  })
+
+  test('a placement that fails is said to the model once per script, and changes no copy', async ($, on) => {
+    const { files, session } = engine(on, { placed: false, renameFails: true })
+    files.set(SLOT, 'an older slot runner\n')
+    await $.session.start(start)
+    expect(files.get(SLOT)).toBe('an older slot runner\n')
+    expect(texts(session).filter(text => text.includes('the rename over it failed'))).toHaveLength(2)
+  })
+
+  test('a copy that is a symbolic link or junction is refused by the placement: told once, the other script still placed', async ($, on) => {
+    const { files, session, renames } = engine(on, { placed: false, links: [SLOT] })
+    files.set(SLOT, 'an older slot runner\n')
+    await $.session.start(start)
+    expect(renames).toEqual([SLOT, LAYOUT])
+    expect(files.get(SLOT)).toBe('an older slot runner\n')
+    expect(files.get(LAYOUT)).toBe(LAYOUT_V1)
+    expect(texts(session).filter(text => text.includes(`${SLOT} is a symbolic link or junction`))).toHaveLength(1)
+  })
+
+  test('a state folder that is a link refuses every placement, each told once', async ($, on) => {
+    const { files, session, renames } = engine(on, { placed: false, links: [STATE] })
+    files.set(STATE, '')
+    await $.session.start(start)
+    expect(renames).toEqual([SLOT, LAYOUT])
+    expect(files.has(SLOT)).toBe(false)
+    expect(texts(session).filter(text => text.includes(`${STATE} is a symbolic link or junction`))).toHaveLength(2)
+  })
+
+  test('a shipped copy not at its pin gives one note naming the file and both hashes; the copy at its pin gives none', async () => {
+    // Pure: the pin check is shippedCopyNote, which placeScript calls first. Nothing runs and nothing is written for a note.
+    expect(await shippedCopyNote('claude-slot.ps1', SLOT_V1, '0'.repeat(64))).toBe(
+      `self-switch: claude-slot.ps1 was not placed in the state folder: the shipped copy has SHA-256 ${await hex(SLOT_V1)}, not the pin ${'0'.repeat(64)}.`,
+    )
+    expect(await shippedCopyNote('claude-slot.ps1', SLOT_V1, PLACED_SCRIPTS[0]?.pin ?? '')).toBeUndefined()
+  })
+
+  test('not on Windows, nothing is placed', async ($, on) => {
+    const { files, renames } = engine(on, { placed: false, env: { ...WINDOWS, OS: 'Linux' } })
+    await $.session.start(start)
+    expect(renames).toEqual([])
+    expect(files.has(SLOT)).toBe(false)
   })
 })
