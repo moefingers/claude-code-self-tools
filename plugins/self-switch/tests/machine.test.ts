@@ -1283,8 +1283,12 @@ describe("pickPwsh: PowerShell 7 at its standard path, else the Microsoft Store 
     ['a PackageRootFolder with no value', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'), undefined)], majors: new Map([[exe(v('7.6.11.0')), 7]]) }, undefined],
     ['a PackageRootFolder in other case passes', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'), folder(v('7.6.11.0')).toUpperCase())], majors: new Map([[exe(v('7.6.11.0')), 7]]) }, exe(v('7.6.11.0'))],
     ['major version 6', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'))], majors: new Map([[exe(v('7.6.11.0')), 6]]) }, undefined],
-    ['arm64 on an x64 host', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0', 'arm64'))], majors: new Map([[exe(v('7.6.11.0', 'arm64')), 7]]) }, undefined],
+    ['arm64 on an x64 host: accepted, as the registry holds only what installed for this user', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0', 'arm64'))], majors: new Map([[exe(v('7.6.11.0', 'arm64')), 7]]) }, exe(v('7.6.11.0', 'arm64'))],
     ['arm64 on an arm64 host', { programFiles: PF, hostArch: 'arm64', packages: [pkg(v('7.6.11.0', 'arm64'))], majors: new Map([[exe(v('7.6.11.0', 'arm64')), 7]]) }, exe(v('7.6.11.0', 'arm64'))],
+    ['x86 on an x64 host: accepted', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0', 'x86'))], majors: new Map([[exe(v('7.6.11.0', 'x86')), 7]]) }, exe(v('7.6.11.0', 'x86'))],
+    ['a higher arm64 beats a lower x64', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.5.4.0')), pkg(v('7.6.11.0', 'arm64'))], majors: new Map([[exe(v('7.5.4.0')), 7], [exe(v('7.6.11.0', 'arm64')), 7]]) }, exe(v('7.6.11.0', 'arm64'))],
+    ['equal versions: the host architecture wins (arm64 host)', { programFiles: PF, hostArch: 'arm64', packages: [pkg(v('7.6.11.0', 'x64')), pkg(v('7.6.11.0', 'arm64'))], majors: new Map([[exe(v('7.6.11.0', 'x64')), 7], [exe(v('7.6.11.0', 'arm64')), 7]]) }, exe(v('7.6.11.0', 'arm64'))],
+    ['equal versions, neither the host architecture: the first name in order (x64 before x86)', { programFiles: PF, hostArch: 'arm64', packages: [pkg(v('7.6.11.0', 'x86')), pkg(v('7.6.11.0', 'x64'))], majors: new Map([[exe(v('7.6.11.0', 'x86')), 7], [exe(v('7.6.11.0', 'x64')), 7]]) }, exe(v('7.6.11.0', 'x64'))],
     ['no pwsh.exe in the folder', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'))], majors: new Map() }, undefined],
   ]
   test('each row picks the expected path, or none with a reason', () => {

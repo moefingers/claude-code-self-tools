@@ -29,7 +29,7 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
  */
 const RELEASED = [
   { name: 'claude-slot.ps1', version: 2, sha256: '6a7c2d62b2573a16b3a3999979b8b7cb844c01ca9dc746fb7661e0182afcec61' },
-  { name: 'claude-layout.ps1', version: 2, sha256: '256e9c22eaf5238beccd5f05b693d50d5f6837ab8a9eb7321d6fbb0edb23397a' },
+  { name: 'claude-layout.ps1', version: 2, sha256: '98b323cc40fa6a79fdf9bb59a62667a8b5b13ca4966d80d1d88e4bf8f69d6124' },
 ]
 
 test('a placed script whose bytes change raises its version line: the table of released versions holds', () => {

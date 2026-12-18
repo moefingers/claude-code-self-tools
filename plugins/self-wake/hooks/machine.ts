@@ -667,7 +667,7 @@ export const SLOT_SCRIPT_SHA256 = '6a7c2d62b2573a16b3a3999979b8b7cb844c01ca9dc74
  * The SHA-256 of plugins/self-switch/slot/claude-layout.ps1, as it is committed: a release pin, tested and
  * printed in the README for the person to compare. Nothing runs that script but the person, by hand.
  */
-export const LAYOUT_SCRIPT_SHA256 = '256e9c22eaf5238beccd5f05b693d50d5f6837ab8a9eb7321d6fbb0edb23397a'
+export const LAYOUT_SCRIPT_SHA256 = '98b323cc40fa6a79fdf9bb59a62667a8b5b13ca4966d80d1d88e4bf8f69d6124'
 
 /**
  * The input check of a launch of another process (PM2), so its new window never opens under someone typing: the whole
@@ -2120,10 +2120,11 @@ export type PwshPick = { path: string; why: string } | { path: undefined; why: s
  * The PowerShell 7 a launch or a slot runner runs, as PWSH_RULE chooses it, given the Program Files folder, the host's
  * architecture (`x64`, `arm64` or `x86`, as RuntimeInformation.OSArchitecture names it in lower case), the per-user
  * package entries (full name and PackageRootFolder, the latter undefined when unread) and the major version of each
- * program that exists (`majors`, keyed by its path). The standard path wins. Otherwise the highest-version Store
- * package passes when its name is PWSH_STORE_NAME's shape, its architecture is the host's, its PackageRootFolder is
- * its folder under `<Program Files>\WindowsApps` (case ignored) with no `..`, and its pwsh.exe is of major version 7
- * or later. Anything else is no PowerShell 7 and says why.
+ * program that exists (`majors`, keyed by its path). The standard path wins. Otherwise a Store package passes when its
+ * name is PWSH_STORE_NAME's shape (of any of the three architectures), its PackageRootFolder is its folder under
+ * `<Program Files>\WindowsApps` (case ignored) with no `..`, and its pwsh.exe is of major version 7 or later. Of those,
+ * the highest version wins; at equal versions the host's own architecture, then the first name in ordinal order.
+ * Anything else is no PowerShell 7 and says why.
  */
 export function pickPwsh(input: {
   programFiles: string
@@ -2136,7 +2137,8 @@ export function pickPwsh(input: {
   const standardMajor = input.majors.get(standard)
   if (standardMajor !== undefined && standardMajor >= 7) return { path: standard, why: 'PowerShell 7 at its standard path' }
   const refused: string[] = []
-  let best: { path: string; version: string } | undefined
+  const passed: { path: string; version: string; host: boolean; name: string }[] = []
+  // Positive when `a` is newer than `b`, as [version] compares: missing parts count as -1.
   const newer = (a: string, b: string): boolean => {
     const x = a.split('.').map(Number)
     const y = b.split('.').map(Number)
@@ -2152,7 +2154,6 @@ export function pickPwsh(input: {
     if (match === null) continue
     const folder = `${root}\\WindowsApps\\${pkg.fullName}`
     const exe = `${folder}\\pwsh.exe`
-    if (match[2] !== input.hostArch) { refused.push(`${pkg.fullName}: its architecture is ${match[2]}, not ${input.hostArch}`); continue }
     if (pkg.packageRootFolder === undefined || pkg.packageRootFolder.toLowerCase() !== folder.toLowerCase() || pkg.packageRootFolder.includes('..')) {
       refused.push(`${pkg.fullName}: its PackageRootFolder is not ${folder}`)
       continue
@@ -2160,9 +2161,17 @@ export function pickPwsh(input: {
     const major = input.majors.get(exe)
     if (major === undefined) { refused.push(`${pkg.fullName}: no pwsh.exe in it`); continue }
     if (major < 7) { refused.push(`${pkg.fullName}: its pwsh.exe is of major version ${major}`); continue }
-    if (best === undefined || newer(match[1] ?? '', best.version)) best = { path: exe, version: match[1] ?? '' }
+    passed.push({ path: exe, version: match[1] ?? '', host: match[2] === input.hostArch, name: pkg.fullName })
   }
-  if (best !== undefined) return { path: best.path, why: `the Microsoft Store package of PowerShell ${best.version}` }
+  // The order PWSH_RULE's Sort-Object follows: the newest version, then the host's architecture, then the name.
+  passed.sort((a, b) => {
+    if (newer(a.version, b.version)) return -1
+    if (newer(b.version, a.version)) return 1
+    if (a.host !== b.host) return a.host ? -1 : 1
+    return a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+  })
+  const best = passed[0]
+  if (best !== undefined) return { path: best.path, why: `the Microsoft Store package ${best.name}` }
   const seen = refused.length > 0 ? refused.join('; ') : 'no PowerShell 7 Store package is registered for this user'
   return { path: undefined, why: `no PowerShell 7 at its standard path (${standard}), and no Store package passed: ${seen}` }
 }
@@ -2179,7 +2188,7 @@ export const PWSH_RULE = [
   String.raw`try { $pwsh = [Environment]::GetFolderPath('ProgramFiles').TrimEnd([char]92) + '\PowerShell\7\pwsh.exe' } catch { $pwsh = $null }`,
   `$pwshOk = $null -ne $pwsh -and $pwsh -cmatch '${PWSH_PATH.source.replace(/\$$/, '\\z')}' -and (Test-Path -LiteralPath $pwsh -PathType Leaf)`,
   'if ($pwshOk) { try { $pwshOk = [Diagnostics.FileVersionInfo]::GetVersionInfo($pwsh).FileMajorPart -ge 7 } catch { $pwshOk = $false } }',
-  String.raw`if (-not $pwshOk) { try { $pwshStoreRoot = [Environment]::GetFolderPath('ProgramFiles').TrimEnd([char]92) + '\WindowsApps'; $pwshStoreArch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant(); $pwshStoreRepo = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('${PWSH_STORE_REPOSITORY}'); $pwshStoreBest = $null; $pwshStoreVersion = $null; if ($null -ne $pwshStoreRepo) { foreach ($pwshStoreName in $pwshStoreRepo.GetSubKeyNames()) { if ($pwshStoreName -cnotmatch '${PWSH_STORE_NAME.source.replace(/\$$/, '\\z')}') { continue }; $pwshStoreFolder = $pwshStoreRoot + '\' + $pwshStoreName; $pwshStoreExe = $pwshStoreFolder + '\pwsh.exe'; $pwshStoreKey = $pwshStoreRepo.OpenSubKey($pwshStoreName); if ($null -eq $pwshStoreKey) { continue }; $pwshStoreRootValue = '' + $pwshStoreKey.GetValue('PackageRootFolder'); $pwshStoreKey.Dispose(); if ($Matches[2] -cne $pwshStoreArch -or $pwshStoreRootValue -ine $pwshStoreFolder -or $pwshStoreRootValue -like '*..*' -or -not (Test-Path -LiteralPath $pwshStoreExe -PathType Leaf)) { continue }; if ([Diagnostics.FileVersionInfo]::GetVersionInfo($pwshStoreExe).FileMajorPart -lt 7) { continue }; $pwshStoreVer = [version]$Matches[1]; if ($null -eq $pwshStoreVersion -or $pwshStoreVer -gt $pwshStoreVersion) { $pwshStoreVersion = $pwshStoreVer; $pwshStoreBest = $pwshStoreExe } } }; if ($null -ne $pwshStoreBest) { $pwsh = $pwshStoreBest; $pwshOk = $true } } catch { } }`,
+  String.raw`if (-not $pwshOk) { try { $pwshStoreRoot = [Environment]::GetFolderPath('ProgramFiles').TrimEnd([char]92) + '\WindowsApps'; $pwshStoreArch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant(); $pwshStoreRepo = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('${PWSH_STORE_REPOSITORY}'); $pwshStoreFound = @(); if ($null -ne $pwshStoreRepo) { foreach ($pwshStoreName in $pwshStoreRepo.GetSubKeyNames()) { if ($pwshStoreName -cnotmatch '${PWSH_STORE_NAME.source.replace(/\$$/, '\\z')}') { continue }; $pwshStoreFolder = $pwshStoreRoot + '\' + $pwshStoreName; $pwshStoreExe = $pwshStoreFolder + '\pwsh.exe'; $pwshStoreKey = $pwshStoreRepo.OpenSubKey($pwshStoreName); if ($null -eq $pwshStoreKey) { continue }; $pwshStoreRootValue = '' + $pwshStoreKey.GetValue('PackageRootFolder'); $pwshStoreKey.Dispose(); if ($pwshStoreRootValue -ine $pwshStoreFolder -or $pwshStoreRootValue -like '*..*' -or -not (Test-Path -LiteralPath $pwshStoreExe -PathType Leaf)) { continue }; if ([Diagnostics.FileVersionInfo]::GetVersionInfo($pwshStoreExe).FileMajorPart -lt 7) { continue }; $pwshStoreFound += [pscustomobject]@{ Version = [version]$Matches[1]; Host = ($Matches[2] -ceq $pwshStoreArch); Name = $pwshStoreName; Exe = $pwshStoreExe } } }; if ($pwshStoreFound.Count -gt 0) { $pwsh = ($pwshStoreFound | Sort-Object -Property @{ Expression = { $_.Version }; Descending = $true }, @{ Expression = { if ($_.Host) { 0 } else { 1 } } }, Name | Select-Object -First 1).Exe; $pwshOk = $true } } catch { } }`,
 ]
 
 /**
