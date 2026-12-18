@@ -36,6 +36,7 @@ import type { EngineInterface, Register, Timer } from 'claude-code'
 import type { Color, Queued } from '../types'
 import { NO_WAIT, WHY_IDLE } from './at-idle'
 import { type ClassicIo, classicSeen, configureClassic, keepClassic, moveBegins } from './classic'
+import { idPathOrNone } from './machine'
 import { didntRun, oneLine, text, why } from './text'
 import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './update-check'
 
@@ -100,13 +101,15 @@ const isColor = (raw: unknown): raw is Color => typeof raw === 'string' && (COLO
 /** How old a launch's color may be when its session starts: a launch's window may wait for the process it replaces. */
 export const LAUNCH_COLOR_MS = 15 * 60 * 1000
 
-/** A session id as Claude Code writes one; and %LOCALAPPDATA% as a drive-absolute folder with no quote or control character. */
-const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+/** %LOCALAPPDATA% as a drive-absolute folder with no quote or control character. */
 const LOCAL_FOLDER = /^[A-Za-z]:\\[^"'\u0000-\u001f\u2018-\u201e]{0,200}$/
 
-/** Where a launch leaves session `id`'s color (colorPath in the shared machine code), or undefined for a folder or an id of another shape. */
+/**
+ * Where a launch leaves session `id`'s color (the machine code's idPath, for the `color` file), or undefined for a folder
+ * or an id of another shape.
+ */
 export const launchColorPath = (local: string, id: string): string | undefined =>
-  LOCAL_FOLDER.test(local) && SESSION_ID.test(id) ? `${local.replace(/\\+$/, '')}\\claude-self-tools\\colors\\${id}.json` : undefined
+  LOCAL_FOLDER.test(local) ? idPathOrNone(`${local.replace(/\\+$/, '')}\\claude-self-tools`, 'color', id) : undefined
 
 /** A launch's color file, read: its color when it is version 1, a color /color takes, and written within LAUNCH_COLOR_MS of `now`; else undefined. */
 export function launchColorOf(text: unknown, now: number): Color | undefined {

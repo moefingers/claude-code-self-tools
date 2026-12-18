@@ -1171,20 +1171,22 @@ describe('the launch shell order and Group Policy: read for the shell the window
     assert.equal(launched.window?.file.toLowerCase(), WINDOWS_POWERSHELL.toLowerCase(), launched.ran.stdout + launched.ran.stderr)
   })
 
-  test('a restart under an order that puts cmd first: Windows PowerShell all the same while it can run the window (cmd hosts a move that replaces its caller only when no PowerShell can); a first prompt cmd would host refused prompt, nothing written', async () => {
+  test('a restart under an order that puts cmd first: Windows PowerShell all the same while it can run the window (cmd hosts a move that replaces its caller only when no PowerShell can); a first prompt cmd would host refused policy, its why naming cmd\'s reason, nothing written', async () => {
     const dirs = lab()
     orderFile(dirs, ['cmd', 'powershell'])
     const launched = await launchWindow(dirs, randomUUID(), {}, windowsOnly({}))
     assert.equal(launched.answer.launched?.transport, 'window', launched.ran.stdout + launched.ran.stderr)
     assert.equal(launched.window.file.toLowerCase(), WINDOWS_POWERSHELL.toLowerCase())
     assert.equal(launched.answer.host, undefined)
-    // No PowerShell usable, and a first prompt: cmd would host it, and would read % ^ & ! in the prompt.
+    // No PowerShell usable, and a first prompt: cmd can't carry it (it would read % ^ & ! in the prompt), so nothing hosts
+    // the window and the refusal is `policy`, with cmd's reason among each shell's.
     const prompted = lab()
+    orderFile(prompted, ['cmd', 'powershell'])
     const promptFile = join(prompted.root, 'prompt.md')
     writeFileSync(promptFile, 'Read notes, then begin.')
     const refused = await launchWindow(prompted, randomUUID(), {}, windowsOnly({ machine: { [WINDOWS_KEY]: { EnableScripts: 1, ExecutionPolicy: 'AllSigned' } } }), { promptFile })
-    assert.equal(refused.answer.refused?.code, 'prompt', refused.ran.stdout + refused.ran.stderr)
-    assert.match(refused.answer.refused.why, /^self-restart: a first prompt goes on claude's command line, and cmd, which the launch order takes for this window, would read % \^ & ! in it as its own/)
+    assert.equal(refused.answer.refused?.code, 'policy', refused.ran.stdout + refused.ran.stderr)
+    assert.match(refused.answer.refused.why, /cmd: a first prompt goes on claude's command line, and cmd would read % \^ & ! in it as its own/)
     nothingWritten(prompted, refused.input)
   })
 

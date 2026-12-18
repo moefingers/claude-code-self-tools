@@ -290,7 +290,7 @@ for (const [name, from, to, expect] of [
   ["a record's Remote Control name taken unchecked", " -or $record.rc -cnotmatch $AreaName)) { $why = 'its Remote Control name", ")) { $why = 'its Remote Control name", /a record's Remote Control name checked/],
   ["a tab's Remote Control name dropped on the way to the launcher", '  if ($RemoteControl) { $run.RemoteControl = $true; $run.RemoteControlName = $RemoteControl }\n', '', /handed to the launcher/],
   ["a record's Remote Control name dropped on the way to the launcher", '  if ($null -ne $record.rc) { $run.RemoteControl = $true; $run.RemoteControlName = $record.rc }\n', '', /handed to the launcher/],
-  ['--name passed beside a resume by the runner itself', "$run.Resume = $id; foreach", "$run.Resume = $id; $run.Name = '--name'; foreach", /no argument for claude of its own/],
+  ['--name passed beside a resume by the runner itself', '$run.Resume = $id; if ($null -ne $record.name)', "$run.Resume = $id; $run.Name = '--name'; if ($null -ne $record.name)", /no argument for claude of its own/],
 ]) {
   test(`planted: ${name}`, () => {
     const faulty = script.split(from).join(to)

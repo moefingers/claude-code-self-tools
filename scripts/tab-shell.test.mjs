@@ -85,7 +85,7 @@ function stoodIn(script, folder, hives, shape = false) {
 }
 
 describe("the interpreter rule, and a tab's line built from its choice", { skip: !isWindows && 'Windows only', concurrency: false }, () => {
-  test('each row, compared whole: PowerShell 7 when it is there, of version 7 or later, and its Group Policy runs an unsigned script file; else Windows PowerShell 5.1', () => {
+  test('each row, compared whole: PowerShell 7 when it is there, of version 7 or later, and its Group Policy runs an unsigned script file; else Windows PowerShell 5.1, or none where neither runs one', () => {
     const parts = machine.wtTabParts(TAB)
     const allSigned = { EnableScripts: 1, ExecutionPolicy: 'AllSigned' }
     const rows = [
@@ -95,7 +95,7 @@ describe("the interpreter rule, and a tab's line built from its choice", { skip:
       ["PowerShell 7's Group Policy AllSigned (the machine's)", 'seven', { machine: { [CORE_KEY]: allSigned } }, false, '5.1'],
       ["PowerShell 7's Group Policy Restricted (scripts off, the user's)", 'seven', { user: { [CORE_KEY]: { EnableScripts: 0 } } }, false, '5.1'],
       ["PowerShell 7's Group Policy RemoteSigned", 'seven', { machine: { [CORE_KEY]: { EnableScripts: 1, ExecutionPolicy: 'RemoteSigned' } } }, false, '7'],
-      ["PowerShell 7 deferring to Windows PowerShell's Group Policy, AllSigned", 'seven', { machine: { [CORE_KEY]: { UseWindowsPowerShellPolicySetting: 1 }, [WINDOWS_KEY]: allSigned } }, false, '5.1'],
+      ["PowerShell 7 deferring to Windows PowerShell's Group Policy, AllSigned (both stop the file: none)", 'seven', { machine: { [CORE_KEY]: { UseWindowsPowerShellPolicySetting: 1 }, [WINDOWS_KEY]: allSigned } }, false, 'none'],
       ["Windows PowerShell's Group Policy AllSigned alone", 'seven', { machine: { [WINDOWS_KEY]: allSigned } }, false, '7'],
       ['PowerShell 7 there, under a Program Files folder not of the standard shape (the shape check kept)', 'seven', {}, true, '5.1'],
     ]
@@ -103,11 +103,14 @@ describe("the interpreter rule, and a tab's line built from its choice", { skip:
       const script = [...machine.READ_GROUP_POLICY, `$windowShell = ${lit(WINDOWS_POWERSHELL)}`, ...machine.WINDOW_SHELL_RULE, ...machine.wtTabLines(parts), '"SHELL=" + $windowShell', '"LINE=" + $wtLine'].join('\r\n')
       const out = ps(stoodIn(script, pf[folder], hives, shape))
       const shell = said(out, 'SHELL')
+      assert.notEqual(shell, undefined, `${name}: no SHELL= line in the output:\n${out}`)
       const seven = join(pf[folder], 'PowerShell', '7', 'pwsh.exe')
-      const chose = shell === WINDOWS_POWERSHELL ? '5.1' : shell === seven ? '7' : `other: ${shell}`
+      const chose = shell === WINDOWS_POWERSHELL ? '5.1' : shell === seven ? '7' : shell === '' ? 'none' : `other: ${shell}`
+      // No PowerShell usable (SHELL= empty, $windowShell $null): no tab line is built, so none is compared.
+      if (shell === '') return [name, chose, true]
       // The line: the head, the PowerShell chosen as one wt argument, the tail.
       const line = said(out, 'LINE')
-      return [name, chose, line === `${parts.head} ${machine.wtArgument(shell ?? '')} ${parts.tail}`]
+      return [name, chose, line === `${parts.head} ${machine.wtArgument(shell)} ${parts.tail}`]
     })
     assert.deepEqual(got, rows.map(([name, , , , chose]) => [name, chose, true]))
   })

@@ -254,7 +254,7 @@ test("-Wrapper: the copy's bytes read once, their SHA-256 checked, the function 
   assert.deepEqual(code.filter(line => /(^|[{;]\s*)claude( |\s*\}|$)/.test(line.trim())), [], 'claude is never called by its name')
   // Hosted when -Hosted says so (a launch's window, alone): the wrapper reads $ClaudeWrapperHosted in this
   // script's scope, set right before the call; what it leaves goes to the window.
-  assert.match(script, /^param\(.*\[switch\]\$Wrapper, \[switch\]\$Hosted, \[switch\]\$RemoteControl, \[string\]\$PromptFile\)$/m)
+  assert.match(script, /^param\(.*\[switch\]\$Wrapper, \[switch\]\$Hosted, \[switch\]\$RemoteControl, \[string\]\$PromptFile(, \[string\]\$Color)?\)$/m)
   const host = script.indexOf('  $script:ClaudeWrapperHosted = [bool]$Hosted\n')
   assert.ok(host > via && host < script.indexOf('    & $wrapperClaude @claudeArgs\n'))
   assert.ok(script.includes('  $global:ClaudeLaunchLast = $script:ClaudeWrapperLast\n  $global:ClaudeLaunchUnused = $script:ClaudeWrapperUnused\n'))
@@ -1151,7 +1151,7 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
         writeFileSync(join(dirs.config, 'lanes.json'), JSON.stringify({ v: 1, at: Date.now(), lanes: { 'lane-z': { session: id, folder: dirs.work, ws: 'default', at: Date.now() } } }))
         const free = await run(shell, dirs, ['-Lane', 'lane-z'])
         assert.ok(free.stdout.includes(`claude-launch: -Lane lane-z is conversation ${id}, in ${dirs.work}.`), free.stdout)
-        assert.deepEqual(launched(free, ['--resume', id], dirs.work), [])
+        assert.deepEqual(launched(free, ['--resume', id, '--name', 'lane-z'], dirs.work), [])
         const held = await holder({ stub, work, env: envOf(dirs), args: ['--resume', id] })
         try {
           const other = lab()
@@ -1220,7 +1220,7 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
         const other = randomUUID()
         writeFileSync(join(lane.config, 'lanes.json'), JSON.stringify({ v: 1, at: Date.now(), lanes: { 'lane-w': { session: other, folder: lane.work, ws: 'default', at: Date.now() } } }))
         // By hand, as a person runs it: -Wrapper alone, a profile's wrapper (its pane file not hosted).
-        assert.deepEqual(throughWrapper(await run(shell, lane, ['-Lane', 'lane-w', '-Wrapper']), ['--resume', other], lane.work, shell), [])
+        assert.deepEqual(throughWrapper(await run(shell, lane, ['-Lane', 'lane-w', '-Wrapper']), ['--resume', other, '--name', 'lane-w'], lane.work, shell), [])
       })
 
       test('-Wrapper with no verified copy, or one changed since: claude starts directly, and one line says why', async () => {
