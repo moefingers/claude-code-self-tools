@@ -196,7 +196,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
       expect([name, claudeLines.every(line => /^' \+ \[char\]34 \+ \$exe \+ \[char\]34 \+ ' --(resume|session-id) [0-9a-f-]{36}/.test(line))]).toEqual([name, true])
       // A line that says how to run it by hand is words, not a call.
       const code = script.split(/\r?\n/).filter(line => !line.includes('Write-Host')).join('\n')
-      const calls = code.match(/&\s+(\$\w+|'[^'\r\n]*'|"[^"\r\n]*")/g) ?? []
+      const calls: string[] = code.match(/&\s+(\$\w+|'[^'\r\n]*'|"[^"\r\n]*")/g) ?? []
       // And the window's own PowerShell once claude has ended cleanly: the slot runner, -Idle, never claude.
       expect([name, calls.filter(call => call !== '& $launchPath' && call !== '& $ownShell')]).toEqual([name, []])
       if (calls.includes('& $ownShell')) expect(script).toContain('& $ownShell -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File $slotScript -Idle')
