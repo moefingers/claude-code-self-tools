@@ -5,7 +5,7 @@ import { confirmation, GO_IDLE, idleWords, MAY_CONTINUE, WHY_IDLE } from '../hoo
 import { go } from '../hooks/go'
 import type { AgentInfo, AgentStatus, On, PromptOrigin } from 'claude-code'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
-import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, lanesPath, launchScriptText, placementPath, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
+import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, lanesPath, launchScriptText, launchShellsPath, placementPath, readShellOrder, shellOrderText, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
 import { decode, ELSEWHERE, elsewhere, entry, ft, inSlot, LAUNCH, leftExit, machine, NOW, OTHER, PERMISSION_FLAGS, PROJECT, type RawProbe, REPO, T, under, W, X } from './fixtures'
 
 const TOOL = 'mcp__self-switch__switch_after_turn'
@@ -1155,9 +1155,11 @@ describe("the claude wrapper's tab", () => {
 test("the tool's description says a wake_after wake-up holds the switch, and others are dropped", async ($, on) => {
   const { described } = engine(on)
   await $.session.start(start)
-  // switch_after_turn's, then launch_sessions' (#91), which queues nothing and says nothing of wake-ups.
-  expect(described).toHaveLength(2)
+  // switch_after_turn's, then launch_sessions' (#91) and launch_shell's, which queue nothing and say nothing of wake-ups.
+  expect(described).toHaveLength(3)
   expect(described[1]).toMatch(/^Opens Windows Terminal windows and tabs on the person's screen/)
+  expect(described[2]).toMatch(/^Reads or sets the launch shell order/)
+  for (const text of described.slice(1)) expect(text).not.toMatch(/wake/i)
   expect(described[0]).toContain('Stop Monitor tasks first. A wake-up pending from wake_after holds the switch: cancel it (cancel_wake) or wait for it. A session cron (CronCreate, /loop, ScheduleWakeup) holds a switch that ends this process (to a slot, a tab or a window): delete it (CronDelete) first. Wake-ups of any other kind are dropped by the switch, so set them again in the conversation switched to if they are still needed.')
   expect(described[0]).not.toMatch(/carries this process's timers/)
 })
@@ -3079,28 +3081,33 @@ describe('placement.json: where the new window goes', () => {
     expect(commands).toEqual([{ command: 'exit' }])
   })
 
-  test('refused for a Group Policy execution policy: no window after it is tried, and nothing switches', async ($, on) => {
+  test('refused for a launch shell order nothing of which can host it: the plain window tried after the named one (cmd may host it), and nothing switches when it is refused too', async ($, on) => {
     const { runs, files, commands, toasts, clock } = engine(on, { probe: machine(noSlots), store: THERE, launcher: 'policy' })
-    // The named window, then the plain window: the policy that stops the one stops the other.
+    // The named window, then the plain window, which the order's cmd may host where no PowerShell can.
     files.set(placementPath(STATE), JSON.stringify({ v: 1, layout: [], launch: { prefer: ['window'], window: { name: 'claude-overflow' } } }))
     await $.session.start(start)
     await switchNow($, clock)
     const launches = runs.filter(r => r.kind === 'launcher').map(r => r.script)
-    expect(launches).toHaveLength(1)
+    expect(launches).toHaveLength(2)
     expect(launches[0]).toContain("$wtLine = '")
+    expect(launches[1]).not.toContain("$wtLine = '")
+    expect(launches[1]).toContain("Refuse 'policy'")
     expect(commands).toEqual([])
     expect(toasts.join('\n')).toContain("Switch didn't run: no window opened (the launcher refused: self-switch: a Group Policy execution policy runs no unsigned script file")
   })
 
-  test("refused for a Group Policy execution policy: a later tab isn't tried either (its slot runner runs a script file the same policy stops), and nothing switches", async ($, on) => {
+  test("refused for a launch shell order nothing of which can host it: a later tab isn't tried (its slot runner is PowerShell, which the same order stops), the plain window is, and nothing switches when it is refused too", async ($, on) => {
     const { runs, files, commands, toasts, clock } = engine(on, { probe: machine(noSlots), store: THERE, launcher: 'policy' })
     files.set(placementPath(STATE), JSON.stringify({ v: 1, layout: [], launch: { prefer: ['window', 'tab'], tab: { window: 'claude-4', maxTabs: 2 }, window: { name: 'claude-overflow' } } }))
     await $.session.start(start)
     await switchNow($, clock)
     const launches = runs.filter(r => r.kind === 'launcher').map(r => r.script)
-    // The named window refused; neither the tab nor the plain window after it tried.
-    expect(launches).toHaveLength(1)
+    // The named window refused; the tab after it passed over; the plain window tried, and refused.
+    expect(launches).toHaveLength(2)
     expect(launches[0]).toContain("Refuse 'policy'")
+    expect(launches[0]).toContain('-w claude-overflow')
+    expect(launches.some(script => script?.includes('-w claude-4'))).toBe(false)
+    expect(launches[1]).not.toContain("$wtLine = '")
     expect(commands).toEqual([])
     expect(toasts.join('\n')).toContain("Switch didn't run: no window opened (the launcher refused: self-switch: a Group Policy execution policy runs no unsigned script file")
   })
@@ -3818,7 +3825,7 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     files.set(placementPath(STATE), PLACED)
     await $.session.start(start)
     // The name it registered is the one its hook answers.
-    expect(tools).toEqual([TOOL, LAUNCH_TOOL])
+    expect(tools).toEqual([TOOL, LAUNCH_TOOL, 'mcp__self-switch__launch_shell'])
     const answered: string[] = []
     const call = async (input: Record<string, unknown>): Promise<void> => {
       const done = await launchNow($, clock, input)
@@ -3857,5 +3864,89 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     expect(text).toContain('`plan: true` opens nothing')
     expect(text).toContain('Launches the input check refused give the person one go for all of them')
     expect(text).toContain('a key pressed refuses it; the mouse never does')
+  })
+})
+
+describe('launch_shell: the launch shell order every launch on this machine walks, read and set', () => {
+  const SHELL_TOOL = 'mcp__self-switch__launch_shell'
+  const FILE = launchShellsPath(STATE)
+  /** The answer's first line: the order in force, and where it came from. */
+  const firstLine = (answer: { result?: unknown; deny?: unknown }): string => String(answer.deny ?? answer.result).split('\n')[0] ?? ''
+
+  test('read with no file: the default order, saying so, and what each name means; nothing written', async ($, on) => {
+    const { writes } = engine(on)
+    await $.session.start(start)
+    const answer = await $.tool.call({ tool: SHELL_TOOL })
+    expect(answer.deny).toBeUndefined()
+    const lines = String(answer.result).split('\n')
+    expect(lines[0]).toBe('The launch shell order in force: pwsh7, powershell, cmd (the default: there is no launch-shells.json).')
+    expect(lines.slice(2, 5).map(line => line.slice(0, line.indexOf(':')))).toEqual(['- pwsh7', '- powershell', '- cmd'])
+    expect(lines[4]).toContain('for a plain window alone: a start or a resume of another session at its place in the order, a restart or a switch only when no PowerShell in the order is usable')
+    expect(writes.filter(w => w.path === FILE)).toEqual([])
+  })
+
+  test('set: launch-shells.json written whole through the engine, read back, and answered as the order now in force; a later read reads it', async ($, on) => {
+    const { writes, files } = engine(on)
+    await $.session.start(start)
+    const answer = await $.tool.call({ tool: SHELL_TOOL, order: ['cmd', 'pwsh7'] })
+    expect(answer.deny).toBeUndefined()
+    expect(firstLine(answer)).toBe(`The launch shell order is now cmd, pwsh7 (written to ${FILE}). Every launch on this machine follows it from its next run.`)
+    expect(writes.filter(w => w.path === FILE).map(w => w.text)).toEqual([shellOrderText(['cmd', 'pwsh7'], NOW)])
+    expect(readShellOrder(files.get(FILE))).toEqual({ order: ['cmd', 'pwsh7'], from: 'file' })
+    expect(firstLine(await $.tool.call({ tool: SHELL_TOOL }))).toBe(`The launch shell order in force: cmd, pwsh7 (from ${FILE}).`)
+  })
+
+  test('a bad order: nothing written, saying why', async ($, on) => {
+    const { writes } = engine(on)
+    await $.session.start(start)
+    const bad: [unknown, RegExp][] = [
+      [[], /^Nothing written: `order` is not a list of 1 to 3 of pwsh7, powershell, cmd\.$/],
+      [['cmd', 'cmd'], /^Nothing written: `order` holds cmd twice\.$/],
+      [['bash'], /^Nothing written: `order` holds "bash", which is none of pwsh7, powershell, cmd\.$/],
+      [['pwsh7', 'powershell', 'cmd', 'pwsh7'], /is not a list of 1 to 3/],
+      ['cmd', /is not a list of 1 to 3/],
+    ]
+    for (const [order, why] of bad) expect(firstLine(await $.tool.call({ tool: SHELL_TOOL, order }))).toMatch(why)
+    expect(writes.filter(w => w.path === FILE)).toEqual([])
+  })
+
+  test('a file not of its shape: the default order in force, saying why', async ($, on) => {
+    const { files } = engine(on)
+    files.set(FILE, '{"v":2,"order":["cmd"]}')
+    await $.session.start(start)
+    expect(firstLine(await $.tool.call({ tool: SHELL_TOOL }))).toBe('The launch shell order in force: pwsh7, powershell, cmd (the default: launch-shells.json is not version 1).')
+  })
+
+  test('refused from a subagent: nothing read or written', async ($, on) => {
+    const { writes } = engine(on)
+    await $.session.start(start)
+    expect(firstLine(await $.tool.call({ tool: SHELL_TOOL, order: ['cmd'], agentId: 'a1' }))).toMatch(/^A subagent can't change how this machine's sessions launch/)
+    expect(writes.filter(w => w.path === FILE)).toEqual([])
+  })
+
+  test('off Windows: refused, nothing written', async ($, on) => {
+    const { writes } = engine(on, { env: { SystemRoot: 'C:\\Windows', LOCALAPPDATA: LOCAL } })
+    await $.session.start(start)
+    expect(firstLine(await $.tool.call({ tool: SHELL_TOOL, order: ['cmd'] }))).toBe('Nothing read or written: launch_shell runs only on Windows.')
+    expect(writes.filter(w => w.path === FILE)).toEqual([])
+  })
+
+  test("every call is answered by the plugin's own hook, at tool.call and at tool.run: none reaches beneath it", async ($, on) => {
+    const { files } = engine(on)
+    const reached: string[] = []
+    on('tool.call', { tool: /^mcp__self-switch__launch_shell$/ }, (_, e) => {
+      reached.push(`tool.call ${JSON.stringify(e)}`)
+      return { deny: 'self-switch registered the tool launch_shell but no hook answered this call' }
+    })
+    on('tool.run', { tool: /^mcp__self-switch__launch_shell$/ }, (_, e) => {
+      reached.push(`tool.run ${JSON.stringify(e)}`)
+      return { deny: 'self-switch registered the tool launch_shell but no hook answered this call' }
+    })
+    await $.session.start(start)
+    expect(firstLine(await $.tool.call({ tool: SHELL_TOOL, order: ['powershell'] }))).toBe(`The launch shell order is now powershell (written to ${FILE}). Every launch on this machine follows it from its next run.`)
+    expect(firstLine(await $.tool.run({ tool: SHELL_TOOL, tool_use_id: 't1' }))).toBe(`The launch shell order in force: powershell (from ${FILE}).`)
+    expect(firstLine(await $.tool.run({ tool: SHELL_TOOL, tool_use_id: 't2', agentId: 'a1' }))).toMatch(/^A subagent can't/)
+    expect(readShellOrder(files.get(FILE)).order).toEqual(['powershell'])
+    expect(reached).toEqual([])
   })
 })

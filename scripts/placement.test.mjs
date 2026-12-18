@@ -248,6 +248,9 @@ function layoutProblems(text) {
   const rule = ['$windowShell = $powershell', '# The interpreter rule begins.', ...machine.READ_GROUP_POLICY, ...machine.WINDOW_SHELL_RULE, '# The interpreter rule ends.', '$shell = $windowShell'].join('\n')
   need(text.includes(`\n${rule}\n`) && text.indexOf(rule) < text.indexOf('$commands = New-Object'), "the interpreter rule, the machine code's lines, before the commands")
   need(code.includes("'--', $shell, '-NoExit'") && !code.includes("'--', $powershell,"), 'each tab runs the slot runner in the PowerShell chosen')
+  // The launch shell order may leave no PowerShell for a tab (cmd never runs one): it stops, naming the order and why.
+  const stops = code.indexOf("\n$shell = $windowShell\nif ($null -eq $shell) { Stop-Layout ('no PowerShell in the launch order (' + ($shellOrder -join ', ') + '; ' + $shellOrderFrom + ') can run a tab")
+  need(stops > 0 && stops < code.indexOf('$commands = New-Object'), 'with no PowerShell of the launch order usable, it stops before any command is built, naming the order')
   // #91: the grid is checked, and nothing is opened from it: the one loop that builds commands reads layout[] alone.
   need(code.includes("Test-Has $doc 'grid'") && !/foreach \(\$\w+ in \$doc\.grid/.test(code) && (code.match(/\$commands\.Add\(/g) ?? []).length === 1, 'the grid checked, never opened')
   need(!/\bclaude\.exe\b/.test(code.replace(/\$p\.Name/g, '')), 'it never starts claude')
@@ -295,8 +298,13 @@ describe('planted faults in the layout script and the validators, each caught', 
   })
 
   test("#145: the interpreter rule's PowerShell 7 left out of the tabs", () => {
-    const { text } = copyWith('rule', 'if ($pwshOk) { $windowShell = $pwsh }', '')
+    const { text } = copyWith('rule', "else { $windowHost = 'pwsh7'; $windowShell = $pwsh }", "else { $windowHost = 'pwsh7' }")
     assert.ok(layoutProblems(text).some(p => p.includes('interpreter rule')))
+  })
+
+  test('the launch shell order: tabs built with no PowerShell of the order usable', () => {
+    const { text } = copyWith('no-shell', 'if ($null -eq $shell) { Stop-Layout', 'if ($false) { Stop-Layout')
+    assert.ok(layoutProblems(text).some(p => p.includes('no PowerShell of the launch order')))
   })
 
   test('#145: the tabs back on Windows PowerShell whatever the rule chose', () => {

@@ -45,10 +45,14 @@
 //   wrapper's own resume); and, when a plain window's launch asks, a first prompt read from a file;
 //   never a permission flag. For a resume Claude Code's account prompt would stop, claude-launch.ps1
 //   and the wrapper set ACCOUNT_SKIP_VAR for that claude alone (ACCOUNT_CHECK). A launch's `color` is
-//   left at colorPath for self-color. A window, and a tab's slot runner, runs in PowerShell 7 when it is at its standard path (PWSH_PATH) and no
-//   Group Policy execution policy stops its file, else in Windows PowerShell (WINDOW_SHELL_RULE); a window runs claude through
-//   the claude wrapper's verified copy (WRAPPER_SCRIPT_TEXT, wrapperScriptPath, claude-launch.ps1
-//   -Wrapper), so the session's later moves come back in that window.
+//   left at colorPath for self-color. A window, and a tab's slot runner, runs in the first shell of the
+//   launch shell order (SHELLS, launch-shells.json at launchShellsPath, read at each run: WINDOW_SHELL_RULE)
+//   that can host it: PowerShell 7 at its standard path (PWSH_PATH), or Windows PowerShell, while its own
+//   Group Policy execution policy runs an unsigned script file; or cmd.exe, for a plain window alone (the
+//   launcher's comment below says when, and what it can't do). A PowerShell window runs claude through the
+//   claude wrapper's verified copy (WRAPPER_SCRIPT_TEXT, wrapperScriptPath, claude-launch.ps1 -Wrapper), so
+//   the session's later moves come back in that window; a cmd window runs claude from its own batch file
+//   (cmdWindowParts).
 // - Remote Control at a move (readRemoteControl, remoteTitle, remoteAtMove): a restart or a switch turns it
 //   on in the process it places, under the session's kept title, when the session reads connected or the
 //   setting for all sessions is on.
@@ -263,6 +267,8 @@ const ID_FILES = {
   slotRecord: { folder: 'slots', ending: '.next.json', shape: SLOT_ID },
   slotBeacon: { folder: 'slots', ending: '.state.json', shape: SLOT_ID },
   window: { folder: 'windows', ending: '.ps1', shape: LAUNCH_ID },
+  windowCmd: { folder: 'windows', ending: '.cmd', shape: LAUNCH_ID },
+  windowBegan: { folder: 'windows', ending: '.began', shape: LAUNCH_ID },
   prompt: { folder: 'prompts', ending: '.txt', shape: LAUNCH_ID },
 } as const
 
@@ -308,6 +314,21 @@ export const slotBeaconPath = (state: string, slot: string): string => idPath(st
 export const windowScriptPath = (state: string, launch: string): string => idPath(state, 'window', launch)
 
 /**
+ * A cmd window's batch file, for the launch whose claim is `launch:<launch>` (the shell order's cmd host): written whole
+ * by that launch beside a window's own script and started by cmd.exe /k. cmd reads a batch file line by line while it
+ * runs, so the window never deletes it: a later launch's sweep does, once it is older than CMD_FILE_STALE_MS. Throws on
+ * an id that isn't a launch's.
+ */
+export const windowCmdPath = (state: string, launch: string): string => idPath(state, 'windowCmd', launch)
+
+/**
+ * The marker a cmd window creates as its first act (`type nul > "<file>"`), which its launch watches for in place of a
+ * window's start signal (cmd can set no event). Its launch deletes it once seen; a sweep deletes one left behind.
+ * Throws on an id that isn't a launch's.
+ */
+export const windowBeganPath = (state: string, launch: string): string => idPath(state, 'windowBegan', launch)
+
+/**
  * A tab's first prompt, for the launch whose claim is `launch:<launch>` (#91): the file that launch writes the prompt's
  * text to, whole, and the tab's slot runner hands to claude-launch.ps1 -PromptFile, building the same path from its own
  * -Claim (never a path off its command line), then deletes once claude has ended. One a tab never read is deleted by
@@ -345,6 +366,12 @@ export const slotScriptPath = (state: string): string => `${state}\\claude-slot.
 
 /** The file the person edits: which windows and tabs there are, and where a launch or a restart goes. */
 export const placementPath = (state: string): string => `${state}\\placement.json`
+
+/**
+ * The launch shell order's file (SHELLS, readShellOrder): `{ "v": 1, "order": [...], "at": <ms> }`, which self-switch's
+ * launch_shell tool writes whole and every launch script, and the layout script, read at their run.
+ */
+export const launchShellsPath = (state: string): string => `${state}\\launch-shells.json`
 
 /** The coordinator's gate file for conversation `id`. Throws on an id that isn't a session id. */
 export const gatePath = (state: string, id: string): string => idPath(state, 'gate', id)
@@ -605,7 +632,7 @@ export const SLOT_SCRIPT_SHA256 = '87a2d3f8b291821e21326b1f8f1cb47718168d7d8b153
  * The SHA-256 of plugins/self-switch/slot/claude-layout.ps1, as it is committed: a release pin, tested and
  * printed in the README for the person to compare. Nothing runs that script but the person, by hand.
  */
-export const LAYOUT_SCRIPT_SHA256 = '5536e5872b33a2cf6e2627a30167576df4c08323da78d2b2d5f5c8b0daadd6bc'
+export const LAYOUT_SCRIPT_SHA256 = '4d36aca2328214ebcd60d26a04068131ee090613a3e6c548dfe0b9b61db0cf40'
 
 /**
  * The input check of a launch of another process (PM2), so its new window never opens under someone typing: the whole
@@ -1758,8 +1785,8 @@ export const WRAPPER_SCRIPT_TEXT = [
 /**
  * PowerShell 7 by its standard install path, `%ProgramFiles%\PowerShell\7\pwsh.exe`, as powershellPath
  * names Windows PowerShell: a drive, one plain folder, the fixed rest. A launch's window and tab run in it
- * when it is there and allowed, else in Windows PowerShell 5.1 (the interpreter rule, WINDOW_SHELL_RULE);
- * a slot runner counts in it there alone (SLOT_SHELL).
+ * when it is there and allowed and the launch shell order takes it (`pwsh7`, the interpreter rule,
+ * WINDOW_SHELL_RULE); a slot runner counts in it there alone (SLOT_SHELL).
  */
 export const PWSH_PATH = /^[A-Za-z]:\\[A-Za-z0-9_ -]{1,64}\\PowerShell\\7\\pwsh\.exe$/
 
@@ -1770,7 +1797,7 @@ export const pwshPath = (programFiles: string): string => `${programFiles.replac
  * Whether PowerShell 7 is at its standard path: `$pwshOk`, with its path in `$pwsh`. Its standard path under the
  * Program Files folder as Windows names it (never the ProgramFiles variable, which a process can set to anything), of
  * PWSH_PATH's shape, there, and a program of version 7 or later. The interpreter rule (WINDOW_SHELL_RULE) adds its
- * Group Policy; the slot look (SLOT_SHELL) takes it as it is. A script runs it once.
+ * Group Policy and the launch shell order; the slot look (SLOT_SHELL) takes it as it is. A script runs it once.
  */
 export const PWSH_RULE = [
   String.raw`try { $pwsh = [Environment]::GetFolderPath('ProgramFiles').TrimEnd([char]92) + '\PowerShell\7\pwsh.exe' } catch { $pwsh = $null }`,
@@ -4346,10 +4373,8 @@ export function remoteAtMove(name: string, reading: RemoteReading): { readonly n
 // - `tab`: a tab in a named window of Windows Terminal (Start-Process of its full path with one quoted string),
 //   running the slot runner with -Resume or -Start, -Claim and -Launcher, by the one place and hash it is run from;
 // - `window`: a new window. With a name: as the tab, where Windows Terminal is new enough and the slot
-//   runner in place; else, or with `true`, Start-Process of PowerShell 7 by its standard path when it is
-//   there and its Group Policy execution policy runs an unsigned script file, else of Windows PowerShell by
-//   its known path when its own does (else refused `policy`, before anything is written or claimed, and
-//   only where a window would open), with -File and the window's own script, written
+//   runner in place; else, or with `true`, Start-Process of the host the launch shell order takes (below):
+//   a PowerShell, with -File and the window's own script, written
 //   whole for this launch alone at windowScriptPath (the uuid of its claim); that script sets its launch's
 //   start signal (windowSignalName), then deletes its file, as it starts, waits for the caller's process
 //   when asked, then RECHECKs (and the left record's stat), checks
@@ -4361,6 +4386,28 @@ export function remoteAtMove(name: string, reading: RemoteReading): { readonly n
 //   runs; the wrapper's copy beside it at its own hash's name (wrapperScriptPath), never refused on;
 // - `auto`: this pane's slot when its runner is verified and takes the folder, else the window, decided
 //   in the script (self-restart's choice).
+// The launch shell order (SHELLS: pwsh7, powershell, cmd by default; launch-shells.json at launchShellsPath, which
+// self-switch's launch_shell writes) is read in the launch's own run, never by its caller, and walked before anything is
+// written or claimed. A PowerShell hosts while its own Group Policy execution policy runs an unsigned script file (a
+// policy of AllSigned or Restricted would end the window on its error before the script's first line). A tab, a named
+// window's tab and a slot's record run the slot runner, which is PowerShell: with no PowerShell of the order usable, a
+// tab and a named window are refused `policy`, and a slot's record (or 'auto''s slot, which then goes to its window) is
+// when the order names no PowerShell at all. cmd.exe hosts a plain window (a named window's plain fallback, 'auto''s
+// window) alone: for a start or a resume of another process (no waitForExit), at its place in the order; for a move that
+// replaces its caller (a restart, a switch: waitForExit), only when no PowerShell of the order is usable. Its window is
+// `cmd.exe /d /v:off /s /k` of a batch file this launch writes at windowCmdPath (cmdWindowParts, from checked literals
+// and claude.exe's path as FIND_CLAUDE finds it; a launch whose folder, state folder or claude path holds `%` never
+// takes cmd), whose first act is a start marker (windowBeganPath) the watch takes for the start signal; it sets the
+// console's code page to UTF-8, clears LAUNCH_ENV_CLEAR and LAUNCH_ENV_DROP and sets LAUNCH_ENV_SET (and ACCOUNT_SKIP_VAR
+// when this run's ACCOUNT_CHECK says the account prompt would show), waits for the caller's process by tasklist when
+// asked, checks the claim and the folder, and runs claude.exe with --resume or --session-id, --name and
+// --remote-control as asked. What a cmd host can't do: the claude wrapper (a later restart or switch of that session
+// opens a new window); a reusable slot (the window stays at a cmd prompt once claude ends, by /k); the last look
+// (RECHECK and the left record need .NET: it rests on this launch's look a moment before, and the claim); a first prompt
+// (cmd reads % ^ & ! in it: a launch with one whose host is cmd is refused `prompt`); its own place (the plain window's
+// `rect` and `maximized` are PowerShell's). A launch under cmd answers a `host cmd <why>` line (HOST_SAID). With nothing
+// in the order able to host the place, the launch is refused `policy`, naming each shell passed over and why, before
+// anything is written or claimed, and only where a window would open.
 // Remote Control (`remoteControl`) goes to every place, always under a name (a session name): the window
 // hands claude-launch.ps1 -RemoteControl <name>; a slot's record carries `rc`, and a tab's line -RemoteControl
 // <name>, which the slot runner hands claude-launch.ps1; the claude wrapper's ticket carries `rc`, which the
@@ -4431,6 +4478,12 @@ export const PLACE_SAID = /^place (placed|unplaced|unconfirmed)(?: (.{1,300}?))?
 
 /** What a tab's launch said of its window's place (PLACE_SAID). */
 export type PlaceSaid = { readonly said: 'placed' | 'unplaced' | 'unconfirmed'; readonly why?: string }
+
+/** The line a window's launch adds when cmd hosts the window (the launch shell order's), and why, for a caller to relay. */
+export const HOST_SAID = /^host (cmd) (.{1,1000}?)\s*$/m
+
+/** What a window's launch said of its host when it isn't PowerShell (HOST_SAID). */
+export type HostSaid = { readonly shell: 'cmd'; readonly why: string }
 
 /**
  * Where a launch goes, in the order a caller tries them (the coordinating note, \u00a72):
@@ -4587,8 +4640,9 @@ export type LaunchInput = {
    * A first prompt (claude-launch.ps1 -PromptFile): the path of a UTF-8 file whose text claude gets once, as
    * its first prompt. A path of launchFolderFault's shape (absolute, no quote, control character or `;`): it
    * travels as a path, never the text. The launch reads it before the claim, by claude-launch.ps1's own checks
-   * (PROMPT_CHECK), and refuses (`prompt`), saying why, what the window would refuse. Only with a plain
-   * window, placed or not: the claude wrapper's ticket, a slot's record and a tab's line carry none.
+   * (PROMPT_CHECK), and refuses (`prompt`), saying why, what the window would refuse, and a window the launch shell
+   * order gives to cmd (cmd would read % ^ & ! in the prompt). Only with a plain window, placed or not: the claude
+   * wrapper's ticket, a slot's record and a tab's line carry none.
    */
   readonly promptFile?: string
   /**
@@ -4630,25 +4684,24 @@ export const paneAfter = (legs: readonly LaunchWhere[], n: number): boolean => l
 /**
  * The place a caller tries next, by its index in `legs`, once the `n`th was refused with `code`; undefined:
  * none, the refusal stands. For want of Windows Terminal or the slot runner (`wt`, `slotscript`), or a launch
- * that couldn't be built (`build`): the next place. For a Group Policy execution policy that runs no unsigned
- * script file under Windows PowerShell (`policy`): the next place that is this tab's ticket, alone. The claude
- * wrapper there runs claude.exe itself (`& $exe --resume`) inside the PowerShell already running, never a
- * script file. Every other place runs one by its path under Windows PowerShell, which the same policy stops:
- * a window, plain or named (its own script by -File); a tab (wt runs `powershell.exe -File claude-slot.ps1`, when
- * PowerShell 7 isn't there or allowed);
- * a slot's record (its runner runs `& $launcherPath`, claude-launch.ps1); and 'auto' (this pane's slot or a
- * window). Any other refusal stands.
+ * that couldn't be built (`build`): the next place. For nothing in the launch shell order able to host the place
+ * (`policy`: no PowerShell in it usable here, a Group Policy execution policy of AllSigned or Restricted stopping
+ * the script file each would run, and cmd not able to host that place): the next place that is this tab's ticket, a
+ * plain window or 'auto'. The claude wrapper of the ticket runs claude.exe itself (`& $exe --resume`) inside the
+ * PowerShell already running, never a script file; a plain window, and 'auto''s window, may run under cmd where the
+ * order names it (the launcher's comment says when). A tab, a named window and a slot's record run the slot runner,
+ * which is PowerShell, so the same order stops them too: passed over. Any other refusal stands.
  */
 export function placeAfter(legs: readonly LaunchWhere[], n: number, code: string | undefined): number | undefined {
   if (code === 'wt' || code === 'slotscript' || code === 'build') return n + 1 < legs.length ? n + 1 : undefined
   if (code !== 'policy') return undefined
-  const next = legs.findIndex((leg, at) => at > n && typeof leg === 'object' && 'pane' in leg)
+  const next = legs.findIndex((leg, at) => at > n && (leg === 'auto' || 'pane' in leg || isPlainWindow(leg)))
   return next === -1 ? undefined : next
 }
 
 /** A launch's answer, read from the launch script's output. */
 export type LaunchAnswer =
-  | { readonly launched: { readonly transport: 'pane' | 'slot' | 'window' | 'tab'; readonly label: string; readonly pid?: number }; readonly claim?: string; readonly fallback?: string; readonly place?: PlaceSaid }
+  | { readonly launched: { readonly transport: 'pane' | 'slot' | 'window' | 'tab'; readonly label: string; readonly pid?: number }; readonly claim?: string; readonly fallback?: string; readonly place?: PlaceSaid; readonly host?: HostSaid }
   | { readonly refused: { readonly code: string; readonly why: string }; readonly claim?: string }
   | { readonly error: string; readonly claim?: string }
 
@@ -4662,11 +4715,13 @@ export function parseLaunch(stdout: string): LaunchAnswer {
   if (launched === null) return { error: 'the launch script printed no answer', ...withClaim }
   const fallback = FALLBACK.exec(stdout)?.[1]
   const place = PLACE_SAID.exec(stdout)
+  const host = HOST_SAID.exec(stdout)
   return {
     launched: { transport: launched[1] as 'pane' | 'slot' | 'window' | 'tab', label: launched[2] as string, ...(launched[3] === undefined ? {} : { pid: Number(launched[3]) }) },
     ...withClaim,
     ...(fallback === undefined ? {} : { fallback: oneLine(fallback, 1000) }),
     ...(place === null ? {} : { place: { said: place[1] as PlaceSaid['said'], ...(place[2] === undefined ? {} : { why: oneLine(place[2], 300) }) } }),
+    ...(host === null ? {} : { host: { shell: 'cmd' as const, why: oneLine(host[2] as string, 1000) } }),
   }
 }
 
@@ -5661,8 +5716,8 @@ export function windowPlaceLines(place: PlainPlace): string[] {
 }
 
 /**
- * The new window's script, run by PowerShell 7 or Windows PowerShell 5.1 (the window's interpreter
- * rule: PWSH_PATH when it is there) from its own file (`file`, windowScriptPath) after the launch script
+ * The new window's script, run by PowerShell 7 or Windows PowerShell 5.1 (the PowerShell the launch shell
+ * order takes: WINDOW_SHELL_RULE) from its own file (`file`, windowScriptPath) after the launch script
  * has placed it: it sets its launch's start signal first (`signal`, windowSignalName), then deletes that
  * file, then waits
  * for the caller's process when asked; then, right before claude, reads the registry and the process
@@ -5921,33 +5976,153 @@ export const READ_GROUP_POLICY = [
 ]
 
 /**
- * The interpreter rule after PWSH_RULE: PowerShell 7 stays chosen only while its own Group Policy execution policy runs
- * an unsigned script file, and `$windowShell` becomes its path. Needs READ_GROUP_POLICY's Read-GroupPolicy.
+ * The shells a launch may host a session in, by the names the launch shell order takes (launch-shells.json, self-switch's
+ * launch_shell tool): `pwsh7`, PowerShell 7 at its standard path (PWSH_RULE) while its own Group Policy execution policy
+ * runs an unsigned script file; `powershell`, Windows PowerShell 5.1 by its known path while its own does; `cmd`, cmd.exe
+ * from the System32 folder, for a plain window alone (the launcher's comment says when, and what it can't do there).
  */
-export const SHELL_POLICY_RULE = [
-  '$pwshPolicy = $null',
-  `if ($pwshOk) { $pwshPolicy = Read-GroupPolicy '${PWSH_POLICY_KEY}' $true; if ($pwshPolicy -eq 'AllSigned' -or $pwshPolicy -eq 'Restricted') { $pwshOk = $false } }`,
-  'if ($pwshOk) { $windowShell = $pwsh }',
+export const SHELLS = ['pwsh7', 'powershell', 'cmd'] as const
+
+/** One of SHELLS. */
+export type ShellName = (typeof SHELLS)[number]
+
+/** The launch shell order when launch-shells.json is missing or not of its shape: SHELLS, in that order. */
+export const SHELL_ORDER_DEFAULT: readonly ShellName[] = SHELLS
+
+/** The launch shell order in force: the file's, or the default, with why the file's isn't. */
+export type ShellOrder = { readonly order: readonly ShellName[]; readonly from: 'file' } | { readonly order: readonly ShellName[]; readonly from: 'default'; readonly why: string }
+
+/** Why `order` is no launch shell order (1 to 3 of SHELLS, each once), to follow "it" in a sentence; undefined when it is one. */
+export function shellOrderFault(order: unknown): string | undefined {
+  if (!Array.isArray(order) || order.length < 1 || order.length > SHELLS.length) return `is not a list of 1 to ${SHELLS.length} of ${SHELLS.join(', ')}`
+  const seen = new Set<string>()
+  for (const name of order as unknown[]) {
+    if (typeof name !== 'string' || !(SHELLS as readonly string[]).includes(name)) return `holds ${JSON.stringify(name)}, which is none of ${SHELLS.join(', ')}`
+    if (seen.has(name)) return `holds ${name} twice`
+    seen.add(name)
+  }
+  return undefined
+}
+
+/**
+ * launch-shells.json's text read as the launch scripts read it (SHELL_ORDER_READ, the same rules): `{ "v": 1, "order":
+ * [...], "at"?: <a number> }`, no other key, `order` 1 to 3 of SHELLS, each once; a byte order mark first is no part of
+ * it. Anything else, or no file (`undefined`), is the default order, saying why. Pure.
+ */
+export function readShellOrder(text: string | undefined): ShellOrder {
+  const fallback = (why: string): ShellOrder => ({ order: SHELL_ORDER_DEFAULT, from: 'default', why })
+  if (text === undefined) return fallback('there is no launch-shells.json')
+  let raw: unknown
+  try {
+    raw = JSON.parse(text.replace(/^\ufeff/, ''))
+  } catch {
+    return fallback('launch-shells.json is not JSON')
+  }
+  if (!isRecord(raw)) return fallback('launch-shells.json is not a JSON object')
+  for (const key of Object.keys(raw)) if (key !== 'v' && key !== 'order' && key !== 'at') return fallback(`launch-shells.json has an unknown key ${key}`)
+  if (raw.v !== 1) return fallback('launch-shells.json is not version 1')
+  if (raw.at !== undefined && (typeof raw.at !== 'number' || !Number.isFinite(raw.at))) return fallback("launch-shells.json's at is not a number")
+  const fault = shellOrderFault(raw.order)
+  if (fault !== undefined) return fallback(`launch-shells.json's order ${fault}`)
+  return { order: [...(raw.order as ShellName[])], from: 'file' }
+}
+
+/** launch-shells.json's text for `order`, written at `at` (ms since the epoch): one line of JSON. Throws on an order shellOrderFault refuses. */
+export function shellOrderText(order: readonly ShellName[], at: number): string {
+  const fault = shellOrderFault(order)
+  if (fault !== undefined) throw new Error(`not a launch shell order: it ${fault}`)
+  if (!Number.isFinite(at)) throw new Error(`not a time: ${JSON.stringify(at)}`)
+  return `${JSON.stringify({ v: 1, order: [...order], at })}\n`
+}
+
+/**
+ * The launch shell order, read at the script's run (readShellOrder's rules, line for line): `$shellOrder`, the names in
+ * force, and `$shellOrderFrom`, where they came from (launch-shells.json, or the default and why). It never throws: a
+ * file that is missing, unreadable or not of its shape is the default order. Reads `$state` (the state folder; unset,
+ * the default order).
+ */
+export const SHELL_ORDER_READ = [
+  `$shellOrder = @(${SHELL_ORDER_DEFAULT.map(name => `'${name}'`).join(', ')})`,
+  "$shellOrderFrom = 'the default order, as there is no launch-shells.json'",
+  '$shellsDoc = $null',
+  String.raw`try { if ($state -is [string] -and $state -ne '') { $shellsFile = $state.TrimEnd([char]92) + '\launch-shells.json'; if ([IO.File]::Exists($shellsFile)) { $shellOrderFrom = 'the default order, as launch-shells.json is not of its shape'; $shellsDoc = [IO.File]::ReadAllText($shellsFile) | ConvertFrom-Json } } } catch { $shellsDoc = $null }`,
+  "function Test-ShellNumber($value) { return ($null -ne $value -and @('System.Int32', 'System.Int64', 'System.Decimal', 'System.Double', 'System.Numerics.BigInteger') -contains $value.GetType().FullName) }",
+  '$shellsOk = $shellsDoc -is [Management.Automation.PSCustomObject]',
+  "if ($shellsOk) { foreach ($shellsKey in @($shellsDoc.PSObject.Properties | ForEach-Object { $_.Name })) { if (@('v', 'order', 'at') -cnotcontains $shellsKey) { $shellsOk = $false } } }",
+  "if ($shellsOk) { $shellsOk = (Test-ShellNumber $shellsDoc.v) -and [double]$shellsDoc.v -eq 1 -and ($null -eq $shellsDoc.PSObject.Properties['at'] -or (Test-ShellNumber $shellsDoc.at)) -and $shellsDoc.order -is [array] -and $shellsDoc.order.Count -ge 1 -and $shellsDoc.order.Count -le 3 }",
+  `if ($shellsOk) { $shellsSeen = @(); foreach ($shellsName in $shellsDoc.order) { if ($shellsName -isnot [string] -or @(${SHELLS.map(name => `'${name}'`).join(', ')}) -cnotcontains $shellsName -or $shellsSeen -ccontains $shellsName) { $shellsOk = $false } else { $shellsSeen += $shellsName } } }`,
+  "if ($shellsOk) { $shellOrder = @($shellsDoc.order); $shellOrderFrom = 'launch-shells.json' }",
 ]
 
 /**
- * The interpreter rule, the lines a launch runs where a window or a tab opens, and the layout script carries for its
- * tabs: `$windowShell` (Windows PowerShell by its known path, set first) becomes PowerShell 7 when PWSH_RULE finds it
- * and its own Group Policy execution policy runs an unsigned script file (SHELL_POLICY_RULE). Needs READ_GROUP_POLICY's
- * Read-GroupPolicy. Exported for the live tests, which run their windows in the shell a launch would give them by these
- * very lines.
+ * The walk of the launch shell order over the PowerShells (after SHELL_ORDER_READ and PWSH_RULE): `$windowHost` becomes
+ * the first of `pwsh7` and `powershell`, in the order's order, that is usable here (pwsh7: PWSH_RULE's `$pwshOk`, then
+ * its own Group Policy execution policy runs an unsigned script file; powershell: its own does), and `$windowShell` its
+ * path; neither usable, both are $null. `$windowShell` holds Windows PowerShell's path when the walk starts.
+ * `$cmdBefore`: the order names cmd before the PowerShell chosen, or names it and none is chosen; the walk itself never
+ * takes cmd (the launch decides where cmd may host, after it). `$shellPassed`: each PowerShell passed over, and why.
+ * `$pwshOk` ends true only when pwsh7 is chosen, for the first prompt's checks. -File runs under the execution policy,
+ * and a Group Policy one wins over -ExecutionPolicy Bypass, so a PowerShell whose policy is AllSigned or Restricted
+ * would end the window on its error before its script's first line. Needs READ_GROUP_POLICY's Read-GroupPolicy.
  */
-export const WINDOW_SHELL_RULE = [...PWSH_RULE, ...SHELL_POLICY_RULE]
+export const SHELL_ORDER_WALK = [
+  '$shellPowershell = $windowShell',
+  '$windowShell = $null',
+  '$windowHost = $null',
+  '$pwshPolicy = $null',
+  '$windowsPolicy = $null',
+  '$cmdBefore = $false',
+  '$shellPassed = @()',
+  'foreach ($shellName in $shellOrder) {',
+  '  if ($null -ne $windowHost) { break }',
+  "  if ($shellName -ceq 'cmd') { $cmdBefore = $true }",
+  "  elseif ($shellName -ceq 'pwsh7' -and -not $pwshOk) { $shellPassed += 'pwsh7: PowerShell 7 is not at its standard path, of version 7 or later' }",
+  "  elseif ($shellName -ceq 'pwsh7') {",
+  `    $pwshPolicy = Read-GroupPolicy '${PWSH_POLICY_KEY}' $true`,
+  "    if ($pwshPolicy -eq 'AllSigned' -or $pwshPolicy -eq 'Restricted') { $shellPassed += ('pwsh7: its Group Policy execution policy is ' + $pwshPolicy + ', which runs no unsigned script file') }",
+  "    else { $windowHost = 'pwsh7'; $windowShell = $pwsh }",
+  '  }',
+  "  elseif ($shellName -ceq 'powershell') {",
+  `    $windowsPolicy = Read-GroupPolicy '${WINDOWS_POLICY_KEY}' $false`,
+  "    if ($windowsPolicy -eq 'AllSigned' -or $windowsPolicy -eq 'Restricted') { $shellPassed += ('powershell: its Group Policy execution policy is ' + $windowsPolicy + ', which runs no unsigned script file') }",
+  "    else { $windowHost = 'powershell'; $windowShell = $shellPowershell }",
+  '  }',
+  '}',
+  "$pwshOk = $windowHost -ceq 'pwsh7'",
+]
+
+/** The launch shell order, read and walked over the PowerShells: SHELL_ORDER_READ, then SHELL_ORDER_WALK. */
+export const SHELL_ORDER_RULE = [...SHELL_ORDER_READ, ...SHELL_ORDER_WALK]
+
+/**
+ * The interpreter rule, the lines a launch runs where a window or a tab opens, and the layout script carries for its
+ * tabs (scripts/embed-launch.mjs writes them between its marker lines): PWSH_RULE, then SHELL_ORDER_RULE, from
+ * `$windowShell` set to Windows PowerShell by its known path, and `$state` to the state folder. It ends with the
+ * PowerShell the order takes here in `$windowShell` ($null: none), never cmd: the layout's tabs and a launch's tabs run
+ * the slot runner, which is PowerShell. Needs READ_GROUP_POLICY's Read-GroupPolicy. Exported for the live tests, which run
+ * their windows in the shell a launch would give them by these very lines.
+ */
+export const WINDOW_SHELL_RULE = [...PWSH_RULE, ...SHELL_ORDER_RULE]
+
+/**
+ * How old a cmd window's batch file (or its start marker) must be before a later launch sweeps it: a day. cmd reads its
+ * batch file line by line while the window runs (a wait for the old process, then claude, then its last lines), so one
+ * swept while its window still ran would leave that window without its next line.
+ */
+export const CMD_FILE_STALE_MS = 24 * 60 * 60 * 1000
 
 /**
  * Deletes the window scripts no window ran from `$windowDir` (one left by a launch whose caller's timeout killed
  * it between its write and its watch's end, or by a window killed by someone else before its first line): each
  * window deletes its own as it starts, and its launch deletes it on every refusal, so one older
  * than a stale claim is no one's. Only names of their shape (LAUNCH_ID's and the ending idPath gives them,
- * or the temporary's beside it), and never refused on.
+ * or the temporary's beside it), and never refused on. Then a cmd window's files the same way (windowCmdPath and its
+ * temporary, windowBeganPath), once older than CMD_FILE_STALE_MS: cmd reads its batch file line by line while the window
+ * runs, so the file stays while its session may.
  */
 const SWEEP_WINDOW_FILES = [
   String.raw`try { if ([IO.Directory]::Exists($windowDir)) { foreach ($staleFile in [IO.Directory]::GetFiles($windowDir)) { if ([IO.Path]::GetFileName($staleFile) -cmatch '${LAUNCH_ID.source.replace(/\$$/, '')}${ID_FILES.window.ending.replace(/\./g, '\\.')}(\.[0-9a-f]{32}\.tmp)?\z' -and ([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($staleFile)).TotalMilliseconds -gt ${CLAIM_STALE_MS}) { try { [IO.File]::Delete($staleFile) } catch { } } } } } catch { }`,
+  String.raw`try { if ([IO.Directory]::Exists($windowDir)) { foreach ($staleFile in [IO.Directory]::GetFiles($windowDir)) { if ([IO.Path]::GetFileName($staleFile) -cmatch '${LAUNCH_ID.source.replace(/\$$/, '')}(${ID_FILES.windowCmd.ending.replace(/\./g, '\\.')}(\.[0-9a-f]{32}\.tmp)?|${ID_FILES.windowBegan.ending.replace(/\./g, '\\.')})\z' -and ([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($staleFile)).TotalMilliseconds -gt ${CMD_FILE_STALE_MS}) { try { [IO.File]::Delete($staleFile) } catch { } } } } } catch { }`,
 ]
 
 /**
@@ -5996,6 +6171,104 @@ const WRITE_WINDOW_FILE = [
 ]
 
 /**
+ * A cmd window's batch file, as WRITE_WINDOW_FILE writes a window's script: `$cmdText` whole to `$cmdPath` through a
+ * temporary created for this run alone, then `$windowFile`. UTF-8 with no byte order mark (cmd would read one as part of
+ * its first command); the batch file's second line sets the console's code page to UTF-8 (65001), so the lines after it
+ * read a folder's non-ASCII name whole.
+ */
+const WRITE_CMD_FILE = [
+  '$windowTemp = $cmdPath + "." + [guid]::NewGuid().ToString("N") + ".tmp"',
+  '[void][IO.Directory]::CreateDirectory($windowDir)',
+  '[byte[]]$windowBytes = [Text.UTF8Encoding]::new($false).GetBytes($cmdText)',
+  '$windowStream = [IO.File]::Open($windowTemp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)',
+  'try {',
+  '  try { $windowStream.Write($windowBytes, 0, $windowBytes.Length); $windowStream.Flush($true) } finally { $windowStream.Dispose() }',
+  '  [IO.File]::Move($windowTemp, $cmdPath)',
+  '} catch { try { [IO.File]::Delete($windowTemp) } catch { }; throw }',
+  '$windowFile = $cmdPath',
+]
+
+/** A value a cmd window's batch file may not hold: cmd expands `%` in every line, and `"` would end a quoted path. */
+const CMD_UNSAFE = /[%"]/
+
+/**
+ * A cmd window's batch file, from checked literals: `head` (the code page, the start marker, the title and the launch
+ * environment), `account` (the account prompt's skip, put in only when the launch's own run of ACCOUNT_CHECK says the
+ * prompt would show), `middle` (the wait for the old process, the claim, the folder) and, around claude.exe's path, which
+ * the launch's run finds (FIND_CLAUDE), `tail` (its arguments, then the closing lines). Each part ends with CRLF. Throws on
+ * a value that holds `%` or `"` (the caller checks first: such a launch never takes cmd).
+ */
+export function cmdWindowParts(v: { id: string; kind: 'resume' | 'start'; name?: string; folder: string; state: string; by: string; launch: string; system: string; waitFor?: ProcessRef; remoteControl?: string }): { readonly head: string; readonly account: string; readonly middle: string; readonly tail: string } {
+  for (const [what, value] of [['the folder', v.folder], ['the state folder', v.state], ['the System32 folder', v.system]] as const) {
+    if (CMD_UNSAFE.test(value)) throw new Error(`${what} ${JSON.stringify(value)} holds a % or a double quote, which a cmd window's batch file can't carry`)
+  }
+  if (!SESSION_ID.test(v.id) || !LAUNCH_ID.test(v.launch) || !CLAIM_BY.test(v.by)) throw new Error("a cmd window takes a session id and a launch's own claim")
+  if (v.name !== undefined && !AREA_NAME.test(v.name)) throw new Error(`not a session name: ${JSON.stringify(v.name)}`)
+  if (v.remoteControl !== undefined && !AREA_NAME.test(v.remoteControl)) throw new Error(`not a session name: ${JSON.stringify(v.remoteControl)}`)
+  if (v.waitFor !== undefined && !isPid(v.waitFor.pid)) throw new Error('the process to wait for is not a pid')
+  const sys = v.system.replace(/\\+$/, '')
+  const resume = v.kind === 'resume'
+  const doing = resume ? 'resumed' : 'started'
+  const lines = (...all: string[]): string => all.map(line => `${line}\r\n`).join('')
+  // The folder as `if exist` reads a folder: with its trailing backslash.
+  const folderDir = v.folder.endsWith('\\') ? v.folder : `${v.folder}\\`
+  const head = lines(
+    '@echo off',
+    `"${sys}\\chcp.com" 65001 >nul`,
+    `type nul > "${windowBeganPath(v.state, v.launch)}"`,
+    'setlocal',
+    `title ${v.name ?? `resume-${v.id.slice(0, 8)}`}`,
+    // Its session is in no tab of a named window, as a plain window's script says.
+    'set "CLAUDE_SELF_TOOLS_WT_WINDOW="',
+    'set "CLAUDE_SELF_TOOLS_WT_TAB="',
+    ...[...LAUNCH_ENV_CLEAR, ...LAUNCH_ENV_DROP].map(name => `set "${name}="`),
+    ...Object.entries(LAUNCH_ENV_SET).map(([name, value]) => `set "${name}=${value}"`),
+  )
+  const account = lines(`set "${ACCOUNT_SKIP_VAR}=1"`, 'echo This conversation was started on another account or organization than this login, so its account prompt is skipped for this run.')
+  const pid = v.waitFor?.pid
+  const middle = lines(
+    ...(pid === undefined
+      ? []
+      : [
+          `echo Waiting for the old Claude Code process ${pid} to exit, then ${resume ? 'resuming' : 'starting'} session ${v.id} here.`,
+          // Running while tasklist lists it; gone only once tasklist, which answered, lists it no more: a tasklist that
+          // fails is no reading that it has gone, and the wait goes on.
+          ':wait',
+          `"${sys}\\tasklist.exe" /FI "PID eq ${pid}" /NH /FO CSV 2>nul | "${sys}\\find.exe" """${pid}""" >nul`,
+          'if not errorlevel 1 goto waitmore',
+          `"${sys}\\tasklist.exe" /FI "PID eq ${pid}" /NH >nul 2>nul`,
+          'if not errorlevel 1 goto gone',
+          ':waitmore',
+          `"${sys}\\timeout.exe" /t 1 /nobreak >nul`,
+          'goto wait',
+          ':gone',
+        ]),
+    // The claim must still name this launch: another switch, restart or launch that took it over wins.
+    `"${sys}\\findstr.exe" /l /c:"\\"by\\":\\"${v.by}\\"" "${claimPath(v.state, v.id)}" >nul 2>nul`,
+    'if errorlevel 1 goto unclaimed',
+    `if not exist "${folderDir}" goto nofolder`,
+    `cd /d "${v.folder}"`,
+    'if errorlevel 1 goto nofolder',
+  )
+  const args = [resume ? `--resume ${v.id}` : `--session-id ${v.id}`, ...(v.name === undefined ? [] : [`--name ${v.name}`]), ...(v.remoteControl === undefined ? [] : [`--remote-control ${v.remoteControl}`])].join(' ')
+  const tail = lines(
+    ` ${args}`,
+    'if errorlevel 1 pause',
+    'echo Claude Code ended. This window stays at a cmd prompt: close it, or type exit.',
+    'goto :eof',
+    ':unclaimed',
+    `echo The session is not ${doing} here: the claim on it no longer names this window. Nothing was started.`,
+    'pause',
+    'exit /b 1',
+    ':nofolder',
+    `echo The session is not ${doing} here: its folder "${v.folder}" is not there. Nothing was started.`,
+    'pause',
+    'exit /b 1',
+  )
+  return { head, account, middle, tail }
+}
+
+/**
  * Watches `$window` until it begins: its first line sets `$windowSignal`, the event this launch alone created,
  * which nothing else can set for it (a file someone else removed could look like a begun window; this can't).
  * Each look reads whether the window has ended before whether the signal is set, so a window that ended
@@ -6009,7 +6282,9 @@ const WRITE_WINDOW_FILE = [
  * nothing. Both the ended and the unbegun window throw, the words saying what happened, "ended" only when it
  * has gone: the place's catch deletes the file if it is there and refuses `place`, its claim given back, and
  * the caller's session goes on. `$windowHeld` is whether the window's Handle was read, taken at once so its
- * end and exit code are its own, never a later process's.
+ * end and exit code are its own, never a later process's. A cmd window (the shell order's cmd host) can set no
+ * event: its first act creates its start marker, `$windowBegan` (windowBeganPath, a file this run made sure was not
+ * there before it started the window), and the watch takes either as the window begun, read after its end alike.
  */
 function watchWindowStart(deadline: number | undefined): string[] {
   return [
@@ -6021,7 +6296,7 @@ function watchWindowStart(deadline: number | undefined): string[] {
     'while ($true) {',
     '  $windowEnded = $false',
     '  try { $windowEnded = $true -eq $window.HasExited } catch { $windowEnded = $false }',
-    '  if ($windowSignal.WaitOne(0)) { break }',
+    '  if ($windowSignal.WaitOne(0) -or ($null -ne $windowBegan -and [IO.File]::Exists($windowBegan))) { break }',
     '  if ($windowEnded) { $windowCode = "unknown"; if ($windowHeld) { try { $windowExit = $window.ExitCode; if ($null -ne $windowExit) { $windowCode = "" + $windowExit } } catch { } }; throw ("the window ended before its first line ran (exit code " + $windowCode + "; an antivirus or an execution policy may have stopped it)") }',
     '  if ($windowWatch.ElapsedMilliseconds -ge $windowLimit) {',
     '    $windowSecs = [math]::Round($windowWatch.Elapsed.TotalSeconds, 1)',
@@ -6072,43 +6347,114 @@ export function launchScriptText(input: LaunchInput): string {
   const opensWindow = transport === 'auto' ? "$transport -eq 'window'" : transport === 'window' && v.wtParts !== undefined ? '$null -ne $slotFallback' : undefined
   /** Lines that run only where a window opens: as they are for a plain window's launch, else inside the script's own test (opensWindow). */
   const whereWindowOpens = (body: readonly string[]): string[] => (opensWindow === undefined ? [...body] : [`if (${opensWindow}) {`, ...body.map(line => `  ${line}`), '}'])
-  /** Whether this launch looks at a slot runner (this pane's, 'auto''s, or an idle one elsewhere): PWSH_RULE and SLOT_SHELL run first, once. */
+  /** Whether this launch looks at a slot runner (this pane's, 'auto''s, or an idle one elsewhere): PWSH_RULE, SLOT_SHELL and the launch shell order's read run first, once. */
   const looksAtSlot = transport === 'slot' || transport === 'auto'
-  /** Whether this launch may start a PowerShell of its own: a window (plain, named or 'auto''s) or a tab. */
+  /** Whether this launch may start a shell of its own: a window (plain, named or 'auto''s) or a tab. */
   const picksShell = windowed !== undefined || v.wtParts !== undefined
   /**
-   * The interpreter of a window or a tab, chosen before anything is written or claimed (WINDOW_SHELL_RULE):
-   * PowerShell 7 by its standard path when it is there (PWSH_RULE) and its own Group Policy execution policy
-   * lets an unsigned script file run; else Windows PowerShell by its known path. -File runs under the
-   * execution policy, and a Group Policy one wins over -ExecutionPolicy Bypass. The window script,
-   * claude-launch.ps1, the claude wrapper and the slot runner run in either; the wrapper's pane file names it.
-   * A tab and a named window choose always (a named window's tab and its plain fallback both run in it); 'auto'
-   * only where its window opens, from the PWSH_RULE its slot look ran. A first prompt's checks read `$pwshOk` as
-   * chosen here.
+   * The host of a window or a tab, chosen before anything is written or claimed, by the launch shell order (SHELLS,
+   * launch-shells.json, read at this run): its PowerShells walked in its order (WINDOW_SHELL_RULE: PowerShell 7 by its
+   * standard path while its own Group Policy execution policy runs an unsigned script file; Windows PowerShell by its
+   * known path while its own does). The window script, claude-launch.ps1, the claude wrapper and the slot runner run in
+   * either; the wrapper's pane file names it. A tab and a named window choose always (a named window's tab and its plain
+   * fallback both run in it); 'auto' only where its window opens, from the PWSH_RULE and the order its slot look read.
+   * Where a window opens, cmd may then host it (cmdChoice). A first prompt's checks read `$pwshOk` as chosen here.
    */
   const chooseShell = !picksShell
     ? []
     : [
         '$windowShell = ' + literal(input.powershell),
-        ...(transport === 'auto' ? whereWindowOpens(SHELL_POLICY_RULE) : WINDOW_SHELL_RULE),
+        ...(transport === 'auto' ? whereWindowOpens(SHELL_ORDER_WALK) : WINDOW_SHELL_RULE),
       ]
+  /** Windows' System32 folder, from Windows PowerShell's known path (POWERSHELL_PATH): cmd.exe's, and its tools'. */
+  const system32 = input.powershell.slice(0, -'\\WindowsPowerShell\\v1.0\\powershell.exe'.length)
+  /** A launch whose window cmd may host, as the order says: its folder and state folder hold no `%` (nor `"`, which no folder holds); else why not. */
+  const cmdValueFault = [v.folder, v.state].find(value => CMD_UNSAFE.test(value))
   /**
-   * The refusal `policy`, where a window opens: the window would run in Windows PowerShell, and its Group
-   * Policy execution policy runs no unsigned script file (AllSigned, Restricted), which would close the window
-   * on PowerShell's error before its own script's first line, with the old process gone. Refused before
-   * anything is written or claimed, the old process still running.
+   * A cmd window's batch file (cmdWindowParts), for a launch whose window cmd may host: none for a first prompt's
+   * launch (cmd would read % ^ & ! in the prompt: refused `prompt` before the claim, so its window never runs under cmd).
    */
-  const refusePolicy =
+  const cmdParts =
+    windowed === undefined || cmdValueFault !== undefined || v.promptFile !== undefined
+      ? undefined
+      : cmdWindowParts({ id: v.id, kind: input.kind, ...(input.name === undefined ? {} : { name: input.name }), folder: v.folder, state: v.state, by: input.claim, launch: input.claim.slice('launch:'.length), system: system32, ...(v.waitFor === undefined ? {} : { waitFor: v.waitFor }), ...(v.remoteControl === undefined ? {} : { remoteControl: v.remoteControl }) })
+  /**
+   * Where a window opens, whether cmd hosts it (the launch shell order's cmd): for a start or a resume of another
+   * process (no waitForExit), when the order names cmd before every PowerShell usable here; for a move that replaces its
+   * caller (a restart, a switch), only when no PowerShell in the order is usable. And only when its batch file can carry
+   * this launch (no `%` in the folder or the state folder), cmd.exe is in System32, and the claude it would run is a
+   * claude.exe (FIND_CLAUDE, as claude-launch.ps1 finds it) whose path holds no `%`. A window under cmd runs claude itself
+   * from its batch file (cmdWindowParts). `$hostWhy` says why, for the answer's `host cmd` line.
+   */
+  const cmdChoice =
     windowed === undefined
       ? []
       : whereWindowOpens([
-          `if (-not $pwshOk) { $windowsPolicy = Read-GroupPolicy '${WINDOWS_POLICY_KEY}' $false; if ($windowsPolicy -eq 'AllSigned' -or $windowsPolicy -eq 'Restricted') { $policySaid = 'Windows PowerShell ' + $windowsPolicy; if ($null -ne $pwshPolicy) { $policySaid = 'PowerShell 7 ' + $pwshPolicy + ', ' + $policySaid }; Refuse 'policy' ($tool + ': a Group Policy execution policy runs no unsigned script file (' + $policySaid + '), and a new window runs its own script from one, so none is opened') } }`,
+          `$cmdExe = ${literal(`${system32}\\cmd.exe`)}`,
+          `$cmdFault = ${cmdValueFault === undefined ? '$null' : literal(`the folder or the state folder (${cmdValueFault}) holds a %, which cmd reads as its own`)}`,
+          "if ($cmdBefore -and $null -eq $cmdFault -and -not (Test-Path -LiteralPath $cmdExe -PathType Leaf)) { $cmdFault = 'cmd.exe is not at ' + $cmdExe }",
+          'if ($cmdBefore -and $null -eq $cmdFault) {',
+          ...FIND_CLAUDE.map(line => `  ${line}`),
+          "  if ($null -eq $exe) { $cmdFault = 'no claude.exe was found (in %USERPROFILE%\\.local\\bin, or on PATH) for it to run' }",
+          "  elseif ([IO.Path]::GetExtension([string]$exe) -ine '.exe') { $cmdFault = 'the claude found here is ' + $exe + ', and a cmd window runs a claude.exe alone' }",
+          "  elseif ($exe.IndexOf('%') -ge 0 -or $exe.IndexOf([char]34) -ge 0) { $cmdFault = 'the path of the claude found here, ' + $exe + ', holds a % or a double quote, which a batch file cannot carry' }",
+          '}',
+          v.waitFor === undefined ? "if ($cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }" : "if ($null -eq $windowHost -and $cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }",
+          "if ($windowHost -ceq 'cmd') { $hostWhy = 'the launch order (' + ($shellOrder -join ', ') + '; ' + $shellOrderFrom + ') ' + $(if ($null -ne $windowShell) { 'puts cmd before ' + $windowShell } else { 'has no PowerShell usable here' + $(if ($shellPassed.Count -gt 0) { ' (' + ($shellPassed -join '; ') + ')' } else { '' }) }) + '. Under cmd the session has no claude wrapper (a later restart or switch of it opens a new window), no place of its own and no first prompt, and its window stays at a cmd prompt once claude ends' }",
         ])
+  /** What cmd says when nothing hosts a place: not in the order, or why it can't host it there. */
+  const cmdSaid = (here: string | undefined): string => `$(if (-not $cmdBefore) { 'cmd: not in the order' } else { 'cmd: ' + ${here === undefined ? '$cmdFault' : literal(here)} })`
+  /** The refusal `policy` where nothing in the order hosts a place: each shell passed over, and why. */
+  const refuseNoHost = (place: string, cmd: string): string =>
+    `if ($null -eq $windowHost) { Refuse 'policy' ($tool + ': no shell in the launch order (' + ($shellOrder -join ', ') + '; ' + $shellOrderFrom + ') can host ${place} here: ' + ((@($shellPassed) + @(${cmd})) -join '; ')) }`
+  /**
+   * The refusal `policy`, before anything is written or claimed, the old process still running: nothing in the launch
+   * order can host the place. A PowerShell whose Group Policy execution policy runs no unsigned script file (AllSigned,
+   * Restricted) would end the window on its error before its script's first line, with the old process gone; a tab, a
+   * named window's tab and a slot run the slot runner, which is PowerShell, so cmd never hosts them. A plain window, or
+   * a named window's or 'auto''s where it opens one, refuses only where cmd can't host it either. A first prompt under cmd
+   * is refused `prompt`: cmd would read % ^ & ! in it as its own.
+   */
+  const refusePolicy =
+    windowed === undefined
+      ? v.wtParts === undefined
+        ? []
+        : [refuseNoHost('a tab', cmdSaid('a tab runs its session through the slot runner, which is PowerShell'))]
+      : v.wtParts !== undefined
+        ? [refuseNoHost('a named window', `$(if ($null -ne $slotFallback) { ${cmdSaid(undefined)} } else { ${cmdSaid("a named window's tab runs its session through the slot runner, which is PowerShell")} })`)]
+        : [
+            ...whereWindowOpens([refuseNoHost('a new window', cmdSaid(undefined))]),
+            ...(v.promptFile === undefined ? [] : [`if ($windowHost -ceq 'cmd') { Refuse 'prompt' ($tool + ': a first prompt goes on claude' + [char]39 + 's command line, and cmd, which the launch order takes for this window, would read % ^ & ! in it as its own: put PowerShell in the order, or launch without a first prompt') }`]),
+          ]
+  /** A slot's record under a launch order with no PowerShell in it: refused `policy` (a slot runs the slot runner, which is PowerShell). */
+  const refuseSlot =
+    transport === 'slot'
+      ? [`if (@($shellOrder | Where-Object { $_ -cne 'cmd' }).Count -eq 0) { Refuse 'policy' ($tool + ': the launch order (' + ($shellOrder -join ', ') + '; ' + $shellOrderFrom + ') names no PowerShell, and a slot runs its session through the slot runner, which is PowerShell') }`]
+      : []
+  /**
+   * A cmd window's batch file, written in the place's own run (after the claim), as a window's script is: the account
+   * prompt's skip put in only when this run's own look (ACCOUNT_CHECK, on the first config folder) says the prompt would
+   * stop the resume, and claude.exe's path as cmdChoice found and checked it.
+   */
+  const cmdWrite =
+    cmdParts === undefined || windowed === undefined
+      ? []
+      : [
+          `$windowBegan = ${literal(windowBeganPath(v.state, input.claim.slice('launch:'.length)))}`,
+          `$cmdPath = ${literal(windowCmdPath(v.state, input.claim.slice('launch:'.length)))}`,
+          '$cmdAccount = $false',
+          ...(input.kind === 'resume'
+            ? [...ACCOUNT_CHECK, `try { $cmdAccount = Test-AccountPrompt $id ${literal(v.folder.length > 3 ? v.folder.replace(/\\+$/, '') : v.folder)} ${literal(v.configDirs[0] as string)} } catch { $cmdAccount = $false }`]
+            : []),
+          `$cmdText = ${literal(cmdParts.head)} + $(if ($cmdAccount) { ${literal(cmdParts.account)} } else { '' }) + ${literal(cmdParts.middle)} + [char]34 + $exe + [char]34 + ${literal(cmdParts.tail)}`,
+          ...WRITE_CMD_FILE,
+        ]
   /**
    * The window, placed: its script written whole to its own file, then started by Start-Process with -File,
    * then watched until it begins. Never a self-unpacking -EncodedCommand (GZip, base64, [scriptblock]::Create),
    * which an antivirus hooked into AMSI blocks before a line runs; nor the script itself on the command line,
-   * which as -EncodedCommand is past Windows' 32,767 characters.
+   * which as -EncodedCommand is past Windows' 32,767 characters. Under cmd (the launch shell order's), its batch file
+   * in place of the script, started by cmd.exe /d /v:off /s /k, and watched for its start marker too.
    */
   const openWindow =
     windowed === undefined
@@ -6118,7 +6464,7 @@ export function launchScriptText(input: LaunchInput): string {
           `$windowPath = ${literal(windowed.file)}`,
           '$windowDir = [IO.Path]::GetDirectoryName($windowPath)',
           ...SWEEP_WINDOW_FILES,
-          ...WRITE_WINDOW_FILE,
+          ...(cmdParts === undefined ? WRITE_WINDOW_FILE : ["if ($windowHost -cne 'cmd') {", ...WRITE_WINDOW_FILE.map(line => `  ${line}`), '} else {', ...cmdWrite.map(line => `  ${line}`), '}']),
           // The window's start signal (windowSignalName): a named event, manual reset and not set, created now for
           // this launch alone. An event of that name already there is not this run's own: the place is refused, as
           // CreateNew refuses a file already there. Disposed on every path once the watch is over. .NET calls, in
@@ -6136,10 +6482,23 @@ export function launchScriptText(input: LaunchInput): string {
           // asks no policy at all: claude-launch.ps1 checks its bytes and runs them. Windows PowerShell's
           // Start-Process joins the arguments into one command line as they are: the path goes in quotes (the
           // state folder holds none, and the path ends in .ps1, never a backslash).
-          `  $window = Start-Process -FilePath $windowShell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $windowFile + '"') -PassThru`,
+          ...(cmdParts === undefined
+            ? [`  $window = Start-Process -FilePath $windowShell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $windowFile + '"') -PassThru`]
+            : [
+                "  if ($windowHost -cne 'cmd') {",
+                `    $window = Start-Process -FilePath $windowShell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $windowFile + '"') -PassThru`,
+                '  } else {',
+                // Its start marker, which only its window makes: one there already is not this launch's.
+                "    if ([IO.File]::Exists($windowBegan)) { throw ('the start marker ' + $windowBegan + ' was there already, and only a marker this launch' + [char]39 + 's window makes is its own') }",
+                // /d: no AutoRun; /v:off: ! is no expansion; /s /k with the path in doubled quotes: cmd strips the outer
+                // pair and runs the quoted path, whatever it holds but % and ", and stays at its prompt once the file ends.
+                `    $window = Start-Process -FilePath $cmdExe -ArgumentList '/d', '/v:off', '/s', '/k', ('""' + $windowFile + '""') -PassThru`,
+                '  }',
+              ]),
           ...watchWindowStart(v.deadline).map(line => `  ${line}`),
           '} finally { $windowSignal.Dispose() }',
           `$placed = "window - " + $window.Id`,
+          ...(cmdParts === undefined ? [] : ['if ($null -ne $windowBegan) { try { [IO.File]::Delete($windowBegan) } catch { } }']),
         ]
   /** The uuid of a launch's own claim (launch:<uuid>): it names a tab's prompt file and its place's events. */
   const launchUuid = input.claim.startsWith('launch:') ? input.claim.slice('launch:'.length) : undefined
@@ -6283,6 +6642,8 @@ export function launchScriptText(input: LaunchInput): string {
     // The window's own file, once this run has put it in place: what a failed place and a withdrawn window
     // delete, and never a file this run didn't write.
     ...(usesWindow ? ['$windowFile = $null'] : []),
+    // A cmd window's start marker, once this run has named it (the shell order's cmd host): what the watch looks for.
+    ...(usesWindow ? ['$windowBegan = $null'] : []),
     ...RELEASE_CLAIM,
     // A refusal: the lock this run took given back first, then one line, and nothing else.
     'function Refuse($code, $why) {',
@@ -6308,10 +6669,14 @@ export function launchScriptText(input: LaunchInput): string {
     // The floor and the cap, read here, in the run that writes the record or opens the tab (the same-run
     // must-check): never a probe a moment before. The input check comes last, below.
     ...(v.checks.floor === true ? [...GET_CLI, ...floorLines(v.heavyRoot, v.maxSessions)] : []),
-    // The PowerShell a slot runner may run in (SLOT_SHELL), from PowerShell 7's standard path (PWSH_RULE), read once.
-    ...(looksAtSlot ? [...PWSH_RULE, ...SLOT_SHELL] : []),
+    // The PowerShell a slot runner may run in (SLOT_SHELL), from PowerShell 7's standard path (PWSH_RULE), read once;
+    // and the launch shell order, read once: a slot runs its session in PowerShell, which an order of cmd alone excludes.
+    ...(looksAtSlot ? [...PWSH_RULE, ...SLOT_SHELL, ...SHELL_ORDER_READ] : []),
+    ...refuseSlot,
     ...(elsewhere ? [...GET_BEACON, ...slotIdleLines(v.state, where.slot), "$transport = 'slot'"] : []),
     ...((transport === 'slot' && !elsewhere) || transport === 'auto' ? slotCheck : []),
+    // 'auto' under an order of cmd alone: this pane's slot runs PowerShell, so the window, where the order decides.
+    ...(transport === 'auto' ? [`if ($slotOk -and @($shellOrder | Where-Object { $_ -cne 'cmd' }).Count -eq 0) { $slotOk = $false; $slotFallback = 'the launch order (' + ($shellOrder -join ', ') + '; ' + $shellOrderFrom + ') names no PowerShell, and this pane' + [char]39 + 's slot runs its session in PowerShell' }`] : []),
     ...(transport === 'slot' && !elsewhere
       ? [
           `if (-not $slotOk -or $slot["id"] -cne '${v.label}') { if ($null -eq $slotFallback) { $slotFallback = "this pane runs no slot runner, or another than the one asked for" }; Refuse 'slot' ($tool + ': ' + $slotFallback) }`,
@@ -6343,10 +6708,12 @@ export function launchScriptText(input: LaunchInput): string {
             : `if ($null -eq $paneV -or $paneV -lt ${PANE_VERSION}) { Refuse 'pane' ($tool + ': this tab' + [char]39 + 's claude wrapper is not of pane file version ${PANE_VERSION}, which passes the Remote Control name beside its resume, and this move turns Remote Control on under one: copy the current claude-wrapper.ps1 into place') }`,
         ]
       : []),
-    // A window's or a tab's interpreter; and a Group Policy execution policy that would stop a window's script's
-    // file: refused here, before anything is written or claimed, and only where a window opens.
+    // A window's or a tab's host, by the launch shell order: refused here, before anything is written or claimed, when
+    // nothing in the order can host it (a Group Policy execution policy that would stop a PowerShell's script file, a
+    // place cmd can't host).
     ...(picksShell ? READ_GROUP_POLICY : []),
     ...chooseShell,
+    ...cmdChoice,
     ...refusePolicy,
     // claude-launch.ps1 in place at its own name, with the shipped hash, before anything is taken or
     // opened: the copy this launch carries is put there when the file is missing or has another hash;
@@ -6469,6 +6836,8 @@ export function launchScriptText(input: LaunchInput): string {
         ]),
     ...(transport === 'auto' || (transport === 'window' && v.wtParts !== undefined) ? [`if ($transport -eq 'window' -and $null -ne $slotFallback) { ${say('"fallback " + ($slotFallback -split "\\r?\\n")[0]')} }`] : []),
     ...(placeEvents === undefined ? [] : [say('"place " + $placeSaid')]),
+    // A window under cmd (the launch shell order's): said, with why, for the caller to relay (HOST_SAID).
+    ...(cmdParts === undefined ? [] : [`if ($windowHost -ceq 'cmd') { ${say('"host cmd " + ($hostWhy -split "\\r?\\n")[0]')} }`]),
     say('"launched " + $placed'),
   ]
   return lines.join('\r\n')

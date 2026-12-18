@@ -124,6 +124,10 @@
 // outcome; `plan: true` opens nothing. Launches the input check refused get one go the person gives in a prompt of
 // their own, which later calls name to open them with that one check waived, each session once (input-go.ts). Its
 // section is above `register`.
+//
+// A third tool, launch_shell: it reads or writes the launch shell order (launch-shells.json in the state folder), the
+// order of pwsh7, powershell and cmd every launch script walks at its own run to pick the shell that hosts its window
+// or tab. Its section is above `register` too.
 import type { EngineInterface, Register, Timer } from 'claude-code'
 import type { Heartbeat, Queued, Ticket } from '../types'
 import { confirmation, idleWords, notDoneLine, queuedLine, RELOADED_FIRST } from './at-idle'
@@ -132,8 +136,14 @@ import { configureCloudStart, isCloudStart, startCloudStart, unlessCloudStart } 
 import { go } from './go'
 import { runGridSteps, type RunStep, type StepOutcome } from './grid-run'
 import { GO_CODE, GO_ORIGINS, givenBy, goCode, goGivenLine, goRefusalLine, goUsedWords, goVerdict, type InputGo, issueGo, usedFor, waiverLabel } from './input-go'
-import type { AgentLike, GridSession, LaunchChecks, LaunchInput, LaunchWhere, LeftStat, Pane, PlaceSaid, Placement, Probe, ProcessRef, Transport } from './machine'
+import type { AgentLike, GridSession, LaunchChecks, LaunchInput, LaunchWhere, LeftStat, Pane, PlaceSaid, Placement, Probe, ProcessRef, ShellName, ShellOrder, Transport } from './machine'
 import {
+  launchShellsPath,
+  readShellOrder,
+  SHELL_ORDER_DEFAULT,
+  SHELLS,
+  shellOrderFault,
+  shellOrderText,
   AREA_NAME,
   COLORS,
   type LaunchColor,
@@ -1790,8 +1800,8 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
     if ('said' in failed) return undo(`this tab's ticket wasn't written (${failed.said})`, record, failed.unclean)
   } else {
     // Each place in turn; only for want of Windows Terminal, the slot runner or a build does the next go; past
-    // a Group Policy execution policy that stops a window's script, only this tab's ticket (placeAfter): every
-    // other place runs a script file the same policy stops.
+    // `policy` (no shell of the launch order can host that place), this tab's ticket, or a later plain window or
+    // 'auto', which may still go to cmd.exe (placeAfter).
     let placed = false
     /** The place tried next (placeAfter): the ones before it are passed over. */
     let from = 0
@@ -2238,6 +2248,95 @@ async function takeGo($: EngineInterface, prompt: { readonly origin: string; rea
   if (wrote.isSet) $.ui.log(goGivenLine(given))
 }
 
+// ---------------------------------------------------------------------------------------------
+// launch_shell: the launch shell order (SHELLS in machine.ts), kept whole in launch-shells.json in the state folder
+// (launchShellsPath), which every launch script and the layout script read at their own run (SHELL_ORDER_READ). Read,
+// it answers the order in force; given `order`, it writes the file whole through the engine, this plugin's own write
+// of its own setting, reads it back, and answers the order now in force.
+
+const SHELL_TOOL = 'mcp__self-switch__launch_shell'
+
+const SHELL_DESCRIPTION = [
+  "Reads or sets the launch shell order: which shell hosts the window or tab a launch opens on this machine. Every launch made by the self tools' shared launcher on this machine (a restart, a switch, launch_sessions, the coordinator's) and the layout script follow it, from their next run.",
+  "Without `order`, it answers the order in force (launch-shells.json's, or the default pwsh7, powershell, cmd, saying which) and what each name means.",
+  'With `order` (1 to 3 of pwsh7, powershell and cmd, each once), it writes that order whole to launch-shells.json in %LOCALAPPDATA%\\claude-self-tools, reads it back, and answers the order now in force. A name left out is never used.',
+  'A launch takes the first shell of the order that can host its place: pwsh7 (PowerShell 7 at its standard path) and powershell (Windows PowerShell 5.1) while their own Group Policy execution policy runs an unsigned script file; cmd (cmd.exe) for a plain window alone: for a start or a resume of another session at its place in the order, and for a restart or a switch only when no PowerShell in the order is usable.',
+  "A tab and a named window's tab run in PowerShell alone, and are refused when no PowerShell of the order is usable; a slot is refused under an order that names no PowerShell. A session under cmd has no claude wrapper (its later restarts and switches open new windows), no first prompt and no place of its own, and its window stays at a cmd prompt once claude ends.",
+  'Windows only; never from a subagent.',
+].join(' ')
+
+const SUBAGENT_SHELL = "A subagent can't change how this machine's sessions launch. Return the order you'd set to the main session, which can call launch_shell."
+
+/** What each name of the launch shell order means, one line each, in SHELLS' order. */
+const SHELL_MEANINGS: Readonly<Record<ShellName, string>> = {
+  pwsh7: 'pwsh7: PowerShell 7 at its standard path (%ProgramFiles%\\PowerShell\\7\\pwsh.exe), of version 7 or later, while its own Group Policy execution policy runs an unsigned script file.',
+  powershell: 'powershell: Windows PowerShell 5.1 by its known path, while its own Group Policy execution policy runs an unsigned script file.',
+  cmd: 'cmd: cmd.exe, for a plain window alone: a start or a resume of another session at its place in the order, a restart or a switch only when no PowerShell in the order is usable. Under it the session has no claude wrapper (a later restart or switch of it opens a new window), no first prompt and no place of its own, and its window stays at a cmd prompt once claude ends.',
+}
+
+/** The lines after the order: what each name means, and where cmd never hosts. */
+const shellMeaningLines = (): string[] => [
+  'Each launch takes the first of the order that can host its place:',
+  ...SHELLS.map(name => `- ${SHELL_MEANINGS[name]}`),
+  "A tab and a named window's tab run the slot runner, which is PowerShell: with no PowerShell of the order usable they are refused (code policy), as a slot is under an order that names no PowerShell; a caller then tries its next place that may take cmd.",
+]
+
+/** launch-shells.json as the engine reads it: its text, none, or why it couldn't be read. */
+async function readShellFile($: EngineInterface, path: string): Promise<{ readonly text?: string; readonly unread?: string }> {
+  try {
+    if (!(await $.fs.exists(path))) return {}
+    const text = await $.fs.read(path)
+    return typeof text === 'string' ? { text } : { unread: "it can't be read as text" }
+  } catch (err) {
+    return { unread: why(err) }
+  }
+}
+
+/** The order in force, as a launch reads launch-shells.json (readShellOrder), or the default when the file can't be read. */
+function orderInForce(read: { readonly text?: string; readonly unread?: string }): ShellOrder {
+  if (read.unread !== undefined) return { order: SHELL_ORDER_DEFAULT, from: 'default', why: `launch-shells.json could not be read (${oneLine(read.unread, 200)})` }
+  return readShellOrder(read.text)
+}
+
+/**
+ * launch_shell: off Windows nothing; with `order`, the order checked (shellOrderFault, readShellOrder's rules) and the file
+ * written whole (shellOrderText), then read back; either way the order in force, where it came from, and what each name
+ * means.
+ */
+async function launchShell($: EngineInterface, input: { readonly order?: unknown }): Promise<{ readonly result: string } | { readonly deny: string }> {
+  const at = await machine($)
+  if ('refusal' in at) return { deny: `Nothing read or written: ${at.refusal.replace('a switch runs only on Windows so far', 'launch_shell runs only on Windows')}.` }
+  const path = launchShellsPath(at.state)
+  const asked = input.order
+  if (asked !== undefined) {
+    const fault = shellOrderFault(asked)
+    if (fault !== undefined) return { deny: `Nothing written: \`order\` ${fault}.` }
+    const order = asked as ShellName[]
+    try {
+      await $.fs.write(path, shellOrderText(order, await $.clock.now()))
+    } catch (err) {
+      return { deny: `Nothing written: ${path} could not be written (${oneLine(why(err), 300)}), so the order in force is as it was.` }
+    }
+    const back = orderInForce(await readShellFile($, path))
+    if (back.from !== 'file' || back.order.join(',') !== order.join(',')) {
+      return { deny: `Written, but ${path} reads back as the order ${back.order.join(', ')} (${back.from === 'file' ? 'the file' : back.why}), not ${order.join(', ')}: that order is the one in force.` }
+    }
+    return { result: [`The launch shell order is now ${back.order.join(', ')} (written to ${path}). Every launch on this machine follows it from its next run.`, ...shellMeaningLines()].join('\n') }
+  }
+  const now = orderInForce(await readShellFile($, path))
+  const from = now.from === 'file' ? `from ${path}` : `the default: ${now.why}`
+  return { result: [`The launch shell order in force: ${now.order.join(', ')} (${from}).`, ...shellMeaningLines()].join('\n') }
+}
+
+/** A call of launch_shell as its hooks read it: the loop it runs in, and its argument, checked by launchShell. */
+type ShellCall = { readonly agentId?: string; readonly order?: unknown }
+
+/** One call of launch_shell served, at tool.call or at tool.run (register): refused from a subagent, else answered (launchShell). */
+async function serveShell($: EngineInterface, e: ShellCall): Promise<{ readonly result: string } | { readonly deny: string }> {
+  if (e.agentId !== undefined) return { deny: SUBAGENT_SHELL }
+  return launchShell($, e)
+}
+
 export const register: Register = (on, options) => {
   configureUpdateCheck('self-switch', options)
   // #53: the classic SessionStart's partners, which act only where no classic hook reaches this process (classic.ts).
@@ -2338,6 +2437,26 @@ export const register: Register = (on, options) => {
           },
         },
         required: ['sessions'],
+        additionalProperties: false,
+      },
+      isDeferred: true,
+    })
+    // The launch shell order, read or written. Deferred: it is called seldom, by name.
+    await $.tool.register({
+      name: 'launch_shell',
+      description: SHELL_DESCRIPTION,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          order: {
+            type: 'array',
+            items: { type: 'string', enum: [...SHELLS] },
+            minItems: 1,
+            maxItems: SHELLS.length,
+            uniqueItems: true,
+            description: 'The order to set: 1 to 3 of pwsh7, powershell and cmd, each once, first tried first. Left out: the order in force is read, and nothing is written.',
+          },
+        },
         additionalProperties: false,
       },
       isDeferred: true,
@@ -2511,6 +2630,15 @@ export const register: Register = (on, options) => {
   )
   on('tool.run', { tool: LAUNCH_TOOL }, async ($, e, next) => serveLaunch($, e as LaunchCall, next.signal)).catch(($, e, next) =>
     next.called ? next(e) : { deny: 'self-switch: launch_sessions failed before it answered; what it opened, if anything, is in its own windows.' },
+  )
+
+  // launch_shell answers in the call itself, at tool.call and at tool.run alike, as launch_sessions is served: no call
+  // of it reaches the tool server beneath.
+  on('tool.call', { tool: SHELL_TOOL }, async ($, e) => serveShell($, e as ShellCall)).catch(($, e, next) =>
+    next.called ? next(e) : { deny: 'self-switch: launch_shell failed before it answered; call it again without `order` to read the order in force.' },
+  )
+  on('tool.run', { tool: SHELL_TOOL }, async ($, e) => serveShell($, e as ShellCall)).catch(($, e, next) =>
+    next.called ? next(e) : { deny: 'self-switch: launch_shell failed before it answered; call it again without `order` to read the order in force.' },
   )
 
   // launch_sessions' go (input-go.ts): a prompt of an origin GO_ORIGINS names, once it has entered, gives this

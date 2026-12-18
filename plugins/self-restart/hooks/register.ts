@@ -879,8 +879,8 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
     let unclean = false
     // The places, in turn: this tab's wrapper; or this pane's slot ('auto' decides it in the script); or
     // placement.json's tab and window, then 'auto'. The next only when one is refused for want of Windows
-    // Terminal or the slot runner; past a Group Policy execution policy that stops a window's script, only
-    // this tab's ticket (placeAfter): every other place runs a script file the same policy stops.
+    // Terminal or the slot runner; past `policy` (no shell of the launch order can host that place), this tab's
+    // ticket, or a later plain window or 'auto', which may still go to cmd.exe (placeAfter).
     const legs = await restartLegs($, site.state, judged.probe, launch, pane, rcName !== undefined)
     /** The place tried next (placeAfter): the ones before it are passed over. */
     let from = 0

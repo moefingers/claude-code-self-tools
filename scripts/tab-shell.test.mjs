@@ -130,6 +130,75 @@ describe("the interpreter rule, and a tab's line built from its choice", { skip:
   })
 })
 
+describe('the launch shell order: launch-shells.json read by the scripts as readShellOrder reads it, and walked over the PowerShells', { skip: !isWindows && 'Windows only', concurrency: false }, () => {
+  /** A state folder of the test's own, holding `text` as launch-shells.json (none for undefined). */
+  const stateWith = (name, text) => {
+    const state = join(work, `state-${name}`)
+    mkdirSync(state, { recursive: true })
+    if (text !== undefined) writeFileSync(join(state, 'launch-shells.json'), text)
+    return state
+  }
+
+  test('each file compared whole: the order and where it came from, as readShellOrder says', () => {
+    const files = [
+      undefined,
+      '{"v":1,"order":["cmd"]}',
+      '{"v":1,"order":["powershell","pwsh7"],"at":5}',
+      `${BOM}{"v":1.0,"order":["cmd","pwsh7","powershell"]}`,
+      'not json',
+      '["cmd"]',
+      '{"v":2,"order":["cmd"]}',
+      '{"v":"1","order":["cmd"]}',
+      '{"v":true,"order":["cmd"]}',
+      '{"v":1,"order":["cmd"],"shells":1}',
+      '{"v":1,"order":["cmd"],"at":"now"}',
+      '{"v":1,"order":["cmd"],"at":null}',
+      '{"v":1,"order":[]}',
+      '{"v":1,"order":"cmd"}',
+      '{"v":1}',
+      '{"v":1,"order":["cmd","pwsh7","powershell","cmd"]}',
+      '{"v":1,"order":["cmd","cmd"]}',
+      '{"v":1,"order":["bash"]}',
+      '{"v":1,"order":["Cmd"]}',
+      '{"v":1,"order":[1]}',
+    ]
+    // One PowerShell for every file, stopping on errors as a launch script does: each read in a scope of its own, by the shipped lines.
+    const script = [
+      "$ErrorActionPreference = 'Stop'",
+      ...files.map((text, i) => `& { $state = ${lit(stateWith(`read-${i}`, text))}\r\n${machine.SHELL_ORDER_READ.join('\r\n')}\r\n"row${i}=" + ($shellOrder -join ',') + ' ' + $(if ($shellOrderFrom -ceq 'launch-shells.json') { 'file' } else { 'default' }) }`),
+    ].join('\r\n')
+    const out = ps(script)
+    const got = files.map((text, i) => [text, said(out, `row${i}`)])
+    const want = files.map(text => {
+      const read = machine.readShellOrder(text)
+      return [text, `${read.order.join(',')} ${read.from}`]
+    })
+    assert.deepEqual(got, want)
+  })
+
+  test("each row compared whole: the PowerShell the order takes, whether it names cmd before it, and each one passed over", () => {
+    const allSigned = { EnableScripts: 1, ExecutionPolicy: 'AllSigned' }
+    const rows = [
+      ['Windows PowerShell first, both there', 'seven', ['powershell', 'pwsh7'], {}, '5.1', 'False', ''],
+      ['cmd alone: no PowerShell for a tab', 'seven', ['cmd'], {}, 'none', 'True', ''],
+      ['PowerShell 7 alone, not there', 'none', ['pwsh7'], {}, 'none', 'False', 'pwsh7: PowerShell 7 is not at its standard path, of version 7 or later'],
+      ['cmd first, then PowerShell 7: the walk takes PowerShell 7, cmd named before it', 'seven', ['cmd', 'pwsh7'], {}, '7', 'True', ''],
+      ['the default order, no PowerShell 7 and Windows PowerShell AllSigned', 'none', undefined, { machine: { [WINDOWS_KEY]: allSigned } }, 'none', 'True', 'pwsh7: PowerShell 7 is not at its standard path, of version 7 or later|powershell: its Group Policy execution policy is AllSigned, which runs no unsigned script file'],
+      ["the default order, PowerShell 7's own AllSigned", 'seven', undefined, { machine: { [CORE_KEY]: allSigned } }, '5.1', 'False', 'pwsh7: its Group Policy execution policy is AllSigned, which runs no unsigned script file'],
+    ]
+    const got = rows.map(([name, folder, order, hives], i) => {
+      const state = stateWith(`walk-${i}`, order === undefined ? undefined : machine.shellOrderText(order, 1))
+      const script = [...machine.READ_GROUP_POLICY, `$state = ${lit(state)}`, `$windowShell = ${lit(WINDOWS_POWERSHELL)}`, ...machine.WINDOW_SHELL_RULE, '"SHELL=" + $windowShell', '"CMD=" + $cmdBefore', '"PASSED=" + ($shellPassed -join "|")'].join('\r\n')
+      const out = ps(stoodIn(script, pf[folder], hives))
+      const shell = said(out, 'SHELL')
+      const seven = join(pf[folder], 'PowerShell', '7', 'pwsh.exe')
+      const chose = shell === WINDOWS_POWERSHELL ? '5.1' : shell === seven ? '7' : shell === '' ? 'none' : `other: ${shell}`
+      return [name, chose, said(out, 'CMD'), said(out, 'PASSED')]
+    })
+    assert.deepEqual(got, rows.map(([name, , , , chose, cmd, passed]) => [name, chose, cmd, passed]))
+  })
+})
+
 describe('which parent is a slot runner', { skip: !isWindows && 'Windows only', concurrency: false }, () => {
   test('Test-SlotShell, each process compared whole: Windows PowerShell by its name, PowerShell 7 at its standard path alone', () => {
     const rows = [

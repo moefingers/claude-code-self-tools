@@ -217,9 +217,11 @@ test("the launch for this session's own id: the claim, the re-check after the wa
   // In the folder it was started in, checked to be a folder; claude-launch.ps1 goes there.
   expect(script).toContain("$folder = 'C:\\work\\repo'")
   expect(script.indexOf('if ($null -eq $refusal -and -not (Test-Path -LiteralPath $folder -PathType Container))')).toBeLessThan(claude)
-  // No scrub here: claude-launch.ps1 is the one place the launch environment is set.
+  // No scrub here: claude-launch.ps1 is the place the launch environment is set, and a cmd window's batch file (the launch
+  // shell order's cmd host) by its own `set` lines.
   expect(script).not.toContain('SetEnvironmentVariable')
-  for (const name of SESSION_MARKERS) expect(script).not.toContain(name)
+  const outside = script.split('\r\n').filter(line => !/^set "[A-Z_]+=1?"$/.test(line) && !line.includes(`'set "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1"`)).join('\r\n')
+  for (const name of SESSION_MARKERS) expect(outside).not.toContain(name)
   for (const flag of ['--permission-mode', '--dangerously-skip-permissions', 'bypassPermissions']) expect(script).not.toContain(flag)
   // A slot whose script has the shipped hash, and takes the folder, gets a record instead of a window.
   expect(script).toContain(`$slotOk = $slotHash -eq '${SLOT_SCRIPT_SHA256}'`)

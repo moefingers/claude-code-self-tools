@@ -334,7 +334,7 @@ function sources(dir = ROOT) {
   })
 }
 
-test('nothing but claude-launch.ps1 starts claude, but the claude wrapper; the slot runner runs it; each list of what to clear is the one list', () => {
+test("nothing but claude-launch.ps1 starts claude, but the claude wrapper and a cmd window's batch file; the slot runner runs it; each list of what to clear is the one list", () => {
   const starters = []
   for (const path of sources()) {
     // The machine code carries claude-launch.ps1 itself (LAUNCH_SCRIPT_TEXT) and the claude wrapper
@@ -354,6 +354,12 @@ test('nothing but claude-launch.ps1 starts claude, but the claude wrapper; the s
     if (/&\s*(\$exe\b|\$claude\.Source\b|'[^'\n]*claude(\.exe)?')|\[\s*['"]claude(\.exe)?['"]\s*,\s*\[?\s*['"]--(resume|session-id)|--resume ['"]?\$id/.test(code)) starters.push(relative(ROOT, path).split('\\').join('/'))
   }
   assert.deepEqual(starters.sort(), ['plugins/self-switch/slot/claude-launch.ps1', 'tools/claude-wrapper/claude-wrapper.ps1'])
+  // The one other start of claude: a cmd window's batch file (the launch shell order's cmd host), which the machine code
+  // builds from checked literals around the claude.exe path its launch found (cmdWindowParts), never a PowerShell call.
+  const ids = ['00000000-0000-4000-a000-000000000001', '00000000-0000-4000-a000-000000000002']
+  const batch = machine.cmdWindowParts({ id: ids[0], kind: 'resume', folder: 'C:\\work', state: 'C:\\state', by: `launch:${ids[1]}`, launch: ids[1], system: 'C:\\Windows\\System32' })
+  assert.match(batch.tail, new RegExp(`^ --resume ${ids[0]}\\r\\nif errorlevel 1 pause\\r\\n`))
+  assert.ok(!/--(resume|session-id)/.test(batch.head + batch.account + batch.middle), 'claude once, at the end of its middle part')
   // The slot runner holds no such list; the wrapper and the layout script clear exactly the launch environment's, never a WT name.
   const slot = readFileSync(join(ROOT, 'plugins', 'self-switch', 'slot', 'claude-slot.ps1'), 'utf8')
   const layout = readFileSync(join(ROOT, 'plugins', 'self-switch', 'slot', 'claude-layout.ps1'), 'utf8')

@@ -3,7 +3,7 @@ import type { AgentInfo, AgentStatus, On } from 'claude-code'
 import { GO_IDLE, idleWords } from '../hooks/at-idle'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { encodeCommand, launchScriptText, SESSION_MARKERS } from '../hooks/launcher'
-import { LAUNCH_ENV_CLEAR, LAUNCH_SCRIPT_SHA256, type LaunchInput, SLOT_SCRIPT_SHA256, STDIN_BOOTSTRAP } from '../hooks/machine'
+import { ACCOUNT_CHECK, cmdWindowParts, LAUNCH_ENV_CLEAR, LAUNCH_SCRIPT_SHA256, type LaunchInput, SLOT_SCRIPT_SHA256, STDIN_BOOTSTRAP } from '../hooks/machine'
 
 const TOOL = 'mcp__self-restart__restart_after_turn'
 /** The confirmation the session waits for after the call, word for word. */
@@ -401,7 +401,8 @@ test('the launch script: quiet progress, parents older than their children, valu
   expect(script).not.toContain('$table[[int]$at.ParentProcessId]')
   // The id, the folder and the claim go in as single-quoted literals, checked before: nothing is escaped at run time.
   expect(script).toContain(`$folder = 'C:\\work\\repo'`)
-  expect(script).not.toContain('-replace')
+  // But the account prompt's look a cmd window's batch file rests on (ACCOUNT_CHECK: the folder's project name): no value escaped.
+  expect(script.split('\r\n').filter(line => !ACCOUNT_CHECK.some(check => check.trim() === line.trim())).join('\r\n')).not.toContain('-replace')
   // An error, or an end within 10 seconds: the window says how to resume by hand, and waits.
   expect(script).toContain('$code = $LASTEXITCODE')
   expect(script).toContain('if ($code -ne 0 -or ((Get-Date) - $started).TotalSeconds -lt 10) {')
@@ -418,7 +419,7 @@ test('the launch script: quiet progress, parents older than their children, valu
   expect(script.split('-NoExit').length - 1).toBe(1)
 })
 
-test("the window leaves the launch environment to claude-launch.ps1: it clears and sets nothing itself", () => {
+test("the window leaves the launch environment to claude-launch.ps1, and a cmd window to its batch file: the launch clears and sets nothing itself", () => {
   // Claude Code's own markers, from the environment-variables reference and from what its tools' processes carry.
   expect(SESSION_MARKERS).toEqual([
     'CLAUDE_CODE_CHILD_SESSION',
@@ -445,9 +446,15 @@ test("the window leaves the launch environment to claude-launch.ps1: it clears a
   // The list claude-launch.ps1 clears is that one (scripts/claude-launch.test.mjs reads the script).
   expect(LAUNCH_ENV_CLEAR).toEqual([...SESSION_MARKERS])
   const script = RESTART
-  // The window sets and clears nothing: no marker, no NO_COLOR, no WT_SESSION or WT_PROFILE_ID, no REAP.
+  // The window sets and clears nothing: no marker, no NO_COLOR, no WT_SESSION or WT_PROFILE_ID, no REAP. A cmd window's
+  // batch file (the launch shell order's cmd host) does, by its own `set` lines, from the same lists (cmdWindowParts).
   expect(script).not.toContain('SetEnvironmentVariable')
-  for (const name of [...SESSION_MARKERS, 'WT_SESSION', 'WT_PROFILE_ID', 'CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP', 'CLAUDE_CODE_FORCE_SESSION_PERSISTENCE']) expect(script).not.toContain(name)
+  const outside = script.split('\r\n').filter(line => !/^set "[A-Z_]+=1?"$/.test(line) && !line.includes(`'set "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1"`)).join('\r\n')
+  for (const name of [...SESSION_MARKERS, 'WT_SESSION', 'WT_PROFILE_ID', 'CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP', 'CLAUDE_CODE_FORCE_SESSION_PERSISTENCE']) expect(outside).not.toContain(name)
+  const own = restartInput('launch:00000000-0000-4000-a000-000000000004')
+  const batch = cmdWindowParts({ id: ID, kind: 'resume', folder: own.folder, state: own.stateDir, by: own.claim, launch: own.claim.slice('launch:'.length), system: 'C:\\Windows\\System32', waitFor: { pid: 100, created: '134062345688901240' } })
+  for (const name of [...LAUNCH_ENV_CLEAR, 'CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP', 'CLAUDE_CODE_FORCE_SESSION_PERSISTENCE']) expect(batch.head).toContain(`\r\nset "${name}=`)
+  expect(batch.head).not.toMatch(/WT_SESSION|WT_PROFILE_ID/)
   // claude-launch.ps1, from its pinned place (its hash's own name), after the wait and the last look.
   expect(script).toContain(`$launchPath = 'C:\\Users\\u\\AppData\\Local\\claude-self-tools\\claude-launch-${LAUNCH_SCRIPT_SHA256.slice(0, 8)}.ps1'`)
   expect(script.indexOf('& $launchPath -Resume $id -Dir $folder')).toBeGreaterThan(script.indexOf('$gone = Wait-Gone'))

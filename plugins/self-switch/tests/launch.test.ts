@@ -4,6 +4,13 @@
 // runs claude-launch.ps1 against a stub claude.exe.
 import { describe, expect, test } from 'claude-code/testing'
 import {
+  ACCOUNT_SKIP_VAR,
+  cmdWindowParts,
+  LAUNCH_ENV_CLEAR,
+  LAUNCH_ENV_DROP,
+  LAUNCH_ENV_SET,
+  windowBeganPath,
+  windowCmdPath,
   asciiBase64,
   claimCheckScript,
   colorPath,
@@ -179,13 +186,20 @@ describe('launch(): one powershellCall, the script on standard input', () => {
     expect(window[4]).toBe(`if ($PSVersionTable.PSEdition -ne "Core") { ${PSMODULEPATH_RESET} }`)
   })
 
-  test('nothing but claude-launch.ps1 is ever started as claude: no claude.exe, no Get-Command claude, no call but & $launchPath', () => {
+  test('nothing but claude-launch.ps1 is ever started as claude from PowerShell: no claude.exe called, no call but & $launchPath; a cmd window (the launch shell order) runs claude.exe from its batch file alone', () => {
     for (const [name, script] of SCRIPTS) {
-      expect(script).not.toMatch(/Get-Command -Name ['"]?claude/)
+      // FIND_CLAUDE's own line alone, where cmd may host a window: the claude.exe its batch file runs, found as claude-launch.ps1 finds it.
+      const finds = script.match(/Get-Command -Name ['"]?claude[^\r\n]*/g) ?? []
+      expect([name, finds.every(found => `  ${FIND_CLAUDE[6]?.trim()}`.endsWith(found)), finds.length <= 1, finds.length === 0 || script.includes('$cmdExe = ')]).toEqual([name, true, true, true])
+      // The one claude line of a cmd window: in its batch file's text, after the path the launch found.
+      const claudeLines = script.split('\r\n').filter(line => / --(resume|session-id) /.test(line))
+      expect([name, claudeLines.every(line => /^' \+ \[char\]34 \+ \$exe \+ \[char\]34 \+ ' --(resume|session-id) [0-9a-f-]{36}/.test(line))]).toEqual([name, true])
       // A line that says how to run it by hand is words, not a call.
       const code = script.split(/\r?\n/).filter(line => !line.includes('Write-Host')).join('\n')
       const calls = code.match(/&\s+(\$\w+|'[^'\r\n]*'|"[^"\r\n]*")/g) ?? []
-      expect([name, calls.filter(call => call !== '& $launchPath')]).toEqual([name, []])
+      // And the window's own PowerShell once claude has ended cleanly: the slot runner, -Idle, never claude.
+      expect([name, calls.filter(call => call !== '& $launchPath' && call !== '& $ownShell')]).toEqual([name, []])
+      if (calls.includes('& $ownShell')) expect(script).toContain('& $ownShell -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File $slotScript -Idle')
       // And no flag of claude's at all: claude-launch.ps1 takes -Resume/-Start, -Name and -Dir.
       expect(script).not.toMatch(/&\s+\$launchPath[^\r\n]*--/)
     }
@@ -210,14 +224,16 @@ describe('launch(): one powershellCall, the script on standard input', () => {
     expect(inner.slice(caught)).toMatch(/^\} catch \{\r\n  Write-Refused \("claude-launch\.ps1 stopped on an error: " \+ \$_\.Exception\.Message\)\r\n  Write-Host \("claude-launch\.ps1 stopped on an error, so the session may not have resumed here: " \+ \$_\.Exception\.Message\)\r\n  Write-Host \("Once it is safe, resume it yourself: " \+ "& '" \+ \$handPath \+ "' -Resume " \+ \$id \+ " -Dir '" \+ \$folder \+ "'"\)\r\n  Release-Claim\r\n  Read-Host "Press Enter to close this window" \| Out-Null\r\n  exit 1\r\n\}/)
   })
 
-  test('no environment is changed but PSModulePath: the launch environment is claude-launch.ps1\'s alone', () => {
+  test("no environment is changed but PSModulePath: the launch environment is claude-launch.ps1's, and a cmd window's batch file's alone", () => {
     for (const [, script] of SCRIPTS) {
       expect(script).not.toContain('SetEnvironmentVariable')
       expect(script).not.toMatch(/Remove-Item[^\r\n]*Env:|Set-Item[^\r\n]*Env:/)
       const sets = script.match(/\$env:\w+\s*=/g) ?? []
       // But the stamps a tab's process forwards to it: named, never a variable of the launch environment.
       expect(sets.every(set => ['$env:PSModulePath =', '$env:CLAUDE_SELF_TOOLS_WT_WINDOW =', '$env:CLAUDE_SELF_TOOLS_WT_TAB ='].includes(set))).toBe(true)
-      for (const name of ['WT_SESSION', 'WT_PROFILE_ID', 'NO_COLOR', 'CLAUDECODE', 'CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP']) expect(script).not.toContain(name)
+      // A cmd window's batch file sets it, line by line, for its own claude; no other line of the launch names one.
+      const outside = script.split('\r\n').filter(line => !/^set "[A-Z_]+=1?"$/.test(line)).join('\r\n')
+      for (const name of ['WT_SESSION', 'WT_PROFILE_ID', 'NO_COLOR', 'CLAUDECODE', 'CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP']) expect(outside).not.toContain(name)
     }
   })
 
@@ -264,7 +280,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
     }
   })
 
-  test("the window's interpreter: PowerShell 7 at its standard path, of version 7 or later, when it is there, else Windows PowerShell by its known path, chosen before the claim (with its Group Policy), used by Start-Process", () => {
+  test("the window's interpreter: the launch shell order's first PowerShell usable here (PowerShell 7 at its standard path, of version 7 or later, or Windows PowerShell by its known path), chosen before the claim (with its Group Policy), used by Start-Process", () => {
     const script = SCRIPTS[0]?.[1] ?? ''
     const lines = script.split('\r\n').map(line => line.trim())
     const shell = lines.indexOf(`$windowShell = '${POWERSHELL}'`)
@@ -272,10 +288,14 @@ describe('launch(): one powershellCall, the script on standard input', () => {
     const path = lines.indexOf("try { $pwsh = [Environment]::GetFolderPath('ProgramFiles').TrimEnd([char]92) + '\\PowerShell\\7\\pwsh.exe' } catch { $pwsh = $null }")
     const rule = lines.indexOf("$pwshOk = $null -ne $pwsh -and $pwsh -cmatch '^[A-Za-z]:\\\\[A-Za-z0-9_ -]{1,64}\\\\PowerShell\\\\7\\\\pwsh\\.exe\\z' -and (Test-Path -LiteralPath $pwsh -PathType Leaf)")
     const version = lines.indexOf('if ($pwshOk) { try { $pwshOk = [Diagnostics.FileVersionInfo]::GetVersionInfo($pwsh).FileMajorPart -ge 7 } catch { $pwshOk = $false } }')
-    const chosen = lines.indexOf('if ($pwshOk) { $windowShell = $pwsh }')
+    // The order read at the run, then walked: each PowerShell in its turn, its own Group Policy read.
+    const order = lines.indexOf("$shellOrder = @('pwsh7', 'powershell', 'cmd')")
+    const chosen = lines.indexOf("else { $windowHost = 'pwsh7'; $windowShell = $pwsh }")
+    const windows = lines.indexOf("else { $windowHost = 'powershell'; $windowShell = $shellPowershell }")
     const claimed = lines.indexOf('$taken = New-Claim $claimPath $claimText')
     const start = lines.indexOf(`$window = Start-Process -FilePath $windowShell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $windowFile + '"') -PassThru`)
-    expect([shell > 0, path > shell, rule > path, version > rule, chosen > version, claimed > chosen, start > claimed]).toEqual([true, true, true, true, true, true, true])
+    expect([shell > 0, path > shell, rule > path, version > rule, order > version, chosen > order, windows > chosen, claimed > windows, start > claimed]).toEqual([true, true, true, true, true, true, true, true, true])
+    expect(script).toContain(WINDOW_SHELL_RULE.join('\r\n'))
     expect(script).not.toContain('$env:ProgramFiles')
     // The rule's pattern is the machine code's PWSH_PATH, as POWERSHELL_PATH holds Windows PowerShell to its path.
     expect(script).toContain(PWSH_PATH.source.replace(/\$$/, '\\z'))
@@ -336,7 +356,11 @@ describe('launch(): one powershellCall, the script on standard input', () => {
     const script = SCRIPTS[0]?.[1] ?? ''
     expect(script).toContain(`$windowShell = '${POWERSHELL}'`)
     expect(script).toContain(`$window = Start-Process -FilePath $windowShell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $windowFile + '"') -PassThru`)
-    expect(script).not.toContain('RemoteSigned')
+    // RemoteSigned alone where the window, once claude has ended cleanly, hands itself to the slot runner, as a tab runs it.
+    const inner = innerOf(script)
+    expect(script.split(inner.split("'").join("''")).join('')).not.toContain('RemoteSigned')
+    expect(inner.split('RemoteSigned').length - 1).toBe(1)
+    expect(inner).toContain('& $ownShell -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File $slotScript -Idle')
     expect(script).not.toContain('$PSHOME')
     expect(() => launchScriptText(input({ powershell: 'C:\\evil\\powershell.exe' }))).toThrow()
     expect(() => launchScriptText(input({ powershell: 'powershell.exe' }))).toThrow()
@@ -355,8 +379,8 @@ describe('launch(): one powershellCall, the script on standard input', () => {
       const file = windowScriptPath(STATE, claim.slice('launch:'.length))
       expect(script).toContain(`$windowPath = '${file}'`)
       const lines = script.split('\r\n').map(line => line.trim())
-      const shell = lines.indexOf('if ($pwshOk) { $windowShell = $pwsh }')
-      const policy = lines.findIndex(line => line.startsWith("if (-not $pwshOk) { $windowsPolicy = Read-GroupPolicy 'Software\\Policies\\Microsoft\\Windows\\PowerShell' $false;"))
+      const shell = lines.indexOf("else { $windowHost = 'pwsh7'; $windowShell = $pwsh }")
+      const policy = lines.findIndex(line => line.startsWith("if ($null -eq $windowHost) { Refuse 'policy' ($tool + ': no shell in the launch order ("))
       const claimed = lines.indexOf('$taken = New-Claim $claimPath $claimText')
       const sweep = lines.findIndex(line => line.startsWith('try { if ([IO.Directory]::Exists($windowDir)) { foreach ($staleFile in [IO.Directory]::GetFiles($windowDir))'))
       const temp = lines.indexOf('$windowTemp = $windowPath + "." + [guid]::NewGuid().ToString("N") + ".tmp"')
@@ -371,7 +395,8 @@ describe('launch(): one powershellCall, the script on standard input', () => {
       expect(lines[sweep]).toContain(`-cmatch '${LAUNCH_ID.source.replace(/\$$/, '')}\\.ps1(\\.[0-9a-f]{32}\\.tmp)?\\z'`)
       expect(lines[sweep]).toContain("-cmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.ps1(\\.[0-9a-f]{32}\\.tmp)?\\z'")
       expect(lines[sweep]).toContain('.TotalMilliseconds -gt 900000)')
-      expect(lines[policy]).toContain("if ($windowsPolicy -eq 'AllSigned' -or $windowsPolicy -eq 'Restricted') {")
+      expect(lines[policy]).toContain("Refuse 'policy'")
+      expect(lines).toContain("if ($windowsPolicy -eq 'AllSigned' -or $windowsPolicy -eq 'Restricted') { $shellPassed += ('powershell: its Group Policy execution policy is ' + $windowsPolicy + ', which runs no unsigned script file') }")
       // The file this run's own from nothing until it is in place: what a failed place and a withdrawn window delete.
       expect(lines.indexOf('$windowFile = $null')).toBeLessThan(claimed)
       // The window sets its start signal first, then deletes its own file, by its literal path, before anything else.
@@ -417,13 +442,19 @@ describe('launch(): one powershellCall, the script on standard input', () => {
     ] as const) {
       const lines = script.split('\r\n').map(line => line.trim())
       const named = lines.findIndex(line => line.startsWith('$windowSignalName = '))
-      expect(lines.slice(named, named + 26)).toEqual([
+      expect(lines.slice(named, named + 32)).toEqual([
         `$windowSignalName = '${windowSignalName(claim.slice('launch:'.length))}'`,
         '$windowSignalNew = $false',
         '$windowSignal = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, $windowSignalName, [ref]$windowSignalNew)',
         'try {',
         'if (-not $windowSignalNew) { throw ("the start signal " + $windowSignalName + " was there already, and only an event this launch creates is its own") }',
+        // The host the launch shell order took: a PowerShell by -File, or cmd by its batch file, its start marker known not there first.
+        "if ($windowHost -cne 'cmd') {",
         `$window = Start-Process -FilePath $windowShell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $windowFile + '"') -PassThru`,
+        '} else {',
+        "if ([IO.File]::Exists($windowBegan)) { throw ('the start marker ' + $windowBegan + ' was there already, and only a marker this launch' + [char]39 + 's window makes is its own') }",
+        `$window = Start-Process -FilePath $cmdExe -ArgumentList '/d', '/v:off', '/s', '/k', ('""' + $windowFile + '""') -PassThru`,
+        '}',
         '$windowHeld = $false',
         'try { $windowHeld = $null -ne $window.Handle } catch { $windowHeld = $false }',
         '$windowLimit = 8000',
@@ -431,7 +462,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
         'while ($true) {',
         '$windowEnded = $false',
         'try { $windowEnded = $true -eq $window.HasExited } catch { $windowEnded = $false }',
-        'if ($windowSignal.WaitOne(0)) { break }',
+        'if ($windowSignal.WaitOne(0) -or ($null -ne $windowBegan -and [IO.File]::Exists($windowBegan))) { break }',
         'if ($windowEnded) { $windowCode = "unknown"; if ($windowHeld) { try { $windowExit = $window.ExitCode; if ($null -ne $windowExit) { $windowCode = "" + $windowExit } } catch { } }; throw ("the window ended before its first line ran (exit code " + $windowCode + "; an antivirus or an execution policy may have stopped it)") }',
         'if ($windowWatch.ElapsedMilliseconds -ge $windowLimit) {',
         '$windowSecs = [math]::Round($windowWatch.Elapsed.TotalSeconds, 1)',
@@ -444,6 +475,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
         '}',
         '} finally { $windowSignal.Dispose() }',
         '$placed = "window - " + $window.Id',
+        'if ($null -ne $windowBegan) { try { [IO.File]::Delete($windowBegan) } catch { } }',
       ])
       // The throws are inside the place's try: its catch deletes the file and refuses `place`, the claim given back.
       const caught = script.indexOf("} catch { $placeWhy = $_.Exception.Message; if ($null -ne $windowFile)")
@@ -456,7 +488,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
     expect([tab.includes('$windowWatch'), tab.includes('EventWaitHandle')]).toEqual([false, false])
   })
 
-  test('a Group Policy execution policy: read for the PowerShell the window would run in, before anything is written or claimed, refused as policy, and only where a window opens', () => {
+  test('the launch shell order and Group Policy: each PowerShell of the order read with its own policy, before anything is written or claimed; a place nothing in the order can host refused as policy, only where a window opens; cmd for a plain window alone', () => {
     const window = SCRIPTS[0]?.[1] ?? ''
     const lines = window.split('\r\n').map(line => line.trim())
     // The reader: HKLM, else HKCU, one line naming them; EnableScripts 0 is Restricted, 1 the ExecutionPolicy beside it; PowerShell 7's
@@ -465,43 +497,84 @@ describe('launch(): one powershellCall, the script on standard input', () => {
     expect(window).toContain("if ($null -ne $key -and $core) { $defer = $key.GetValue('UseWindowsPowerShellPolicySetting'); if ($defer -is [int] -and $defer -eq 1) { $key.Dispose(); $key = $null; $key = $root.OpenSubKey('Software\\Policies\\Microsoft\\Windows\\PowerShell') } }")
     expect(window).toContain("if ($enable -eq '0') { $policy = 'Restricted' } elseif ($enable -eq '1') { $named = '' + $key.GetValue('ExecutionPolicy'); if ($named -ne '') { $policy = $named } }")
     expect(window).toContain("} catch { $policy = 'Undefined' } finally {")
-    // PowerShell 7 only while its own policy runs the file; else Windows PowerShell while its policy does; else refused.
-    const pwshRead = lines.indexOf("if ($pwshOk) { $pwshPolicy = Read-GroupPolicy 'Software\\Policies\\Microsoft\\PowerShellCore' $true; if ($pwshPolicy -eq 'AllSigned' -or $pwshPolicy -eq 'Restricted') { $pwshOk = $false } }")
-    const chosen = lines.indexOf('if ($pwshOk) { $windowShell = $pwsh }')
-    const refused = lines.findIndex(line => line.startsWith("if (-not $pwshOk) { $windowsPolicy = Read-GroupPolicy 'Software\\Policies\\Microsoft\\Windows\\PowerShell' $false;") && line.includes("Refuse 'policy' ($tool + ': a Group Policy execution policy runs no unsigned script file ("))
+    // Each PowerShell of the order in its turn, while its own policy runs the file; cmd's choice after the walk; else refused.
+    const pwshRead = lines.indexOf("$pwshPolicy = Read-GroupPolicy 'Software\\Policies\\Microsoft\\PowerShellCore' $true")
+    const chosen = lines.indexOf("else { $windowHost = 'pwsh7'; $windowShell = $pwsh }")
+    const windowsRead = lines.indexOf("$windowsPolicy = Read-GroupPolicy 'Software\\Policies\\Microsoft\\Windows\\PowerShell' $false")
+    const cmd = lines.indexOf("if ($null -eq $windowHost -and $cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }")
+    const refused = lines.findIndex(line => line.startsWith("if ($null -eq $windowHost) { Refuse 'policy' ($tool + ': no shell in the launch order (' + ($shellOrder -join ', ') + '; ' + $shellOrderFrom + ') can host a new window here: '"))
     // Before anything is written (the launcher, the wrapper's copy, the window's file) or claimed.
     const installed = lines.findIndex(line => line.startsWith('$installWhy = Install-Launcher $launchPath'))
     const claimed = lines.indexOf('$taken = New-Claim $claimPath $claimText')
-    expect([pwshRead > 0, chosen > pwshRead, refused > chosen, installed > refused, claimed > installed]).toEqual([true, true, true, true, true])
+    expect([pwshRead > 0, chosen > pwshRead, windowsRead > chosen, cmd > windowsRead, refused > cmd, installed > refused, claimed > installed]).toEqual([true, true, true, true, true, true, true])
     expect(window).not.toContain('Get-ExecutionPolicy')
-    // 'auto': PowerShell 7's policy read, and Windows PowerShell's refused on, only when it goes to the window, not this
-    // pane's slot (PowerShell 7's path read once, before its slot look).
+    // A launch of another process takes cmd at its place in the order; one that replaces its caller (above) only when no PowerShell is usable.
+    expect(SCRIPTS[3]?.[1] ?? '').toContain("\r\nif ($cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }\r\n")
+    // 'auto': the order walked, and refused on, only when it goes to the window, not this pane's slot (PowerShell 7's path
+    // and the order read once, before its slot look); under an order of cmd alone, the window.
     const auto = SCRIPTS[6]?.[1] ?? ''
     const decided = auto.indexOf('if ($slotOk) { $by = "slot:" + $slot["id"]; $transport = "slot" } else { $transport = "window" }')
-    const autoRead = auto.indexOf("\r\nif ($transport -eq 'window') {\r\n  $pwshPolicy = $null\r\n")
-    const autoRefused = auto.indexOf("\r\nif ($transport -eq 'window') {\r\n  if (-not $pwshOk) { $windowsPolicy = ")
-    expect([autoRead > decided, autoRefused > autoRead, auto.indexOf("Refuse 'policy'") < auto.indexOf('$taken = New-Claim'), auto.split("try { $pwsh = [Environment]::GetFolderPath('ProgramFiles')").length]).toEqual([true, true, true, 2])
-    // A named window chooses its PowerShell whichever way it opens (its tab runs in it, and so does its plain fallback),
-    // and is refused for Windows PowerShell's policy only when it falls back to the plain one.
+    const cmdAlone = auto.indexOf("if ($slotOk -and @($shellOrder | Where-Object { $_ -cne 'cmd' }).Count -eq 0) { $slotOk = $false; $slotFallback = ")
+    const autoRead = auto.indexOf("\r\nif ($transport -eq 'window') {\r\n  $shellPowershell = $windowShell\r\n")
+    const autoRefused = auto.indexOf("\r\nif ($transport -eq 'window') {\r\n  if ($null -eq $windowHost) { Refuse 'policy' ")
+    expect([cmdAlone > 0, decided > cmdAlone, autoRead > decided, autoRefused > autoRead, auto.indexOf("Refuse 'policy'") < auto.indexOf('$taken = New-Claim'), auto.split("try { $pwsh = [Environment]::GetFolderPath('ProgramFiles')").length, auto.split("$shellOrder = @('pwsh7', 'powershell', 'cmd')").length]).toEqual([true, true, true, true, true, 2, 2])
+    // A named window chooses its host whichever way it opens (its tab runs in it, and so does its plain fallback); cmd only
+    // for its plain fallback; refused when nothing hosts it, either way.
     for (const [name, script, after] of [
       ['a named window', SCRIPTS[11]?.[1] ?? '', '$slotFallback = $null'],
       ['a named window refused rather than a plain one', launchScriptText(noWait({ where: { window: { name: 'claude-overflow' } }, claim: `launch:${T}`, checks: ANOTHER, noPlainFallback: true })), "if ($slotAway) { Refuse 'slotscript'"],
     ] as const) {
       const chosen = script.indexOf(`\r\n$windowShell = '${POWERSHELL}'\r\ntry { $pwsh = `)
-      const refused = script.indexOf('\r\nif ($null -ne $slotFallback) {\r\n  if (-not $pwshOk) { $windowsPolicy = ')
-      expect([name, chosen > script.indexOf(after), refused > chosen, script.indexOf("Refuse 'policy'") < script.indexOf('$taken = New-Claim')]).toEqual([name, true, true, true])
+      const cmdOnFallback = script.indexOf('\r\nif ($null -ne $slotFallback) {\r\n  $cmdExe = ')
+      const refused = script.indexOf("\r\nif ($null -eq $windowHost) { Refuse 'policy' ($tool + ': no shell in the launch order (' + ($shellOrder -join ', ') + '; ' + $shellOrderFrom + ') can host a named window here: '")
+      expect([name, chosen > script.indexOf(after), cmdOnFallback > chosen, refused > cmdOnFallback, refused < script.indexOf('$taken = New-Claim')]).toEqual([name, true, true, true, true])
     }
-    // A tab reads PowerShell 7's own policy for the PowerShell it runs in, and is never refused for a policy.
+    // A tab's PowerShell by the order, PowerShell 7's own policy read first; refused when none is usable; cmd never.
     for (const script of [SCRIPTS[9]?.[1] ?? '', SCRIPTS[10]?.[1] ?? '']) {
-      expect(script).toContain("if ($pwshOk) { $pwshPolicy = Read-GroupPolicy 'Software\\Policies\\Microsoft\\PowerShellCore' $true;")
-      expect(script).not.toContain("Read-GroupPolicy 'Software\\Policies\\Microsoft\\Windows\\PowerShell' $false")
-      expect(script).not.toContain("Refuse 'policy'")
+      expect(script).toContain("$pwshPolicy = Read-GroupPolicy 'Software\\Policies\\Microsoft\\PowerShellCore' $true")
+      expect(script).toContain("if ($null -eq $windowHost) { Refuse 'policy' ($tool + ': no shell in the launch order (' + ($shellOrder -join ', ') + '; ' + $shellOrderFrom + ') can host a tab here: '")
+      expect(script).toContain("'cmd: ' + 'a tab runs its session through the slot runner, which is PowerShell'")
+      expect([script.includes('$cmdExe'), script.includes("$windowHost = 'cmd'"), script.includes('$cmdText')]).toEqual([false, false, false])
+      expect(script.indexOf("Refuse 'policy'")).toBeLessThan(script.indexOf('$taken = New-Claim'))
     }
-    // A ticket and a slot's record start no PowerShell: no policy is read, none refuses.
-    for (const script of [SCRIPTS[4]?.[1] ?? '', SCRIPTS[5]?.[1] ?? '']) {
+    // A ticket starts no shell: no policy, no order. A slot's record reads no policy (its runner runs already), and is
+    // refused only under an order that names no PowerShell, before its claim.
+    const ticket = SCRIPTS[4]?.[1] ?? ''
+    expect([ticket.includes('Read-GroupPolicy'), ticket.includes("Refuse 'policy'"), ticket.includes('$shellOrder')]).toEqual([false, false, false])
+    for (const script of [SCRIPTS[5]?.[1] ?? '', SCRIPTS[7]?.[1] ?? '', SCRIPTS[8]?.[1] ?? '']) {
       expect(script).not.toContain('Read-GroupPolicy')
-      expect(script).not.toContain("Refuse 'policy'")
+      const at = script.indexOf("if (@($shellOrder | Where-Object { $_ -cne 'cmd' }).Count -eq 0) { Refuse 'policy' ($tool + ': the launch order (")
+      expect([at > script.indexOf("$shellOrder = @('pwsh7', 'powershell', 'cmd')"), at < script.indexOf('$taken = New-Claim')]).toEqual([true, true])
     }
+  })
+
+  test("a cmd window (the launch shell order's cmd): its batch file from checked literals, written whole, started by cmd.exe /d /v:off /s /k from System32, watched for its start marker; said in the answer", () => {
+    const script = SCRIPTS[0]?.[1] ?? ''
+    const parts = cmdWindowParts({ id: T, kind: 'resume', folder: ELSEWHERE, state: STATE, by: LAUNCH, launch: LAUNCH.slice('launch:'.length), system: 'C:\\Windows\\System32', waitFor: { pid: 100, created: ft(2) } })
+    const q = (text: string): string => text.split("'").join("''")
+    expect(script).toContain(`$cmdText = '${q(parts.head)}' + $(if ($cmdAccount) { '${q(parts.account)}' } else { '' }) + '${q(parts.middle)}' + [char]34 + $exe + [char]34 + '${q(parts.tail)}'`)
+    // Its first lines: the code page, the start marker, then the launch environment, every name; the wait only for a launch that waits.
+    expect(parts.head.split('\r\n').slice(0, 3)).toEqual(['@echo off', '"C:\\Windows\\System32\\chcp.com" 65001 >nul', `type nul > "${windowBeganPath(STATE, LAUNCH.slice('launch:'.length))}"`])
+    for (const name of [...LAUNCH_ENV_CLEAR, ...LAUNCH_ENV_DROP]) expect(parts.head).toContain(`\r\nset "${name}="\r\n`)
+    for (const [name, value] of Object.entries(LAUNCH_ENV_SET)) expect(parts.head).toContain(`\r\nset "${name}=${value}"\r\n`)
+    expect(parts.account).toBe(`set "${ACCOUNT_SKIP_VAR}=1"\r\necho This conversation was started on another account or organization than this login, so its account prompt is skipped for this run.\r\n`)
+    expect(parts.middle).toContain('\r\n:wait\r\n"C:\\Windows\\System32\\tasklist.exe" /FI "PID eq 100" /NH /FO CSV 2>nul | "C:\\Windows\\System32\\find.exe" """100""" >nul\r\n')
+    expect(cmdWindowParts({ id: W, kind: 'start', name: 'lane-x', folder: ELSEWHERE, state: STATE, by: LAUNCH, launch: LAUNCH.slice('launch:'.length), system: 'C:\\Windows\\System32' }).middle).not.toContain('tasklist')
+    expect(parts.middle).toContain(`"C:\\Windows\\System32\\findstr.exe" /l /c:"\\"by\\":\\"${LAUNCH}\\"" "${STATE}\\claims\\${T}.lock" >nul 2>nul\r\nif errorlevel 1 goto unclaimed\r\n`)
+    expect(parts.tail.startsWith(` --resume ${T}\r\nif errorlevel 1 pause\r\n`)).toBe(true)
+    expect(() => cmdWindowParts({ id: T, kind: 'resume', folder: 'C:\\100%\\x', state: STATE, by: LAUNCH, launch: LAUNCH.slice('launch:'.length), system: 'C:\\Windows\\System32' })).toThrow(/holds a % or a double quote/)
+    // Written whole after the claim, as a window's script is (no byte order mark), and the launch's own.
+    const claimed = script.indexOf('$taken = New-Claim $claimPath $claimText')
+    const written = script.indexOf('[byte[]]$windowBytes = [Text.UTF8Encoding]::new($false).GetBytes($cmdText)')
+    expect([written > claimed, script.indexOf('[IO.File]::Move($windowTemp, $cmdPath)') > written, script.indexOf('$windowFile = $cmdPath') > written]).toEqual([true, true, true])
+    expect(script).toContain(`$cmdPath = '${windowCmdPath(STATE, LAUNCH.slice('launch:'.length))}'`)
+    expect(windowCmdPath(STATE, W)).toBe(`${STATE}\\windows\\${W}.cmd`)
+    expect(windowBeganPath(STATE, W)).toBe(`${STATE}\\windows\\${W}.began`)
+    expect(() => windowCmdPath(STATE, LAUNCH)).toThrow()
+    // Said, for a caller to relay; a window under PowerShell says nothing of its host.
+    expect(parseLaunch(`claim ${LAUNCH}\r\nhost cmd the launch order (cmd; launch-shells.json) puts cmd first\r\nlaunched window - 7\r\n`)).toEqual({ launched: { transport: 'window', label: '-', pid: 7 }, claim: LAUNCH, host: { shell: 'cmd', why: 'the launch order (cmd; launch-shells.json) puts cmd first' } })
+    // A first prompt's launch writes no batch file: cmd would read % ^ & ! in the prompt, so it is refused before the claim.
+    expect(launchScriptText(input({ promptFile: 'C:\\x\\p.md' }))).not.toContain('$cmdText')
   })
 
   test("#145: a tab's PowerShell by the one interpreter rule, its line built from it: Windows PowerShell or PowerShell 7 at its standard path, and no other", () => {
@@ -527,7 +600,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
       ["32-bit Program Files'", 'C:\\Program Files (x86)\\PowerShell\\7\\pwsh.exe'],
     ] as const
     expect(refused.map(([name, powershell]) => [name, (() => { try { wtTabLine({ ...tab, powershell }); return 'taken' } catch { return 'refused' } })()])).toEqual(refused.map(([name]) => [name, 'refused']))
-    // In the launch: the rule's lines in order, then the line built from the PowerShell it chose, then wt.
+    // In the launch: the rule's lines, whole and in order, then the line built from the PowerShell it chose, then wt.
     for (const [name, script] of [
       ['a tab', SCRIPTS[9]?.[1] ?? ''],
       ['a tab, a start', SCRIPTS[10]?.[1] ?? ''],
@@ -535,14 +608,16 @@ describe('launch(): one powershellCall, the script on standard input', () => {
     ] as const) {
       const lines = script.split('\r\n').map(line => line.trim())
       const built = lines.findIndex(line => line.startsWith("$wtLine = '-w ") && line.includes("' + ' ' + $wtShell + ' ' + '-NoExit -NoProfile -ExecutionPolicy RemoteSigned -File "))
-      const order = [...[`$windowShell = '${POWERSHELL}'`, ...WINDOW_SHELL_RULE, wtTabLines({ head: '', tail: '' })[0] ?? ''].map(line => lines.indexOf(line)), built, lines.indexOf('$window = Start-Process $wtExe -ArgumentList $wtLine -PassThru')]
-      expect([name, order.every((n, i) => n > 0 && (i === 0 || n > (order[i - 1] ?? 0)))]).toEqual([name, true])
+      const rule = script.indexOf(`\r\n${[`$windowShell = '${POWERSHELL}'`, ...WINDOW_SHELL_RULE].join('\r\n')}\r\n`)
+      const shell = script.indexOf(`${wtTabLines({ head: '', tail: '' })[0] ?? ''}\r\n`)
+      const order = [rule, shell, script.indexOf(lines[built] ?? '-'), script.indexOf('$window = Start-Process $wtExe -ArgumentList $wtLine -PassThru')]
+      expect([name, built > 0 && order.every((n, i) => n > 0 && (i === 0 || n > (order[i - 1] ?? 0)))]).toEqual([name, true])
       // No PowerShell written into the line itself: it is the one the rule chose.
       expect([name, lines.filter(line => line.startsWith('$wtLine = ')).length, /\$wtLine = [^\r\n]*(powershell|pwsh)\.exe/.test(script)]).toEqual([name, 1, false])
     }
   })
 
-  test("the place a caller tries next (placeAfter): past wt, slotscript or build the next; past policy only a later ticket for this tab (its wrapper runs claude.exe itself, no script file); past anything else none", () => {
+  test("the place a caller tries next (placeAfter): past wt, slotscript or build the next; past policy a later ticket for this tab (its wrapper runs claude.exe itself), plain window or 'auto' (cmd may host a plain window); past anything else none", () => {
     const tab = { tab: { window: 'claude-4', title: 'x' } } as const
     const named = { window: { name: 'claude-overflow' } } as const
     const pane = { pane: { token: TOKEN } } as const
@@ -550,14 +625,14 @@ describe('launch(): one powershellCall, the script on standard input', () => {
     expect(placeAfter([tab, named, { window: true }], 1, 'slotscript')).toBe(2)
     expect(placeAfter([named, { window: true }], 0, 'build')).toBe(1)
     expect(placeAfter([named, { window: true }], 1, 'wt')).toBeUndefined()
-    // A Group Policy refusal: a window, a tab (its slot runner by -File), a slot (claude-launch.ps1 by its runner) and
-    // 'auto' all run a script file under Windows PowerShell, which the same policy stops: passed over. A ticket is tried.
-    expect(placeAfter([named, { window: true }], 0, 'policy')).toBeUndefined()
-    expect(placeAfter([named, tab, { window: true }], 0, 'policy')).toBeUndefined()
-    expect(placeAfter([named, { window: true }, pane], 0, 'policy')).toBe(2)
+    // Nothing in the launch shell order could host the place: a tab, a named window and a slot run the slot runner,
+    // which is PowerShell, so the same order stops them too: passed over. A ticket, a plain window and 'auto' are tried.
+    expect(placeAfter([named, { window: true }], 0, 'policy')).toBe(1)
+    expect(placeAfter([named, tab, { window: true }], 0, 'policy')).toBe(2)
+    expect(placeAfter([named, { window: { rect: [0, 0, 800, 600] } }, pane], 0, 'policy')).toBe(1)
     expect(placeAfter([named, tab, pane], 0, 'policy')).toBe(2)
-    expect(placeAfter([tab, named, 'auto'], 1, 'policy')).toBeUndefined()
-    expect(placeAfter([named, { window: true }, { slot: SLOT }], 0, 'policy')).toBeUndefined()
+    expect(placeAfter([tab, named, 'auto'], 1, 'policy')).toBe(2)
+    expect(placeAfter([named, tab, { slot: SLOT }], 0, 'policy')).toBeUndefined()
     expect(placeAfter(['auto'], 0, 'policy')).toBeUndefined()
     for (const code of ['claim', 'place', 'launcher', 'live', 'late', undefined]) expect([code, placeAfter([tab, named, { window: true }], 0, code)]).toEqual([code, undefined])
   })
@@ -1002,8 +1077,9 @@ describe('launch(): Remote Control at launch, always under a name, at every plac
     expect(script).toContain(FIND_CLAUDE.join('\r\n'))
     const claim = script.indexOf('function New-Claim(')
     const rule = script.indexOf('$pwshOk = $null -ne $pwsh')
-    const chosen = script.indexOf('if ($pwshOk) { $windowShell = $pwsh }')
-    const policy = script.indexOf("if (-not $pwshOk) { $windowsPolicy = Read-GroupPolicy ")
+    const chosen = script.indexOf("\r\n$pwshOk = $windowHost -ceq 'pwsh7'\r\n")
+    // A first prompt that cmd would host is refused before it is read: cmd would read % ^ & ! in it.
+    const policy = script.indexOf("if ($windowHost -ceq 'cmd') { Refuse 'prompt' ")
     const read = script.indexOf('$promptRead = Read-Prompt $promptFile (-not $pwshOk)')
     const refused = script.indexOf("if ($null -ne $promptRead.why) { Refuse 'prompt' ($tool + ': the first prompt ' + $promptFile + ' ' + $promptRead.why) }")
     const exe = script.indexOf("if ($null -ne $exe) { $exeWhy = Get-PromptExeFault $exe; if ($null -ne $exeWhy) { Refuse 'prompt'")
