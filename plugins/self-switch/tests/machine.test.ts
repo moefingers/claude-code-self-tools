@@ -3,6 +3,8 @@
 // text. No script runs here.
 import { describe, expect, test } from 'claude-code/testing'
 import {
+  ACCOUNT_CHECK,
+  ACCOUNT_COPY_RESOLVE,
   plainOutput,
   type Baseline,
   countStatus,
@@ -1079,7 +1081,10 @@ describe('the scripts, as text', () => {
       expect(stops).toBeGreaterThan(0)
       expect(stops).toBeLessThan(recheck)
       expect(script).toContain('if ($null -ne $up -and $up.CreationDate -le $child.CreationDate) { return $up }')
-      expect(script).not.toContain('-replace')
+      // No value escaped at run time, but in the carried blocks a cmd window rests on (ACCOUNT_CHECK,
+      // ACCOUNT_COPY_RESOLVE), each taking the folder's project name.
+      const carried = [...ACCOUNT_CHECK, ...ACCOUNT_COPY_RESOLVE].map(line => line.trim())
+      expect(script.split('\r\n').filter(line => !carried.includes(line.trim())).join('\r\n')).not.toContain('-replace')
       expect(script).not.toContain('Remove-Item')
       // The launch script checks claude-launch.ps1 too, before it takes the claim or opens anything.
       expect(script.indexOf("Refuse 'launcher'")).toBeLessThan(script.indexOf('$taken = New-Claim $claimPath $claimText'))
