@@ -105,12 +105,12 @@
 // #126: a `claude --cloud` start process creates a cloud session and exits without a turn here: a restart's welcome
 // (its toast, its claim's release, its first prompt) is never taken up there (cloud-start.ts).
 //
-// #130: after a login change, the restarted session resumes on the login .claude.json records, and Claude Code stops it
-// at its account prompt ("This session belongs to another account") when this session runs on another account. The
-// call's answer says so, and how that stops for good, when the shared account code (account.ts: this session's own
-// sign-in held against .claude.json's account, as self-chrome's account match reads them) finds the two differ; when it
-// can't tell, nothing is said. No account, email or id is shown. `--allow-account-switch` answers that prompt for
-// `claude -p` alone, so the restart, an interactive resume, passes none.
+// #130: after a login change, the restarted session resumes on the login .claude.json records, and Claude Code would
+// stop it at its account prompt ("This session belongs to another account"). The launch skips that prompt for the
+// resumed process alone (claude-launch.ps1 and the claude wrapper: ACCOUNT_CHECK, CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1).
+// The call's answer says so when the shared account code (account.ts: this session's own sign-in held against
+// .claude.json's account, as self-chrome's account match reads them) finds the two differ; when it can't tell, nothing
+// is said. No account, email or id is shown.
 import type { EngineInterface, Register } from 'claude-code'
 import type { Queued, Restart } from '../types'
 import { ACCOUNT_PROMPT_SAID, readClaudeAccount, resumeMeets, sessionSignIn } from './account'
@@ -1396,7 +1396,7 @@ export const register: Register = (on, options) => {
     await $.state.set(queued, entry(reason, resume))
     await mark($, 'restart')
     $.ui.status('restart queued for when this turn ends')
-    // #130: the account prompt the restarted session will stop at, when this session's account and the login differ.
+    // #130: the account prompt the launch skips for the restarted session, when this session's account and the login differ.
     const queuedSaid = queuedLine('restart after this turn', CONFIRMED)
     return { result: (await accountAtResume($)) === 'prompt' ? `${queuedSaid} Note: ${ACCOUNT_PROMPT_SAID}.` : queuedSaid }
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'self-restart: queuing the restart failed; nothing is queued.' }))

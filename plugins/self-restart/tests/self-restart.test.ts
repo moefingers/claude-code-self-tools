@@ -207,8 +207,8 @@ const OLD_ACCOUNT = '11111111-aaaa-4bbb-8ccc-000000000001'
 const NEW_ACCOUNT = '22222222-aaaa-4bbb-8ccc-000000000002'
 const loginOf = (accountUuid: string): string => JSON.stringify({ numStartups: 3, oauthAccount: { accountUuid, emailAddress: 'someone@example.com', organizationUuid: 'org' } })
 
-describe('#130: the restart after a login change says the resumed session will stop at Claude Code\'s account prompt, and how that ends for good; nothing when the accounts match or it can\'t tell', () => {
-  const NOTE = " Note: this conversation belongs to another account than the one Claude Code is logged in as now, so the resumed session will stop at Claude Code's account prompt (\"This session belongs to another account\") until someone answers it in its terminal. To end that for good, pick \"Continue, and don't ask again for <old> \u2192 <new>\" on that prompt: Claude Code then remembers that pair of accounts."
+describe('#130: the restart after a login change says its launch skips Claude Code\'s account prompt for the resumed session; nothing when the accounts match or it can\'t tell', () => {
+  const NOTE = " Note: this conversation belongs to another account than the one Claude Code is logged in as now. Its launch skips Claude Code's account prompt (\"This session belongs to another account\") for the resumed session alone (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1), so it resumes unattended; its next turn goes to the account logged in now."
   const rows: [string, { kind: string; accountId?: string } | 'denied', string | undefined, boolean][] = [
     ['this session on another account than the login .claude.json records', { kind: 'claude.ai', accountId: OLD_ACCOUNT }, loginOf(NEW_ACCOUNT), true],
     ['the same account', { kind: 'claude.ai', accountId: NEW_ACCOUNT }, loginOf(NEW_ACCOUNT), false],

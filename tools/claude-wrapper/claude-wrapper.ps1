@@ -29,8 +29,8 @@
 #   this tab's own config folder or any the ticket names: a switch that reads more than one gets the
 #   same look here as in its window; and, for a switch back to a conversation left moments ago (one that
 #   rests on a left record), its transcript is as the record says, unchanged since. Then it runs
-#   claude --resume <id> in that folder, in this tab, with --remote-control <name> when the ticket names
-#   a Remote Control name, and loops: a resumed session can restart again.
+#   claude --resume <id> in that folder, in this tab, with --name <name> and --remote-control <name> when
+#   the ticket names them, and loops: a resumed session can restart again.
 #   At most 30 resumes within any hour, never a fourth within 30 seconds, and never a ninth in a row
 #   when each of the 8 before it ended within 5 minutes of its start: those stop a loop. One run of 5
 #   minutes or more starts that count again, and nothing caps a tab's resumes in all, so a long-lived
@@ -44,12 +44,14 @@
 #   $ClaudeWrapperLast, the conversation it resumed last and its folder, and $ClaudeWrapperUnused, a
 #   ticket it didn't use and why, so that window can name the right conversation, record the refusal and
 #   stay open for you to read it. In your profile they are two harmless variables of your session.
-# - A resumed claude gets no argument but --resume <id>, and --remote-control <name> when its ticket
-#   names one (a move out of a session with Remote Control on: it connects under the session's own name
-#   from its first connect), and the environment a new session would:
+# - A resumed claude gets no argument but --resume <id>, --name <name> when its ticket names the session's
+#   name, and --remote-control <name> when it names one (a move out of a session with Remote Control on: it
+#   connects under the session's own name from its first connect), and the environment a new session would:
 #   the variables Claude Code sets in the processes it starts are cleared, NO_COLOR among them, and
 #   CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1 and CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1 are set (the
-#   launch environment, as claude-launch.ps1 sets it). WT_SESSION and WT_PROFILE_ID are left alone.
+#   launch environment, as claude-launch.ps1 sets it). WT_SESSION and WT_PROFILE_ID are left alone. When
+#   Claude Code's account prompt would stop the resume (Test-AccountPrompt, as claude-launch.ps1 takes it),
+#   CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 is set for that claude alone, and said.
 # - When it returns, your environment and folder are as they were, and the pane file is gone.
 # - With no LOCALAPPDATA (an SSH or remoting shell), it just runs claude: no token, no pane file.
 
@@ -93,7 +95,7 @@ function claude {
   # A ticket's Remote Control name: a session name, as claude-launch.ps1's -RemoteControl takes one.
   $areaName = '^[a-z0-9][a-z0-9-]{0,39}\z'
   # Set by Claude Code in the processes it starts, and NO_COLOR: a resumed claude must not inherit them.
-  $markers = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'NO_COLOR'
+  $markers = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS', 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', 'NO_COLOR'
   # Set for a resumed claude: LAUNCH_ENV_SET in the plugins' machine code, as claude-launch.ps1 sets it.
   $launchSet = [ordered]@{ CLAUDE_CODE_FORCE_SESSION_PERSISTENCE = '1'; CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = '1' }
   # Everything this function changes in the environment, kept to be put back when it returns.
@@ -173,6 +175,31 @@ function claude {
     return $live
   }
 
+  # Whether Claude Code's account prompt would stop the resume: claude-launch.ps1's Test-AccountPrompt (ACCOUNT_CHECK in
+  # the plugins' machine code), line for line. Anything it can't read answers $false: no skip.
+  function Test-AccountPrompt($id, $folder, $config) {
+    $ErrorActionPreference = 'Stop'
+    try {
+      $acctId = '[A-Za-z0-9-]{8,64}'
+      $tx = Join-Path $config ('projects\' + ($folder -replace '[^A-Za-z0-9]', '-') + '\' + $id + '.jsonl')
+      if (-not (Test-Path -LiteralPath $tx -PathType Leaf)) { return $false }
+      $owner = $null
+      $reader = New-Object IO.StreamReader($tx, [Text.Encoding]::UTF8)
+      try { for ($n = 0; $n -lt 2000 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row -match '"type"\s*:\s*"session-owner"') { $a = [regex]::Match($row, '"accountUuid"\s*:\s*"(' + $acctId + ')"'); $o = [regex]::Match($row, '"organizationUuid"\s*:\s*"(' + $acctId + ')"'); if ($a.Success -and $o.Success) { $owner = @($a.Groups[1].Value, $o.Groups[1].Value) } } } } finally { $reader.Dispose() }
+      if ($null -eq $owner) { return $false }
+      $accountFile = $(if ($env:CLAUDE_CONFIG_DIR) { Join-Path $env:CLAUDE_CONFIG_DIR '.claude.json' } else { Join-Path $env:USERPROFILE '.claude.json' })
+      $text = [IO.File]::ReadAllText($accountFile, [Text.Encoding]::UTF8)
+      $login = [regex]::Match($text, '"oauthAccount"\s*:\s*\{[^{}]*\}')
+      if (-not $login.Success) { return $false }
+      $a = [regex]::Match($login.Value, '"accountUuid"\s*:\s*"(' + $acctId + ')"')
+      $o = [regex]::Match($login.Value, '"organizationUuid"\s*:\s*"(' + $acctId + ')"')
+      if (-not $a.Success -or -not $o.Success) { return $false }
+      if ($a.Groups[1].Value -ceq $owner[0] -and $o.Groups[1].Value -ceq $owner[1]) { return $false }
+      $pair = 'login:' + $owner[0] + ':' + $owner[1] + '>login:' + $a.Groups[1].Value + ':' + $o.Groups[1].Value
+      return (-not [regex]::IsMatch($text, '"' + [regex]::Escape($pair) + '"\s*:\s*true'))
+    } catch { return $false }
+  }
+
   # This run: a fresh token, and the pane file naming this PowerShell by its process id and start time.
   # If it can't be written, claude runs all the same, without a token: a restart opens a new window.
   $token = [guid]::NewGuid().ToString()
@@ -228,6 +255,7 @@ function claude {
         elseif ($null -ne $t.configDirs -and -not (& $isFolders $t.configDirs)) { 'its config folders are not absolute folders' }
         elseif ($null -ne $t.left -and -not (& $isLeft $t.left)) { 'its left record''s stat is not a size and a time, or an exit time' }
         elseif ($null -ne $t.rc -and ($t.rc -isnot [string] -or $t.rc -cnotmatch $areaName)) { 'its Remote Control name is not a session name' }
+        elseif ($null -ne $t.name -and ($t.name -isnot [string] -or $t.name -cnotmatch $areaName)) { 'its name is not a session name' }
         elseif (-not (Test-Path -LiteralPath (Join-Path $config ('projects\' + ($t.dir -replace '[^A-Za-z0-9]', '-') + '\' + $t.resume + '.jsonl')) -PathType Leaf)) { "no transcript of it is under its folder's project" }
         elseif ($null -eq $lock -or $lock.by -cne $t.by) { 'the claim lock on that conversation does not name this ticket' }
         elseif (@($resumes | Where-Object { ($now - $_) / $ticks -lt $hourSecs }).Count -ge $hourCap) { "this $place resumed $hourCap times within the last hour" }
@@ -258,15 +286,21 @@ function claude {
       foreach ($name in $markers) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
       foreach ($name in $launchSet.Keys) { Set-Item -LiteralPath "Env:$name" -Value $launchSet[$name] }
       Set-Location -LiteralPath $t.dir
+      # The account prompt Claude Code would stop this resume at: skipped for this claude alone, and said.
+      if (Test-AccountPrompt $t.resume $t.dir $config) {
+        Set-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -Value '1'
+        Write-Host "claude: $($t.resume) was started on another account or organization than this login; its account prompt is skipped for this run (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1)."
+      }
       Write-Host "Resuming $($t.resume) here, in $($t.dir)."
       $runStart = [Diagnostics.Stopwatch]::GetTimestamp()
-      # Remote Control under the session's own name, when the move turns it on: --remote-control <name>
-      # beside --resume, so it connects under that name from its first connect. Never --name beside
-      # --resume: claude --help (2.1.336) gives -n/--name and -r/--resume each alone, and nothing says the
-      # two may go together.
+      # The session's name, when the ticket names it: --name beside --resume (measured on 2.1.352: the prompt box and
+      # the terminal title take it). Remote Control under that name, when the move turns it on: --remote-control
+      # <name>, so it connects under it from its first connect.
+      $named = @()
+      if ($null -ne $t.name) { $named = @('--name', $t.name) }
       $remote = @()
       if ($null -ne $t.rc) { $remote = @('--remote-control', $t.rc) }
-      & $exe --resume $t.resume @remote
+      & $exe --resume $t.resume @named @remote
       $code = $LASTEXITCODE
       if (([Diagnostics.Stopwatch]::GetTimestamp() - $runStart) / $ticks -lt $shortSecs) { $shortRuns++ } else { $shortRuns = 0 }
     }

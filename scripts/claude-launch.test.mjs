@@ -124,25 +124,41 @@ test('claude is %USERPROFILE%\\.local\\bin\\claude.exe when it is there, else th
   const adds = script.split('\n').filter(line => /\$claudeArgs \+?=/.test(line)).map(line => line.trim())
   assert.deepEqual(adds, [
     '$claudeArgs = @()',
-    "if ($Resume) { $claudeArgs += '--resume', $Resume } elseif ($Start) { $claudeArgs += '--session-id', $Start, '--name', $Name }",
+    "if ($Resume) { $claudeArgs += '--resume', $Resume } elseif ($Start) { $claudeArgs += '--session-id', $Start }",
+    "if ($Name) { $claudeArgs += '--name', $Name }",
     "$claudeArgs += '--remote-control'",
-    'if ($RemoteControlName) { $claudeArgs += $RemoteControlName } elseif ($Start) { $claudeArgs += $Name } elseif ($Lane) { $claudeArgs += $Lane }',
+    'if ($RemoteControlName) { $claudeArgs += $RemoteControlName } elseif ($Name) { $claudeArgs += $Name }',
     "if ($null -ne $promptArg) { $claudeArgs += '--', $promptArg }",
   ])
   for (const flag of ['--permission-mode', '--dangerously-skip-permissions', 'bypassPermissions', 'acceptEdits', '--allow-dangerously']) assert.ok(!script.includes(flag))
   assert.ok(script.includes('exit $LASTEXITCODE'))
 })
 
-test('-Lane: the conversation and the folder from the entry, never from the name; no transcript read', () => {
+test('-Lane: the conversation and the folder from the entry, never from the name; its name given as --name; a transcript read only for its session-owner row', () => {
   assert.ok(script.includes('$Resume = $entry.session'))
   assert.ok(script.includes('$Dir = $entry.folder'))
+  assert.ok(script.includes('  if (-not $Name) { $Name = $Lane }'))
   assert.ok(script.includes('foreach ($p in $doc.lanes.PSObject.Properties) { if ($p.Name -ceq $Lane) { $entry = $p.Value } }'))
-  // No transcript is read: the one line that names one is the left look's, which takes its size and time.
-  assert.deepEqual(script.split('\n').filter(line => line.includes('.jsonl')), [`    ${machine.LEFT_RECHECK[1]}`])
+  // The lines that name a transcript: the left look's, which takes its size and time, and the account look's, which
+  // reads its first lines for the session-owner row alone (ACCOUNT_CHECK).
+  assert.deepEqual(script.split('\n').filter(line => line.includes('.jsonl')), [`    ${machine.LEFT_RECHECK[1]}`, machine.ACCOUNT_CHECK[3]])
   assert.ok(!/Get-Content[^\n]*\$tx|ReadAll\w*\(\$tx/.test(script))
   assert.ok(script.includes("if ($Dir) { Stop-Launch '-Lane takes its folder from lanes.json: give no -Dir.' }"))
   // It says which conversation the name resolved to.
   assert.ok(script.includes("  Write-Host ('claude-launch: -Lane ' + $Lane + ' is conversation ' + $Resume + ', in ' + $Dir + '.')"))
+})
+
+test('its account look is ACCOUNT_CHECK, line for line, as the claude wrapper takes it; the variable it sets is a marker, cleared first', () => {
+  assert.ok(script.includes(`${machine.ACCOUNT_CHECK.join('\n')}\n`), "run the machine code's ACCOUNT_CHECK into the script, line for line")
+  const wrapper = readFileSync(join(ROOT, 'tools', 'claude-wrapper', 'claude-wrapper.ps1'), 'utf8')
+  for (const line of machine.ACCOUNT_CHECK) assert.ok(wrapper.includes(`  ${line}\n`), `missing from the wrapper's account look: ${line}`)
+  assert.ok(machine.LAUNCH_ENV_CLEAR.includes(machine.ACCOUNT_SKIP_VAR))
+  assert.ok(script.includes(`$AccountSkip = '${machine.ACCOUNT_SKIP_VAR}'`))
+  assert.ok(script.includes(`$Colors = ${machine.COLORS.map(c => `'${c}'`).join(', ')}\n`))
+  // Set after the environment is cleared, right before claude, and for a resume alone.
+  const cleared = script.indexOf('foreach ($n in $Clear)')
+  const skip = script.indexOf('if ($Resume -and $null -ne $config -and (Test-AccountPrompt $Resume (Get-Location).ProviderPath $config)) {')
+  assert.ok(cleared > 0 && skip > cleared && skip < script.indexOf('& $exe @claudeArgs'))
 })
 
 test('its last look is RECHECK and LEFT_RECHECK, line for line, as the window and the claude wrapper take it (F1, S1-3)', () => {
@@ -667,6 +683,55 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
         assert.deepEqual(launched(await run(shell, dirs, ['-Start', id, '-Name', 'lane-x', '-Dir', dirs.work]), ['--session-id', id, '--name', 'lane-x'], dirs.work), [])
       })
 
+      test('-Resume <id> -Name <name>: claude --resume <id> --name <name> (a resume takes --name, measured on 2.1.352)', async () => {
+        const dirs = lab()
+        const id = randomUUID()
+        assert.deepEqual(launched(await run(shell, dirs, ['-Resume', id, '-Name', 'lane-r', '-Dir', dirs.work]), ['--resume', id, '--name', 'lane-r'], dirs.work), [])
+        const rc = lab()
+        assert.deepEqual(launched(await run(shell, rc, ['-Resume', id, '-Name', 'lane-r', '-Dir', rc.work, '-RemoteControl']), ['--resume', id, '--name', 'lane-r', '--remote-control', 'lane-r'], rc.work), [])
+      })
+
+      test('the account look: CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 for this claude alone when the conversation was started on another account and that pair is not remembered; never otherwise', async () => {
+        const owner = { account: '11111111-1111-4111-8111-111111111111', org: '22222222-2222-4222-8222-222222222222' }
+        const login = { account: '33333333-3333-4333-8333-333333333333', org: '44444444-4444-4444-8444-444444444444' }
+        const pair = `login:${owner.account}:${owner.org}>login:${login.account}:${login.org}`
+        const cases = [
+          { what: 'another account, not remembered', claude: { oauthAccount: { accountUuid: login.account, organizationUuid: login.org, emailAddress: 'new@example.com' }, approvedAccountMoves: {} }, skip: true },
+          { what: 'another account, remembered', claude: { oauthAccount: { accountUuid: login.account, organizationUuid: login.org, emailAddress: 'new@example.com' }, approvedAccountMoves: { [pair]: true } }, skip: false },
+          { what: 'the same account', claude: { oauthAccount: { accountUuid: owner.account, organizationUuid: owner.org, emailAddress: 'old@example.com' } }, skip: false },
+          { what: 'no login read', claude: null, skip: false },
+        ]
+        for (const c of cases) {
+          const dirs = lab()
+          const id = randomUUID()
+          const project = join(dirs.config, 'projects', dirs.work.replace(/[^A-Za-z0-9]/g, '-'))
+          mkdirSync(project, { recursive: true })
+          writeFileSync(join(project, `${id}.jsonl`), `${JSON.stringify({ type: 'custom-title', customTitle: 'x', sessionId: id })}\n${JSON.stringify({ type: 'session-owner', accountUuid: owner.account, organizationUuid: owner.org, sessionId: id })}\n`)
+          if (c.claude !== null) writeFileSync(join(dirs.config, '.claude.json'), JSON.stringify(c.claude))
+          const result = await run(shell, dirs, ['-Resume', id, '-Dir', dirs.work])
+          assert.equal(result.runs.length, 1, `${c.what}: claude ran (${result.stdout.slice(0, 300)})`)
+          assert.deepEqual(result.runs[0].args, ['--resume', id], c.what)
+          assert.equal(result.runs[0].env.includes('CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'), c.skip, `${c.what}: the variable ${c.skip ? 'set' : 'not set'}`)
+          assert.equal(/its account prompt is skipped/.test(result.stdout), c.skip, `${c.what}: said only when skipped`)
+        }
+      })
+
+      test('-Color <color>: the color left at colorPath for self-color, by the id; a color /color does not take, or one with no id, refuses', async () => {
+        const dirs = lab()
+        const id = randomUUID()
+        assert.deepEqual(launched(await run(shell, dirs, ['-Start', id, '-Name', 'lane-c', '-Dir', dirs.work, '-Color', 'cyan']), ['--session-id', id, '--name', 'lane-c'], dirs.work), [])
+        const left = JSON.parse(readFileSync(machine.colorPath(join(dirs.local, 'claude-self-tools'), id), 'utf8'))
+        assert.equal(left.v, 1)
+        assert.equal(left.color, 'cyan')
+        assert.ok(Math.abs(Date.now() - left.at) < 120_000)
+        for (const args of [['-Start', randomUUID(), '-Name', 'lane-c', '-Color', 'teal'], ['-Color', 'red']]) {
+          const other = lab()
+          const result = await run(shell, other, args)
+          assert.equal(result.runs.length, 0, `${args.join(' ')}: nothing started`)
+          assert.equal(result.code, 2)
+        }
+      })
+
       test('no arguments: plain claude, where it is run (a slot\'s Enter)', async () => {
         const dirs = lab()
         assert.deepEqual(launched(await run(shell, dirs, []), [], dirs.start), [])
@@ -677,7 +742,7 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
         const id = randomUUID()
         const lanes = { v: 1, at: Date.now(), lanes: { 'lane-x': { session: id, folder: dirs.work, ws: 'default', at: Date.now() }, broken: { session: 'not-a-uuid', folder: dirs.work, ws: 'default', at: 1 } } }
         writeFileSync(join(dirs.config, 'lanes.json'), JSON.stringify(lanes))
-        assert.deepEqual(launched(await run(shell, dirs, ['-Lane', 'lane-x']), ['--resume', id], dirs.work), [])
+        assert.deepEqual(launched(await run(shell, dirs, ['-Lane', 'lane-x']), ['--resume', id, '--name', 'lane-x'], dirs.work), [])
         for (const args of [['-Lane', 'nobody'], ['-Lane', 'broken'], ['-Lane', 'lane-x', '-Dir', dirs.work], ['-Lane', 'Lane X']]) {
           const other = lab()
           writeFileSync(join(other.config, 'lanes.json'), JSON.stringify(lanes))
@@ -1009,7 +1074,7 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
               // A word that follows no parameter, anywhere on the line: the Remote Control name.
               ...(c.nameLast ? [c.rc] : []),
             ]
-            const own = { resume: ['--resume', id], start: ['--session-id', id, '--name', 'lane-x'], lane: ['--resume', id], none: [] }[c.mode]
+            const own = { resume: ['--resume', id], start: ['--session-id', id, '--name', 'lane-x'], lane: ['--resume', id, '--name', 'lane-w'], none: [] }[c.mode]
             const rcName = typeof c.rc === 'string' ? [c.rc] : c.mode === 'start' ? ['lane-x'] : c.mode === 'lane' ? ['lane-w'] : []
             const expected = [...own, ...(c.rc === undefined ? [] : ['--remote-control', ...rcName]), ...(c.prompt ? ['--', BRIEF] : [])]
             const cwd = c.mode === 'none' ? dirs.start : dirs.work

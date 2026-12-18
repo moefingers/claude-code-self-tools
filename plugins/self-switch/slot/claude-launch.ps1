@@ -1,7 +1,7 @@
 # claude-launch.ps1: starts Claude Code as a top-level session. The one script in
 # claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the
 # coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.
-# claude-launch version 8
+# claude-launch version 9
 #
 # Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody
 # copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\claude-self-tools,
@@ -13,14 +13,17 @@
 # record or argument names. A window or a slot runner never runs the copy for use by hand.
 #
 # By hand, in a terminal:
-#   claude-launch.ps1 -Resume <session id> [-Dir <folder>]               resume a conversation
-#   claude-launch.ps1 -Start <session id> -Name <name> [-Dir <folder>]   start one with that id and name
-#   claude-launch.ps1 -Lane <name>                                        resume a session's current
-#                                                                         conversation, by its name
-#   claude-launch.ps1 [-Dir <folder>]                                     start a new session
-# Each of them takes -RemoteControl [<name>] and -PromptFile <file>, alone or together.
+#   claude-launch.ps1 -Resume <session id> [-Name <name>] [-Dir <folder>]   resume a conversation
+#   claude-launch.ps1 -Start <session id> -Name <name> [-Dir <folder>]      start one with that id and name
+#   claude-launch.ps1 -Lane <name>                                           resume a session's current
+#                                                                            conversation, by its name
+#   claude-launch.ps1 [-Dir <folder>]                                        start a new session
+# Each of them takes -RemoteControl [<name>] and -PromptFile <file>, alone or together; each but the last
+# takes -Color <color>.
+# -Name is the session's name: claude --name, which sets its prompt box and terminal title (a resume's
+# too, over the title its conversation carries). -Lane gives the lane's name, unless -Name gives another.
 # -RemoteControl [<name>] starts the session with Remote Control on (claude --remote-control): under
-# <name>; else under the launch's own name (-Name with -Start, the name with -Lane); else unnamed, and
+# <name>; else under the launch's own name (-Name, or the name with -Lane); else unnamed, and
 # Claude Code names it. A name is lowercase letters, digits and hyphens, as -Name's. PowerShell has no
 # parameter whose value may be left out, so the name is this script's first positional parameter
 # ($RemoteControlName): a word on the command line that follows no parameter of its own. Such a word
@@ -41,6 +44,10 @@
 # 5.1 can't hand it on whole (step 6); PowerShell 7 delivers it. A prompt refused ends this script with
 # exit 4, the reason left for the window that ran it ($ClaudeLaunchPromptRefused). With -Resume or -Lane
 # too: it is how a resumed session is told why it was brought back.
+# -Color <color> (red, blue, green, yellow, purple, orange, pink, cyan, or default) is the session's prompt bar
+# color: written, right before claude, to %LOCALAPPDATA%\claude-self-tools\colors\<id>.json (colorPath in the
+# plugins' machine code), which self-color reads at that session's start and applies once with /color. A
+# resumed conversation keeps the color it had without it.
 # With -Resume, -Start or -Lane, -ConfigDir <folder>[,<folder>...] names other config folders whose
 # session registries the last look reads too (a launch's window names every one it read). With -Resume,
 # -LeftSize <bytes> -LeftMtime <ms>, or -LeftExitAt <ms>, is a left record's stat, which the last look
@@ -58,7 +65,7 @@
 #    < > | ? * / or ';', no '.' or '..' part, no empty part, no part with spaces at either end), and is
 #    there; an argument given empty, or one it doesn't take, refuses. -Lane reads lanes.json in the config
 #    folder (CLAUDE_CONFIG_DIR, else %USERPROFILE%\.claude), takes that name's conversation and folder
-#    from its entry, and says which; it never reads a transcript. A Remote Control name is a name; the
+#    from its entry, and says which. A Remote Control name is a name; a color one of the nine; the
 #    prompt file is read, and its text checked, as above. Anything else stops it, saying why, before it
 #    changes anything.
 # 2. In Windows PowerShell 5.1, it sets PSModulePath to 5.1's own module folders: in a tab whose
@@ -87,11 +94,16 @@
 #    session ran in: one resumed here has no tab of its own). It sets
 #    CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1 and CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1. It never
 #    touches WT_SESSION or WT_PROFILE_ID: Claude Code reads WT_SESSION to draw its prompt and its links.
-# 6. It runs claude with --resume <id>, or --session-id <id> --name <name>, or neither; then, as asked,
-#    --remote-control [<name>]; then '--' and the prompt. --name goes with --session-id alone, never
-#    beside --resume: claude --help (2.1.336) gives -n/--name and -r/--resume each alone, and nothing says
-#    the two may go together; a resume's name goes to Remote Control alone, as -RemoteControl <name>
-#    (the plugins give one whenever a resume turns Remote Control on). Never a permission flag, so the
+#    For a resume, when Claude Code's account prompt ("This session belongs to another account") would
+#    stop it (Test-AccountPrompt, ACCOUNT_CHECK in the plugins' machine code: the conversation's
+#    session-owner row is another account or organization than the login's, and the pair is not among
+#    those Claude Code was told not to ask about again), it sets CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 for
+#    this claude, and says so: a launch nobody watches never waits at that prompt. `--allow-account-switch`
+#    answers it for `claude -p` alone (measured, 2.1.352). The variable is among those cleared above, so
+#    no later launch inherits it. With -Color, the color's file.
+# 6. It runs claude with --resume <id>, or --session-id <id>, or neither; --name <name> with any of them
+#    when a name is given (-Name, or -Lane's); then, as asked, --remote-control [<name>]; then '--' and the
+#    prompt. Never a permission flag, so the
 #    session starts in the mode a new one would. Its exit code is claude's. '--' ends claude's options: a prompt that
 #    starts with '-' is a prompt, and --remote-control or --resume, whose values may be left out, never
 #    take the prompt for theirs. The prompt is one argument built by the C runtime's quoting rules (the
@@ -113,8 +125,8 @@
 #    ran it ($ClaudeLaunchUnused), which records it and stays open; $ClaudeLaunchLast names the
 #    conversation the wrapper resumed last, for the window's closing lines. The wrapper gives these
 #    arguments to its first claude alone: a restart or a switch it takes later runs claude --resume <id>,
-#    with --remote-control <name> when that move's ticket names one (the session it moved had Remote
-#    Control on), and nothing more, so the prompt is sent once.
+#    with --name <name> and --remote-control <name> when that move's ticket names them, and nothing more,
+#    so the prompt is sent once; it takes the same account look first.
 #
 # The threat model: this script is pinned by its SHA-256 (the plugins' LAUNCH_SCRIPT_SHA256), and the
 # wrapper's copy it loads by $WrapperSha256, inside this pinned text; the bytes it hashes are the bytes
@@ -123,7 +135,7 @@
 # the pins stop a stale or edited copy, not that user. The wrapper's copy runs at this process's own
 # level, as claude.exe does; it adds a function, not a power.
 
-param([string]$RemoteControlName, [string]$Resume, [string]$Start, [string]$Name, [string]$Dir, [string]$Lane, [string[]]$ConfigDir, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [switch]$Wrapper, [switch]$Hosted, [switch]$RemoteControl, [string]$PromptFile)
+param([string]$RemoteControlName, [string]$Resume, [string]$Start, [string]$Name, [string]$Dir, [string]$Lane, [string[]]$ConfigDir, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [switch]$Wrapper, [switch]$Hosted, [switch]$RemoteControl, [string]$PromptFile, [string]$Color)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -135,11 +147,14 @@ $SessionId = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z'
 $AreaName = '^[a-z0-9][a-z0-9-]{0,39}\z'
 $Whole = '^\d{1,16}\z'
 # The launch environment: LAUNCH_ENV_CLEAR, LAUNCH_ENV_DROP and LAUNCH_ENV_SET in the plugins' machine code.
-$Clear = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'NO_COLOR'
+$Clear = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS', 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', 'NO_COLOR'
 $Drop = 'PSExecutionPolicyPreference', 'CLAUDE_PANE_TOKEN'
 $Set = [ordered]@{ CLAUDE_CODE_FORCE_SESSION_PERSISTENCE = '1'; CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = '1' }
+# The colors /color takes, and the variable that skips the account prompt: COLORS and ACCOUNT_SKIP_VAR in the plugins' machine code.
+$Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'
+$AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'
 # The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.
-$WrapperSha256 = '245e33a4fe3f6abbdedd63b28bbd3faa55b6d0e204dc411856ed58229382e303'
+$WrapperSha256 = 'b69a887bc620ccee55d8da40d90561892fbd3ad25a571a640defa707beb55de0'
 
 function Stop-Launch($why) {
   Write-Host ('claude-launch: ' + $why + ' Nothing was started.')
@@ -233,6 +248,32 @@ function Test-Left($id, $configDirs, $leftSize, $leftMtime, $leftExitAt) {
   return $live
 }
 
+# Whether Claude Code's account prompt would stop a resume of conversation $id in $folder: ACCOUNT_CHECK in the plugins'
+# machine code, line for line. The conversation's first session-owner row (in its first 2000 lines) against the login in
+# .claude.json (CLAUDE_CONFIG_DIR's, else the profile's) and the pairs remembered there (approvedAccountMoves), each read
+# by a pattern, never the whole file parsed. Anything it can't read is $false: no skip.
+function Test-AccountPrompt($id, $folder, $config) {
+  try {
+    $acctId = '[A-Za-z0-9-]{8,64}'
+    $tx = Join-Path $config ('projects\' + ($folder -replace '[^A-Za-z0-9]', '-') + '\' + $id + '.jsonl')
+    if (-not (Test-Path -LiteralPath $tx -PathType Leaf)) { return $false }
+    $owner = $null
+    $reader = New-Object IO.StreamReader($tx, [Text.Encoding]::UTF8)
+    try { for ($n = 0; $n -lt 2000 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row -match '"type"\s*:\s*"session-owner"') { $a = [regex]::Match($row, '"accountUuid"\s*:\s*"(' + $acctId + ')"'); $o = [regex]::Match($row, '"organizationUuid"\s*:\s*"(' + $acctId + ')"'); if ($a.Success -and $o.Success) { $owner = @($a.Groups[1].Value, $o.Groups[1].Value) } } } } finally { $reader.Dispose() }
+    if ($null -eq $owner) { return $false }
+    $accountFile = $(if ($env:CLAUDE_CONFIG_DIR) { Join-Path $env:CLAUDE_CONFIG_DIR '.claude.json' } else { Join-Path $env:USERPROFILE '.claude.json' })
+    $text = [IO.File]::ReadAllText($accountFile, [Text.Encoding]::UTF8)
+    $login = [regex]::Match($text, '"oauthAccount"\s*:\s*\{[^{}]*\}')
+    if (-not $login.Success) { return $false }
+    $a = [regex]::Match($login.Value, '"accountUuid"\s*:\s*"(' + $acctId + ')"')
+    $o = [regex]::Match($login.Value, '"organizationUuid"\s*:\s*"(' + $acctId + ')"')
+    if (-not $a.Success -or -not $o.Success) { return $false }
+    if ($a.Groups[1].Value -ceq $owner[0] -and $o.Groups[1].Value -ceq $owner[1]) { return $false }
+    $pair = 'login:' + $owner[0] + ':' + $owner[1] + '>login:' + $a.Groups[1].Value + ':' + $o.Groups[1].Value
+    return (-not [regex]::IsMatch($text, '"' + [regex]::Escape($pair) + '"\s*:\s*true'))
+  } catch { return $false }
+}
+
 # A first prompt's checks: PROMPT_CHECK in the plugins' machine code, line for line, which a launch runs too,
 # before its claim. Test-Quoted51: whether Windows PowerShell 5.1 puts quotes of its own around $text when it
 # hands it to a native program: where it meets a whitespace character after an even number of '"', each
@@ -300,7 +341,7 @@ function Get-ShapeFault($path) {
 }
 
 # 1. The arguments, each checked before anything changes.
-foreach ($k in 'Resume', 'Start', 'Name', 'Dir', 'Lane', 'LeftSize', 'LeftMtime', 'LeftExitAt', 'RemoteControlName', 'PromptFile') {
+foreach ($k in 'Resume', 'Start', 'Name', 'Dir', 'Lane', 'LeftSize', 'LeftMtime', 'LeftExitAt', 'RemoteControlName', 'PromptFile', 'Color') {
   if ($PSBoundParameters.ContainsKey($k) -and [string]::IsNullOrEmpty($PSBoundParameters[$k])) { Stop-Launch ('-' + $k + ' was given empty.') }
 }
 # An argument it doesn't take (a parameter misspelt, say) refuses: never a launch without what was meant.
@@ -313,7 +354,12 @@ if ($RemoteControlName) {
 $modes = 0
 foreach ($given in $Resume, $Start, $Lane) { if ($given) { $modes++ } }
 if ($modes -gt 1) { Stop-Launch 'give one of -Resume, -Start and -Lane.' }
-if ($Name -and -not $Start) { Stop-Launch '-Name goes with -Start.' }
+if ($Name -and $modes -eq 0) { Stop-Launch '-Name goes with -Start, -Resume or -Lane.' }
+if ($Name -and $Name -cnotmatch $AreaName) { Stop-Launch '-Name takes lowercase letters, digits and hyphens.' }
+if ($Color) {
+  if ($Colors -cnotcontains $Color) { Stop-Launch ('-Color takes one of: ' + ($Colors -join ', ') + '.') }
+  if ($modes -eq 0) { Stop-Launch '-Color goes with -Start, -Resume or -Lane: the color is left for the session by its id.' }
+}
 if ($PSBoundParameters.ContainsKey('ConfigDir')) {
   if ($modes -eq 0) { Stop-Launch '-ConfigDir goes with -Resume, -Start or -Lane.' }
   if (@($ConfigDir).Count -lt 1 -or @($ConfigDir).Count -gt 8) { Stop-Launch '-ConfigDir takes 1 to 8 config folders.' }
@@ -344,6 +390,7 @@ if ($Lane) {
   # The conversation and its folder come from the entry, never from the name; said, so you know which.
   $Resume = $entry.session
   $Dir = $entry.folder
+  if (-not $Name) { $Name = $Lane }
   Write-Host ('claude-launch: -Lane ' + $Lane + ' is conversation ' + $Resume + ', in ' + $Dir + '.')
 }
 if ($Resume -and $Resume -cnotmatch $SessionId) { Stop-Launch '-Resume takes a session id (a lowercase UUID).' }
@@ -360,15 +407,16 @@ if ($PromptFile) {
   if ($null -ne $promptRead.why) { Stop-Prompt $promptRead.why }
   $promptArg = $promptRead.arg
 }
-# The arguments claude gets: the launch's own; Remote Control, under its name or the launch's; then '--',
-# quoted so that PowerShell hands it on (a bare -- is PowerShell's own, and a function never gets it),
-# and the prompt. A resume gets no --name: claude --help (2.1.336) gives -n/--name and -r/--resume each
-# alone, and nothing says the two may go together; its name rides on --remote-control <name> alone.
+# The arguments claude gets: the launch's own; its name (a resume takes --name beside --resume, measured on
+# 2.1.352: the prompt box and the terminal title take it over the conversation's own title); Remote Control,
+# under its name or the launch's; then '--', quoted so that PowerShell hands it on (a bare -- is PowerShell's
+# own, and a function never gets it), and the prompt.
 $claudeArgs = @()
-if ($Resume) { $claudeArgs += '--resume', $Resume } elseif ($Start) { $claudeArgs += '--session-id', $Start, '--name', $Name }
+if ($Resume) { $claudeArgs += '--resume', $Resume } elseif ($Start) { $claudeArgs += '--session-id', $Start }
+if ($Name) { $claudeArgs += '--name', $Name }
 if ($RemoteControl) {
   $claudeArgs += '--remote-control'
-  if ($RemoteControlName) { $claudeArgs += $RemoteControlName } elseif ($Start) { $claudeArgs += $Name } elseif ($Lane) { $claudeArgs += $Lane }
+  if ($RemoteControlName) { $claudeArgs += $RemoteControlName } elseif ($Name) { $claudeArgs += $Name }
 }
 if ($null -ne $promptArg) { $claudeArgs += '--', $promptArg }
 # The config folders the last look reads: this one first, then each -ConfigDir, each once.
@@ -450,6 +498,25 @@ if ($Resume -or $Start) {
 foreach ($n in $Clear) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value, [EnvironmentVariableTarget]::Process) }
 foreach ($n in $Drop) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value, [EnvironmentVariableTarget]::Process) }
 foreach ($n in $Set.Keys) { [Environment]::SetEnvironmentVariable($n, $Set[$n], [EnvironmentVariableTarget]::Process) }
+# A resume Claude Code's account prompt would stop: the variable that skips it, for this claude alone, and said.
+if ($Resume -and $null -ne $config -and (Test-AccountPrompt $Resume (Get-Location).ProviderPath $config)) {
+  [Environment]::SetEnvironmentVariable($AccountSkip, '1', [EnvironmentVariableTarget]::Process)
+  Write-Host ('claude-launch: conversation ' + $Resume + ' was started on another account or organization than this login, and that pair is not one Claude Code was told not to ask about again; its account prompt is skipped for this run (' + $AccountSkip + '=1).')
+}
+# The color, for self-color to set at the session's start: written whole, by its id; one that can't be is said, and the session starts all the same.
+if ($Color) {
+  $colorId = $(if ($Start) { $Start } else { $Resume })
+  if ($null -ne (Get-ShapeFault $env:LOCALAPPDATA)) { Write-Host ('claude-launch: the color is not left for the session: %LOCALAPPDATA% ' + (Get-ShapeFault $env:LOCALAPPDATA) + '.') }
+  else {
+    try {
+      $colorPath = Join-Path $env:LOCALAPPDATA ('claude-self-tools\colors\' + $colorId + '.json')
+      [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($colorPath))
+      $colorTemp = $colorPath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+      [IO.File]::WriteAllText($colorTemp, ('{"v":1,"color":"' + $Color + '","at":' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + '}'))
+      try { if ([IO.File]::Exists($colorPath)) { [IO.File]::Replace($colorTemp, $colorPath, [NullString]::Value) } else { [IO.File]::Move($colorTemp, $colorPath) } } catch { [IO.File]::Delete($colorTemp); throw }
+    } catch { Write-Host ('claude-launch: the color is not left for the session (' + $_.Exception.Message + '); it starts without it.') }
+  }
+}
 
 # 6. claude, and its exit code: through the wrapper's `claude` when -Wrapper loaded it, run as from a
 # prompt (its own preferences, not this script's), else claude.exe itself. Its arguments as they were

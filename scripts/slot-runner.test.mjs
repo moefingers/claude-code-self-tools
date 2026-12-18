@@ -103,7 +103,8 @@ function runnerProblems(text) {
 
   // -Start, -Name, -Resume, each with its checks.
   need(has("if ($null -eq $why -and $id -cnotmatch $SessionId) { $why = 'its id is not a session id (a lowercase UUID)' }"), 'an argument\'s id checked')
-  need(has("if ($null -eq $why -and $Start -and $Name -cnotmatch $AreaName) { $why = '-Start takes -Name: lowercase letters, digits and hyphens' }"), 'the name pattern for -Start')
+  need(has("if ($null -eq $why -and ($Start -or $Name) -and $Name -cnotmatch $AreaName) { $why = '-Name (which -Start takes) is lowercase letters, digits and hyphens' }"), 'the name pattern for -Start, and for -Resume when it names one')
+  need(has("if ($Name -and -not $Start -and -not $Resume) { $why = '-Name goes with -Start or -Resume' }") && has('$run.Resume = $id; if ($Name) { $run.Name = $Name }'), "-Resume's name handed to the launcher")
   need(has("if ($null -eq $why -and -not (Test-Claim $id $Claim)) { $why = 'the claim lock on that conversation does not name this tab''s launch' }"), "-Start and -Resume need the lock naming this launch's own -Claim")
   need(has("if ($null -eq $why -and $Claim -cnotmatch $LaunchClaim) { $why = 'it names no claim of its own (-Claim),"), "-Claim of a launch's shape required")
   // A tab that waits isn't idle (F2); keys typed meanwhile never reach claude (F5); a refusal gives the claim back and says the line (F7).
@@ -158,6 +159,7 @@ function runnerProblems(text) {
   need(read > 0 && read < deleted && deleted < judged, 'the record deleted before anything in it is checked')
   need(has("elseif ($id -isnot [string] -or $id -cnotmatch $SessionId) { $why = 'it names no conversation by its id' }"), "a record's id")
   need(has("elseif ($isStart -and ($record.name -isnot [string] -or $record.name -cnotmatch $AreaName)) { $why = 'it names no session name' }"), "a start record's name pattern")
+  need(has("elseif (-not $isStart -and $null -ne $record.name -and ($record.name -isnot [string] -or $record.name -cnotmatch $AreaName)) { $why = 'its name is not a session name' }") && has('$run.Resume = $id; if ($null -ne $record.name) { $run.Name = $record.name }'), "a resume record's name checked and handed on")
   need(has('$MaxAgeMs = 120000') && has('($now - [double]$record.at) -gt $MaxAgeMs'), 'at most 120 seconds old')
   need(has("if ($null -eq $why -and -not (Test-Folder $record.folder)) { $why ="), 'an existing folder with no quote or semicolon')
   need(has("if ($null -eq $why -and -not (Test-Claim $id ('slot:' + $slotId))) { $why = 'the claim lock on that conversation does not name this slot' }"), 'the claim names this slot')
@@ -212,7 +214,7 @@ test('its record is written by a launch with CreateNew, held open while it is wr
 })
 
 for (const [name, from, to, expect] of [
-  ['the name pattern dropped from -Start', " -and $Name -cnotmatch $AreaName) { $why = '-Start takes -Name", ') { $why = \'-Start takes -Name', /name pattern for -Start/],
+  ['the name pattern dropped from -Start', " -and $Name -cnotmatch $AreaName) { $why = '-Name (which -Start takes)", ') { $why = \'-Name (which -Start takes)', /name pattern for -Start/],
   ['the name pattern dropped from a start record', " -or $record.name -cnotmatch $AreaName)", ')', /start record's name pattern/],
   ['the KeyAvailable refusal removed', 'if ($keyed -or (Test-KeyPending)) {', 'if ($false) {', /console input is pending/],
   ['Enter in the same poll no longer refusing the record', 'if ($keyed) { [void](Get-Next $true) }', '', /same poll as a record/],

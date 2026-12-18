@@ -304,7 +304,7 @@ Copy the slot runner to `%LOCALAPPDATA%\claude-self-tools\claude-slot.ps1`; a pa
   4. Give a Windows Terminal profile the line under [Slots v2](#slots-v2), if you want new tabs to be slots too.
   5. Your choice: `firstWindowPreference: "persistedWindowLayout"` keeps the names, places and tabs across a restart of Windows Terminal; without it, run the script again.
 
-  Compare what you copied: LAYOUT_SCRIPT_SHA256: `95af0eb3818904d03cdb1397a97e5a563dcc26ce1f78237369a37f7f209781f7`. Nothing checks that at run time.
+  Compare what you copied: LAYOUT_SCRIPT_SHA256: `5536e5872b33a2cf6e2627a30167576df4c08323da78d2b2d5f5c8b0daadd6bc`. Nothing checks that at run time.
 
 #### A window's place
 

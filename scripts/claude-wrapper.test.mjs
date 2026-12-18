@@ -249,16 +249,17 @@ async function resumesOnce(shell, wrapper = WRAPPER, env = {}) {
 
 /**
  * A ticket that carries Remote Control's name (a move out of a session with Remote Control on): the resume runs
- * claude --resume <id> --remote-control <name>, so the session connects under that name from its first connect;
- * never --name beside --resume.
+ * claude --resume <id> --remote-control <name>, so the session connects under that name from its first connect; and
+ * with the session's name as well, --name <name> beside --resume (measured on 2.1.352).
  */
-async function resumesNamed(shell, wrapper = WRAPPER) {
+async function resumesNamed(shell, wrapper = WRAPPER, { name } = {}) {
   const dirs = lab()
-  const result = await run(shell, dirs, { wrapper, plan: { 1: ticketFor(dirs, { rc: 'lane-x' }) } })
+  const result = await run(shell, dirs, { wrapper, plan: { 1: ticketFor(dirs, { rc: 'lane-x', ...(name === undefined ? {} : { name }) }) } })
   const { found, check } = problems()
   const [, second, third] = result.runs
+  const expected = ['--resume', dirs.id, ...(name === undefined ? [] : ['--name', name]), '--remote-control', 'lane-x']
   check(result.runs.length === 2, `claude ran twice, the user's run and one resume (${result.runs.length})`)
-  check(second !== undefined && JSON.stringify(second.args) === JSON.stringify(['--resume', dirs.id, '--remote-control', 'lane-x']), `the resume runs claude --resume <id> --remote-control <name>, nothing more (${JSON.stringify(second?.args)})`)
+  check(second !== undefined && JSON.stringify(second.args) === JSON.stringify(expected), `the resume runs claude ${expected.join(' ')}, nothing more (${JSON.stringify(second?.args)})`)
   check(second?.cwd === dirs.work, `the resume runs in the ticket's folder (${second?.cwd})`)
   check(third === undefined, 'nothing runs after a resume that left no ticket')
   check(!result.stdout.includes(NOT_USED), 'no ticket is refused')
@@ -294,6 +295,8 @@ const BROKEN = [
   { name: 'with a left record stat that is text', why: machine.PANE_WHY.left, pure: true, ticket: dirs => ticketFor(dirs, { left: 'size 1' }) },
   { name: 'with a Remote Control name that is no session name', why: machine.PANE_WHY.rc, pure: true, ticket: dirs => ticketFor(dirs, { rc: 'Lane X' }) },
   { name: 'with a Remote Control name that is no text', why: machine.PANE_WHY.rc, pure: true, ticket: dirs => ticketFor(dirs, { rc: 5 }) },
+  { name: 'with a name that is no session name', why: machine.PANE_WHY.name, pure: true, ticket: dirs => ticketFor(dirs, { name: 'Lane X' }) },
+  { name: 'with a name that is no text', why: machine.PANE_WHY.name, pure: true, ticket: dirs => ticketFor(dirs, { name: 5 }) },
   { name: 'a missing transcript', why: machine.PANE_WHY.transcript, pure: false, ticket: dirs => ticketFor(dirs, { dir: dirs.start }) },
   { name: 'withdrawn', why: machine.PANE_WHY.withdrawn, pure: true, ticket: () => JSON.stringify({ v: 1, cancelled: true }) },
   { name: 'version 2', why: machine.PANE_WHY.version, pure: true, ticket: dirs => ticketFor(dirs, { v: 2 }) },
@@ -705,8 +708,11 @@ describe('the claude wrapper, in each PowerShell', { skip: !isWindows && 'Window
       test("under a Restricted execution policy, set for this process alone (Windows' default on a client): the function runs no script file, so a ticket that holds resumes all the same", async () => {
         assert.deepEqual(await resumesOnce(shell, WRAPPER, { PSExecutionPolicyPreference: 'Restricted' }), [])
       })
-      test("a ticket carrying Remote Control's name: claude --resume <id> --remote-control <name>, never --name", async () => {
+      test("a ticket carrying Remote Control's name: claude --resume <id> --remote-control <name>", async () => {
         assert.deepEqual(await resumesNamed(shell), [])
+      })
+      test("a ticket carrying the session's name too: claude --resume <id> --name <name> --remote-control <name>", async () => {
+        assert.deepEqual(await resumesNamed(shell, WRAPPER, { name: 'lane-n' }), [])
       })
       for (const broken of BROKEN) {
         test(`a ticket ${broken.name} is refused, saying "${broken.why}", and deleted`, async () => {

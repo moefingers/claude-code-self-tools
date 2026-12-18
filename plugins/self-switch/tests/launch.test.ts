@@ -6,6 +6,8 @@ import { describe, expect, test } from 'claude-code/testing'
 import {
   asciiBase64,
   claimCheckScript,
+  colorPath,
+  type LaunchColor,
   idPath,
   INSTALL_HAND_COPY,
   INSTALL_LAUNCHER,
@@ -927,11 +929,37 @@ describe('launch(): Remote Control at launch, always under a name, at every plac
     for (const line of both.split('\r\n').filter(line => line.includes('$handPath + "'))) expect(line).not.toMatch(/RemoteControl|PromptFile|rcName|promptFile/)
   })
 
-  test('a resume names its Remote Control: `true` throws, as a resume has no name of its own and never gets --name beside --resume', () => {
+  test('a resume takes a name (--name beside --resume, measured on 2.1.352), at every place; Remote Control `true` is that name, and throws without one', () => {
     for (const where of [{ window: true } as const, { pane: { token: TOKEN } }]) {
-      expect(() => launchScriptText(input({ where, now: NOW, remoteControl: true }))).toThrow(/a resume's Remote Control names the session: `remoteControl` takes its name/)
+      expect(() => launchScriptText(input({ where, now: NOW, remoteControl: true }))).toThrow(/Remote Control at launch is `true` only with the launch's own `name`/)
     }
-    expect(() => launchScriptText(input({ name: 'lane-x' } as Partial<LaunchInput>))).toThrow(/a resume takes no name/)
+    expect(() => launchScriptText(input({ name: 'Lane X' }))).toThrow(/a resume's name is not a session name/)
+    // The plain window: -Name $name beside -Resume, and Remote Control under it.
+    const window = innerOf(launchScriptText(input({ name: 'lane-r', remoteControl: true })))
+    expect(window).toContain('  & $launchPath -Resume $id -Name $name -Dir $folder -ConfigDir $configDirs -Wrapper -Hosted -RemoteControl $rcName\r\n')
+    expect(window).toContain("\r\n$name = 'lane-r'\r\n")
+    expect(window).toContain("\r\n$rcName = 'lane-r'\r\n")
+    // This tab: the ticket's name.
+    expect(launchScriptText(input({ where: { pane: { token: TOKEN } }, now: NOW, name: 'lane-r' }))).toContain(`$text = '${paneTicket({ token: TOKEN, resume: T, by: LAUNCH, dir: ELSEWHERE, at: NOW, configDirs: [CONFIG, OTHER_CONFIG], name: 'lane-r' })}'`)
+    // A slot's record: name beside resume.
+    expect(launchScriptText(input({ where: { slot: SLOT }, claim: `slot:${SLOT}`, name: 'lane-r' }))).toContain("$text = [ordered]@{ v = 1; resume = $id; name = 'lane-r'; folder = $folder; ")
+    // A tab: -Name after -Resume on the slot runner's line.
+    expect(launchScriptText(input({ where: { tab: { window: 'claude-1', title: 'tab one' } }, claim: `launch:${T}`, name: 'lane-r' }))).toContain(` -Resume ${T} -Name lane-r `)
+  })
+
+  test("a color is left at colorPath by the id, after the claim and before the place, and never refuses the launch; a color /color doesn't take throws", () => {
+    const script = launchScriptText(input({ color: 'purple' }))
+    const at = script.indexOf(`$colorPath = '${colorPath(STATE, T)}'`)
+    expect(at).toBeGreaterThan(script.indexOf('[Console]::Out.WriteLine("claim " + $by)'))
+    expect(at).toBeLessThan(script.indexOf('$inner = '))
+    expect(script).toContain(`'{"v":1,"color":"purple","at":' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + '}'`)
+    // Its own try, which swallows a failure: never a Refuse.
+    const line = script.split('\r\n').find(l => l.includes('$colorTemp = ')) ?? ''
+    expect(line.startsWith('try { ') && line.endsWith(' } catch { }') && !line.includes('Refuse')).toBe(true)
+    expect(launchScriptText(input({}))).not.toContain('$colorPath')
+    expect(() => launchScriptText(input({ color: 'teal' as LaunchColor }))).toThrow(/a launch's color is one \/color takes/)
+    expect(colorPath(STATE, T)).toBe(`${STATE}\\colors\\${T}.json`)
+    expect(() => colorPath(STATE, 'not-an-id')).toThrow()
   })
 
   test('every place carries Remote Control\'s name: the ticket\'s rc, the record\'s rc, the tab\'s and the named window\'s -RemoteControl, the plain window\'s -RemoteControl $rcName, and \'auto\' either way', () => {

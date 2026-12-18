@@ -1,7 +1,7 @@
 // Claude Code's account, as the plugins read it: the email of the Claude account its .claude.json records (the login a
 // new claude process starts on), held against this session's own sign-in ($.session.identity()). self-chrome's account
-// match reads it to pick a Chrome profile; self-restart reads it to say when the session it restarts will meet Claude
-// Code's account prompt.
+// match reads it to pick a Chrome profile; self-restart reads it to say when the session it restarts would meet Claude
+// Code's account prompt, which the launch then skips.
 //
 // Canonical copy: shared/hooks/account.ts. It is copied, identical, to the plugins named on the next line, at
 // plugins/<name>/hooks/account.ts; `node scripts/sync-shared.mjs` writes those copies. Edit the canonical copy only.
@@ -198,19 +198,20 @@ export async function readClaudeAccount($: EngineInterface, platform: Platform, 
 
 /**
  * What a resume of this session's own conversation meets, by its account: Claude Code asks at its account prompt ("This
- * session belongs to another account") when the conversation's account is not the one Claude Code is logged in as, and
- * nothing answers that prompt in a resume no one watches. `prompt`: this session runs on another account than the one
- * .claude.json records, the login the resumed process starts on (claudeAccountOf's `session-other`), so it will stop
- * there. `unknown`: anything else, the same account, or no way to tell (the session not asked, no account id, the file
- * unread): nothing is said, since nothing is known.
+ * session belongs to another account") when the conversation's account is not the one Claude Code is logged in as and
+ * that pair isn't one it was told not to ask about again. `prompt`: this session runs on another account than the one
+ * .claude.json records, the login the resumed process starts on (claudeAccountOf's `session-other`). `unknown`: anything
+ * else, the same account, or no way to tell (the session not asked, no account id, the file unread): nothing is said,
+ * since nothing is known.
  */
 export const resumeMeets = (account: ClaudeAccount | { readonly kind: 'unread' }): 'prompt' | 'unknown' => (account.kind === 'session-other' ? 'prompt' : 'unknown')
 
 /**
- * The plain words for a resume that will stop at Claude Code's account prompt, and the way it stops for good: the option
- * on that prompt that remembers the pair of accounts. `--allow-account-switch` answers that prompt for `claude -p` alone
- * (claude --help, 2.1.348: "only works with --print"), and the plugins' resumes are interactive, so none passes it. No
- * account, email or id is named.
+ * The plain words for a resume of a conversation another account started: the launch skips Claude Code's account prompt
+ * for that resumed process alone. claude-launch.ps1 and the claude wrapper read the conversation's owner against the login
+ * and the pairs Claude Code remembers (ACCOUNT_CHECK in the machine code), right before claude, and set
+ * CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 when the prompt would show (measured on 2.1.352; `--allow-account-switch` answers it
+ * for `claude -p` alone). No account, email or id is named.
  */
 export const ACCOUNT_PROMPT_SAID =
-  "this conversation belongs to another account than the one Claude Code is logged in as now, so the resumed session will stop at Claude Code's account prompt (\"This session belongs to another account\") until someone answers it in its terminal. To end that for good, pick \"Continue, and don't ask again for <old> \u2192 <new>\" on that prompt: Claude Code then remembers that pair of accounts"
+  "this conversation belongs to another account than the one Claude Code is logged in as now. Its launch skips Claude Code's account prompt (\"This session belongs to another account\") for the resumed session alone (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1), so it resumes unattended; its next turn goes to the account logged in now"

@@ -38,11 +38,14 @@
 //   claude-launch.ps1 (plugins/self-switch/slot/claude-launch.ps1, LAUNCH_SCRIPT_SHA256, installed by
 //   its hash's name: launchScriptPath), the only script that starts claude: it takes the same last look
 //   again, by hand too, then alone clears LAUNCH_ENV_CLEAR and LAUNCH_ENV_DROP and sets LAUNCH_ENV_SET
-//   right before claude, passes claude only --resume, or --session-id and --name; --remote-control
-//   <name> when the launch turns Remote Control on (at any place: the window hands it to
-//   claude-launch.ps1, a slot's record and a tab's line to the slot runner, which hands it on, and the
-//   claude wrapper's ticket to the wrapper's own resume); and, when a plain window's launch asks, a
-//   first prompt read from a file; never a permission flag, and never --name beside --resume. A window, and a tab's slot runner, runs in PowerShell 7 when it is at its standard path (PWSH_PATH) and no
+//   right before claude, passes claude only --resume or --session-id; --name <name> when the launch
+//   names the session (a start always; a resume when asked); --remote-control <name> when the launch
+//   turns Remote Control on (at any place: the window hands them to claude-launch.ps1, a slot's record
+//   and a tab's line to the slot runner, which hands them on, and the claude wrapper's ticket to the
+//   wrapper's own resume); and, when a plain window's launch asks, a first prompt read from a file;
+//   never a permission flag. For a resume Claude Code's account prompt would stop, claude-launch.ps1
+//   and the wrapper set ACCOUNT_SKIP_VAR for that claude alone (ACCOUNT_CHECK). A launch's `color` is
+//   left at colorPath for self-color. A window, and a tab's slot runner, runs in PowerShell 7 when it is at its standard path (PWSH_PATH) and no
 //   Group Policy execution policy stops its file, else in Windows PowerShell (WINDOW_SHELL_RULE); a window runs claude through
 //   the claude wrapper's verified copy (WRAPPER_SCRIPT_TEXT, wrapperScriptPath, claude-launch.ps1
 //   -Wrapper), so the session's later moves come back in that window.
@@ -254,6 +257,7 @@ const ID_FILES = {
   selfcheck: { folder: 'selfcheck', ending: '.json', shape: SESSION_ID },
   gate: { folder: 'gate', ending: '.json', shape: SESSION_ID },
   refused: { folder: 'refused', ending: '.json', shape: SESSION_ID },
+  color: { folder: 'colors', ending: '.json', shape: SESSION_ID },
   pane: { folder: 'panes', ending: '.json', shape: PANE_TOKEN },
   paneTicket: { folder: 'panes', ending: '.next.json', shape: PANE_TOKEN },
   slotRecord: { folder: 'slots', ending: '.next.json', shape: SLOT_ID },
@@ -595,13 +599,13 @@ export const REGISTRY_VERSION_MARKERS = ['v', 'schema', 'schemaVersion', 'format
 export const LAUNCH_LINE_TRUSTED_AFTER_MS = 60_000
 
 /** The SHA-256 of plugins/self-switch/slot/claude-slot.ps1, as it is committed. */
-export const SLOT_SCRIPT_SHA256 = '8a1717863a6a7e073a1cab90f801dd0fc2846456e5e87a3fc39c0140b6efd824'
+export const SLOT_SCRIPT_SHA256 = '87a2d3f8b291821e21326b1f8f1cb47718168d7d8b15378a594a70dd7d37e43f'
 
 /**
  * The SHA-256 of plugins/self-switch/slot/claude-layout.ps1, as it is committed: a release pin, tested and
  * printed in the README for the person to compare. Nothing runs that script but the person, by hand.
  */
-export const LAYOUT_SCRIPT_SHA256 = '95af0eb3818904d03cdb1397a97e5a563dcc26ce1f78237369a37f7f209781f7'
+export const LAYOUT_SCRIPT_SHA256 = '5536e5872b33a2cf6e2627a30167576df4c08323da78d2b2d5f5c8b0daadd6bc'
 
 /**
  * The input check of a launch of another process (PM2), so its new window never opens under someone typing: the whole
@@ -639,14 +643,14 @@ export const WT_MIN = { names: '1.8', pos: '1.17', stamps: '1.19' } as const
  * starts claude. A window runs it only from launchScriptPath, with this hash, checked by .NET just
  * before it runs. scripts/embed-launch.mjs writes it.
  */
-export const LAUNCH_SCRIPT_SHA256 = 'b0d2c5c350150854fb626a4aa0fcec75201a3e84fb06e890e3c16727858b87ef'
+export const LAUNCH_SCRIPT_SHA256 = '584464d94a74fc4b542ee6ab780a8509823e791d78e18a6d81feff1d79e550f2'
 
 /**
  * claude-launch.ps1's version, its `# claude-launch version <n>` line: one more with every change to the
  * script. The copy kept for use by hand (launchHandPath) is replaced only by a higher one, so plugins of
  * two versions never trade it back and forth. scripts/embed-launch.mjs writes it from the script.
  */
-export const LAUNCH_SCRIPT_VERSION = 8
+export const LAUNCH_SCRIPT_VERSION = 9
 
 /**
  * Where a launch puts claude-launch.ps1 and a window runs it from: beside the slot runner, named by the
@@ -672,7 +676,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# claude-launch.ps1: starts Claude Code as a top-level session. The one script in",
   "# claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the",
   "# coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.",
-  "# claude-launch version 8",
+  "# claude-launch version 9",
   "#",
   "# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody",
   "# copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\\claude-self-tools,",
@@ -684,14 +688,17 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# record or argument names. A window or a slot runner never runs the copy for use by hand.",
   "#",
   "# By hand, in a terminal:",
-  "#   claude-launch.ps1 -Resume <session id> [-Dir <folder>]               resume a conversation",
-  "#   claude-launch.ps1 -Start <session id> -Name <name> [-Dir <folder>]   start one with that id and name",
-  "#   claude-launch.ps1 -Lane <name>                                        resume a session's current",
-  "#                                                                         conversation, by its name",
-  "#   claude-launch.ps1 [-Dir <folder>]                                     start a new session",
-  "# Each of them takes -RemoteControl [<name>] and -PromptFile <file>, alone or together.",
+  "#   claude-launch.ps1 -Resume <session id> [-Name <name>] [-Dir <folder>]   resume a conversation",
+  "#   claude-launch.ps1 -Start <session id> -Name <name> [-Dir <folder>]      start one with that id and name",
+  "#   claude-launch.ps1 -Lane <name>                                           resume a session's current",
+  "#                                                                            conversation, by its name",
+  "#   claude-launch.ps1 [-Dir <folder>]                                        start a new session",
+  "# Each of them takes -RemoteControl [<name>] and -PromptFile <file>, alone or together; each but the last",
+  "# takes -Color <color>.",
+  "# -Name is the session's name: claude --name, which sets its prompt box and terminal title (a resume's",
+  "# too, over the title its conversation carries). -Lane gives the lane's name, unless -Name gives another.",
   "# -RemoteControl [<name>] starts the session with Remote Control on (claude --remote-control): under",
-  "# <name>; else under the launch's own name (-Name with -Start, the name with -Lane); else unnamed, and",
+  "# <name>; else under the launch's own name (-Name, or the name with -Lane); else unnamed, and",
   "# Claude Code names it. A name is lowercase letters, digits and hyphens, as -Name's. PowerShell has no",
   "# parameter whose value may be left out, so the name is this script's first positional parameter",
   "# ($RemoteControlName): a word on the command line that follows no parameter of its own. Such a word",
@@ -712,6 +719,10 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# 5.1 can't hand it on whole (step 6); PowerShell 7 delivers it. A prompt refused ends this script with",
   "# exit 4, the reason left for the window that ran it ($ClaudeLaunchPromptRefused). With -Resume or -Lane",
   "# too: it is how a resumed session is told why it was brought back.",
+  "# -Color <color> (red, blue, green, yellow, purple, orange, pink, cyan, or default) is the session's prompt bar",
+  "# color: written, right before claude, to %LOCALAPPDATA%\\claude-self-tools\\colors\\<id>.json (colorPath in the",
+  "# plugins' machine code), which self-color reads at that session's start and applies once with /color. A",
+  "# resumed conversation keeps the color it had without it.",
   "# With -Resume, -Start or -Lane, -ConfigDir <folder>[,<folder>...] names other config folders whose",
   "# session registries the last look reads too (a launch's window names every one it read). With -Resume,",
   "# -LeftSize <bytes> -LeftMtime <ms>, or -LeftExitAt <ms>, is a left record's stat, which the last look",
@@ -729,7 +740,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "#    < > | ? * / or ';', no '.' or '..' part, no empty part, no part with spaces at either end), and is",
   "#    there; an argument given empty, or one it doesn't take, refuses. -Lane reads lanes.json in the config",
   "#    folder (CLAUDE_CONFIG_DIR, else %USERPROFILE%\\.claude), takes that name's conversation and folder",
-  "#    from its entry, and says which; it never reads a transcript. A Remote Control name is a name; the",
+  "#    from its entry, and says which. A Remote Control name is a name; a color one of the nine; the",
   "#    prompt file is read, and its text checked, as above. Anything else stops it, saying why, before it",
   "#    changes anything.",
   "# 2. In Windows PowerShell 5.1, it sets PSModulePath to 5.1's own module folders: in a tab whose",
@@ -758,11 +769,16 @@ export const LAUNCH_SCRIPT_TEXT = [
   "#    session ran in: one resumed here has no tab of its own). It sets",
   "#    CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1 and CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1. It never",
   "#    touches WT_SESSION or WT_PROFILE_ID: Claude Code reads WT_SESSION to draw its prompt and its links.",
-  "# 6. It runs claude with --resume <id>, or --session-id <id> --name <name>, or neither; then, as asked,",
-  "#    --remote-control [<name>]; then '--' and the prompt. --name goes with --session-id alone, never",
-  "#    beside --resume: claude --help (2.1.336) gives -n/--name and -r/--resume each alone, and nothing says",
-  "#    the two may go together; a resume's name goes to Remote Control alone, as -RemoteControl <name>",
-  "#    (the plugins give one whenever a resume turns Remote Control on). Never a permission flag, so the",
+  "#    For a resume, when Claude Code's account prompt (\"This session belongs to another account\") would",
+  "#    stop it (Test-AccountPrompt, ACCOUNT_CHECK in the plugins' machine code: the conversation's",
+  "#    session-owner row is another account or organization than the login's, and the pair is not among",
+  "#    those Claude Code was told not to ask about again), it sets CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 for",
+  "#    this claude, and says so: a launch nobody watches never waits at that prompt. `--allow-account-switch`",
+  "#    answers it for `claude -p` alone (measured, 2.1.352). The variable is among those cleared above, so",
+  "#    no later launch inherits it. With -Color, the color's file.",
+  "# 6. It runs claude with --resume <id>, or --session-id <id>, or neither; --name <name> with any of them",
+  "#    when a name is given (-Name, or -Lane's); then, as asked, --remote-control [<name>]; then '--' and the",
+  "#    prompt. Never a permission flag, so the",
   "#    session starts in the mode a new one would. Its exit code is claude's. '--' ends claude's options: a prompt that",
   "#    starts with '-' is a prompt, and --remote-control or --resume, whose values may be left out, never",
   "#    take the prompt for theirs. The prompt is one argument built by the C runtime's quoting rules (the",
@@ -784,8 +800,8 @@ export const LAUNCH_SCRIPT_TEXT = [
   "#    ran it ($ClaudeLaunchUnused), which records it and stays open; $ClaudeLaunchLast names the",
   "#    conversation the wrapper resumed last, for the window's closing lines. The wrapper gives these",
   "#    arguments to its first claude alone: a restart or a switch it takes later runs claude --resume <id>,",
-  "#    with --remote-control <name> when that move's ticket names one (the session it moved had Remote",
-  "#    Control on), and nothing more, so the prompt is sent once.",
+  "#    with --name <name> and --remote-control <name> when that move's ticket names them, and nothing more,",
+  "#    so the prompt is sent once; it takes the same account look first.",
   "#",
   "# The threat model: this script is pinned by its SHA-256 (the plugins' LAUNCH_SCRIPT_SHA256), and the",
   "# wrapper's copy it loads by $WrapperSha256, inside this pinned text; the bytes it hashes are the bytes",
@@ -794,7 +810,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# the pins stop a stale or edited copy, not that user. The wrapper's copy runs at this process's own",
   "# level, as claude.exe does; it adds a function, not a power.",
   "",
-  "param([string]$RemoteControlName, [string]$Resume, [string]$Start, [string]$Name, [string]$Dir, [string]$Lane, [string[]]$ConfigDir, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [switch]$Wrapper, [switch]$Hosted, [switch]$RemoteControl, [string]$PromptFile)",
+  "param([string]$RemoteControlName, [string]$Resume, [string]$Start, [string]$Name, [string]$Dir, [string]$Lane, [string[]]$ConfigDir, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [switch]$Wrapper, [switch]$Hosted, [switch]$RemoteControl, [string]$PromptFile, [string]$Color)",
   "",
   "$ErrorActionPreference = 'Stop'",
   "$ProgressPreference = 'SilentlyContinue'",
@@ -806,11 +822,14 @@ export const LAUNCH_SCRIPT_TEXT = [
   "$AreaName = '^[a-z0-9][a-z0-9-]{0,39}\\z'",
   "$Whole = '^\\d{1,16}\\z'",
   "# The launch environment: LAUNCH_ENV_CLEAR, LAUNCH_ENV_DROP and LAUNCH_ENV_SET in the plugins' machine code.",
-  "$Clear = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'NO_COLOR'",
+  "$Clear = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS', 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', 'NO_COLOR'",
   "$Drop = 'PSExecutionPolicyPreference', 'CLAUDE_PANE_TOKEN'",
   "$Set = [ordered]@{ CLAUDE_CODE_FORCE_SESSION_PERSISTENCE = '1'; CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = '1' }",
+  "# The colors /color takes, and the variable that skips the account prompt: COLORS and ACCOUNT_SKIP_VAR in the plugins' machine code.",
+  "$Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'",
+  "$AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'",
   "# The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.",
-  "$WrapperSha256 = '245e33a4fe3f6abbdedd63b28bbd3faa55b6d0e204dc411856ed58229382e303'",
+  "$WrapperSha256 = 'b69a887bc620ccee55d8da40d90561892fbd3ad25a571a640defa707beb55de0'",
   "",
   "function Stop-Launch($why) {",
   "  Write-Host ('claude-launch: ' + $why + ' Nothing was started.')",
@@ -904,6 +923,32 @@ export const LAUNCH_SCRIPT_TEXT = [
   "  return $live",
   "}",
   "",
+  "# Whether Claude Code's account prompt would stop a resume of conversation $id in $folder: ACCOUNT_CHECK in the plugins'",
+  "# machine code, line for line. The conversation's first session-owner row (in its first 2000 lines) against the login in",
+  "# .claude.json (CLAUDE_CONFIG_DIR's, else the profile's) and the pairs remembered there (approvedAccountMoves), each read",
+  "# by a pattern, never the whole file parsed. Anything it can't read is $false: no skip.",
+  "function Test-AccountPrompt($id, $folder, $config) {",
+  "  try {",
+  "    $acctId = '[A-Za-z0-9-]{8,64}'",
+  "    $tx = Join-Path $config ('projects\\' + ($folder -replace '[^A-Za-z0-9]', '-') + '\\' + $id + '.jsonl')",
+  "    if (-not (Test-Path -LiteralPath $tx -PathType Leaf)) { return $false }",
+  "    $owner = $null",
+  "    $reader = New-Object IO.StreamReader($tx, [Text.Encoding]::UTF8)",
+  "    try { for ($n = 0; $n -lt 2000 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row -match '\"type\"\\s*:\\s*\"session-owner\"') { $a = [regex]::Match($row, '\"accountUuid\"\\s*:\\s*\"(' + $acctId + ')\"'); $o = [regex]::Match($row, '\"organizationUuid\"\\s*:\\s*\"(' + $acctId + ')\"'); if ($a.Success -and $o.Success) { $owner = @($a.Groups[1].Value, $o.Groups[1].Value) } } } } finally { $reader.Dispose() }",
+  "    if ($null -eq $owner) { return $false }",
+  "    $accountFile = $(if ($env:CLAUDE_CONFIG_DIR) { Join-Path $env:CLAUDE_CONFIG_DIR '.claude.json' } else { Join-Path $env:USERPROFILE '.claude.json' })",
+  "    $text = [IO.File]::ReadAllText($accountFile, [Text.Encoding]::UTF8)",
+  "    $login = [regex]::Match($text, '\"oauthAccount\"\\s*:\\s*\\{[^{}]*\\}')",
+  "    if (-not $login.Success) { return $false }",
+  "    $a = [regex]::Match($login.Value, '\"accountUuid\"\\s*:\\s*\"(' + $acctId + ')\"')",
+  "    $o = [regex]::Match($login.Value, '\"organizationUuid\"\\s*:\\s*\"(' + $acctId + ')\"')",
+  "    if (-not $a.Success -or -not $o.Success) { return $false }",
+  "    if ($a.Groups[1].Value -ceq $owner[0] -and $o.Groups[1].Value -ceq $owner[1]) { return $false }",
+  "    $pair = 'login:' + $owner[0] + ':' + $owner[1] + '>login:' + $a.Groups[1].Value + ':' + $o.Groups[1].Value",
+  "    return (-not [regex]::IsMatch($text, '\"' + [regex]::Escape($pair) + '\"\\s*:\\s*true'))",
+  "  } catch { return $false }",
+  "}",
+  "",
   "# A first prompt's checks: PROMPT_CHECK in the plugins' machine code, line for line, which a launch runs too,",
   "# before its claim. Test-Quoted51: whether Windows PowerShell 5.1 puts quotes of its own around $text when it",
   "# hands it to a native program: where it meets a whitespace character after an even number of '\"', each",
@@ -971,7 +1016,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "}",
   "",
   "# 1. The arguments, each checked before anything changes.",
-  "foreach ($k in 'Resume', 'Start', 'Name', 'Dir', 'Lane', 'LeftSize', 'LeftMtime', 'LeftExitAt', 'RemoteControlName', 'PromptFile') {",
+  "foreach ($k in 'Resume', 'Start', 'Name', 'Dir', 'Lane', 'LeftSize', 'LeftMtime', 'LeftExitAt', 'RemoteControlName', 'PromptFile', 'Color') {",
   "  if ($PSBoundParameters.ContainsKey($k) -and [string]::IsNullOrEmpty($PSBoundParameters[$k])) { Stop-Launch ('-' + $k + ' was given empty.') }",
   "}",
   "# An argument it doesn't take (a parameter misspelt, say) refuses: never a launch without what was meant.",
@@ -984,7 +1029,12 @@ export const LAUNCH_SCRIPT_TEXT = [
   "$modes = 0",
   "foreach ($given in $Resume, $Start, $Lane) { if ($given) { $modes++ } }",
   "if ($modes -gt 1) { Stop-Launch 'give one of -Resume, -Start and -Lane.' }",
-  "if ($Name -and -not $Start) { Stop-Launch '-Name goes with -Start.' }",
+  "if ($Name -and $modes -eq 0) { Stop-Launch '-Name goes with -Start, -Resume or -Lane.' }",
+  "if ($Name -and $Name -cnotmatch $AreaName) { Stop-Launch '-Name takes lowercase letters, digits and hyphens.' }",
+  "if ($Color) {",
+  "  if ($Colors -cnotcontains $Color) { Stop-Launch ('-Color takes one of: ' + ($Colors -join ', ') + '.') }",
+  "  if ($modes -eq 0) { Stop-Launch '-Color goes with -Start, -Resume or -Lane: the color is left for the session by its id.' }",
+  "}",
   "if ($PSBoundParameters.ContainsKey('ConfigDir')) {",
   "  if ($modes -eq 0) { Stop-Launch '-ConfigDir goes with -Resume, -Start or -Lane.' }",
   "  if (@($ConfigDir).Count -lt 1 -or @($ConfigDir).Count -gt 8) { Stop-Launch '-ConfigDir takes 1 to 8 config folders.' }",
@@ -1015,6 +1065,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "  # The conversation and its folder come from the entry, never from the name; said, so you know which.",
   "  $Resume = $entry.session",
   "  $Dir = $entry.folder",
+  "  if (-not $Name) { $Name = $Lane }",
   "  Write-Host ('claude-launch: -Lane ' + $Lane + ' is conversation ' + $Resume + ', in ' + $Dir + '.')",
   "}",
   "if ($Resume -and $Resume -cnotmatch $SessionId) { Stop-Launch '-Resume takes a session id (a lowercase UUID).' }",
@@ -1031,15 +1082,16 @@ export const LAUNCH_SCRIPT_TEXT = [
   "  if ($null -ne $promptRead.why) { Stop-Prompt $promptRead.why }",
   "  $promptArg = $promptRead.arg",
   "}",
-  "# The arguments claude gets: the launch's own; Remote Control, under its name or the launch's; then '--',",
-  "# quoted so that PowerShell hands it on (a bare -- is PowerShell's own, and a function never gets it),",
-  "# and the prompt. A resume gets no --name: claude --help (2.1.336) gives -n/--name and -r/--resume each",
-  "# alone, and nothing says the two may go together; its name rides on --remote-control <name> alone.",
+  "# The arguments claude gets: the launch's own; its name (a resume takes --name beside --resume, measured on",
+  "# 2.1.352: the prompt box and the terminal title take it over the conversation's own title); Remote Control,",
+  "# under its name or the launch's; then '--', quoted so that PowerShell hands it on (a bare -- is PowerShell's",
+  "# own, and a function never gets it), and the prompt.",
   "$claudeArgs = @()",
-  "if ($Resume) { $claudeArgs += '--resume', $Resume } elseif ($Start) { $claudeArgs += '--session-id', $Start, '--name', $Name }",
+  "if ($Resume) { $claudeArgs += '--resume', $Resume } elseif ($Start) { $claudeArgs += '--session-id', $Start }",
+  "if ($Name) { $claudeArgs += '--name', $Name }",
   "if ($RemoteControl) {",
   "  $claudeArgs += '--remote-control'",
-  "  if ($RemoteControlName) { $claudeArgs += $RemoteControlName } elseif ($Start) { $claudeArgs += $Name } elseif ($Lane) { $claudeArgs += $Lane }",
+  "  if ($RemoteControlName) { $claudeArgs += $RemoteControlName } elseif ($Name) { $claudeArgs += $Name }",
   "}",
   "if ($null -ne $promptArg) { $claudeArgs += '--', $promptArg }",
   "# The config folders the last look reads: this one first, then each -ConfigDir, each once.",
@@ -1121,6 +1173,25 @@ export const LAUNCH_SCRIPT_TEXT = [
   "foreach ($n in $Clear) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value, [EnvironmentVariableTarget]::Process) }",
   "foreach ($n in $Drop) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value, [EnvironmentVariableTarget]::Process) }",
   "foreach ($n in $Set.Keys) { [Environment]::SetEnvironmentVariable($n, $Set[$n], [EnvironmentVariableTarget]::Process) }",
+  "# A resume Claude Code's account prompt would stop: the variable that skips it, for this claude alone, and said.",
+  "if ($Resume -and $null -ne $config -and (Test-AccountPrompt $Resume (Get-Location).ProviderPath $config)) {",
+  "  [Environment]::SetEnvironmentVariable($AccountSkip, '1', [EnvironmentVariableTarget]::Process)",
+  "  Write-Host ('claude-launch: conversation ' + $Resume + ' was started on another account or organization than this login, and that pair is not one Claude Code was told not to ask about again; its account prompt is skipped for this run (' + $AccountSkip + '=1).')",
+  "}",
+  "# The color, for self-color to set at the session's start: written whole, by its id; one that can't be is said, and the session starts all the same.",
+  "if ($Color) {",
+  "  $colorId = $(if ($Start) { $Start } else { $Resume })",
+  "  if ($null -ne (Get-ShapeFault $env:LOCALAPPDATA)) { Write-Host ('claude-launch: the color is not left for the session: %LOCALAPPDATA% ' + (Get-ShapeFault $env:LOCALAPPDATA) + '.') }",
+  "  else {",
+  "    try {",
+  "      $colorPath = Join-Path $env:LOCALAPPDATA ('claude-self-tools\\colors\\' + $colorId + '.json')",
+  "      [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($colorPath))",
+  "      $colorTemp = $colorPath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'",
+  "      [IO.File]::WriteAllText($colorTemp, ('{\"v\":1,\"color\":\"' + $Color + '\",\"at\":' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + '}'))",
+  "      try { if ([IO.File]::Exists($colorPath)) { [IO.File]::Replace($colorTemp, $colorPath, [NullString]::Value) } else { [IO.File]::Move($colorTemp, $colorPath) } } catch { [IO.File]::Delete($colorTemp); throw }",
+  "    } catch { Write-Host ('claude-launch: the color is not left for the session (' + $_.Exception.Message + '); it starts without it.') }",
+  "  }",
+  "}",
   "",
   "# 6. claude, and its exit code: through the wrapper's `claude` when -Wrapper loaded it, run as from a",
   "# prompt (its own preferences, not this script's), else claude.exe itself. Its arguments as they were",
@@ -1163,7 +1234,7 @@ export const LAUNCH_SCRIPT_TEXT = [
  * inside its own pinned text, and checks the copy's bytes against it before it defines the function from
  * those bytes. scripts/embed-launch.mjs writes both.
  */
-export const WRAPPER_SCRIPT_SHA256 = '245e33a4fe3f6abbdedd63b28bbd3faa55b6d0e204dc411856ed58229382e303'
+export const WRAPPER_SCRIPT_SHA256 = 'b69a887bc620ccee55d8da40d90561892fbd3ad25a571a640defa707beb55de0'
 
 /**
  * Where a launch puts the claude wrapper's copy, and claude-launch.ps1 -Wrapper loads it from: beside the
@@ -1209,8 +1280,8 @@ export const WRAPPER_SCRIPT_TEXT = [
   "#   this tab's own config folder or any the ticket names: a switch that reads more than one gets the",
   "#   same look here as in its window; and, for a switch back to a conversation left moments ago (one that",
   "#   rests on a left record), its transcript is as the record says, unchanged since. Then it runs",
-  "#   claude --resume <id> in that folder, in this tab, with --remote-control <name> when the ticket names",
-  "#   a Remote Control name, and loops: a resumed session can restart again.",
+  "#   claude --resume <id> in that folder, in this tab, with --name <name> and --remote-control <name> when",
+  "#   the ticket names them, and loops: a resumed session can restart again.",
   "#   At most 30 resumes within any hour, never a fourth within 30 seconds, and never a ninth in a row",
   "#   when each of the 8 before it ended within 5 minutes of its start: those stop a loop. One run of 5",
   "#   minutes or more starts that count again, and nothing caps a tab's resumes in all, so a long-lived",
@@ -1224,12 +1295,14 @@ export const WRAPPER_SCRIPT_TEXT = [
   "#   $ClaudeWrapperLast, the conversation it resumed last and its folder, and $ClaudeWrapperUnused, a",
   "#   ticket it didn't use and why, so that window can name the right conversation, record the refusal and",
   "#   stay open for you to read it. In your profile they are two harmless variables of your session.",
-  "# - A resumed claude gets no argument but --resume <id>, and --remote-control <name> when its ticket",
-  "#   names one (a move out of a session with Remote Control on: it connects under the session's own name",
-  "#   from its first connect), and the environment a new session would:",
+  "# - A resumed claude gets no argument but --resume <id>, --name <name> when its ticket names the session's",
+  "#   name, and --remote-control <name> when it names one (a move out of a session with Remote Control on: it",
+  "#   connects under the session's own name from its first connect), and the environment a new session would:",
   "#   the variables Claude Code sets in the processes it starts are cleared, NO_COLOR among them, and",
   "#   CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1 and CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1 are set (the",
-  "#   launch environment, as claude-launch.ps1 sets it). WT_SESSION and WT_PROFILE_ID are left alone.",
+  "#   launch environment, as claude-launch.ps1 sets it). WT_SESSION and WT_PROFILE_ID are left alone. When",
+  "#   Claude Code's account prompt would stop the resume (Test-AccountPrompt, as claude-launch.ps1 takes it),",
+  "#   CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 is set for that claude alone, and said.",
   "# - When it returns, your environment and folder are as they were, and the pane file is gone.",
   "# - With no LOCALAPPDATA (an SSH or remoting shell), it just runs claude: no token, no pane file.",
   "",
@@ -1273,7 +1346,7 @@ export const WRAPPER_SCRIPT_TEXT = [
   "  # A ticket's Remote Control name: a session name, as claude-launch.ps1's -RemoteControl takes one.",
   "  $areaName = '^[a-z0-9][a-z0-9-]{0,39}\\z'",
   "  # Set by Claude Code in the processes it starts, and NO_COLOR: a resumed claude must not inherit them.",
-  "  $markers = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'NO_COLOR'",
+  "  $markers = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS', 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', 'NO_COLOR'",
   "  # Set for a resumed claude: LAUNCH_ENV_SET in the plugins' machine code, as claude-launch.ps1 sets it.",
   "  $launchSet = [ordered]@{ CLAUDE_CODE_FORCE_SESSION_PERSISTENCE = '1'; CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = '1' }",
   "  # Everything this function changes in the environment, kept to be put back when it returns.",
@@ -1353,6 +1426,31 @@ export const WRAPPER_SCRIPT_TEXT = [
   "    return $live",
   "  }",
   "",
+  "  # Whether Claude Code's account prompt would stop the resume: claude-launch.ps1's Test-AccountPrompt (ACCOUNT_CHECK in",
+  "  # the plugins' machine code), line for line. Anything it can't read answers $false: no skip.",
+  "  function Test-AccountPrompt($id, $folder, $config) {",
+  "    $ErrorActionPreference = 'Stop'",
+  "    try {",
+  "      $acctId = '[A-Za-z0-9-]{8,64}'",
+  "      $tx = Join-Path $config ('projects\\' + ($folder -replace '[^A-Za-z0-9]', '-') + '\\' + $id + '.jsonl')",
+  "      if (-not (Test-Path -LiteralPath $tx -PathType Leaf)) { return $false }",
+  "      $owner = $null",
+  "      $reader = New-Object IO.StreamReader($tx, [Text.Encoding]::UTF8)",
+  "      try { for ($n = 0; $n -lt 2000 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row -match '\"type\"\\s*:\\s*\"session-owner\"') { $a = [regex]::Match($row, '\"accountUuid\"\\s*:\\s*\"(' + $acctId + ')\"'); $o = [regex]::Match($row, '\"organizationUuid\"\\s*:\\s*\"(' + $acctId + ')\"'); if ($a.Success -and $o.Success) { $owner = @($a.Groups[1].Value, $o.Groups[1].Value) } } } } finally { $reader.Dispose() }",
+  "      if ($null -eq $owner) { return $false }",
+  "      $accountFile = $(if ($env:CLAUDE_CONFIG_DIR) { Join-Path $env:CLAUDE_CONFIG_DIR '.claude.json' } else { Join-Path $env:USERPROFILE '.claude.json' })",
+  "      $text = [IO.File]::ReadAllText($accountFile, [Text.Encoding]::UTF8)",
+  "      $login = [regex]::Match($text, '\"oauthAccount\"\\s*:\\s*\\{[^{}]*\\}')",
+  "      if (-not $login.Success) { return $false }",
+  "      $a = [regex]::Match($login.Value, '\"accountUuid\"\\s*:\\s*\"(' + $acctId + ')\"')",
+  "      $o = [regex]::Match($login.Value, '\"organizationUuid\"\\s*:\\s*\"(' + $acctId + ')\"')",
+  "      if (-not $a.Success -or -not $o.Success) { return $false }",
+  "      if ($a.Groups[1].Value -ceq $owner[0] -and $o.Groups[1].Value -ceq $owner[1]) { return $false }",
+  "      $pair = 'login:' + $owner[0] + ':' + $owner[1] + '>login:' + $a.Groups[1].Value + ':' + $o.Groups[1].Value",
+  "      return (-not [regex]::IsMatch($text, '\"' + [regex]::Escape($pair) + '\"\\s*:\\s*true'))",
+  "    } catch { return $false }",
+  "  }",
+  "",
   "  # This run: a fresh token, and the pane file naming this PowerShell by its process id and start time.",
   "  # If it can't be written, claude runs all the same, without a token: a restart opens a new window.",
   "  $token = [guid]::NewGuid().ToString()",
@@ -1408,6 +1506,7 @@ export const WRAPPER_SCRIPT_TEXT = [
   "        elseif ($null -ne $t.configDirs -and -not (& $isFolders $t.configDirs)) { 'its config folders are not absolute folders' }",
   "        elseif ($null -ne $t.left -and -not (& $isLeft $t.left)) { 'its left record''s stat is not a size and a time, or an exit time' }",
   "        elseif ($null -ne $t.rc -and ($t.rc -isnot [string] -or $t.rc -cnotmatch $areaName)) { 'its Remote Control name is not a session name' }",
+  "        elseif ($null -ne $t.name -and ($t.name -isnot [string] -or $t.name -cnotmatch $areaName)) { 'its name is not a session name' }",
   "        elseif (-not (Test-Path -LiteralPath (Join-Path $config ('projects\\' + ($t.dir -replace '[^A-Za-z0-9]', '-') + '\\' + $t.resume + '.jsonl')) -PathType Leaf)) { \"no transcript of it is under its folder's project\" }",
   "        elseif ($null -eq $lock -or $lock.by -cne $t.by) { 'the claim lock on that conversation does not name this ticket' }",
   "        elseif (@($resumes | Where-Object { ($now - $_) / $ticks -lt $hourSecs }).Count -ge $hourCap) { \"this $place resumed $hourCap times within the last hour\" }",
@@ -1438,15 +1537,21 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      foreach ($name in $markers) { Remove-Item -LiteralPath \"Env:$name\" -ErrorAction SilentlyContinue }",
   "      foreach ($name in $launchSet.Keys) { Set-Item -LiteralPath \"Env:$name\" -Value $launchSet[$name] }",
   "      Set-Location -LiteralPath $t.dir",
+  "      # The account prompt Claude Code would stop this resume at: skipped for this claude alone, and said.",
+  "      if (Test-AccountPrompt $t.resume $t.dir $config) {",
+  "        Set-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -Value '1'",
+  "        Write-Host \"claude: $($t.resume) was started on another account or organization than this login; its account prompt is skipped for this run (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1).\"",
+  "      }",
   "      Write-Host \"Resuming $($t.resume) here, in $($t.dir).\"",
   "      $runStart = [Diagnostics.Stopwatch]::GetTimestamp()",
-  "      # Remote Control under the session's own name, when the move turns it on: --remote-control <name>",
-  "      # beside --resume, so it connects under that name from its first connect. Never --name beside",
-  "      # --resume: claude --help (2.1.336) gives -n/--name and -r/--resume each alone, and nothing says the",
-  "      # two may go together.",
+  "      # The session's name, when the ticket names it: --name beside --resume (measured on 2.1.352: the prompt box and",
+  "      # the terminal title take it). Remote Control under that name, when the move turns it on: --remote-control",
+  "      # <name>, so it connects under it from its first connect.",
+  "      $named = @()",
+  "      if ($null -ne $t.name) { $named = @('--name', $t.name) }",
   "      $remote = @()",
   "      if ($null -ne $t.rc) { $remote = @('--remote-control', $t.rc) }",
-  "      & $exe --resume $t.resume @remote",
+  "      & $exe --resume $t.resume @named @remote",
   "      $code = $LASTEXITCODE",
   "      if (([Diagnostics.Stopwatch]::GetTimestamp() - $runStart) / $ticks -lt $shortSecs) { $shortRuns++ } else { $shortRuns = 0 }",
   "    }",
@@ -1524,7 +1629,11 @@ export const PSMODULEPATH_RESET =
  * CLAUDE_CODE_EXECPATH, CLAUDE_CODE_SESSION_ATTENDED. And CLAUDE_CODE_SSE_PORT, which an IDE's terminal sets:
  * a session restarted or switched out of one would hand the old process's IDE link to the new one.
  * And NO_COLOR, which Claude Code sets to 1 in its tool shells: a session started from one would draw
- * no colour. claude-launch.ps1 clears these (LAUNCH_ENV_CLEAR), and no other; the claude wrapper and the
+ * no colour. Set by Claude Code 2.1.352 in its tools' processes too: CLAUDE_CODE_CHILD_NOTES_DIR and
+ * CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS. And ACCOUNT_SKIP_VAR, which a launch sets for one claude alone
+ * when Claude Code's account prompt would stop its resume (ACCOUNT_CHECK): cleared first everywhere, so a
+ * session's own later launches never inherit it.
+ * claude-launch.ps1 clears these (LAUNCH_ENV_CLEAR), and no other; the claude wrapper and the
  * layout script keep the same list (it is the person's own `claude`, and its tabs start idle). Never one a person sets otherwise; never
  * CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP (LAUNCH_ENV_SET keeps it on: the owner's choice); never
  * WT_SESSION or WT_PROFILE_ID (Claude Code's terminal detection reads WT_SESSION on Windows to draw its
@@ -1547,8 +1656,67 @@ export const SESSION_MARKERS = [
   'CLAUDE_CODE_EXECPATH',
   'CLAUDE_CODE_SESSION_ATTENDED',
   'CLAUDE_CODE_SSE_PORT',
+  'CLAUDE_CODE_CHILD_NOTES_DIR',
+  'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS',
+  'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG',
   'NO_COLOR',
 ] as const
+
+/**
+ * The variable that turns Claude Code's account prompt off ("This session belongs to another account"), named in its
+ * changelog (2.1.339, 2.1.341) and not in its env-vars page. Measured on 2.1.352 (launch-refine, 2026-12-18): it skips
+ * the prompt for an interactive `claude --resume`, where `--allow-account-switch` is ignored (it answers `claude -p`
+ * alone). Set for one claude alone, only when ACCOUNT_CHECK says the prompt would show; a session marker, so cleared first.
+ */
+export const ACCOUNT_SKIP_VAR = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'
+
+/**
+ * Whether Claude Code's account prompt would stop a resume of conversation `$id` in `$folder`, run with the config folder
+ * `$config` (PowerShell, a function: Test-AccountPrompt). claude-launch.ps1 and the claude wrapper carry it line for line
+ * (the wrapper's indented in its function). The prompt shows when the conversation was started on another account or
+ * organization than the login's and that pair is not among those Claude Code was told not to ask about again: the
+ * conversation's first `session-owner` row (in its first 2000 lines: its account and organization) against
+ * `.claude.json`'s `oauthAccount` (CLAUDE_CONFIG_DIR's, else the profile's) and its `approvedAccountMoves` key
+ * `login:<account>:<org>>login:<account>:<org>` (read on 2.1.352). Each is found by a pattern: the file is never parsed
+ * whole (Windows PowerShell's ConvertFrom-Json refuses two keys that differ only in case, which a projects map can hold).
+ * Anything it can't read answers $false: no skip, and the prompt shows as it would anyway.
+ */
+export const ACCOUNT_CHECK = [
+  'function Test-AccountPrompt($id, $folder, $config) {',
+  '  try {',
+  "    $acctId = '[A-Za-z0-9-]{8,64}'",
+  "    $tx = Join-Path $config ('projects\\' + ($folder -replace '[^A-Za-z0-9]', '-') + '\\' + $id + '.jsonl')",
+  '    if (-not (Test-Path -LiteralPath $tx -PathType Leaf)) { return $false }',
+  '    $owner = $null',
+  '    $reader = New-Object IO.StreamReader($tx, [Text.Encoding]::UTF8)',
+  `    try { for ($n = 0; $n -lt 2000 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row -match '"type"\\s*:\\s*"session-owner"') { $a = [regex]::Match($row, '"accountUuid"\\s*:\\s*"(' + $acctId + ')"'); $o = [regex]::Match($row, '"organizationUuid"\\s*:\\s*"(' + $acctId + ')"'); if ($a.Success -and $o.Success) { $owner = @($a.Groups[1].Value, $o.Groups[1].Value) } } } } finally { $reader.Dispose() }`,
+  '    if ($null -eq $owner) { return $false }',
+  "    $accountFile = $(if ($env:CLAUDE_CONFIG_DIR) { Join-Path $env:CLAUDE_CONFIG_DIR '.claude.json' } else { Join-Path $env:USERPROFILE '.claude.json' })",
+  '    $text = [IO.File]::ReadAllText($accountFile, [Text.Encoding]::UTF8)',
+  `    $login = [regex]::Match($text, '"oauthAccount"\\s*:\\s*\\{[^{}]*\\}')`,
+  '    if (-not $login.Success) { return $false }',
+  `    $a = [regex]::Match($login.Value, '"accountUuid"\\s*:\\s*"(' + $acctId + ')"')`,
+  `    $o = [regex]::Match($login.Value, '"organizationUuid"\\s*:\\s*"(' + $acctId + ')"')`,
+  '    if (-not $a.Success -or -not $o.Success) { return $false }',
+  '    if ($a.Groups[1].Value -ceq $owner[0] -and $o.Groups[1].Value -ceq $owner[1]) { return $false }',
+  "    $pair = 'login:' + $owner[0] + ':' + $owner[1] + '>login:' + $a.Groups[1].Value + ':' + $o.Groups[1].Value",
+  `    return (-not [regex]::IsMatch($text, '"' + [regex]::Escape($pair) + '"\\s*:\\s*true'))`,
+  '  } catch { return $false }',
+  '}',
+] as const
+
+/** The colors /color takes (Claude Code's own list, 2.1.319), and `default`, which resets the prompt bar: a launch's `color`, and self-color's. */
+export const COLORS = ['red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'] as const
+
+/** A prompt bar color /color takes. */
+export type LaunchColor = (typeof COLORS)[number]
+
+/**
+ * Where a launch leaves a session's prompt bar color, by the session's id (idPath), for self-color to read at that
+ * session's start and apply once: `{ "v": 1, "color": "<color>", "at": <ms> }`, written whole. Throws on an id that
+ * isn't a session id.
+ */
+export const colorPath = (state: string, id: string): string => idPath(state, 'color', id)
 
 /**
  * The launch environment (\u00a75.9, D55), applied by claude-launch.ps1 alone, right before claude: these
@@ -4089,11 +4257,13 @@ function checkInputCheck(value: unknown): void {
 export type LaunchInput = {
   /** Windows PowerShell by its known path: powershellPath(SystemRoot). */
   readonly powershell: string
-  /** Resume a conversation (`--resume <id>`), or start a new one (`--session-id <id> --name <name>`). */
+  /** Resume a conversation (`--resume <id>`), or start a new one (`--session-id <id>`). */
   readonly kind: 'resume' | 'start'
   readonly id: string
-  /** A start's name: AREA_NAME. */
+  /** The session's name (AREA_NAME), `--name <name>`: a start's, required; a resume's, optional (without it, the conversation keeps its own title). */
   readonly name?: string
+  /** A prompt bar color (COLORS): the launch leaves it at colorPath, by the id, for self-color to set at the session's start. */
+  readonly color?: LaunchColor
   /** The conversation's own folder: an absolute folder without quotes, control characters or `;`. */
   readonly folder: string
   /** The claimant the claim lock names: `launch:<uuid>` (a window, a pane), or `slot:<id>` (that slot). */
@@ -4131,10 +4301,8 @@ export type LaunchInput = {
    */
   readonly noPlainFallback?: boolean
   /**
-   * Remote Control at launch, under a name from its first connect: a session name (AREA_NAME), or `true` for a
-   * start's own `name`. A resume names it: `true` throws, as a resume has no name of its own to fall back on,
-   * and never gets one beside --resume (claude --help, 2.1.336, gives -n/--name and -r/--resume each alone, and
-   * nothing says the two may go together). At every place: the window passes claude-launch.ps1 -RemoteControl
+   * Remote Control at launch, under a name from its first connect: a session name (AREA_NAME), or `true` for the
+   * launch's own `name` (`true` without one throws). At every place: the window passes claude-launch.ps1 -RemoteControl
    * <name>; a slot's record carries `rc` and a tab's line -RemoteControl <name>, for the slot runner to pass on;
    * the claude wrapper's ticket carries `rc`, which a wrapper of pane file version PANE_VERSION passes as
    * --remote-control <name> (the launch refuses `pane` for an older one).
@@ -4571,7 +4739,7 @@ export const wtFolder = (folder: string): string => (folder.length > 3 ? folder.
 export type TabRun =
   | { readonly idle: true }
   | { readonly start: string; readonly name: string; readonly claim: string; readonly configDirs?: readonly string[]; readonly place?: PixelRect; readonly prompt?: true; readonly remoteControl?: string }
-  | { readonly resume: string; readonly claim: string; readonly waitFor?: ProcessRef; readonly configDirs?: readonly string[]; readonly left?: LeftStat; readonly place?: PixelRect; readonly prompt?: true; readonly remoteControl?: string }
+  | { readonly resume: string; readonly name?: string; readonly claim: string; readonly waitFor?: ProcessRef; readonly configDirs?: readonly string[]; readonly left?: LeftStat; readonly place?: PixelRect; readonly prompt?: true; readonly remoteControl?: string }
 
 /**
  * A rect as the slot runner's -Place takes it: `r<x>,<y>,<width>,<height>`, checked by isRect first. The leading `r`
@@ -4647,9 +4815,10 @@ export function wtTabParts(input: WtTabInput): { readonly head: string; readonly
     doing = ['-Start', run.start, '-Name', run.name, ...named, ...claim(run.claim), '-Launcher', LAUNCH_SCRIPT_SHA256, ...extra(run)]
   } else {
     if (!SESSION_ID.test(run.resume)) throw new Error('a tab resumes a session id')
+    if (run.name !== undefined && !AREA_NAME.test(run.name)) throw new Error("a resume's name is a session name")
     const waits = run.waitFor === undefined ? [] : ['-WaitFor', `${run.waitFor.pid}-${run.waitFor.created}`]
     const left = run.left === undefined ? [] : 'size' in run.left ? ['-LeftSize', String(run.left.size), '-LeftMtime', String(run.left.mtime)] : ['-LeftExitAt', String(run.left.exitAt)]
-    doing = ['-Resume', run.resume, ...waits, ...named, ...left, ...claim(run.claim), '-Launcher', LAUNCH_SCRIPT_SHA256, ...extra(run)]
+    doing = ['-Resume', run.resume, ...(run.name === undefined ? [] : ['-Name', run.name]), ...waits, ...named, ...left, ...claim(run.claim), '-Launcher', LAUNCH_SCRIPT_SHA256, ...extra(run)]
   }
   if (input.maximized !== undefined && input.maximized !== true) throw new Error(`maximized is true or left out: ${JSON.stringify(input.maximized)}`)
   // A window placed by its first tab takes wt's place of no other kind: one place, set one way.
@@ -4726,17 +4895,18 @@ function checkLaunch(input: LaunchInput) {
     if (typeof where === 'object' && waitFor !== undefined && ('tab' in where || ('window' in where && !isPlainWindow(where)))) throw new Error('a start in a tab waits for nothing: only a resume in one does')
     if (input.left !== undefined) throw new Error('a left record is a resumed conversation\'s')
   } else if (input.kind === 'resume') {
-    // Never --name beside --resume: claude --help (2.1.336) gives -n/--name and -r/--resume each alone, and nothing
-    // says the two may go together. A resume's name goes to Remote Control alone (`remoteControl`).
-    if (input.name !== undefined) throw new Error('a resume takes no name')
+    // A resume's name goes beside --resume (--name), measured on 2.1.352: the prompt box and the terminal title take it
+    // over the title the conversation carries. Optional: without one, the conversation keeps its own.
+    if (input.name !== undefined && (typeof input.name !== 'string' || !AREA_NAME.test(input.name))) throw new Error(`a resume's name is not a session name: ${JSON.stringify(input.name)}`)
     if (checks.fresh === true) throw new Error('a resume is not of a new id')
   } else throw new Error(`not a launch's kind: ${JSON.stringify(input.kind)}`)
-  // Remote Control's name from the first connect, at every place: a session name, or a start's own for `true`. A
-  // resume has no name of its own to fall back on, so it names one.
+  // Remote Control's name from the first connect, at every place: a session name, or the launch's own `name` for `true`.
   const remoteControl = input.remoteControl
   if (remoteControl !== undefined && remoteControl !== true && (typeof remoteControl !== 'string' || !AREA_NAME.test(remoteControl))) throw new Error(`Remote Control at launch is true or a session name: ${JSON.stringify(remoteControl)}`)
-  if (remoteControl === true && input.kind !== 'start') throw new Error("a resume's Remote Control names the session: `remoteControl` takes its name, as a resume has no name of its own (and gets no --name beside --resume)")
+  if (remoteControl === true && input.name === undefined) throw new Error('Remote Control at launch is `true` only with the launch\'s own `name`, which it comes up under: give the name, or Remote Control\'s own')
   const rcName = remoteControl === undefined ? undefined : remoteControl === true ? (input.name as string) : remoteControl
+  // A prompt bar color for self-color to set at the session's start: one /color takes.
+  if (input.color !== undefined && !(COLORS as readonly string[]).includes(input.color)) throw new Error(`a launch's color is one /color takes (${COLORS.join(', ')}): ${JSON.stringify(input.color)}`)
   let label: string | undefined
   let ticket: string | undefined
   /** The string wt.exe is given, for a tab or a named window, on either side of its PowerShell (wtTabParts). */
@@ -4748,7 +4918,7 @@ function checkLaunch(input: LaunchInput) {
   const tabRun = (place?: PixelRect): TabRun =>
     input.kind === 'start'
       ? { start: id, name: input.name as string, claim: input.claim, configDirs, ...tabExtra(place) }
-      : { resume: id, claim: input.claim, ...(waitFor === undefined ? {} : { waitFor }), configDirs, ...(input.left === undefined ? {} : { left: input.left }), ...tabExtra(place) }
+      : { resume: id, ...(input.name === undefined ? {} : { name: input.name }), claim: input.claim, ...(waitFor === undefined ? {} : { waitFor }), configDirs, ...(input.left === undefined ? {} : { left: input.left }), ...tabExtra(place) }
   const tabOf = (tab: WtTab): { readonly head: string; readonly tail: string } => {
     if (!LAUNCH_CLAIM.test(input.claim)) throw new Error("a tab's or a named window's slot runner takes only a launch's own claim, launch:<uuid>")
     if (tab.rect !== undefined && !isRect(tab.rect)) throw new Error(`a tab's window's rect is not four whole numbers [x, y, width, height] in RECT_LIMITS: ${JSON.stringify(tab.rect)}`)
@@ -4769,8 +4939,9 @@ function checkLaunch(input: LaunchInput) {
     if (typeof input.now !== 'number') throw new Error("the pane's ticket needs the time")
     // The ticket names every config folder this launch reads, and the left record's stat when there is
     // one: the wrapper's last look (pane file version 3 and later) reads them all, and checks the transcript.
-    // And Remote Control's name, which the wrapper of pane file version PANE_VERSION passes beside --resume.
-    ticket = paneTicket({ token: where.pane.token, resume: id, by: input.claim, dir: folder, at: input.now, configDirs, ...(input.left === undefined ? {} : { left: input.left }), ...(rcName === undefined ? {} : { rc: rcName }) })
+    // And Remote Control's name, which the wrapper of pane file version PANE_VERSION passes beside --resume; and the
+    // session's name, which the current wrapper passes as --name (an older one resumes without it).
+    ticket = paneTicket({ token: where.pane.token, resume: id, by: input.claim, dir: folder, at: input.now, configDirs, ...(input.left === undefined ? {} : { left: input.left }), ...(rcName === undefined ? {} : { rc: rcName }), ...(input.name === undefined ? {} : { name: input.name }) })
     label = where.pane.token
   } else if ('slot' in where) {
     idPath(state, 'slotRecord', where.slot)
@@ -4807,7 +4978,7 @@ function checkLaunch(input: LaunchInput) {
   }
   /** A tab's own window's place (#91): the first tab of a new window sets it, and the launch waits for its word. */
   const tabPlace = typeof where === 'object' && 'tab' in where ? where.tab.rect : undefined
-  return { id, folder, state, configDirs, tool, checks, where, waitFor, label, ticket, wtParts, stamp, maxSessions, heavyRoot, deadline: input.deadline, remoteControl: rcName, promptFile, place, prompt, tabPlace }
+  return { id, folder, state, configDirs, tool, checks, where, waitFor, label, ticket, wtParts, stamp, maxSessions, heavyRoot, deadline: input.deadline, remoteControl: rcName, promptFile, place, prompt, tabPlace, color: input.color }
 }
 
 /** A plain window's place, checked: a rect within RECT_LIMITS, maximized true, at least one, nothing else. Throws otherwise. */
@@ -5255,7 +5426,7 @@ function windowScript(v: { id: string; kind: 'resume' | 'start'; name?: string; 
   // path, never its text; claude-launch.ps1 checks both again, reads the file, and gives claude its text once.
   // The by-hand lines name neither: they are a way back into the conversation, and a prompt goes once, by the launch.
   const asked = `${v.remoteControl === undefined ? '' : ' -RemoteControl $rcName'}${v.promptFile === undefined ? '' : ' -PromptFile $promptFile'}`
-  const runs = resume ? `& $launchPath -Resume $id -Dir $folder -ConfigDir $configDirs${leftArgs} -Wrapper -Hosted${asked}` : `& $launchPath -Start $id -Name $name -Dir $folder -ConfigDir $configDirs -Wrapper -Hosted${asked}`
+  const runs = resume ? `& $launchPath -Resume $id${v.name === undefined ? '' : ' -Name $name'} -Dir $folder -ConfigDir $configDirs${leftArgs} -Wrapper -Hosted${asked}` : `& $launchPath -Start $id -Name $name -Dir $folder -ConfigDir $configDirs -Wrapper -Hosted${asked}`
   return [
     // The window began: its launch's start signal, set first, before anything that could fail or wait. The
     // event exists only while that launch watches for it: a window run by hand, or one that reaches this line
@@ -5277,7 +5448,7 @@ function windowScript(v: { id: string; kind: 'resume' | 'start'; name?: string; 
     '$env:CLAUDE_SELF_TOOLS_WT_WINDOW = $null',
     '$env:CLAUDE_SELF_TOOLS_WT_TAB = $null',
     `$id = '${v.id}'`,
-    ...(resume ? [] : [`$name = '${v.name}'`]),
+    ...(v.name === undefined ? [] : [`$name = '${v.name}'`]),
     `$by = '${v.by}'`,
     `$folder = ${literal(v.folder)}`,
     `$configDirs = @(${v.configDirs.map(literal).join(', ')})`,
@@ -5737,7 +5908,7 @@ export function launchScriptText(input: LaunchInput): string {
     where !== 'auto' && 'slot' in where ? `$final = ${literal(slotRecordPath(v.state, where.slot))}` : '$final = Join-Path $state ("slots\\" + $slot["id"] + ".next.json")',
     input.kind === 'start'
       ? `$text = [ordered]@{ v = 1; start = $id; name = '${input.name}'; folder = $folder; at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); ${rcField}configDirs = [object[]]$configDirs; launcher = '${LAUNCH_SCRIPT_SHA256}' } | ConvertTo-Json -Compress`
-      : `$text = [ordered]@{ v = 1; resume = $id; folder = $folder; at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); ${rcField}configDirs = [object[]]$configDirs; launcher = '${LAUNCH_SCRIPT_SHA256}'${leftField} } | ConvertTo-Json -Compress -Depth 3`,
+      : `$text = [ordered]@{ v = 1; resume = $id; ${input.name === undefined ? '' : `name = '${input.name}'; `}folder = $folder; at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); ${rcField}configDirs = [object[]]$configDirs; launcher = '${LAUNCH_SCRIPT_SHA256}'${leftField} } | ConvertTo-Json -Compress -Depth 3`,
     // A slot elsewhere: CreateNew, so that of a switch and a launch racing for it, one wins, and a record
     // already there refuses; the runner reads it only once this handle lets go. This pane's own: whole, by
     // a move or a replace (a withdrawn record of its own may sit there until claude exits).
@@ -5967,6 +6138,14 @@ export function launchScriptText(input: LaunchInput): string {
     ...TAKE_CLAIM,
     "if (-not $taken) { Refuse 'claim' ($tool + ': another switch, restart or launch holds the claim on this conversation') }",
     say('"claim " + $by'),
+    // The session's prompt bar color, left by its id for self-color to set at its start (colorPath): written whole, and
+    // never a reason to refuse the launch.
+    ...(v.color === undefined
+      ? []
+      : [
+          `$colorPath = ${literal(colorPath(v.state, v.id))}`,
+          `try { [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($colorPath)); $colorTemp = $colorPath + "." + [guid]::NewGuid().ToString("N") + ".tmp"; [IO.File]::WriteAllText($colorTemp, ('{"v":1,"color":"${v.color}","at":' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + '}')); try { if ([IO.File]::Exists($colorPath)) { [IO.File]::Replace($colorTemp, $colorPath, [NullString]::Value) } else { [IO.File]::Move($colorTemp, $colorPath) } } catch { [IO.File]::Delete($colorTemp); throw } } catch { }`,
+        ]),
     'try {',
     ...(transport === 'pane' ? writeTicket : transport === 'slot' ? writeRecord : transport === 'tab' ? openWt : transport === 'window' && v.wtParts === undefined ? openWindow : []).map(line => `  ${line}`),
     ...(transport === 'window' && v.wtParts !== undefined
@@ -7024,6 +7203,8 @@ export type PaneTicket = {
    * passes it as --remote-control <name> beside its --resume, so the session connects under it from its first connect.
    */
   readonly rc?: string
+  /** The session's name (AREA_NAME): the wrapper passes it as --name <name> beside its --resume; an older wrapper resumes without it. */
+  readonly name?: string
 }
 
 
@@ -7044,6 +7225,7 @@ export const PANE_WHY = {
   configs: 'its config folders are not absolute folders',
   left: "its left record's stat is not a size and a time, or an exit time",
   rc: 'its Remote Control name is not a session name',
+  name: 'its name is not a session name',
   transcript: "no transcript of it is under its folder's project",
   lock: 'the claim lock on that conversation does not name this ticket',
 } as const
@@ -7091,6 +7273,9 @@ export function checkPaneTicket(text: string, token: string, now: number): { rea
   // No Remote Control name, or null, as the wrapper reads it ($null): --resume alone.
   const rc = raw.rc === undefined || raw.rc === null ? undefined : raw.rc
   if (rc !== undefined && (typeof rc !== 'string' || !AREA_NAME.test(rc))) return { why: PANE_WHY.rc }
+  // No name, or null: --resume without --name.
+  const name = raw.name === undefined || raw.name === null ? undefined : raw.name
+  if (name !== undefined && (typeof name !== 'string' || !AREA_NAME.test(name))) return { why: PANE_WHY.name }
   return {
     ticket: {
       v: 1,
@@ -7102,6 +7287,7 @@ export function checkPaneTicket(text: string, token: string, now: number): { rea
       ...(dirs === undefined ? {} : { configDirs: dirs as string[] }),
       ...(left === undefined ? {} : { left }),
       ...(rc === undefined ? {} : { rc: rc as string }),
+      ...(name === undefined ? {} : { name: name as string }),
     },
   }
 }
@@ -7137,6 +7323,7 @@ export function paneTicket(input: PaneTicketInput): string {
     ...(input.configDirs === undefined ? {} : { configDirs: input.configDirs }),
     ...(input.left === undefined ? {} : { left: 'size' in input.left ? { size: input.left.size, mtime: input.left.mtime } : { exitAt: input.left.exitAt } }),
     ...(input.rc === undefined ? {} : { rc: input.rc }),
+    ...(input.name === undefined ? {} : { name: input.name }),
   })
   const checked = checkPaneTicket(text, input.token, input.at)
   if ('why' in checked) throw new Error(`not a ticket the claude wrapper takes: ${checked.why}`)

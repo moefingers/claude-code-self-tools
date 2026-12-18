@@ -367,7 +367,7 @@ describe('the slot runner, run for real against the stub', { skip: !isWindows &&
     }
     const badName = startRunner(dirs, ['-Start', randomUUID(), '-Name', 'Not A Name', ...tab(`launch:${randomUUID()}`)])
     try {
-      await until(() => /-Start takes -Name/.test(badName.out()), `the refusal\n${badName.out()}`)
+      await until(() => /-Name \(which -Start takes\) is lowercase letters/.test(badName.out()), `the refusal\n${badName.out()}`)
     } finally {
       badName.stop()
     }
