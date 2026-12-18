@@ -341,7 +341,9 @@ export function brokerAlive(record, valueVars) {
   const now = creationOf(record.pid, {
     valueVars: typeof valueVars === "function" ? valueVars() : valueVars,
   });
-  return now === null || sameCreation(record.created, now);
+  // A failed read is judged by the pid again: a pid that has died since the first check is gone.
+  if (now === null) return pidAlive(record.pid);
+  return sameCreation(record.created, now);
 }
 
 /**

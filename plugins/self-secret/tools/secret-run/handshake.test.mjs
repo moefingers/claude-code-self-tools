@@ -199,7 +199,7 @@ for (const mode of ["hangup", "bogus"]) {
   });
 }
 
-test("a record whose broker's pid is gone is cleared without connecting", async () => {
+test("a record whose broker's pid is gone is cleared; its port gets at most a challenge", async () => {
   const peer = await squatter("hangup");
   try {
     const dead = await exitedChild();
@@ -219,11 +219,13 @@ test("a record whose broker's pid is gone is cleared without connecting", async 
     assertOnlyChallenges(peer.bytes(), peer.connections());
     assert.equal(existsSync(holdFile(home, "stand-in")), false);
   } finally {
+    // A leftover record names a pid that may since belong to another process: the after hook must not kill it.
+    rmSync(holdFile(home, "stand-in"), { force: true });
     await peer.close();
   }
 });
 
-test("a record whose pid is alive but started a second later is cleared without connecting", async () => {
+test("a record whose pid is alive but started a second later is cleared; its port gets at most a challenge", async () => {
   const peer = await squatter("hangup");
   try {
     const created = creationOf(process.pid);
@@ -255,6 +257,7 @@ test("a record past its expiry is cleared without connecting, and says no hold",
     });
     const status = await run(["--hold-status"]).done;
     assert.match(status.stdout, /No active holds/);
+    assert.equal(peer.connections(), 0, "an expired record's port is not dialled");
     assertOnlyChallenges(peer.bytes(), peer.connections());
     assert.equal(existsSync(holdFile(home, "stand-in")), false);
   } finally {
