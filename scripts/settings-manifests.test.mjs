@@ -127,10 +127,11 @@ test('the list is the frozen one: self-compact\'s compact reminder, the update c
       'self-wake.updateCheck',
     ],
   )
-  // Nothing else: each entry is the compact reminder, or the update check of a plugin whose manifest declares one.
+  // Nothing else: each entry is the compact reminder, self-switch's skipAccountPromptOwners, or the update check of a plugin whose manifest declares one.
   const declares = new Set(MANIFESTS.filter(m => 'updateCheck' in m.userConfig).map(m => `${m.name}.updateCheck`))
+  const named = new Set(['self-compact.compactReminder', 'self-switch.skipAccountPromptOwners'])
   assert.deepEqual(
-    settings.MAY_SET.filter(key => key !== 'self-compact.compactReminder' && !declares.has(key)),
+    settings.MAY_SET.filter(key => !named.has(key) && !declares.has(key)),
     [],
   )
 })

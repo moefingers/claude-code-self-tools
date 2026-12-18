@@ -33,21 +33,29 @@ const RELEASED = [
 ]
 
 test('a placed script whose bytes change raises its version line: the table of released versions holds', () => {
+  const textOf = row => readFileSync(join(ROOT, 'plugins', 'self-switch', 'slot', row.name), 'utf8')
+  const baseOf = row => row.name.replace(/\.ps1$/, '')
+  const raised = row => textOf(row).replace(`# ${baseOf(row)} version ${row.version}`, `# ${baseOf(row)} version ${row.version + 1}`)
+  const [slotRow, layoutRow] = RELEASED
+  // The slot's hash as the table will hold it once its version is raised (embed-launch.mjs writes the layout's $SlotSha from it).
+  const slotNow = sha256(Buffer.from(textOf(slotRow), 'utf8'))
+  const slotFinal = slotNow === slotRow.sha256 ? slotRow.sha256 : sha256(Buffer.from(raised(slotRow), 'utf8'))
   for (const row of RELEASED) {
-    const base = row.name.replace(/\.ps1$/, '')
-    const text = readFileSync(join(ROOT, 'plugins', 'self-switch', 'slot', row.name), 'utf8')
+    const text = textOf(row)
     const sha = sha256(Buffer.from(text, 'utf8'))
-    const version = place.placedVersion(text, `# ${base} version `)
+    const version = place.placedVersion(text, `# ${baseOf(row)} version `)
     if (sha === row.sha256) {
       assert.equal(version, row.version, `${row.name}: its version line says ${version}, the table says ${row.version}`)
       continue
     }
-    const raise = `# ${base} version ${row.version + 1}`
-    const slotNote = row.name === 'claude-slot.ps1' ? ' A slot change rewrites the layout script\'s copy of the slot hash ($SlotSha, embed-launch.mjs), so raise "# claude-layout version" in plugins/self-switch/slot/claude-layout.ps1 too, and update its row.' : ''
+    const slotNote = row === slotRow ? ` A slot change rewrites the layout script's copy of the slot hash ($SlotSha, embed-launch.mjs): raise "# ${baseOf(layoutRow)} version" in plugins/self-switch/slot/${layoutRow.name} too.` : ''
     if (version === undefined || version <= row.version) {
-      assert.fail(`${row.name} changed (its SHA-256 is now ${sha}) without a higher version line: change "# ${base} version ${row.version}" to "${raise}" in plugins/self-switch/slot/${row.name}, then update its row in RELEASED here to version ${row.version + 1} and sha256 ${sha}.${slotNote}`)
+      // The bytes this row will have once raised: the layout's also carries the slot's final hash.
+      const next = row === layoutRow ? raised(row).replace(/^\$SlotSha = '[0-9a-f]{64}'$/m, `$SlotSha = '${slotFinal}'`) : raised(row)
+      const finalSha = sha256(Buffer.from(next, 'utf8'))
+      assert.fail(`${row.name} changed (its SHA-256 is now ${sha}) without a higher version line. To fix: in plugins/self-switch/slot/${row.name} change "# ${baseOf(row)} version ${row.version}" to "# ${baseOf(row)} version ${row.version + 1}"; run node scripts/embed-launch.mjs; then in scripts/placement-script.test.mjs set RELEASED's ${row.name} row to version ${row.version + 1} and sha256 ${finalSha}.${slotNote}`)
     }
-    assert.fail(`${row.name} changed (its SHA-256 is now ${sha}) and its version line is ${version}: update its row in RELEASED here to version ${version} and sha256 ${sha}.${slotNote}`)
+    assert.fail(`${row.name} changed (its SHA-256 is now ${sha}) and its version line is ${version}: update its row in RELEASED in scripts/placement-script.test.mjs to version ${version} and sha256 ${sha}.${slotNote}`)
   }
 })
 

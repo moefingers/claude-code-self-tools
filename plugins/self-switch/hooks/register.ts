@@ -2521,7 +2521,7 @@ export const register: Register = (on, options) => {
     requireCoordinator: options.requireCoordinator === 'on',
     configDirs: Array.isArray(dirs) ? dirs : typeof dirs === 'string' && dirs.trim() !== '' ? [dirs.trim()] : [],
     heavySlotRoot: typeof options.heavySlotRoot === 'string' ? options.heavySlotRoot.trim() : '',
-    // The person's own list (skipAccountPromptOwners), as strictly read as the scripts read the file: anything but a list of at most 20 owner hashes is an empty list.
+    // The person's own list (skipAccountPromptOwners), as strictly read as the scripts read the file: anything but a list of at most 20 owner hashes or `*` is an empty list.
     skipOwners: skipOwnersOf(Array.isArray(options.skipAccountPromptOwners) ? options.skipAccountPromptOwners : typeof options.skipAccountPromptOwners === 'string' && options.skipAccountPromptOwners.trim() !== '' ? [options.skipAccountPromptOwners.trim()] : []),
   }
 

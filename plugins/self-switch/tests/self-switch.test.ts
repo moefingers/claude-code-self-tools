@@ -129,6 +129,8 @@ type Options = {
   links?: readonly string[]
   /** The PowerShell rename of a placed script fails (its exit code is 1). */
   renameFails?: boolean
+  /** Both placed scripts start at their pins in the state folder (default true): a start then places nothing. */
+  placed?: boolean
   /** What /resume does: switch the session, leave it as it was, or be refused. */
   resume?: 'takes' | 'stays' | 'refused'
   /** What /exit does: end the process (the call never comes back), come back with the session open, or be refused. */
@@ -231,6 +233,7 @@ function engine(
     fsWriteFails,
     links = [],
     renameFails = false,
+    placed = true,
     resume = 'takes',
     exit = 'exits',
     perConversation = false,
@@ -289,6 +292,8 @@ function engine(
   /** The files the scripts wrote (a ticket, a slot's record, a left record) and the plugin wrote over, by path: what fs.read finds. */
   const files = new Map<string, string>()
   if (renamed !== undefined) files.set(`${STATE}\\renamed.jsonl`, renamed)
+  // The placed scripts, at their pins: a start places nothing unless a test takes them away (placed: false).
+  if (placed) for (const script of PLACED_SCRIPTS) files.set(`${STATE}\\${script.name}`, script.text)
   const key = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
   const held = new Map<string, unknown>(Object.entries(store))
   const releases: ReleaseAnswer[] = typeof released === 'string' ? [released] : [...released]
@@ -4160,7 +4165,7 @@ describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the st
   })
 
   test('a missing copy: one placement per file (the PowerShell does the write), and the model is told once for each', async ($, on) => {
-    const { files, session, renames } = engine(on)
+    const { files, session, renames } = engine(on, { placed: false })
     await $.session.start(start)
     expect(renames).toEqual([SLOT, LAYOUT])
     expect(files.get(SLOT)).toBe(SLOT_V1)
@@ -4206,7 +4211,7 @@ describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the st
   })
 
   test('a placement that fails is said to the model once per script, and changes no copy', async ($, on) => {
-    const { files, session } = engine(on, { renameFails: true })
+    const { files, session } = engine(on, { placed: false, renameFails: true })
     files.set(SLOT, 'an older slot runner\n')
     await $.session.start(start)
     expect(files.get(SLOT)).toBe('an older slot runner\n')
@@ -4214,7 +4219,7 @@ describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the st
   })
 
   test('a copy that is a symbolic link or junction is refused by the placement: told once, the other script still placed', async ($, on) => {
-    const { files, session, renames } = engine(on, { links: [SLOT] })
+    const { files, session, renames } = engine(on, { placed: false, links: [SLOT] })
     files.set(SLOT, 'an older slot runner\n')
     await $.session.start(start)
     expect(renames).toEqual([SLOT, LAYOUT])
@@ -4224,7 +4229,7 @@ describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the st
   })
 
   test('a state folder that is a link refuses every placement, each told once', async ($, on) => {
-    const { files, session, renames } = engine(on, { links: [STATE] })
+    const { files, session, renames } = engine(on, { placed: false, links: [STATE] })
     files.set(STATE, '')
     await $.session.start(start)
     expect(renames).toEqual([SLOT, LAYOUT])
@@ -4233,7 +4238,7 @@ describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the st
   })
 
   test('a shipped copy not at its pin: nothing runs, and the model is told the file and both hashes', async ($, on) => {
-    const { files, renames, session } = engine(on)
+    const { files, renames, session } = engine(on, { placed: false })
     await placeShippedScripts($ as unknown as EngineInterface, [{ name: 'claude-slot.ps1', prefix: '# claude-slot version ', version: 1, pin: '0'.repeat(64), text: SLOT_V1 }])
     expect(renames).toEqual([])
     expect(files.has(SLOT)).toBe(false)
@@ -4244,7 +4249,7 @@ describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the st
   })
 
   test('not on Windows, nothing is placed', async ($, on) => {
-    const { files, renames } = engine(on, { env: { ...WINDOWS, OS: 'Linux' } })
+    const { files, renames } = engine(on, { placed: false, env: { ...WINDOWS, OS: 'Linux' } })
     await $.session.start(start)
     expect(renames).toEqual([])
     expect(files.has(SLOT)).toBe(false)
