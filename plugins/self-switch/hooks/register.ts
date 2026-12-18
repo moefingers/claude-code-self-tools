@@ -2447,10 +2447,19 @@ async function sha256Hex(text: string): Promise<string> {
  * above this one, is left alone with no process run. Only a missing copy, one with another hash and a same, lower or no version
  * line, runs the placement. Its first output line is the outcome: `placed`, `same` or `kept` are quiet, `failed: <why>` is told.
  */
+/**
+ * The model's note when a shipped copy is not its pin: the file, and both hashes. Undefined when the text is at the pin. Pure
+ * but for the hash (crypto.subtle), so it can be asked without a session.
+ */
+export async function shippedCopyNote(name: string, text: string, pin: string): Promise<string | undefined> {
+  const hash = await sha256Hex(text)
+  return hash === pin ? undefined : `self-switch: ${name} was not placed in the state folder: the shipped copy has SHA-256 ${hash}, not the pin ${pin}.`
+}
+
 async function placeScript($: EngineInterface, state: string, script: PlacedScript, powershell: string, notes: string[]): Promise<void> {
-  const shippedHash = await sha256Hex(script.text)
-  if (shippedHash !== script.pin) {
-    notes.push(`self-switch: ${script.name} was not placed in the state folder: the shipped copy has SHA-256 ${shippedHash}, not the pin ${script.pin}.`)
+  const note = await shippedCopyNote(script.name, script.text, script.pin)
+  if (note !== undefined) {
+    notes.push(note)
     return
   }
   const target = `${state}\\${script.name}`

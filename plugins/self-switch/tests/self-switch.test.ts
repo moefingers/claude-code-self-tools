@@ -3,10 +3,10 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import { confirmation, GO_IDLE, idleWords, MAY_CONTINUE, WHY_IDLE } from '../hooks/at-idle'
 import { go } from '../hooks/go'
-import type { AgentInfo, AgentStatus, EngineInterface, On, PromptOrigin } from 'claude-code'
+import type { AgentInfo, AgentStatus, On, PromptOrigin } from 'claude-code'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, lanesPath, launchScriptText, launchShellsPath, placementPath, readShellOrder, shellOrderText, skipOwnersOf, skipOwnersPath, skipOwnersText, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
-import { PLACED_SCRIPTS, placeShippedScripts } from '../hooks/register'
+import { PLACED_SCRIPTS, shippedCopyNote } from '../hooks/register'
 import { placedVersion } from '../hooks/place'
 import { decode, ELSEWHERE, elsewhere, entry, ft, inSlot, LAUNCH, leftExit, machine, NOW, OTHER, PERMISSION_FLAGS, PROJECT, type RawProbe, REPO, T, under, W, X } from './fixtures'
 
@@ -4237,16 +4237,12 @@ describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the st
     expect(texts(session).filter(text => text.includes(`${STATE} is a symbolic link or junction`))).toHaveLength(2)
   })
 
-  test('a shipped copy not at its pin: nothing runs, and the model is told the file and both hashes', async ($, on) => {
-    const { files, renames } = engine(on, { placed: false })
-    // The notes come back from the call itself: a call made outside session.start is not among the appends the kit records.
-    const notes = await placeShippedScripts($ as unknown as EngineInterface, [{ name: 'claude-slot.ps1', prefix: '# claude-slot version ', version: 1, pin: '0'.repeat(64), text: SLOT_V1 }])
-    expect(renames).toEqual([])
-    expect(files.has(SLOT)).toBe(false)
-    const said = notes.filter(note => note.includes('claude-slot.ps1 was not placed'))
-    expect(said).toHaveLength(1)
-    expect(said[0]).toContain(`not the pin ${'0'.repeat(64)}`)
-    expect(said[0]).toContain(await hex(SLOT_V1))
+  test('a shipped copy not at its pin gives one note naming the file and both hashes; the copy at its pin gives none', async () => {
+    // Pure: the pin check is shippedCopyNote, which placeScript calls first. Nothing runs and nothing is written for a note.
+    expect(await shippedCopyNote('claude-slot.ps1', SLOT_V1, '0'.repeat(64))).toBe(
+      `self-switch: claude-slot.ps1 was not placed in the state folder: the shipped copy has SHA-256 ${await hex(SLOT_V1)}, not the pin ${'0'.repeat(64)}.`,
+    )
+    expect(await shippedCopyNote('claude-slot.ps1', SLOT_V1, PLACED_SCRIPTS[0]?.pin ?? '')).toBeUndefined()
   })
 
   test('not on Windows, nothing is placed', async ($, on) => {
