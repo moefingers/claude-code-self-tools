@@ -6,8 +6,11 @@
 // when there is no copy), the temporary file is deleted in `finally`, the target is read back and hashed, and one line is
 // appended to placed.log. A link (the state folder, the target, the temporary file, the .bak or placed.log) refuses.
 // Its first output line says what happened: `placed <previous hash or none> <pin>`, `same`, `kept` (a copy at a higher version
-// than this one stays; the same version with other bytes is edited or broken, so it is replaced), or `failed: <why>`.
-import { psQuote } from './machine'
+// than this one stays; the same version with other bytes is edited or broken, so it is replaced), or `failed: <why>`. A line
+// `warning: ...` after a `placed` says the placed.log line was not appended.
+//
+// This module has no value imports: scripts/placement-script.test.mjs loads it under plain Node, which resolves no
+// extensionless specifier. The quoting function is passed in (placementScript's second argument).
 
 /** What a placement needs: the state folder, the file name, the copy's version line prefix and version, the pin, and the bytes. */
 export type PlacementInput = {
@@ -21,7 +24,8 @@ export type PlacementInput = {
 
 /** The version a script's text says on its `<prefix><n>` line, or undefined when it has none. */
 export function placedVersion(text: string, prefix: string): number | undefined {
-  const found = new RegExp(`(?m)^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\d{1,6})\\r?$`).exec(text)
+  // JavaScript takes the multiline flag as an argument, never as an inline (?m). [0-9], not \d, which matches other digits too.
+  const found = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([0-9]{1,6})\\r?$`, 'm').exec(text)
   return found === null ? undefined : Number(found[1])
 }
 
@@ -30,9 +34,12 @@ export function placementOutcome(stdout: string): string {
   return stdout.split(/\r?\n/)[0] ?? ''
 }
 
-/** The PowerShell that does one placement (see the comment above). Quotes are psQuote's; no other text from outside is put in it. */
-export function placementScript(input: PlacementInput): string {
-  const literal = (text: string): string => `'${psQuote(text)}'`
+/**
+ * The PowerShell that does one placement (see the comment above). `quote` is psQuote (shared/hooks/machine.ts), which the caller
+ * passes; each input is a single-quoted literal through it, and no other text from outside is put in the script.
+ */
+export function placementScript(input: PlacementInput, quote: (text: string) => string): string {
+  const literal = (text: string): string => `'${quote(text)}'`
   return [
     `$state = ${literal(input.state)}`,
     `$name = ${literal(input.name)}`,
@@ -56,7 +63,7 @@ function Get-Hash($bytes) {
   try { return ([BitConverter]::ToString($h.ComputeHash($bytes))).Replace('-', '').ToLowerInvariant() } finally { $h.Dispose() }
 }
 function Get-Version($bytes) {
-  $m = [regex]::Match($utf8.GetString($bytes), '(?m)^' + [regex]::Escape($prefix) + '(\d{1,6})\r?$')
+  $m = [regex]::Match($utf8.GetString($bytes), '(?m)^' + [regex]::Escape($prefix) + '([0-9]{1,6})\r?$')
   if ($m.Success) { return [int]$m.Groups[1].Value }
   return -1
 }
@@ -94,8 +101,9 @@ function Invoke-Placement {
     if ([IO.File]::Exists($path)) { [IO.File]::Replace($tmp, $path, [NullString]::Value) } else { [IO.File]::Move($tmp, $path) }
     if ((Get-Hash ([IO.File]::ReadAllBytes($path))) -cne $pin) { throw 'it was renamed into place, but reads back with another SHA-256' }
     $line = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture) + $tab + $name + $tab + $oldHash + $tab + $pin
-    Add-Content -LiteralPath $log -Value $line -Encoding ASCII
-    return 'placed ' + $oldHash + ' ' + $pin
+    $result = 'placed ' + $oldHash + ' ' + $pin
+    try { Add-Content -LiteralPath $log -Value $line -Encoding ASCII } catch { $result = @($result, ('warning: placed.log was not appended (' + $_.Exception.Message + ')')) }
+    return $result
   } finally {
     try { if ($null -ne $tmp -and [IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } } catch { }
   }

@@ -7,6 +7,7 @@ import type { AgentInfo, AgentStatus, EngineInterface, On, PromptOrigin } from '
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, lanesPath, launchScriptText, launchShellsPath, placementPath, readShellOrder, shellOrderText, skipOwnersOf, skipOwnersPath, skipOwnersText, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
 import { PLACED_SCRIPTS, placeShippedScripts } from '../hooks/register'
+import { placedVersion } from '../hooks/place'
 import { decode, ELSEWHERE, elsewhere, entry, ft, inSlot, LAUNCH, leftExit, machine, NOW, OTHER, PERMISSION_FLAGS, PROJECT, type RawProbe, REPO, T, under, W, X } from './fixtures'
 
 const TOOL = 'mcp__self-switch__switch_after_turn'
@@ -4142,6 +4143,16 @@ describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the st
   const hex = async (text: string): Promise<string> => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))].map(b => b.toString(16).padStart(2, '0')).join('')
   const SLOT_V1 = PLACED_SCRIPTS[0]?.text ?? ''
   const LAYOUT_V1 = PLACED_SCRIPTS[1]?.text ?? ''
+
+  test('placedVersion reads a version line on any line, a CRLF line too, and reads none of a missing line, a 7-digit number or a line that is not whole', () => {
+    expect(placedVersion('# claude-slot version 3\n', '# claude-slot version ')).toBe(3)
+    expect(placedVersion('first\n# claude-slot version 12\nlast\n', '# claude-slot version ')).toBe(12)
+    expect(placedVersion('# claude-slot version 4\r\nmore\r\n', '# claude-slot version ')).toBe(4)
+    expect(placedVersion('no version line here\n', '# claude-slot version ')).toBeUndefined()
+    expect(placedVersion('# claude-slot version 1234567\n', '# claude-slot version ')).toBeUndefined()
+    expect(placedVersion('# claude-slot version 2 trailing\n', '# claude-slot version ')).toBeUndefined()
+    expect(placedVersion('# claude-layout version 5\n', '# claude-slot version ')).toBeUndefined()
+  })
 
   test('the shipped copies are at their pins, and each says its version line', async () => {
     for (const script of PLACED_SCRIPTS) expect(await hex(script.text)).toBe(script.pin)

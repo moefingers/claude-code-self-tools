@@ -1,9 +1,10 @@
-// The placement script (plugins/self-switch/hooks/place.ts, placementScript) run for real in Windows PowerShell against a
-// scratch folder. Windows only: it runs powershell.exe, and makes a junction with cmd's mklink.
+// The placement script (plugins/self-switch/hooks/place.ts, placementScript) run for real in Windows PowerShell against a scratch
+// folder, and the table of the placed scripts' released versions. The table test runs everywhere; the placement tests are
+// Windows only (they run powershell.exe and make junctions with cmd's mklink).
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -17,23 +18,58 @@ const slotText = await import(pathToFileURL(join(ROOT, 'plugins', 'self-switch',
 const POWERSHELL = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
 const PIN = machine.SLOT_SCRIPT_SHA256
 const TEXT = slotText.SLOT_SCRIPT_TEXT
-const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
 const SLOT = 'claude-slot.ps1'
 const LOG_LINE = /^\d{4}-\d{2}-\d{2}T[\d:.]+Z\tclaude-slot\.ps1\t(none|[0-9a-f]{64})\t[0-9a-f]{64}\r?$/
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
 
-/** One placement of the shipped slot runner into `state`: the first line of the script's output, and its exit status. */
-function place1(state, text = TEXT) {
-  const script = place.placementScript({ state, name: SLOT, prefix: '# claude-slot version ', version: 1, pin: PIN, base64: machine.asciiBase64(text) })
-  const call = machine.powershellCall(POWERSHELL, script)
-  const run = spawnSync(call.argv[0], call.argv.slice(1), { input: call.stdin, encoding: 'utf8', timeout: 120_000, windowsHide: true })
-  return place.placementOutcome(run.stdout ?? '')
-}
+/**
+ * The placed scripts as released: each file's version line and the SHA-256 of its bytes. A release that changes a script's bytes
+ * raises its version line and updates its row here, in the same commit. The layout script carries the slot's hash too
+ * (embed-launch.mjs rewrites its $SlotSha), so a slot change raises both.
+ */
+const RELEASED = [
+  { name: 'claude-slot.ps1', version: 1, sha256: 'd41e16672001abf72dac6e85641a77e9a51487c74e0d12590c73d1a91e6408f3' },
+  { name: 'claude-layout.ps1', version: 1, sha256: '23fc5a4add1603b7e7ca691b91fd311ce4a10c435ec20e300542ea592c7f9162' },
+]
+
+test('a placed script whose bytes change raises its version line: the table of released versions holds', () => {
+  for (const row of RELEASED) {
+    const base = row.name.replace(/\.ps1$/, '')
+    const text = readFileSync(join(ROOT, 'plugins', 'self-switch', 'slot', row.name), 'utf8')
+    const sha = sha256(Buffer.from(text, 'utf8'))
+    const version = place.placedVersion(text, `# ${base} version `)
+    if (sha === row.sha256) {
+      assert.equal(version, row.version, `${row.name}: its version line says ${version}, the table says ${row.version}`)
+      continue
+    }
+    const raise = `# ${base} version ${row.version + 1}`
+    const slotNote = row.name === 'claude-slot.ps1' ? ' A slot change rewrites the layout script\'s copy of the slot hash ($SlotSha, embed-launch.mjs), so raise "# claude-layout version" in plugins/self-switch/slot/claude-layout.ps1 too, and update its row.' : ''
+    if (version === undefined || version <= row.version) {
+      assert.fail(`${row.name} changed (its SHA-256 is now ${sha}) without a higher version line: change "# ${base} version ${row.version}" to "${raise}" in plugins/self-switch/slot/${row.name}, then update its row in RELEASED here to version ${row.version + 1} and sha256 ${sha}.${slotNote}`)
+    }
+    assert.fail(`${row.name} changed (its SHA-256 is now ${sha}) and its version line is ${version}: update its row in RELEASED here to version ${version} and sha256 ${sha}.${slotNote}`)
+  }
+})
 
 /** A scratch state folder, and what is left in it: its file names. */
 function scratch() {
   const state = mkdtempSync(join(tmpdir(), 'place-script-'))
   return { state, names: () => readdirSync(state).sort() }
 }
+
+/** One placement of `text` (the shipped runner by default) into `state`: the script's whole output. */
+function runPlacement(state, text = TEXT) {
+  const script = place.placementScript({ state, name: SLOT, prefix: '# claude-slot version ', version: 1, pin: PIN, base64: machine.asciiBase64(text) }, machine.psQuote)
+  const call = machine.powershellCall(POWERSHELL, script)
+  const run = spawnSync(call.argv[0], call.argv.slice(1), { input: call.stdin, encoding: 'utf8', timeout: 120_000, windowsHide: true })
+  return run.stdout ?? ''
+}
+
+/** The first line of a placement's output. */
+const place1 = (state, text = TEXT) => place.placementOutcome(runPlacement(state, text))
+
+/** A junction at `link` to `target` (a directory): no administrator needed. */
+const junction = (link, target) => execFileSync('cmd', ['/c', 'mklink', '/J', link, target], { windowsHide: true })
 
 test('the first placement: the shipped runner is written at the pin, no temporary file is left, and placed.log has one line', { skip: !isWindows && 'Windows only' }, () => {
   const { state, names } = scratch()
@@ -109,15 +145,39 @@ test('a copy at the same version with other bytes is edited or broken: replaced,
   }
 })
 
+test('a copy at a lower version is replaced, and its bytes are kept as .bak', { skip: !isWindows && 'Windows only' }, () => {
+  const { state, names } = scratch()
+  try {
+    const lower = TEXT.replace('# claude-slot version 1', '# claude-slot version 0')
+    writeFileSync(join(state, SLOT), lower)
+    assert.equal(place1(state), `placed ${sha256(Buffer.from(lower))} ${PIN}`)
+    assert.equal(readFileSync(join(state, SLOT), 'utf8'), TEXT)
+    assert.equal(names().filter(name => name.includes('.bak-')).length, 1)
+  } finally {
+    rmSync(state, { recursive: true, force: true })
+  }
+})
+
+test('a temporary copy whose bytes are not the pin is refused before the rename: failed, the target untouched, no temporary file left', { skip: !isWindows && 'Windows only' }, () => {
+  const { state, names } = scratch()
+  try {
+    const older = 'an older slot runner\n'
+    writeFileSync(join(state, SLOT), older)
+    assert.equal(place1(state, 'other text\n'), 'failed: the new copy on disk does not have the SHA-256 it pins')
+    assert.equal(readFileSync(join(state, SLOT), 'utf8'), older)
+    assert.deepEqual(names().filter(name => name.endsWith('.tmp')), [])
+  } finally {
+    rmSync(state, { recursive: true, force: true })
+  }
+})
+
 test('a junction at the target is refused: nothing is written, no temporary file, no log line', { skip: !isWindows && 'Windows only' }, () => {
   const { state, names } = scratch()
   const elsewhere = mkdtempSync(join(tmpdir(), 'place-target-'))
   try {
-    execFileSync('cmd', ['/c', 'mklink', '/J', join(state, SLOT), elsewhere], { windowsHide: true })
-    const outcome = place1(state)
-    assert.match(outcome, /^failed: .*symbolic link or junction$/)
+    junction(join(state, SLOT), elsewhere)
+    assert.match(place1(state), /^failed: .*symbolic link or junction$/)
     assert.deepEqual(names(), [SLOT])
-    assert.equal(existsSync(join(elsewhere)), true)
     assert.deepEqual(readdirSync(elsewhere), [])
   } finally {
     rmSync(state, { recursive: true, force: true })
@@ -125,14 +185,83 @@ test('a junction at the target is refused: nothing is written, no temporary file
   }
 })
 
-test('a failed rename places nothing: the copy there is as it was, no temporary file is left, and no log line', { skip: !isWindows && 'Windows only' }, () => {
+test('a junction at the state folder is refused: nothing is written in the folder it points to', { skip: !isWindows && 'Windows only' }, () => {
+  const base = mkdtempSync(join(tmpdir(), 'place-base-'))
+  const elsewhere = mkdtempSync(join(tmpdir(), 'place-folder-'))
+  const state = join(base, 'state')
+  try {
+    junction(state, elsewhere)
+    assert.match(place1(state), /^failed: .*symbolic link or junction$/)
+    assert.deepEqual(readdirSync(elsewhere), [])
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+    rmSync(elsewhere, { recursive: true, force: true })
+  }
+})
+
+test('a junction at placed.log is refused before any write: the target is not written', { skip: !isWindows && 'Windows only' }, () => {
+  const { state } = scratch()
+  const elsewhere = mkdtempSync(join(tmpdir(), 'place-log-'))
+  try {
+    junction(join(state, 'placed.log'), elsewhere)
+    assert.match(place1(state), /^failed: .*symbolic link or junction$/)
+    assert.equal(existsSync(join(state, SLOT)), false)
+    assert.deepEqual(readdirSync(elsewhere), [])
+  } finally {
+    rmSync(state, { recursive: true, force: true })
+    rmSync(elsewhere, { recursive: true, force: true })
+  }
+})
+
+test('a junction at the .bak name is refused: the copy it would keep is not written, and the copy there is as it was', { skip: !isWindows && 'Windows only' }, () => {
+  const { state, names } = scratch()
+  const elsewhere = mkdtempSync(join(tmpdir(), 'place-bak-'))
+  try {
+    const older = 'an older slot runner\n'
+    const bak = `${SLOT}.bak-${sha256(Buffer.from(older)).slice(0, 8)}`
+    writeFileSync(join(state, SLOT), older)
+    junction(join(state, bak), elsewhere)
+    assert.match(place1(state), /^failed: .*symbolic link or junction$/)
+    assert.equal(readFileSync(join(state, SLOT), 'utf8'), older)
+    assert.deepEqual(readdirSync(elsewhere), [])
+    assert.deepEqual(names().filter(name => name.endsWith('.tmp')), [])
+  } finally {
+    rmSync(state, { recursive: true, force: true })
+    rmSync(elsewhere, { recursive: true, force: true })
+  }
+})
+
+test('a failed placed.log append does not turn a good placement into a failure: placed, with a warning line', { skip: !isWindows && 'Windows only' }, () => {
+  const { state } = scratch()
+  try {
+    mkdirSync(join(state, 'placed.log'))
+    const output = runPlacement(state).split(/\r?\n/)
+    assert.match(output[0], /^placed none [0-9a-f]{64}$/)
+    assert.ok(output.some(line => line.startsWith('warning: placed.log was not appended')))
+    assert.equal(readFileSync(join(state, SLOT), 'utf8'), TEXT)
+  } finally {
+    rmSync(state, { recursive: true, force: true })
+  }
+})
+
+test('a state folder that does not exist yet is created by the first placement, and the second finds the pin and writes nothing',{ skip: !isWindows && 'Windows only' }, () => {
+  const base = mkdtempSync(join(tmpdir(), 'place-new-'))
+  const state = join(base, 'not-yet')
+  try {
+    assert.match(place1(state), /^placed none /)
+    assert.equal(place1(state), 'same')
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('a read-only copy whose rename fails places nothing: the copy is as it was, no temporary file, no log line', { skip: !isWindows && 'Windows only' }, () => {
   const { state, names } = scratch()
   try {
     const older = 'an older slot runner\n'
     writeFileSync(join(state, SLOT), older)
     chmodSync(join(state, SLOT), 0o444)
-    const outcome = place1(state)
-    assert.match(outcome, /^failed: /)
+    assert.match(place1(state), /^failed: /)
     assert.equal(readFileSync(join(state, SLOT), 'utf8'), older)
     assert.deepEqual(names().filter(name => name.endsWith('.tmp')), [])
     assert.deepEqual(names().filter(name => !name.includes('.bak-')), [SLOT])

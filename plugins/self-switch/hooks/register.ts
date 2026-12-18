@@ -152,6 +152,7 @@ import {
   LAYOUT_SCRIPT_SHA256,
   SLOT_SCRIPT_SHA256,
   asciiBase64,
+  psQuote,
   AREA_NAME,
   COLORS,
   type LaunchColor,
@@ -2462,10 +2463,12 @@ async function placeScript($: EngineInterface, state: string, script: PlacedScri
       return
     }
   }
-  const call = powershellCall(powershell, placementScript({ state, name: script.name, prefix: script.prefix, version: script.version, pin: script.pin, base64: asciiBase64(script.text) }))
+  const call = powershellCall(powershell, placementScript({ state, name: script.name, prefix: script.prefix, version: script.version, pin: script.pin, base64: asciiBase64(script.text) }, psQuote))
   const run = await $.process.run(call.argv, { stdin: call.stdin, timeoutMs: PLACE_MS })
   const outcome = placementOutcome(run.stdout)
   if (outcome.startsWith('placed ')) {
+    const warning = run.stdout.split(/\r?\n/).find(line => line.startsWith('warning: '))
+    if (warning !== undefined) $.ui.log(`self-switch: ${script.name} ${warning}`)
     await tellModel($, `self-switch placed ${script.name} (${script.pin.slice(0, 12)}) in the state folder.`)
     return
   }
