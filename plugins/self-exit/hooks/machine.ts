@@ -388,10 +388,18 @@ export const OWNER_HASH = /^[0-9a-f]{10}$/
 /** The most owner hashes the list holds. */
 export const SKIP_OWNERS_MAX = 20
 
-/** The setting's value as the list in force: at most SKIP_OWNERS_MAX owner hashes; anything else (not a list, too long, any entry not a hash) is an empty list. Pure. */
+/** The list's wildcard entry: every account. The scripts skip the prompt for any pair of accounts while the list holds it. */
+export const EVERY_ACCOUNT = '*'
+
+/**
+ * The setting's value as the list in force: at most SKIP_OWNERS_MAX entries, each an owner hash or EVERY_ACCOUNT; anything else
+ * (not a list, too long, any other entry) is an empty list. A list holding EVERY_ACCOUNT is that one entry, whatever else it holds. Pure.
+ */
 export function skipOwnersOf(value: unknown): readonly string[] {
   if (!Array.isArray(value) || value.length > SKIP_OWNERS_MAX) return []
-  return value.every(entry => typeof entry === 'string' && OWNER_HASH.test(entry)) ? [...new Set(value as string[])] : []
+  if (!value.every(entry => typeof entry === 'string' && (entry === EVERY_ACCOUNT || OWNER_HASH.test(entry)))) return []
+  const owners = [...new Set(value as string[])]
+  return owners.includes(EVERY_ACCOUNT) ? [EVERY_ACCOUNT] : owners
 }
 
 /** skip-owners.json's text for `owners` (skipOwnersOf's answer): one line of JSON. Throws on a list skipOwnersOf would empty. */
@@ -1871,14 +1879,14 @@ export const WT_MIN = { names: '1.8', pos: '1.17', stamps: '1.19' } as const
  * starts claude. A window runs it only from launchScriptPath, with this hash, checked by .NET just
  * before it runs. scripts/embed-launch.mjs writes it.
  */
-export const LAUNCH_SCRIPT_SHA256 = 'cd264135f313b12c2dba7b659484e603d71a07889389a8be41a924ecd7c4c2b9'
+export const LAUNCH_SCRIPT_SHA256 = '90e1d6b8f1e4c0ac1fc78fd9d3f4120f961629466e790066122576d492d4101e'
 
 /**
  * claude-launch.ps1's version, its `# claude-launch version <n>` line: one more with every change to the
  * script. The copy kept for use by hand (launchHandPath) is replaced only by a higher one, so plugins of
  * two versions never trade it back and forth. scripts/embed-launch.mjs writes it from the script.
  */
-export const LAUNCH_SCRIPT_VERSION = 16
+export const LAUNCH_SCRIPT_VERSION = 17
 
 /**
  * Where a launch puts claude-launch.ps1 and a window runs it from: beside the slot runner, named by the
@@ -1904,7 +1912,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# claude-launch.ps1: starts Claude Code as a top-level session. The one script in",
   "# claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the",
   "# coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.",
-  "# claude-launch version 16",
+  "# claude-launch version 17",
   "#",
   "# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody",
   "# copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\\claude-self-tools,",
@@ -2066,7 +2074,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "$Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'",
   "$AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'",
   "# The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.",
-  "$WrapperSha256 = '10dc2c6c41c13d5b65e63f1565081e49952d82220950947b3255a121267bedc2'",
+  "$WrapperSha256 = 'b5ccd16a0d208749cdb623babedc5693ec9cd9afdb8eefb2b3d3ac22d86c616c'",
   "",
   "function Stop-Launch($why) {",
   "  Write-Host ('claude-launch: ' + $why + ' Nothing was started.')",
@@ -2164,7 +2172,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# machine code, line for line. The conversation's first session-owner row (in its first 2000 lines) against the login in",
   "# .claude.json (CLAUDE_CONFIG_DIR's, else the profile's) and the pairs remembered there (approvedAccountMoves), each read",
   "# by a pattern, never the whole file parsed; and, when the prompt would show, only if the conversation's account and the",
-  "# login's both hash (SHA-256, first 10 hex digits) to entries of skip-owners.json, the person's own list. Anything it can't",
+  "# login's both hash (SHA-256, first 10 hex digits) to entries of skip-owners.json, the person's own list, or the list holds `*` (every account). Anything it can't",
   "# read, and an empty list, is $false: no skip.",
   "function Test-AccountPrompt($id, $folder, $config) {",
   "  try {",
@@ -2188,10 +2196,10 @@ export const LAUNCH_SCRIPT_TEXT = [
   "    $doc = $null",
   "    try { $doc = [IO.File]::ReadAllText((Join-Path $env:LOCALAPPDATA 'claude-self-tools\\skip-owners.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $false }",
   "    $listed = @($doc.owners)",
-  "    if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^[0-9a-f]{10}\\z' }).Count -gt 0) { return $false }",
+  "    if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^([0-9a-f]{10}|\\*)\\z' }).Count -gt 0) { return $false }",
   "    $hasher = [Security.Cryptography.SHA256]::Create()",
   "    try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }",
-  "    return ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1])",
+  "    return ($listed -ccontains '*' -or ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1]))",
   "  } catch { return $false }",
   "}",
   "",
@@ -2691,7 +2699,7 @@ export const LAUNCH_SCRIPT_TEXT = [
  * inside its own pinned text, and checks the copy's bytes against it before it defines the function from
  * those bytes. scripts/embed-launch.mjs writes both.
  */
-export const WRAPPER_SCRIPT_SHA256 = '10dc2c6c41c13d5b65e63f1565081e49952d82220950947b3255a121267bedc2'
+export const WRAPPER_SCRIPT_SHA256 = 'b5ccd16a0d208749cdb623babedc5693ec9cd9afdb8eefb2b3d3ac22d86c616c'
 
 /**
  * Where a launch puts the claude wrapper's copy, and claude-launch.ps1 -Wrapper loads it from: beside the
@@ -2910,10 +2918,10 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      $doc = $null",
   "      try { $doc = [IO.File]::ReadAllText((Join-Path $env:LOCALAPPDATA 'claude-self-tools\\skip-owners.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $false }",
   "      $listed = @($doc.owners)",
-  "      if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^[0-9a-f]{10}\\z' }).Count -gt 0) { return $false }",
+  "      if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^([0-9a-f]{10}|\\*)\\z' }).Count -gt 0) { return $false }",
   "      $hasher = [Security.Cryptography.SHA256]::Create()",
   "      try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }",
-  "      return ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1])",
+  "      return ($listed -ccontains '*' -or ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1]))",
   "    } catch { return $false }",
   "  }",
   "",
@@ -3372,8 +3380,8 @@ export const ACCOUNT_SKIP_VAR = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'
  * `login:<account>:<org>>login:<account>:<org>` (read on 2.1.352). Each is found by a pattern: the file is never parsed
  * whole (Windows PowerShell's ConvertFrom-Json refuses two keys that differ only in case, which a projects map can hold).
  * The list is skip-owners.json (skipOwnersPath, from the `skipAccountPromptOwners` setting): the conversation's account and
- * the login's account must each hash (SHA-256, the first 10 hex digits: OWNER_HASH) to an entry of it; a file that is not
- * `{ "v": 1, "owners": [1 to 20 owner hashes] }` is an empty list. Anything it can't read, and an empty list, answers $false:
+ * the login's account must each hash (SHA-256, the first 10 hex digits: OWNER_HASH) to an entry of it, or the list holds `*`
+ * (EVERY_ACCOUNT), which skips for any pair; a file that is not `{ "v": 1, "owners": [1 to 20 owner hashes or "*"] }` is an empty list. Anything it can't read, and an empty list, answers $false:
  * no skip, and the prompt shows. No account id is shown or kept: only its hash is compared.
  */
 export const ACCOUNT_CHECK = [
@@ -3399,10 +3407,10 @@ export const ACCOUNT_CHECK = [
   '    $doc = $null',
   "    try { $doc = [IO.File]::ReadAllText((Join-Path $env:LOCALAPPDATA 'claude-self-tools\\skip-owners.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $false }",
   '    $listed = @($doc.owners)',
-  `    if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^[0-9a-f]{10}\\z' }).Count -gt 0) { return $false }`,
+  `    if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^([0-9a-f]{10}|\\*)\\z' }).Count -gt 0) { return $false }`,
   '    $hasher = [Security.Cryptography.SHA256]::Create()',
   "    try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }",
-  '    return ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1])',
+  "    return ($listed -ccontains '*' -or ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1]))",
   '  } catch { return $false }',
   '}',
 ] as const

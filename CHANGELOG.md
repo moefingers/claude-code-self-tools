@@ -2,6 +2,10 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-18: `*` in skipAccountPromptOwners means every account: self-switch 0.7.5, claude-launch.ps1 version 17
+
+- **`*` is every account.** An entry `*` in the list skips Claude Code's account prompt for any pair of accounts, the login's and the conversation's, when the prompt would show. A list holding `*` is that entry alone; a blank list is still none. `skipOwnersOf` keeps the list strict otherwise. The check is `ACCOUNT_CHECK` in the machine code, `claude-launch.ps1` (version 17) and the claude wrapper, line for line; their pins moved with it.
+
 ## 2026-12-18: self-switch places claude-slot.ps1 and claude-layout.ps1 in the state folder at each start: self-switch 0.7.4
 
 - **Placed, not copied.** At each start on Windows, self-switch writes `claude-slot.ps1` and `claude-layout.ps1` into `%LOCALAPPDATA%\claude-self-tools` from the copies it ships, when the copy there isn't the pinned hash. A copy there with another hash is kept as `<name>.bak-<first 8 hex>`, then replaced by a rename of a temporary file. A shipped copy that isn't its pin, or a target or state folder that is a link, is refused and said to the session. Each placement appends one line to `placed.log` in that folder. The copy-by-hand step is gone from the README.

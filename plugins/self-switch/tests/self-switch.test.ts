@@ -4049,6 +4049,16 @@ describe('skipAccountPromptOwners: the person\'s own list, kept for the launch s
     expect(() => skipOwnersText(['nope'])).toThrow(/not a list of owner hashes/)
   })
 
+  test('`*` is every account: a list holding it is that entry alone, whatever else it holds; a blank list is none', () => {
+    expect(skipOwnersOf(['*'])).toEqual(['*'])
+    expect(skipOwnersOf([A, '*'])).toEqual(['*'])
+    expect(skipOwnersOf(['*', '*', A])).toEqual(['*'])
+    expect(skipOwnersOf(['**'])).toEqual([])
+    expect(skipOwnersOf([A, ' *'])).toEqual([])
+    expect(skipOwnersOf([])).toEqual([])
+    expect(skipOwnersText(['*'])).toBe('{"v":1,"owners":["*"]}\n')
+  })
+
   test('an empty or missing setting writes nothing, and the prompt shows (no list, no skip)', async ($, on) => {
     const { writes } = engine(on)
     await $.session.start(start)
