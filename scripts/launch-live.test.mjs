@@ -38,7 +38,8 @@ before(() => {
 })
 
 after(() => {
-  if (work !== undefined) rmSync(work, { recursive: true, force: true })
+  // A process still closing its window can hold a file for a moment on Windows (EPERM): retried, and a failure still throws.
+  if (work !== undefined) rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 })
 })
 
 /**
@@ -1200,7 +1201,7 @@ describe('the launch shell order and Group Policy: read for the shell the window
     const now = Date.now()
     writeConversation(dirs, dirs.folder, id, { at: now - 120_000 })
     writeConversation(dirs, dirs.folder, randomUUID(), { at: now - 60_000, from: id })
-    const launched = await launchWindow(dirs, id, {}, windowsOnly({}), { waitForExit: undefined })
+    const launched = await launchWindow(dirs, id, {}, windowsOnly({}), { waitForExit: undefined, checks: { live: true, floor: true, input: true } })
     assert.equal(launched.answer.launched?.transport, 'window', launched.ran.stdout + launched.ran.stderr)
     assert.equal(launched.window.file.toLowerCase(), WINDOWS_POWERSHELL.toLowerCase())
     assert.equal(launched.answer.host, undefined)
@@ -1211,7 +1212,7 @@ describe('the launch shell order and Group Policy: read for the shell the window
     orderFile(dirs, ['cmd', 'powershell'])
     const id = randomUUID()
     writeConversation(dirs, dirs.folder, id, { at: Date.now() - 120_000 })
-    const launched = await launchWindow(dirs, id, {}, windowsOnly({}), { waitForExit: undefined })
+    const launched = await launchWindow(dirs, id, {}, windowsOnly({}), { waitForExit: undefined, checks: { live: true, floor: true, input: true } })
     assertCmdWindow(launched, dirs, 'no newer copy')
   })
 

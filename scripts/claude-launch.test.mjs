@@ -998,6 +998,36 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           assert.equal(readFileSync(join(claims, `${b}.lock`), 'utf8'), claim, "the copy has the asked conversation's claim, over the stale lock")
           assert.equal(existsSync(join(claims, `${a}.lock`)), false, 'and the asked one holds none')
         }
+        // L-a, running: an old copy lock (16 minutes) whose creator, or whose holder, is a process that is running is not taken over:
+        // the launch stops as for a held copy (exit 2, nothing started, the lock left as it was). A Test-Creator that always answers
+        // "not running" would take it over, so this case fails then.
+        for (const who of ['creator', 'holder']) {
+          const dirs = lab()
+          const [a, b] = [randomUUID(), randomUUID()]
+          transcript(dirs, a, { owner: OA, at: T0 })
+          transcript(dirs, b, { owner: OB, from: a, at: T0 + 60_000 })
+          const claims = join(stateOf(dirs), 'claims')
+          mkdirSync(claims, { recursive: true })
+          const live = await holder({ stub, work, env: envOf(dirs) })
+          try {
+            const lock = JSON.stringify({
+              v: 1,
+              by: `launch:${randomUUID()}`,
+              ...(who === 'creator' ? { pid: live.pid, created: live.created } : { pid: 4, created: '1', holder: { pid: live.pid, created: live.created } }),
+              at: Date.now() - 16 * 60_000,
+              transport: 'window',
+            })
+            writeFileSync(join(claims, `${b}.lock`), lock)
+            const result = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+            assert.equal(result.code, 2, `${who}: ${result.stdout}`)
+            assert.deepEqual(result.runs, [], `${who}: ${result.stdout}`)
+            assert.match(result.stdout, new RegExp(`claude-launch: conversation ${b}, the newer account copy of ${a}, is claimed by another launch.*Nothing was started\\.`))
+            assert.equal(readFileSync(join(claims, `${b}.lock`), 'utf8'), lock, `${who}: the old copy lock is left as it was`)
+            assert.ok(there(dirs, `${a}.jsonl`) && !there(dirs, `${a}-old.jsonl`), `${who}: nothing is renamed`)
+          } finally {
+            live.stop()
+          }
+        }
         // L2: a folder that can't be renamed is said, and logged with "dir":false; the transcript is renamed all the same.
         {
           const dirs = lab()
@@ -1044,6 +1074,9 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           const cache = JSON.parse(readFileSync(file, 'utf8'))
           cache.e[b] = { ...cache.e[b], s: 'false', d: wrong }
           writeFileSync(file, JSON.stringify(cache))
+          // The first run renamed a's transcript to a-old.jsonl; put a's own transcript back, so this run resolves from a as it is
+          // (with it gone, renamed.jsonl's follow starts at b, and b's direct source is never read).
+          transcript(dirs, a, { owner: OA, at: T0 })
           // The run list is the stub's log, which holds every run of this lab: clear it so this run's list is its own claude alone.
           rmSync(join(dirs.root, 'log.jsonl'), { force: true })
           const result = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])

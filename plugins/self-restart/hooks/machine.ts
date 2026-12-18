@@ -697,14 +697,14 @@ export const WT_MIN = { names: '1.8', pos: '1.17', stamps: '1.19' } as const
  * starts claude. A window runs it only from launchScriptPath, with this hash, checked by .NET just
  * before it runs. scripts/embed-launch.mjs writes it.
  */
-export const LAUNCH_SCRIPT_SHA256 = '3c83101ebddc1a753ad48c021b15c7b871b84751257c4abca915c83f1d5a723d'
+export const LAUNCH_SCRIPT_SHA256 = 'cd264135f313b12c2dba7b659484e603d71a07889389a8be41a924ecd7c4c2b9'
 
 /**
  * claude-launch.ps1's version, its `# claude-launch version <n>` line: one more with every change to the
  * script. The copy kept for use by hand (launchHandPath) is replaced only by a higher one, so plugins of
  * two versions never trade it back and forth. scripts/embed-launch.mjs writes it from the script.
  */
-export const LAUNCH_SCRIPT_VERSION = 15
+export const LAUNCH_SCRIPT_VERSION = 16
 
 /**
  * Where a launch puts claude-launch.ps1 and a window runs it from: beside the slot runner, named by the
@@ -730,7 +730,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# claude-launch.ps1: starts Claude Code as a top-level session. The one script in",
   "# claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the",
   "# coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.",
-  "# claude-launch version 15",
+  "# claude-launch version 16",
   "#",
   "# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody",
   "# copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\\claude-self-tools,",
@@ -892,7 +892,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "$Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'",
   "$AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'",
   "# The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.",
-  "$WrapperSha256 = 'c70a49de86d18c6bf7cc5d08f163aeef452a71f31c9c671328aa06bd1ba0c446'",
+  "$WrapperSha256 = '10dc2c6c41c13d5b65e63f1565081e49952d82220950947b3255a121267bedc2'",
   "",
   "function Stop-Launch($why) {",
   "  Write-Host ('claude-launch: ' + $why + ' Nothing was started.')",
@@ -1047,7 +1047,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "    $seen = @{}; $seen[$id] = $true",
   "    for ($hop = 0; $hop -lt 8 -and $null -ne $state -and -not $files.ContainsKey($id); $hop++) {",
   "      $next = $null",
-  "      try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r -is [Management.Automation.PSCustomObject] -and $line.TrimStart().StartsWith('{') -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
+  "      try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r -is [Management.Automation.PSCustomObject] -and $line -cmatch '^\\s*\\{' -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
   "      if ($null -eq $next -or $seen.ContainsKey($next)) { break }",
   "      $seen[$next] = $true",
   "      $id = $next",
@@ -1148,7 +1148,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "  $over = $false",
   "  try {",
   "    function Test-Creator($pidValue, $createdValue) {",
-  "      $creator = Get-CimInstance -ClassName Win32_Process -Filter \"ProcessId = $([long]$pidValue)\" -ErrorAction SilentlyContinue",
+  "      $creator = Get-CimInstance -ClassName Win32_Process -Filter \"ProcessId = $([long]$pidValue)\" -ErrorAction Stop",
   "      return ($null -ne $creator -and $null -ne $creator.CreationDate -and [math]::Abs([long]$creator.CreationDate.ToFileTimeUtc() - [long]\"$createdValue\") -le 10000)",
   "    }",
   "    $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $true, 4096, $true)",
@@ -1517,7 +1517,7 @@ export const LAUNCH_SCRIPT_TEXT = [
  * inside its own pinned text, and checks the copy's bytes against it before it defines the function from
  * those bytes. scripts/embed-launch.mjs writes both.
  */
-export const WRAPPER_SCRIPT_SHA256 = 'c70a49de86d18c6bf7cc5d08f163aeef452a71f31c9c671328aa06bd1ba0c446'
+export const WRAPPER_SCRIPT_SHA256 = '10dc2c6c41c13d5b65e63f1565081e49952d82220950947b3255a121267bedc2'
 
 /**
  * Where a launch puts the claude wrapper's copy, and claude-launch.ps1 -Wrapper loads it from: beside the
@@ -1769,7 +1769,7 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      $seen = @{}; $seen[$id] = $true",
   "      for ($hop = 0; $hop -lt 8 -and $null -ne $state -and -not $files.ContainsKey($id); $hop++) {",
   "        $next = $null",
-  "        try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
+  "        try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r -is [Management.Automation.PSCustomObject] -and $line -cmatch '^\\s*\\{' -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
   "        if ($null -eq $next -or $seen.ContainsKey($next)) { break }",
   "        $seen[$next] = $true",
   "        $id = $next",
@@ -1870,7 +1870,7 @@ export const WRAPPER_SCRIPT_TEXT = [
   "    $over = $false",
   "    try {",
   "      function Test-Creator($pidValue, $createdValue) {",
-  "        $creator = Get-CimInstance -ClassName Win32_Process -Filter \"ProcessId = $([long]$pidValue)\" -ErrorAction SilentlyContinue",
+  "        $creator = Get-CimInstance -ClassName Win32_Process -Filter \"ProcessId = $([long]$pidValue)\" -ErrorAction Stop",
   "        return ($null -ne $creator -and $null -ne $creator.CreationDate -and [math]::Abs([long]$creator.CreationDate.ToFileTimeUtc() - [long]\"$createdValue\") -le 10000)",
   "      }",
   "      $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $true, 4096, $true)",
@@ -2267,7 +2267,7 @@ export const ACCOUNT_COPY_RESOLVE = [
   "    $seen = @{}; $seen[$id] = $true",
   "    for ($hop = 0; $hop -lt 8 -and $null -ne $state -and -not $files.ContainsKey($id); $hop++) {",
   "      $next = $null",
-  "      try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r -is [Management.Automation.PSCustomObject] -and $line.TrimStart().StartsWith('{') -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
+  "      try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r -is [Management.Automation.PSCustomObject] -and $line -cmatch '^\s*\{' -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
   "      if ($null -eq $next -or $seen.ContainsKey($next)) { break }",
   "      $seen[$next] = $true",
   "      $id = $next",
@@ -2417,7 +2417,7 @@ export const MOVE_REDIRECT = [
   String.raw`  $over = $false`,
   String.raw`  try {`,
   String.raw`    function Test-Creator($pidValue, $createdValue) {`,
-  String.raw`      $creator = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $([long]$pidValue)" -ErrorAction SilentlyContinue`,
+  String.raw`      $creator = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $([long]$pidValue)" -ErrorAction Stop`,
   String.raw`      return ($null -ne $creator -and $null -ne $creator.CreationDate -and [math]::Abs([long]$creator.CreationDate.ToFileTimeUtc() - [long]"$createdValue") -le ${PROC_START_TOLERANCE})`,
   String.raw`    }`,
   String.raw`    $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $true, 4096, $true)`,

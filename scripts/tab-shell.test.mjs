@@ -100,7 +100,8 @@ describe("the interpreter rule, and a tab's line built from its choice", { skip:
       ['PowerShell 7 there, under a Program Files folder not of the standard shape (the shape check kept)', 'seven', {}, true, '5.1'],
     ]
     const got = rows.map(([name, folder, hives, shape]) => {
-      const script = [...machine.READ_GROUP_POLICY, `$windowShell = ${lit(WINDOWS_POWERSHELL)}`, ...machine.WINDOW_SHELL_RULE, ...machine.wtTabLines(parts), '"SHELL=" + $windowShell', '"LINE=" + $wtLine'].join('\r\n')
+      // The tab line is built only where a shell was chosen, as the launch script builds it (after its refusal).
+      const script = [...machine.READ_GROUP_POLICY, `$windowShell = ${lit(WINDOWS_POWERSHELL)}`, ...machine.WINDOW_SHELL_RULE, 'if ($null -ne $windowShell) {', ...machine.wtTabLines(parts), '}', '"SHELL=" + $windowShell', '"LINE=" + $wtLine'].join('\r\n')
       const out = ps(stoodIn(script, pf[folder], hives, shape))
       const shell = said(out, 'SHELL')
       assert.notEqual(shell, undefined, `${name}: no SHELL= line in the output:\n${out}`)

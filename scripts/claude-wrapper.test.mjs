@@ -848,6 +848,39 @@ describe('the claude wrapper, in each PowerShell', { skip: !isWindows && 'Window
         leftAsItWas(check, dirs, result)
         assert.deepEqual(found, [])
       })
+      // L-a, running: an old copy lock (16 minutes) whose creator, or whose holder, is running is not taken over; the refusal is
+      // recorded as the ticket not used, as for a held copy. This test's own process (Node's pid, running for the whole test) is the
+      // running one, its creation time read by PowerShell. A Test-Creator that always answers "not running" would take the lock over.
+      for (const who of ['creator', 'holder']) {
+        test(`a ticket resuming a copy whose old claim lock has a running ${who}: the lock is not taken over, and the refusal is recorded`, async () => {
+          const dirs = lab()
+          const copy = randomUUID()
+          const now = Date.now()
+          conversationOf(dirs, dirs.id, { owner: OWNER_A, at: now - 120_000 })
+          conversationOf(dirs, copy, { owner: OWNER_B, from: dirs.id, at: now - 60_000 })
+          const state = join(dirs.local, 'claude-self-tools')
+          const own = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${process.pid}).StartTime.ToFileTimeUtc()`], { encoding: 'utf8', windowsHide: true, timeout: 60_000 })
+          assert.equal(own.status, 0, own.stderr)
+          const created = own.stdout.trim()
+          const held = JSON.stringify({
+            v: 1,
+            by: `launch:${randomUUID()}`,
+            ...(who === 'creator' ? { pid: process.pid, created } : { pid: 4, created: '1', holder: { pid: process.pid, created } }),
+            at: now - 16 * 60_000,
+            transport: 'pane',
+          })
+          writeFileSync(join(state, 'claims', `${copy}.lock`), held)
+          const result = await run(shell, dirs, { plan: { 1: ticketFor(dirs) } })
+          const { found, check } = problems()
+          check(result.runs.length === 1, `only the user's run: nothing resumed (${result.runs.length})`)
+          check(result.stdout.split(/\r?\n/).some(line => line.includes(`the newer account copy of ${dirs.id}, is claimed by another launch`) && line.includes('was not used:')), `one line says it (${result.stdout.slice(0, 600)})`)
+          check(result.after?.unused === true && result.after?.unusedBy === dirs.by && result.after?.unusedResume === dirs.id, `the refusal is recorded for the window (${JSON.stringify(result.after)})`)
+          check(readFileSync(join(state, 'claims', `${copy}.lock`), 'utf8') === held, 'the copy\'s old lock is left as it was')
+          check(existsSync(join(dirs.config, 'projects', machine.projectName(dirs.work), `${dirs.id}.jsonl`)), 'nothing is renamed')
+          leftAsItWas(check, dirs, result)
+          assert.deepEqual(found, [])
+        })
+      }
       // L-b: the window's own redirect value (set before the wrapper runs) is the value after a ticket that moved the claim to its copy.
       test("a ticket resuming a copy leaves the redirect global as the window set it: the copy's value does not carry past the ticket", async () => {
         const dirs = lab()
