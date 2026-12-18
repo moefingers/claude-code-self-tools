@@ -55,6 +55,7 @@ import {
 import { json } from "./secret-run/frames.mjs";
 import {
   MAX_HOLD_MINUTES,
+  brokerAlive,
   clearHold,
   exchange,
   holdFile,
@@ -232,7 +233,7 @@ async function runThroughHold(home, name, command, { redact = [], fingerprint } 
     return 1;
   };
   if (!record) return none();
-  if (!pidAlive(record.pid)) {
+  if (!brokerAlive(record)) {
     clearHold(home, record);
     return none();
   }

@@ -13,7 +13,7 @@ import { connect, createServer } from "node:net";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { frame, frameReader, json } from "./frames.mjs";
-import { exchange, holdFile, proof, writeHold } from "./hold.mjs";
+import { creationOf, exchange, holdFile, proof, writeHold } from "./hold.mjs";
 import {
   FAKE,
   SECRET_RUN,
@@ -108,18 +108,51 @@ async function squatter(mode) {
   return peer;
 }
 
-/** A record for stand-in pointing at a port, naming a pid. */
-function plantRecord(port, pid) {
+/**
+ * A record for stand-in pointing at a port, naming a pid and that pid's start time (created): the live
+ * pid's own by default, none when created is null. It expires in a minute unless expiresAt says.
+ */
+function plantRecord(
+  port,
+  pid,
+  {
+    created = creationOf(pid),
+    expiresAt = new Date(Date.now() + 60_000).toISOString(),
+  } = {},
+) {
   writeHold(home, {
     profile: "stand-in",
     envVar: "STAND_IN_KEY",
     pid,
+    ...(created === null ? {} : { created }),
     port,
     token: TOKEN,
     startedAt: new Date().toISOString(),
-    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    expiresAt,
   });
 }
+
+/**
+ * A child that has exited, with its pid and its start time read while it was alive: the record of a
+ * broker that is gone, whose pid may since have been given to another process.
+ */
+async function exitedChild() {
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"]);
+  const created = creationOf(child.pid);
+  const exited = new Promise((r) => child.on("exit", r));
+  child.kill();
+  await exited;
+  return { pid: child.pid, created };
+}
+
+/**
+ * This process's start time, moved a second later: Windows' FILETIME ticks (10,000,000 of them a second);
+ * elsewhere a start time that is not this process's.
+ */
+const oneSecondLater = (created) =>
+  process.platform === "win32"
+    ? String(BigInt(created) + 10_000_000n)
+    : `${created}9`;
 
 /** What the squatter was sent: challenges, and none of what a run carries. */
 function assertOnlyChallenges(bytes, count = 1) {
@@ -168,12 +201,11 @@ for (const mode of ["hangup", "bogus"]) {
 test("a record whose broker's pid is gone is cleared without connecting", async () => {
   const peer = await squatter("hangup");
   try {
-    const dead = spawn(process.execPath, ["-e", ""]);
-    await new Promise((r) => dead.on("exit", r));
-    plantRecord(peer.port, dead.pid);
+    const dead = await exitedChild();
+    plantRecord(peer.port, dead.pid, { created: dead.created });
     const status = await run(["--hold-status"]).done;
     assert.match(status.stdout, /No active holds/);
-    plantRecord(peer.port, dead.pid);
+    plantRecord(peer.port, dead.pid, { created: dead.created });
     const used = await run([
       "stand-in",
       "--use-hold",
@@ -186,6 +218,59 @@ test("a record whose broker's pid is gone is cleared without connecting", async 
     assert.equal(peer.connections(), 0, "nothing connected to that port");
     assert.equal(existsSync(holdFile(home, "stand-in")), false);
   } finally {
+    await peer.close();
+  }
+});
+
+test("a record whose pid is alive but started a second later is cleared without connecting", async () => {
+  const peer = await squatter("hangup");
+  try {
+    const created = creationOf(process.pid);
+    assert.ok(created, "this platform reads this process's start time");
+    // Another process could hold this pid now: its start time is not the record's.
+    plantRecord(peer.port, process.pid, { created: oneSecondLater(created) });
+    const used = await run([
+      "stand-in",
+      "--use-hold",
+      "--",
+      process.execPath,
+      "-e",
+      "",
+    ]).done;
+    assert.equal(used.code, 1);
+    assert.match(used.stderr, /no active hold for stand-in/);
+    assert.equal(peer.connections(), 0, "nothing connected to that port");
+    assert.equal(existsSync(holdFile(home, "stand-in")), false);
+  } finally {
+    await peer.close();
+  }
+});
+
+test("a record past its expiry is cleared without connecting, and says no hold", async () => {
+  const peer = await squatter("hangup");
+  try {
+    plantRecord(peer.port, process.pid, {
+      expiresAt: new Date(Date.now() - 1_000).toISOString(),
+    });
+    const status = await run(["--hold-status"]).done;
+    assert.match(status.stdout, /No active holds/);
+    assert.equal(peer.connections(), 0, "nothing connected to that port");
+    assert.equal(existsSync(holdFile(home, "stand-in")), false);
+  } finally {
+    await peer.close();
+  }
+});
+
+test("a record with no start time is judged by its live pid alone, as before", async () => {
+  const peer = await squatter("hangup");
+  try {
+    plantRecord(peer.port, process.pid, { created: null });
+    const status = await run(["--hold-status"]).done;
+    assert.match(status.stdout, /stand-in\s+not answering/);
+    assert.equal(peer.connections(), 1, "its live pid is enough to dial the port");
+    assert.equal(existsSync(holdFile(home, "stand-in")), true);
+  } finally {
+    rmSync(holdFile(home, "stand-in"), { force: true });
     await peer.close();
   }
 });

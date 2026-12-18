@@ -3,8 +3,8 @@
 //
 // Started by secret-run (hold.mjs → startHold), detached, with no console
 // and an IPC channel it uses only until the hold begins. Nothing it holds
-// is written down: the record in <home>/holds/ has its port, pid and
-// token. Each connection begins with the handshake (frames.mjs): the
+// is written down: the record in <home>/holds/ has its port, pid, the pid's
+// start time (created) and token. Each connection begins with the handshake (frames.mjs): the
 // broker proves it holds the token, then the caller must, before the
 // broker reads a request. A frame it can't read ends that connection. It
 // ends at expiry, on --end-hold, when its record
@@ -31,6 +31,7 @@ import {
 import {
   MAX_HOLD_MINUTES,
   clearHold,
+  creationOf,
   holdFile,
   proof,
   sameSecret,
@@ -367,6 +368,7 @@ export function beginHold({
         envVar: profile.envVar,
         fingerprint: profile.fingerprint,
         pid: process.pid,
+        created: creationOf(process.pid),
         port: server.address().port,
         token: randomBytes(32).toString("base64url"),
         startedAt: new Date(now).toISOString(),

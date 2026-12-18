@@ -180,6 +180,7 @@ test("the hold's file holds a token and no value, readable by this user alone", 
   assertNoLeak(text, FAKE, "the hold file");
   const rec = JSON.parse(text);
   assert.deepEqual(Object.keys(rec).sort(), [
+    "created",
     "envVar",
     "expiresAt",
     "fingerprint",

@@ -2,6 +2,15 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-17: a hold's broker is matched by its pid and start time, and an expired hold is cleared (#151): self-secret 0.2.6
+
+- **What ran, and what didn't.** No test suite, type check or build ran locally: the pull request's checks run the plugins' tests on Windows and Linux. What ran is at this entry's end.
+- **Why.** A hold's record named only the broker's pid. Once that broker had ended, the pid could belong to another process of the same user, and a caller then dialled the port the stale record named. No secret was sent, since the token goes only after the port proves it holds it, but the record stayed and the caller dialled a foreign port. `--hold-status` and `--end-hold` also ignored the record's expiry.
+- **The record.** A hold's record has `created`, the broker's start time, written with its pid when the hold begins (`broker.mjs`). `creationOf` reads it per platform: Windows' creation time in FILETIME ticks from `Win32_Process.CreationDate`; Linux's start time (field 22 of `/proc/<pid>/stat`); macOS's start as `ps -o lstart=` prints it. Null when it can't be read.
+- **Matched, not just alive.** `brokerAlive` is true when the pid is running and its start time matches the record's: within 10,000 ticks (1 ms) on Windows, as the machine code's `PROC_START_TOLERANCE`, exactly elsewhere. A record with no `created`, or a platform that can't read one, is judged by its pid alone. `liveHold` and `runThroughHold` use it.
+- **Expiry.** `liveHold` clears a record past its `expiresAt` and answers no hold, without connecting to its port.
+- **Tests.** `handshake.test.mjs`: the "pid is gone" case takes its pid and start time from `exitedChild()`, which reads the start time while the child lives and then kills it. New: a live pid whose start time is a second off is cleared without connecting; an expired record is cleared without connecting; a record with no start time still reaches its live pid's port. `hold.test.mjs`: the record's keys include `created`.
+
 ## 2026-12-15: the PowerShell tool's parser and short-lived shells hold no exit, restart or switch (#146): self-exit 0.2.1, self-restart 0.5.1, self-switch 0.7.1, self-check 0.2.19, self-chrome 0.5.1, self-wake 0.5.1
 
 - **What ran, and what didn't.** No test suite, type check or build ran locally: the pull request's Windows check runs the plugins' tests and `scripts/idle-shell.test.mjs`. What ran is at this entry's end.
