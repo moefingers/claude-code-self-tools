@@ -242,7 +242,7 @@ function claude {
       # Each transcript's head and direct source, kept by its length and last write in the state folder: a resume reads a big copy once.
       $cacheFile = $(if ($null -ne $state) { Join-Path $state 'resolve-cache.json' } else { $null })
       $cache = @{}
-      try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 2) { foreach ($p in $doc.e.PSObject.Properties) { $c = $p.Value; $names = @($c.PSObject.Properties.Name); if (@('n', 't', 'o', 'f', 's', 'd') | Where-Object { $names -cnotcontains $_ }) { continue }; if (($c.n -is [int] -or $c.n -is [long]) -and ($c.t -is [int] -or $c.t -is [long]) -and $c.o -is [string] -and $c.o -cmatch '^[0-9a-f]{16}\z' -and $c.f -is [bool] -and $c.s -is [bool] -and ($null -eq $c.d -or ($c.d -is [string] -and $c.d -cmatch ('^' + $uuid + '\z')))) { $cache[$p.Name] = $c } } } } catch { $cache = @{} }
+      try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 2) { foreach ($p in $doc.e.PSObject.Properties) { $c = $p.Value; $names = @($c.PSObject.Properties.Name); if (@('n', 't', 'o', 'f', 's', 'd') | Where-Object { $names -cnotcontains $_ }) { continue }; if (($c.n -is [int] -or $c.n -is [long]) -and ($c.t -is [int] -or $c.t -is [long]) -and ($null -eq $c.o -or ($c.o -is [string] -and $c.o -cmatch '^[0-9a-f]{16}\z')) -and $c.f -is [bool] -and $c.s -is [bool] -and ($null -eq $c.d -or ($c.d -is [string] -and $c.d -cmatch ('^' + $uuid + '\z')))) { $cache[$p.Name] = $c } } } } catch { $cache = @{} }
       $heads = @{}
       foreach ($fid in @($files.Keys)) {
         $stamp = $files[$fid].LastWriteTimeUtc.Ticks
@@ -391,6 +391,19 @@ function claude {
       $t = $null
       try { $t = $text | ConvertFrom-Json } catch { }
       $age = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $(if (& $isNumber $t.at) { $t.at } else { 0 })
+      # A renamed -old id reaches its copy before the ticket is judged: the hops of Resolve-AccountCopy (renamed.jsonl's last line
+      # per hop, followed up to 8 times), so the lock, the transcript check and the last look read the copy.
+      if ($t -is [Management.Automation.PSCustomObject] -and $t.resume -is [string] -and $t.resume -cmatch $uuid -and $t.dir -is [string] -and $t.dir -cmatch '^[A-Za-z]:\\' -and $t.dir -notmatch '[\x00-\x1f"''\u2018-\u201e]' -and $null -ne $state) {
+        $asked = $t.resume
+        $renamedProject = Join-Path $config ('projects\' + ($t.dir -replace '[^A-Za-z0-9]', '-'))
+        for ($hop = 0; $hop -lt 8 -and -not (Test-Path -LiteralPath (Join-Path $renamedProject ($t.resume + '.jsonl')) -PathType Leaf); $hop++) {
+          $next = $null
+          try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($t.resume + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r.from -ceq ($t.resume + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\z')) { $next = $r.resumed } } } } catch { $next = $null }
+          if ($null -eq $next) { break }
+          $t.resume = $next
+        }
+        if ($t.resume -cne $asked) { Write-Host "claude: $asked was renamed -old (an account copy supersedes it); resuming $($t.resume)." }
+      }
       # The claim lock on the conversation: a switch or restart took it, and the ticket names it.
       $lock = $null
       if ($t.resume -is [string] -and $t.resume -cmatch $uuid) { try { $lock = [IO.File]::ReadAllText((Join-Path $state "claims\$($t.resume).lock")) | ConvertFrom-Json } catch { } }

@@ -1,7 +1,7 @@
 # claude-launch.ps1: starts Claude Code as a top-level session. The one script in
 # claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the
 # coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.
-# claude-launch version 12
+# claude-launch version 13
 #
 # Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody
 # copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\claude-self-tools,
@@ -163,7 +163,7 @@ $Set = [ordered]@{ CLAUDE_CODE_FORCE_SESSION_PERSISTENCE = '1'; CLAUDE_CODE_DISA
 $Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'
 $AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'
 # The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.
-$WrapperSha256 = 'fe4cbbcc32c5b57420603089a48a21ad99f02ce432f175e33861d5c725de1ff3'
+$WrapperSha256 = '294348300e02e07d1d322c1b62c82291d9dd4ec8ee5fc819ab707ade07c3a59f'
 
 function Stop-Launch($why) {
   Write-Host ('claude-launch: ' + $why + ' Nothing was started.')
@@ -325,7 +325,7 @@ function Resolve-AccountCopy($id, $folder, $config) {
     # Each transcript's head and direct source, kept by its length and last write in the state folder: a resume reads a big copy once.
     $cacheFile = $(if ($null -ne $state) { Join-Path $state 'resolve-cache.json' } else { $null })
     $cache = @{}
-    try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 2) { foreach ($p in $doc.e.PSObject.Properties) { $c = $p.Value; $names = @($c.PSObject.Properties.Name); if (@('n', 't', 'o', 'f', 's', 'd') | Where-Object { $names -cnotcontains $_ }) { continue }; if (($c.n -is [int] -or $c.n -is [long]) -and ($c.t -is [int] -or $c.t -is [long]) -and $c.o -is [string] -and $c.o -cmatch '^[0-9a-f]{16}\z' -and $c.f -is [bool] -and $c.s -is [bool] -and ($null -eq $c.d -or ($c.d -is [string] -and $c.d -cmatch ('^' + $uuid + '\z')))) { $cache[$p.Name] = $c } } } } catch { $cache = @{} }
+    try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 2) { foreach ($p in $doc.e.PSObject.Properties) { $c = $p.Value; $names = @($c.PSObject.Properties.Name); if (@('n', 't', 'o', 'f', 's', 'd') | Where-Object { $names -cnotcontains $_ }) { continue }; if (($c.n -is [int] -or $c.n -is [long]) -and ($c.t -is [int] -or $c.t -is [long]) -and ($null -eq $c.o -or ($c.o -is [string] -and $c.o -cmatch '^[0-9a-f]{16}\z')) -and $c.f -is [bool] -and $c.s -is [bool] -and ($null -eq $c.d -or ($c.d -is [string] -and $c.d -cmatch ('^' + $uuid + '\z')))) { $cache[$p.Name] = $c } } } } catch { $cache = @{} }
     $heads = @{}
     foreach ($fid in @($files.Keys)) {
       $stamp = $files[$fid].LastWriteTimeUtc.Ticks

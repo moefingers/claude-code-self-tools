@@ -1046,6 +1046,20 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           assert.ok(!text.includes(`${OA}:${ORG}`), 'the old version\'s raw owner is gone after the run')
           assert.equal(JSON.parse(text).v, 2)
         }
+        // L-4 cache fix: a transcript with no owner row is cached with owner null, and that entry is trusted on the next run (not read again).
+        {
+          const dirs = lab()
+          const a = randomUUID()
+          transcript(dirs, a, { owner: undefined, at: T0 })
+          const file = join(stateOf(dirs), 'resolve-cache.json')
+          await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          assert.equal(JSON.parse(readFileSync(file, 'utf8')).e[a].o, null, 'an owner-less entry is kept with no owner')
+          // A read again would write the file, and its time with it; a trusted entry leaves both as they are.
+          const marked = new Date(T0 - 1_000_000)
+          utimesSync(file, marked, marked)
+          await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          assert.ok(Math.abs(statSync(file).mtimeMs - marked.getTime()) < 1000, 'the owner-less entry is trusted: the cache is not written again')
+        }
       })
 
       test('-Color <color>: the color left at colorPath for self-color, by the id; a color /color does not take, or one with no id, refuses', async () => {

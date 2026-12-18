@@ -207,6 +207,7 @@ import {
   LEFT_WRITTEN,
   leftScript,
   oneLine,
+  followRenamed,
   liveness,
   newRegistryKeys,
   parseLaunch,
@@ -1219,6 +1220,19 @@ function logNewKeys($: EngineInterface, found: Probe): void {
   }
 }
 
+/**
+ * The id `to` reaches through renamed.jsonl in the state folder (followRenamed): `to` itself when no line names it, or when
+ * the file can't be read. Read before the probe, so the probe and the claim are about the id that is resumed.
+ */
+async function followedId($: EngineInterface, state: string, to: string): Promise<string> {
+  try {
+    const text = await $.fs.read(`${state}\\renamed.jsonl`)
+    return typeof text === 'string' ? followRenamed(text, to) : to
+  } catch {
+    return to
+  }
+}
+
 /** The probe, with the claim on `to` taken in the same run; or why it gave no answer. */
 async function probe($: EngineInterface, ctx: Context, to: string): Promise<Probe | { failure: string }> {
   try {
@@ -1493,7 +1507,7 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
     // The next cancel counts on from it; nothing else depends on it.
   }
   $.ui.status(undefined)
-  const { to } = value
+  let { to } = value
   const notRun = async (said: string): Promise<void> => {
     if (armed === value) armed = undefined
     await notSwitched($, value, `Switch didn't run: ${said}.`, said)
@@ -1525,6 +1539,12 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
    * The probe, the claim it took, and the verdict on `to`: with its left record, which may waive L3 and
    * L5 (liveness, \u00a73.4); `plain` is the verdict without it, for a transport whose last look can't check it.
    */
+  // A renamed -old id reaches its account copy before the probe, so the probe, the claim and the launch are about the copy.
+  const followed = await followedId($, ctx.state, to)
+  if (followed !== to) {
+    $.ui.log(`${to} was renamed -old (an account copy supersedes it); resuming ${followed}`)
+    to = followed
+  }
   const look = async () => {
     const found = await probe($, ctx, to)
     if ('failure' in found) return found

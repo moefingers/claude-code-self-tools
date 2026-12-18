@@ -148,6 +148,8 @@ type Options = {
   wtexe?: string
   /** The tabs, by title, whose launch is refused (`live`), as a conversation open elsewhere refuses it. */
   tabRefusals?: readonly string[]
+  /** The state folder's renamed.jsonl, as written (a superseded transcript's rename lines). */
+  renamed?: string
   /**
    * The person types on and off: a launcher script that makes the input check refuses `input` for a key heard, as the
    * launch script does; one with the input check waived doesn't make it.
@@ -193,6 +195,7 @@ function engine(
     store = {},
     probe,
     probeFails,
+    renamed,
     gate,
     git = {},
     launcher = 'opens',
@@ -258,6 +261,7 @@ function engine(
   }
   /** The files the scripts wrote (a ticket, a slot's record, a left record) and the plugin wrote over, by path: what fs.read finds. */
   const files = new Map<string, string>()
+  if (renamed !== undefined) files.set(`${STATE}\\renamed.jsonl`, renamed)
   const key = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
   const held = new Map<string, unknown>(Object.entries(store))
   const releases: ReleaseAnswer[] = typeof released === 'string' ? [released] : [...released]
@@ -2509,6 +2513,23 @@ describe("S10w: a wake-up armed with self-wake holds the switch (self-wake's mar
     await switchNow($, clock)
     expect(commands).toEqual([{ command: 'resume', args: T }])
     expect(logs).toContain(`this session's id reads ${W}, but its last SessionStart named ${X} 16 seconds ago; past 15 seconds the id is trusted, so this session holds ${W} from here.`)
+  })
+
+  test('a switch to a renamed -old id (superseded by an account copy in renamed.jsonl) resumes the copy: the probe is about the copy, said in one line (L-4)', async ($, on) => {
+    const COPY = '00000000-0000-4000-a000-0000000000c1'
+    const line = `${JSON.stringify({ v: 1, at: NOW, from: `${T}.jsonl`, to: `${T}-old.jsonl`, resumed: COPY, dir: true })}\n`
+    const { commands, logs, runs, clock } = engine(on, {
+      renamed: line,
+      // The renamed id has no transcript; its copy has one, in the project the session runs in.
+      probe: machine(p => {
+        p.transcripts = p.transcripts.filter(t => t.id !== T)
+        p.transcripts.push({ id: COPY, dir: 0, project: PROJECT, mtime: NOW - 30_000 })
+      }),
+    })
+    await $.session.start(start)
+    await switchNow($, clock)
+    expect(commands).toEqual([{ command: 'resume', args: COPY }])
+    expect(logs).toContain(`${T} was renamed -old (an account copy supersedes it); resuming ${COPY}`)
   })
 
   test("no classic SessionStart reaches the plugin (a managed or Team/Enterprise guard keeps classic hooks from mods): after an in-place /clear, $.session.id() is read, and the switch goes (D-1)", async ($, on) => {

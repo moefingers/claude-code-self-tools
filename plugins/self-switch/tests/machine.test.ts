@@ -22,6 +22,7 @@ import {
   LAUNCH_ENV_SET,
   launchScriptText,
   type LaunchInput,
+  followRenamed,
   liveness,
   newRegistryKeys,
   oneLine,
@@ -1238,6 +1239,43 @@ test("R10: a script's raw error record is never shown, and its own message is", 
   expect(plainOutput(raw)).toBe('Exception calling "Move" with "2" argument(s): "Cannot create a file when that file already exists."')
   expect(plainOutput(`left 1\r\n${raw}`)).toBe('left 1 Exception calling "Move" with "2" argument(s): "Cannot create a file when that file already exists."')
   expect(plainOutput('plain words')).toBe('plain words')
+})
+
+describe('followRenamed: a renamed -old id reaches its account copy through renamed.jsonl (L-4)', () => {
+  // Made-up ids: uid(n) is the n-th lowercase uuid.
+  const uid = (n: number): string => `00000000-0000-4000-a000-${n.toString(16).padStart(12, '0')}`
+  const line = (from: string, resumed: unknown): string => `${JSON.stringify({ v: 1, at: 1, from: `${from}.jsonl`, to: `${from}-old.jsonl`, resumed, dir: true })}\n`
+
+  test('one hop, and two: the copy of a copy', () => {
+    expect(followRenamed(line(uid(1), uid(2)), uid(1))).toBe(uid(2))
+    expect(followRenamed(line(uid(1), uid(2)) + line(uid(2), uid(3)), uid(1))).toBe(uid(3))
+  })
+
+  test('the last line that names an id wins for that hop', () => {
+    expect(followRenamed(line(uid(1), uid(2)) + line(uid(1), uid(3)), uid(1))).toBe(uid(3))
+  })
+
+  test('a repeat stops the walk at the id before it', () => {
+    expect(followRenamed(line(uid(1), uid(2)) + line(uid(2), uid(1)), uid(1))).toBe(uid(2))
+    expect(followRenamed(line(uid(1), uid(1)), uid(1))).toBe(uid(1))
+  })
+
+  test('at most 8 hops: a chain of 9 lines stops at its eighth copy', () => {
+    const chain = Array.from({ length: 9 }, (_, i) => line(uid(i + 1), uid(i + 2))).join('')
+    expect(followRenamed(chain, uid(1))).toBe(uid(9))
+  })
+
+  test('a resumed that is not a lowercase uuid is ignored, as no line', () => {
+    expect(followRenamed(line(uid(1), 'NOT-A-UUID'), uid(1))).toBe(uid(1))
+    expect(followRenamed(line(uid(1), uid(2).toUpperCase()), uid(1))).toBe(uid(1))
+    expect(followRenamed(line(uid(1), 7), uid(1))).toBe(uid(1))
+  })
+
+  test('no line names the id, or the text is empty or not JSON: the id unchanged', () => {
+    expect(followRenamed(line(uid(5), uid(6)), uid(1))).toBe(uid(1))
+    expect(followRenamed('', uid(1))).toBe(uid(1))
+    expect(followRenamed(`not json ${uid(1)}.jsonl\n`, uid(1))).toBe(uid(1))
+  })
 })
 
 describe('readRemoteControl: the setting for all sessions, as /config remoteControl or remoteControlAtStartup holds it', () => {

@@ -697,14 +697,14 @@ export const WT_MIN = { names: '1.8', pos: '1.17', stamps: '1.19' } as const
  * starts claude. A window runs it only from launchScriptPath, with this hash, checked by .NET just
  * before it runs. scripts/embed-launch.mjs writes it.
  */
-export const LAUNCH_SCRIPT_SHA256 = '780ab57b3b03cf3953dec72e89099870042292c88d8ca5bba7f2ba97935fb709'
+export const LAUNCH_SCRIPT_SHA256 = '20526e6b16633ee2f2bbb6d28996be8de839c55231e0f76b290cb1618125a73c'
 
 /**
  * claude-launch.ps1's version, its `# claude-launch version <n>` line: one more with every change to the
  * script. The copy kept for use by hand (launchHandPath) is replaced only by a higher one, so plugins of
  * two versions never trade it back and forth. scripts/embed-launch.mjs writes it from the script.
  */
-export const LAUNCH_SCRIPT_VERSION = 12
+export const LAUNCH_SCRIPT_VERSION = 13
 
 /**
  * Where a launch puts claude-launch.ps1 and a window runs it from: beside the slot runner, named by the
@@ -730,7 +730,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# claude-launch.ps1: starts Claude Code as a top-level session. The one script in",
   "# claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the",
   "# coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.",
-  "# claude-launch version 12",
+  "# claude-launch version 13",
   "#",
   "# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody",
   "# copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\\claude-self-tools,",
@@ -892,7 +892,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "$Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'",
   "$AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'",
   "# The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.",
-  "$WrapperSha256 = 'fe4cbbcc32c5b57420603089a48a21ad99f02ce432f175e33861d5c725de1ff3'",
+  "$WrapperSha256 = '294348300e02e07d1d322c1b62c82291d9dd4ec8ee5fc819ab707ade07c3a59f'",
   "",
   "function Stop-Launch($why) {",
   "  Write-Host ('claude-launch: ' + $why + ' Nothing was started.')",
@@ -1054,7 +1054,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "    # Each transcript's head and direct source, kept by its length and last write in the state folder: a resume reads a big copy once.",
   "    $cacheFile = $(if ($null -ne $state) { Join-Path $state 'resolve-cache.json' } else { $null })",
   "    $cache = @{}",
-  "    try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 2) { foreach ($p in $doc.e.PSObject.Properties) { $c = $p.Value; $names = @($c.PSObject.Properties.Name); if (@('n', 't', 'o', 'f', 's', 'd') | Where-Object { $names -cnotcontains $_ }) { continue }; if (($c.n -is [int] -or $c.n -is [long]) -and ($c.t -is [int] -or $c.t -is [long]) -and $c.o -is [string] -and $c.o -cmatch '^[0-9a-f]{16}\\z' -and $c.f -is [bool] -and $c.s -is [bool] -and ($null -eq $c.d -or ($c.d -is [string] -and $c.d -cmatch ('^' + $uuid + '\\z')))) { $cache[$p.Name] = $c } } } } catch { $cache = @{} }",
+  "    try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 2) { foreach ($p in $doc.e.PSObject.Properties) { $c = $p.Value; $names = @($c.PSObject.Properties.Name); if (@('n', 't', 'o', 'f', 's', 'd') | Where-Object { $names -cnotcontains $_ }) { continue }; if (($c.n -is [int] -or $c.n -is [long]) -and ($c.t -is [int] -or $c.t -is [long]) -and ($null -eq $c.o -or ($c.o -is [string] -and $c.o -cmatch '^[0-9a-f]{16}\\z')) -and $c.f -is [bool] -and $c.s -is [bool] -and ($null -eq $c.d -or ($c.d -is [string] -and $c.d -cmatch ('^' + $uuid + '\\z')))) { $cache[$p.Name] = $c } } } } catch { $cache = @{} }",
   "    $heads = @{}",
   "    foreach ($fid in @($files.Keys)) {",
   "      $stamp = $files[$fid].LastWriteTimeUtc.Ticks",
@@ -1481,7 +1481,7 @@ export const LAUNCH_SCRIPT_TEXT = [
  * inside its own pinned text, and checks the copy's bytes against it before it defines the function from
  * those bytes. scripts/embed-launch.mjs writes both.
  */
-export const WRAPPER_SCRIPT_SHA256 = 'fe4cbbcc32c5b57420603089a48a21ad99f02ce432f175e33861d5c725de1ff3'
+export const WRAPPER_SCRIPT_SHA256 = '294348300e02e07d1d322c1b62c82291d9dd4ec8ee5fc819ab707ade07c3a59f'
 
 /**
  * Where a launch puts the claude wrapper's copy, and claude-launch.ps1 -Wrapper loads it from: beside the
@@ -1740,7 +1740,7 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      # Each transcript's head and direct source, kept by its length and last write in the state folder: a resume reads a big copy once.",
   "      $cacheFile = $(if ($null -ne $state) { Join-Path $state 'resolve-cache.json' } else { $null })",
   "      $cache = @{}",
-  "      try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 2) { foreach ($p in $doc.e.PSObject.Properties) { $c = $p.Value; $names = @($c.PSObject.Properties.Name); if (@('n', 't', 'o', 'f', 's', 'd') | Where-Object { $names -cnotcontains $_ }) { continue }; if (($c.n -is [int] -or $c.n -is [long]) -and ($c.t -is [int] -or $c.t -is [long]) -and $c.o -is [string] -and $c.o -cmatch '^[0-9a-f]{16}\\z' -and $c.f -is [bool] -and $c.s -is [bool] -and ($null -eq $c.d -or ($c.d -is [string] -and $c.d -cmatch ('^' + $uuid + '\\z')))) { $cache[$p.Name] = $c } } } } catch { $cache = @{} }",
+  "      try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 2) { foreach ($p in $doc.e.PSObject.Properties) { $c = $p.Value; $names = @($c.PSObject.Properties.Name); if (@('n', 't', 'o', 'f', 's', 'd') | Where-Object { $names -cnotcontains $_ }) { continue }; if (($c.n -is [int] -or $c.n -is [long]) -and ($c.t -is [int] -or $c.t -is [long]) -and ($null -eq $c.o -or ($c.o -is [string] -and $c.o -cmatch '^[0-9a-f]{16}\\z')) -and $c.f -is [bool] -and $c.s -is [bool] -and ($null -eq $c.d -or ($c.d -is [string] -and $c.d -cmatch ('^' + $uuid + '\\z')))) { $cache[$p.Name] = $c } } } } catch { $cache = @{} }",
   "      $heads = @{}",
   "      foreach ($fid in @($files.Keys)) {",
   "        $stamp = $files[$fid].LastWriteTimeUtc.Ticks",
@@ -1889,6 +1889,19 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      $t = $null",
   "      try { $t = $text | ConvertFrom-Json } catch { }",
   "      $age = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $(if (& $isNumber $t.at) { $t.at } else { 0 })",
+  "      # A renamed -old id reaches its copy before the ticket is judged: the hops of Resolve-AccountCopy (renamed.jsonl's last line",
+  "      # per hop, followed up to 8 times), so the lock, the transcript check and the last look read the copy.",
+  "      if ($t -is [Management.Automation.PSCustomObject] -and $t.resume -is [string] -and $t.resume -cmatch $uuid -and $t.dir -is [string] -and $t.dir -cmatch '^[A-Za-z]:\\\\' -and $t.dir -notmatch '[\\x00-\\x1f\"''\\u2018-\\u201e]' -and $null -ne $state) {",
+  "        $asked = $t.resume",
+  "        $renamedProject = Join-Path $config ('projects\\' + ($t.dir -replace '[^A-Za-z0-9]', '-'))",
+  "        for ($hop = 0; $hop -lt 8 -and -not (Test-Path -LiteralPath (Join-Path $renamedProject ($t.resume + '.jsonl')) -PathType Leaf); $hop++) {",
+  "          $next = $null",
+  "          try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($t.resume + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r.from -ceq ($t.resume + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
+  "          if ($null -eq $next) { break }",
+  "          $t.resume = $next",
+  "        }",
+  "        if ($t.resume -cne $asked) { Write-Host \"claude: $asked was renamed -old (an account copy supersedes it); resuming $($t.resume).\" }",
+  "      }",
   "      # The claim lock on the conversation: a switch or restart took it, and the ticket names it.",
   "      $lock = $null",
   "      if ($t.resume -is [string] -and $t.resume -cmatch $uuid) { try { $lock = [IO.File]::ReadAllText((Join-Path $state \"claims\\$($t.resume).lock\")) | ConvertFrom-Json } catch { } }",
@@ -2178,7 +2191,7 @@ export const ACCOUNT_COPY_RESOLVE = [
   "    # Each transcript's head and direct source, kept by its length and last write in the state folder: a resume reads a big copy once.",
   "    $cacheFile = $(if ($null -ne $state) { Join-Path $state 'resolve-cache.json' } else { $null })",
   "    $cache = @{}",
-  "    try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 2) { foreach ($p in $doc.e.PSObject.Properties) { $c = $p.Value; $names = @($c.PSObject.Properties.Name); if (@('n', 't', 'o', 'f', 's', 'd') | Where-Object { $names -cnotcontains $_ }) { continue }; if (($c.n -is [int] -or $c.n -is [long]) -and ($c.t -is [int] -or $c.t -is [long]) -and $c.o -is [string] -and $c.o -cmatch '^[0-9a-f]{16}\\z' -and $c.f -is [bool] -and $c.s -is [bool] -and ($null -eq $c.d -or ($c.d -is [string] -and $c.d -cmatch ('^' + $uuid + '\\z')))) { $cache[$p.Name] = $c } } } } catch { $cache = @{} }",
+  "    try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 2) { foreach ($p in $doc.e.PSObject.Properties) { $c = $p.Value; $names = @($c.PSObject.Properties.Name); if (@('n', 't', 'o', 'f', 's', 'd') | Where-Object { $names -cnotcontains $_ }) { continue }; if (($c.n -is [int] -or $c.n -is [long]) -and ($c.t -is [int] -or $c.t -is [long]) -and ($null -eq $c.o -or ($c.o -is [string] -and $c.o -cmatch '^[0-9a-f]{16}\\z')) -and $c.f -is [bool] -and $c.s -is [bool] -and ($null -eq $c.d -or ($c.d -is [string] -and $c.d -cmatch ('^' + $uuid + '\\z')))) { $cache[$p.Name] = $c } } } } catch { $cache = @{} }",
   "    $heads = @{}",
   "    foreach ($fid in @($files.Keys)) {",
   "      $stamp = $files[$fid].LastWriteTimeUtc.Ticks",
@@ -2229,6 +2242,35 @@ export const ACCOUNT_COPY_RESOLVE = [
   "  return $found",
   "}",
 ] as const
+
+/**
+ * The id a resume of `id` reaches through renamed.jsonl's `text`, by the rule ACCOUNT_COPY_RESOLVE follows in PowerShell:
+ * each hop takes the last line whose `from` is exactly `<id>.jsonl` and whose `resumed` is a lowercase uuid, up to 8 hops,
+ * and stops at a repeat. `id` unchanged when no line names it.
+ */
+export function followRenamed(text: string, id: string): string {
+  let current = id
+  const seen = new Set<string>([id])
+  for (let hop = 0; hop < 8; hop += 1) {
+    let next: string | undefined
+    for (const line of text.split('\n')) {
+      if (!line.includes(`${current}.jsonl`)) continue
+      let row: unknown
+      try {
+        row = JSON.parse(line)
+      } catch {
+        continue
+      }
+      if (typeof row !== 'object' || row === null) continue
+      const { from, resumed } = row as { readonly from?: unknown; readonly resumed?: unknown }
+      if (from === `${current}.jsonl` && typeof resumed === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(resumed)) next = resumed
+    }
+    if (next === undefined || seen.has(next)) break
+    seen.add(next)
+    current = next
+  }
+  return current
+}
 
 /**
  * Renames a superseded transcript `<old>.jsonl` to `<old>-old.jsonl` (else `-old-2`, `-old-3`, ...: never over a file), and its

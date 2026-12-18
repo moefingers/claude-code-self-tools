@@ -13,7 +13,7 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
@@ -710,6 +710,12 @@ describe('the claude wrapper, in each PowerShell', { skip: !isWindows && 'Window
     assert.ok(look > text.indexOf('{ "this $place resumed 3 times within $guardSecs seconds" }'))
     // F15: the conversation's newest account copy is what the last look and claude take.
     assert.ok(text.indexOf('        $copy = Resolve-AccountCopy $t.resume $t.dir $config') < look)
+    // L-4: a ticket's renamed -old id is followed through renamed.jsonl before the lock, the transcript check and the last look.
+    const followed = text.indexOf('      # A renamed -old id reaches its copy before the ticket is judged')
+    assert.ok(followed > 0 && followed < text.indexOf('      # The claim lock on the conversation'), 'the follow comes before the ticket is judged')
+    assert.ok(text.includes("          $t.resume = $next\n") && text.includes("if ($line.Contains($t.resume + '.jsonl'))"), 'the follow takes the hops of Resolve-AccountCopy')
+    // The account-copy cache accepts an owner-less entry (no owner row), as null, or 16 lowercase hex digits.
+    assert.ok(text.includes(String.raw`($null -eq $c.o -or ($c.o -is [string] -and $c.o -cmatch '^[0-9a-f]{16}\z')) -and $c.f -is [bool]`))
     // Review round 1, L5: every age on the monotonic clock, never the wall clock.
     assert.ok(!text.includes('[datetime]::UtcNow - $_') && text.includes('$resumes += [Diagnostics.Stopwatch]::GetTimestamp()'), 'Stopwatch ticks, never UtcNow')
     assert.ok(look < text.indexOf('& $exe --resume $resumeId'))
@@ -765,6 +771,25 @@ describe('the claude wrapper, in each PowerShell', { skip: !isWindows && 'Window
         check(!existsSync(join(state, 'claims', `${dirs.id}.lock`)) && JSON.parse(readFileSync(join(state, 'claims', `${copy}.lock`), 'utf8')).by === dirs.by, 'the claim moved to the copy')
         check(!existsSync(join(state, 'colors', `${dirs.id}.json`)) && readFileSync(join(state, 'colors', `${copy}.json`), 'utf8') === '{"v":1,"color":"cyan"}', 'the color moved to the copy')
         leftAsItWas(check, dirs, result)
+        assert.deepEqual(found, [])
+      })
+      // L-4: a ticket naming a renamed -old id (its transcript renamed, renamed.jsonl naming its copy) resumes the copy, said in one line.
+      test("a ticket naming a renamed -old id: renamed.jsonl's copy is resumed, said in one line, and its claim lock is the one the ticket names", async () => {
+        const dirs = lab()
+        const copy = randomUUID()
+        const now = Date.now()
+        const project = join(dirs.config, 'projects', machine.projectName(dirs.work))
+        renameSync(join(project, `${dirs.id}.jsonl`), join(project, `${dirs.id}-old.jsonl`))
+        conversationOf(dirs, copy, { owner: OWNER_B, at: now - 60_000 })
+        const state = join(dirs.local, 'claude-self-tools')
+        writeFileSync(join(state, 'renamed.jsonl'), `${JSON.stringify({ v: 1, at: now, from: `${dirs.id}.jsonl`, to: `${dirs.id}-old.jsonl`, resumed: copy, dir: true })}\n`)
+        rmSync(dirs.lock)
+        writeFileSync(join(state, 'claims', `${copy}.lock`), JSON.stringify({ v: 1, by: dirs.by, pid: 4, created: '1', at: now, transport: 'pane' }))
+        const result = await run(shell, dirs, { plan: { 1: ticketFor(dirs) } })
+        const { found, check } = problems()
+        const second = result.runs[1]
+        check(second !== undefined && JSON.stringify(second.args) === JSON.stringify(['--resume', copy]), `claude resumes the copy (${JSON.stringify(second?.args)})`)
+        check(result.stdout.includes(`${dirs.id} was renamed -old (an account copy supersedes it); resuming ${copy}.`), 'one line says it')
         assert.deepEqual(found, [])
       })
       test("a ticket resuming a copy another launch has claimed: nothing is started, said in one line, and the asked conversation keeps its claim and color", async () => {
