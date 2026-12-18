@@ -9,7 +9,7 @@ Lets a session restart itself on Windows. Once the current turn ends, it opens a
 - `reason` (required): why the session restarts. It is recorded in the transcript.
 - `resume` (optional): what to check or do next, which follows the confirmation in the session's first message after the restart.
 
-After an account switch, the answer says when the restarted session will stop at Claude Code's account prompt ("This session belongs to another account"): this session runs on another account than the one `.claude.json` records, the login the restarted session starts on. It stops there until someone answers it in its terminal; its "Continue, and don't ask again" choice remembers that pair of accounts. `--allow-account-switch` works only with `claude -p`, so the restart doesn't pass it. When the plugin can't tell (its sign-in not told, no login recorded), the answer says nothing more; it never names an account.
+After an account switch, the restarted session doesn't stop at Claude Code's account prompt ("This session belongs to another account"): right before claude, the launch reads the conversation's owner against the login and the pairs Claude Code remembers, and when the prompt would show, it sets `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` for that claude alone (`--allow-account-switch` answers it for `claude -p` alone). The answer says so when this session runs on another account than the one `.claude.json` records; when the plugin can't tell (its sign-in not told, no login recorded), it says nothing more, and never names an account.
 
 ## How it behaves
 

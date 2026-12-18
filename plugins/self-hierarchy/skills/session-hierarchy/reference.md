@@ -114,14 +114,16 @@ Claude sees each tool as `mcp__<plugin>__<tool>`.
 
 ## Launching a session
 
-Start each session in its own terminal tab with self-switch's launch script, `claude-launch.ps1`. Every launch that opens a window keeps a copy for you at `%LOCALAPPDATA%\claude-self-tools\claude-launch.ps1`, and the claude wrapper's verified copy beside it. With `-Wrapper`, the session's later restarts come back to the same tab. By hand, from cmd or the Run box (in PowerShell, write `wt --%` for `wt`, so that PowerShell hands the rest on as written and a space in your profile's path stays quoted):
+**From a session, launch siblings with self-switch's `launch_sessions`, never with `wt` or `claude` by hand.** Each session is `{ name, folder, id?, prompt?, color?, remoteControl? }`: `name` is its `--name` (prompt box, terminal title, tab title) and its Remote Control name, Remote Control coming on under it from the first connect unless `remoteControl: false`; `id` resumes that conversation, and a resume of one another account started skips Claude Code's account prompt; `color` is its prompt bar color; `prompt` is its first message. The tab runs the slot runner, so it stays as an idle slot when the session ends. The shell that hosts a launch follows the machine's order (PowerShell 7, then Windows PowerShell 5.1, then cmd.exe), which self-switch's `launch_shell` reads and changes. Its tool description is the authority; `plan: true` shows where each would open without opening anything.
+
+By hand, start each session in its own terminal tab with self-switch's launch script, `claude-launch.ps1`. Every launch that opens a window keeps a copy for you at `%LOCALAPPDATA%\claude-self-tools\claude-launch.ps1`, and the claude wrapper's verified copy beside it. With `-Wrapper`, the session's later restarts come back to the same tab. By hand, from cmd or the Run box (in PowerShell, write `wt --%` for `wt`, so that PowerShell hands the rest on as written and a space in your profile's path stays quoted):
 
 ```
 wt -w 0 new-tab --title lane-a powershell.exe -NoExit -ExecutionPolicy Bypass -File "%LOCALAPPDATA%\claude-self-tools\claude-launch.ps1" -Wrapper -Start <uuid> -Name lane-a -Dir <folder> -RemoteControl -PromptFile <file>
 ```
 
-- `-Start <uuid> -Name lane-a` starts a new conversation with that id, under the role's name. `-Resume <id>` resumes one instead, and `-Lane <name>` resumes a session's current conversation in its own folder, from `lanes.json`.
-- `-RemoteControl` turns Remote Control on at launch, under the session's name, so the owner can reach it from the phone at once. `-RemoteControl <name>` names it otherwise.
+- `-Start <uuid> -Name lane-a` starts a new conversation with that id, under the role's name. `-Resume <id> [-Name lane-a]` resumes one instead, under that name when given, and `-Lane <name>` resumes a session's current conversation in its own folder, from `lanes.json`, under that name. A resume of a conversation another account started skips Claude Code's account prompt.
+- `-RemoteControl` turns Remote Control on at launch, under the session's name, so the owner can reach it from the phone at once. `-RemoteControl <name>` names it otherwise. `-Color <color>` sets its prompt bar color at its start (self-color applies it).
 - `-PromptFile <file>` briefs it: the file's UTF-8 text is its first prompt, sent once. A restart later resumes it with `--resume` alone. The script refuses a prompt it can't deliver whole, saying why; its header lists the rules. It needs the native build's `claude.exe`: an npm install's `claude.cmd` runs through cmd.exe, which would read the prompt's `%` and `&` as its own, so a prompt is refused there.
 - `wt` splits its command line at every `;`, even inside quotes: keep `;` out of everything after `new-tab` (use `-File`, never `-Command "a; b"`).
 - A `-File` launch needs an execution policy that runs local scripts. Windows' default, `Restricted`, refuses it, and a hidden or closing window never shows why: pass `-ExecutionPolicy Bypass`. The script clears it again before claude.
@@ -141,7 +143,8 @@ The script does what the steps below do (with the wrapper's verified copy, never
    foreach ($name in 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT',
        'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE',
        'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH',
-       'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'NO_COLOR') {
+       'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_CHILD_NOTES_DIR',
+       'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS', 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', 'NO_COLOR') {
      Remove-Item "Env:$name" -ErrorAction SilentlyContinue
    }
    ```
