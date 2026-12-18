@@ -121,6 +121,8 @@ type Options = {
   onRelease?: (by: string) => void
   /** Store keys whose writes fail. */
   storeFails?: (key: string) => boolean
+  /** Paths whose file writes fail (a refused write, as the kit fails a call). */
+  fsWriteFails?: (path: string) => boolean
   /** What /resume does: switch the session, leave it as it was, or be refused. */
   resume?: 'takes' | 'stays' | 'refused'
   /** What /exit does: end the process (the call never comes back), come back with the session open, or be refused. */
@@ -200,6 +202,7 @@ function engine(
     released = 'released',
     onRelease,
     storeFails,
+    fsWriteFails,
     resume = 'takes',
     exit = 'exits',
     perConversation = false,
@@ -413,6 +416,7 @@ function engine(
   })
   on('fs.write', (_, e) => {
     const path = asked(e.path)
+    if (fsWriteFails?.(path) === true) return { deny: 'the file could not be written' }
     writes.push({ path, text: e.text })
     files.set(path, e.text)
     return answer({ value: undefined })
@@ -4002,6 +4006,26 @@ describe('skipAccountPromptOwners: the person\'s own list, kept for the launch s
     files.set(FILE, skipOwnersText([A]))
     await $.session.start(start)
     expect(writes.filter(w => w.path === FILE).map(w => w.text)).toEqual([skipOwnersText([])])
+    expect(files.get(FILE)).toBe('{"v":1,"owners":[]}\n')
+  })
+
+  test('a rewrite that fails is said to the session once at its start: the list it last held may still be in force', { options: { skipAccountPromptOwners: [] } }, async ($, on) => {
+    const { session, writes, files } = engine(on, { fsWriteFails: path => path === FILE })
+    files.set(FILE, skipOwnersText([A]))
+    await $.session.start(start)
+    const said = texts(session).filter(text => text.includes('skip-owners.json could not be rewritten'))
+    expect(said).toHaveLength(1)
+    expect(said[0]).toContain('may still be in force')
+    expect(said[0]).toContain('skipAccountPromptOwners')
+    expect(writes.filter(w => w.path === FILE)).toEqual([])
+    expect(files.get(FILE)).toBe(skipOwnersText([A]))
+  })
+
+  test('a rewrite that succeeds says nothing of it to the session', { options: { skipAccountPromptOwners: [] } }, async ($, on) => {
+    const { session, files } = engine(on)
+    files.set(FILE, skipOwnersText([A]))
+    await $.session.start(start)
+    expect(texts(session).filter(text => text.includes('could not be rewritten'))).toEqual([])
     expect(files.get(FILE)).toBe('{"v":1,"owners":[]}\n')
   })
 

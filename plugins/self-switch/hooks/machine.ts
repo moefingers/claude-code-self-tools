@@ -697,14 +697,14 @@ export const WT_MIN = { names: '1.8', pos: '1.17', stamps: '1.19' } as const
  * starts claude. A window runs it only from launchScriptPath, with this hash, checked by .NET just
  * before it runs. scripts/embed-launch.mjs writes it.
  */
-export const LAUNCH_SCRIPT_SHA256 = '867f535c27407e9cd2b9ca9d52cba08d31719f7f47d66f7563fe05dd4f054c2e'
+export const LAUNCH_SCRIPT_SHA256 = '780ab57b3b03cf3953dec72e89099870042292c88d8ca5bba7f2ba97935fb709'
 
 /**
  * claude-launch.ps1's version, its `# claude-launch version <n>` line: one more with every change to the
  * script. The copy kept for use by hand (launchHandPath) is replaced only by a higher one, so plugins of
  * two versions never trade it back and forth. scripts/embed-launch.mjs writes it from the script.
  */
-export const LAUNCH_SCRIPT_VERSION = 11
+export const LAUNCH_SCRIPT_VERSION = 12
 
 /**
  * Where a launch puts claude-launch.ps1 and a window runs it from: beside the slot runner, named by the
@@ -730,7 +730,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# claude-launch.ps1: starts Claude Code as a top-level session. The one script in",
   "# claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the",
   "# coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.",
-  "# claude-launch version 11",
+  "# claude-launch version 12",
   "#",
   "# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody",
   "# copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\\claude-self-tools,",
@@ -892,7 +892,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "$Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'",
   "$AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'",
   "# The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.",
-  "$WrapperSha256 = 'e761e5aaf2b1d49dde97e57a4d2fc28e3a0cfc33557cefe36efc695e88cd06ef'",
+  "$WrapperSha256 = 'fe4cbbcc32c5b57420603089a48a21ad99f02ce432f175e33861d5c725de1ff3'",
   "",
   "function Stop-Launch($why) {",
   "  Write-Host ('claude-launch: ' + $why + ' Nothing was started.')",
@@ -1054,15 +1054,15 @@ export const LAUNCH_SCRIPT_TEXT = [
   "    # Each transcript's head and direct source, kept by its length and last write in the state folder: a resume reads a big copy once.",
   "    $cacheFile = $(if ($null -ne $state) { Join-Path $state 'resolve-cache.json' } else { $null })",
   "    $cache = @{}",
-  "    try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 1) { foreach ($p in $doc.e.PSObject.Properties) { $cache[$p.Name] = $p.Value } } } catch { $cache = @{} }",
+  "    try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 2) { foreach ($p in $doc.e.PSObject.Properties) { $c = $p.Value; $names = @($c.PSObject.Properties.Name); if (@('n', 't', 'o', 'f', 's', 'd') | Where-Object { $names -cnotcontains $_ }) { continue }; if (($c.n -is [int] -or $c.n -is [long]) -and ($c.t -is [int] -or $c.t -is [long]) -and $c.o -is [string] -and $c.o -cmatch '^[0-9a-f]{16}\\z' -and $c.f -is [bool] -and $c.s -is [bool] -and ($null -eq $c.d -or ($c.d -is [string] -and $c.d -cmatch ('^' + $uuid + '\\z')))) { $cache[$p.Name] = $c } } } } catch { $cache = @{} }",
   "    $heads = @{}",
   "    foreach ($fid in @($files.Keys)) {",
-  "      $stamp = [string]$files[$fid].LastWriteTimeUtc.Ticks",
+  "      $stamp = $files[$fid].LastWriteTimeUtc.Ticks",
   "      $c = $cache[$fid]",
-  "      if ($null -ne $c -and $c.n -eq $files[$fid].Length -and $c.t -ceq $stamp) { $heads[$fid] = @{ owner = $c.o; fork = [bool]$c.f; read = [bool]$c.s; direct = $c.d; fresh = $false }; continue }",
+  "      if ($null -ne $c -and $c.n -eq $files[$fid].Length -and $c.t -eq $stamp) { $heads[$fid] = @{ owner = $c.o; fork = [bool]$c.f; read = [bool]$c.s; direct = $c.d; fresh = $false }; continue }",
   "      $owner = $null; $fork = $false",
   "      $reader = New-Object IO.StreamReader($files[$fid].FullName, [Text.Encoding]::UTF8)",
-  "      try { for ($n = 0; $n -lt 50 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($n -eq 0 -and $row -match '\"type\"\\s*:\\s*\"history-suppression\"') { $fork = $true }; if ($row -match '\"type\"\\s*:\\s*\"session-owner\"') { $a = [regex]::Match($row, '\"accountUuid\"\\s*:\\s*\"(' + $acct + ')\"'); $o = [regex]::Match($row, '\"organizationUuid\"\\s*:\\s*\"(' + $acct + ')\"'); if ($a.Success) { $owner = $a.Groups[1].Value + ':' + $(if ($o.Success) { $o.Groups[1].Value } else { '' }) } } } } finally { $reader.Dispose() }",
+  "      try { for ($n = 0; $n -lt 50 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($n -eq 0 -and $row -match '\"type\"\\s*:\\s*\"history-suppression\"') { $fork = $true }; if ($row -match '\"type\"\\s*:\\s*\"session-owner\"') { $a = [regex]::Match($row, '\"accountUuid\"\\s*:\\s*\"(' + $acct + ')\"'); $o = [regex]::Match($row, '\"organizationUuid\"\\s*:\\s*\"(' + $acct + ')\"'); if ($a.Success) { $key = $a.Groups[1].Value + ':' + $(if ($o.Success) { $o.Groups[1].Value } else { '' }); $hasher = [Security.Cryptography.SHA256]::Create(); try { $owner = [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($key))).Replace('-', '').ToLowerInvariant().Substring(0, 16) } finally { $hasher.Dispose() } } } } } finally { $reader.Dispose(); $row = $null; $a = $null; $o = $null; $key = $null }",
   "      $heads[$fid] = @{ owner = $owner; fork = $fork; read = $false; direct = $null; fresh = $true }",
   "    }",
   "    $family = @{ $id = $null }",
@@ -1090,10 +1090,10 @@ export const LAUNCH_SCRIPT_TEXT = [
   "      try {",
   "        $e = @{}",
   "        if ($cache.Count -le 1000) { foreach ($k in @($cache.Keys)) { $e[$k] = $cache[$k] } }",
-  "        foreach ($fid in @($heads.Keys)) { $h = $heads[$fid]; $e[$fid] = [ordered]@{ n = $files[$fid].Length; t = [string]$files[$fid].LastWriteTimeUtc.Ticks; o = $h.owner; f = $h.fork; s = $h.read; d = $h.direct } }",
+  "        foreach ($fid in @($heads.Keys)) { $h = $heads[$fid]; $e[$fid] = [ordered]@{ n = $files[$fid].Length; t = $files[$fid].LastWriteTimeUtc.Ticks; o = $h.owner; f = $h.fork; s = $h.read; d = $h.direct } }",
   "        $temp = $cacheFile + '.' + [guid]::NewGuid().ToString('N') + '.tmp'",
   "        [void][IO.Directory]::CreateDirectory($state)",
-  "        [IO.File]::WriteAllText($temp, (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ v = 1; e = $e })))",
+  "        [IO.File]::WriteAllText($temp, (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ v = 2; e = $e })))",
   "        try { if ([IO.File]::Exists($cacheFile)) { [IO.File]::Replace($temp, $cacheFile, [NullString]::Value) } else { [IO.File]::Move($temp, $cacheFile) } } catch { [IO.File]::Delete($temp); throw }",
   "      } catch { }",
   "    }",
@@ -1481,7 +1481,7 @@ export const LAUNCH_SCRIPT_TEXT = [
  * inside its own pinned text, and checks the copy's bytes against it before it defines the function from
  * those bytes. scripts/embed-launch.mjs writes both.
  */
-export const WRAPPER_SCRIPT_SHA256 = 'e761e5aaf2b1d49dde97e57a4d2fc28e3a0cfc33557cefe36efc695e88cd06ef'
+export const WRAPPER_SCRIPT_SHA256 = 'fe4cbbcc32c5b57420603089a48a21ad99f02ce432f175e33861d5c725de1ff3'
 
 /**
  * Where a launch puts the claude wrapper's copy, and claude-launch.ps1 -Wrapper loads it from: beside the
@@ -1740,15 +1740,15 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      # Each transcript's head and direct source, kept by its length and last write in the state folder: a resume reads a big copy once.",
   "      $cacheFile = $(if ($null -ne $state) { Join-Path $state 'resolve-cache.json' } else { $null })",
   "      $cache = @{}",
-  "      try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 1) { foreach ($p in $doc.e.PSObject.Properties) { $cache[$p.Name] = $p.Value } } } catch { $cache = @{} }",
+  "      try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 2) { foreach ($p in $doc.e.PSObject.Properties) { $c = $p.Value; $names = @($c.PSObject.Properties.Name); if (@('n', 't', 'o', 'f', 's', 'd') | Where-Object { $names -cnotcontains $_ }) { continue }; if (($c.n -is [int] -or $c.n -is [long]) -and ($c.t -is [int] -or $c.t -is [long]) -and $c.o -is [string] -and $c.o -cmatch '^[0-9a-f]{16}\\z' -and $c.f -is [bool] -and $c.s -is [bool] -and ($null -eq $c.d -or ($c.d -is [string] -and $c.d -cmatch ('^' + $uuid + '\\z')))) { $cache[$p.Name] = $c } } } } catch { $cache = @{} }",
   "      $heads = @{}",
   "      foreach ($fid in @($files.Keys)) {",
-  "        $stamp = [string]$files[$fid].LastWriteTimeUtc.Ticks",
+  "        $stamp = $files[$fid].LastWriteTimeUtc.Ticks",
   "        $c = $cache[$fid]",
-  "        if ($null -ne $c -and $c.n -eq $files[$fid].Length -and $c.t -ceq $stamp) { $heads[$fid] = @{ owner = $c.o; fork = [bool]$c.f; read = [bool]$c.s; direct = $c.d; fresh = $false }; continue }",
+  "        if ($null -ne $c -and $c.n -eq $files[$fid].Length -and $c.t -eq $stamp) { $heads[$fid] = @{ owner = $c.o; fork = [bool]$c.f; read = [bool]$c.s; direct = $c.d; fresh = $false }; continue }",
   "        $owner = $null; $fork = $false",
   "        $reader = New-Object IO.StreamReader($files[$fid].FullName, [Text.Encoding]::UTF8)",
-  "        try { for ($n = 0; $n -lt 50 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($n -eq 0 -and $row -match '\"type\"\\s*:\\s*\"history-suppression\"') { $fork = $true }; if ($row -match '\"type\"\\s*:\\s*\"session-owner\"') { $a = [regex]::Match($row, '\"accountUuid\"\\s*:\\s*\"(' + $acct + ')\"'); $o = [regex]::Match($row, '\"organizationUuid\"\\s*:\\s*\"(' + $acct + ')\"'); if ($a.Success) { $owner = $a.Groups[1].Value + ':' + $(if ($o.Success) { $o.Groups[1].Value } else { '' }) } } } } finally { $reader.Dispose() }",
+  "        try { for ($n = 0; $n -lt 50 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($n -eq 0 -and $row -match '\"type\"\\s*:\\s*\"history-suppression\"') { $fork = $true }; if ($row -match '\"type\"\\s*:\\s*\"session-owner\"') { $a = [regex]::Match($row, '\"accountUuid\"\\s*:\\s*\"(' + $acct + ')\"'); $o = [regex]::Match($row, '\"organizationUuid\"\\s*:\\s*\"(' + $acct + ')\"'); if ($a.Success) { $key = $a.Groups[1].Value + ':' + $(if ($o.Success) { $o.Groups[1].Value } else { '' }); $hasher = [Security.Cryptography.SHA256]::Create(); try { $owner = [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($key))).Replace('-', '').ToLowerInvariant().Substring(0, 16) } finally { $hasher.Dispose() } } } } } finally { $reader.Dispose(); $row = $null; $a = $null; $o = $null; $key = $null }",
   "        $heads[$fid] = @{ owner = $owner; fork = $fork; read = $false; direct = $null; fresh = $true }",
   "      }",
   "      $family = @{ $id = $null }",
@@ -1776,10 +1776,10 @@ export const WRAPPER_SCRIPT_TEXT = [
   "        try {",
   "          $e = @{}",
   "          if ($cache.Count -le 1000) { foreach ($k in @($cache.Keys)) { $e[$k] = $cache[$k] } }",
-  "          foreach ($fid in @($heads.Keys)) { $h = $heads[$fid]; $e[$fid] = [ordered]@{ n = $files[$fid].Length; t = [string]$files[$fid].LastWriteTimeUtc.Ticks; o = $h.owner; f = $h.fork; s = $h.read; d = $h.direct } }",
+  "          foreach ($fid in @($heads.Keys)) { $h = $heads[$fid]; $e[$fid] = [ordered]@{ n = $files[$fid].Length; t = $files[$fid].LastWriteTimeUtc.Ticks; o = $h.owner; f = $h.fork; s = $h.read; d = $h.direct } }",
   "          $temp = $cacheFile + '.' + [guid]::NewGuid().ToString('N') + '.tmp'",
   "          [void][IO.Directory]::CreateDirectory($state)",
-  "          [IO.File]::WriteAllText($temp, (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ v = 1; e = $e })))",
+  "          [IO.File]::WriteAllText($temp, (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ v = 2; e = $e })))",
   "          try { if ([IO.File]::Exists($cacheFile)) { [IO.File]::Replace($temp, $cacheFile, [NullString]::Value) } else { [IO.File]::Move($temp, $cacheFile) } } catch { [IO.File]::Delete($temp); throw }",
   "        } catch { }",
   "      }",
@@ -2150,7 +2150,8 @@ export const ACCOUNT_CHECK = [
  * (ACCOUNT_COPY_RENAME). An `$id` whose transcript is renamed -old is followed through the last line of renamed.jsonl
  * that names it. Only the top-level <uuid>.jsonl files of the folder's own project are read: each one's first rows, and a
  * fork's derived-from rows only when its owner differs from a member's; what is read of each, by its length and last
- * write, is kept in resolve-cache.json in the state folder. Account ids are compared, never shown. Anything it can't read
+ * write, is kept in resolve-cache.json in the state folder (version 2). Owners are compared and kept only as hashes: the first
+ * 16 lowercase hex digits of SHA-256 over `account:organization`, never an id. Anything it can't read
  * leaves `$id` as it is.
  */
 export const ACCOUNT_COPY_RESOLVE = [
@@ -2177,15 +2178,15 @@ export const ACCOUNT_COPY_RESOLVE = [
   "    # Each transcript's head and direct source, kept by its length and last write in the state folder: a resume reads a big copy once.",
   "    $cacheFile = $(if ($null -ne $state) { Join-Path $state 'resolve-cache.json' } else { $null })",
   "    $cache = @{}",
-  "    try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 1) { foreach ($p in $doc.e.PSObject.Properties) { $cache[$p.Name] = $p.Value } } } catch { $cache = @{} }",
+  "    try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 2) { foreach ($p in $doc.e.PSObject.Properties) { $c = $p.Value; $names = @($c.PSObject.Properties.Name); if (@('n', 't', 'o', 'f', 's', 'd') | Where-Object { $names -cnotcontains $_ }) { continue }; if (($c.n -is [int] -or $c.n -is [long]) -and ($c.t -is [int] -or $c.t -is [long]) -and $c.o -is [string] -and $c.o -cmatch '^[0-9a-f]{16}\\z' -and $c.f -is [bool] -and $c.s -is [bool] -and ($null -eq $c.d -or ($c.d -is [string] -and $c.d -cmatch ('^' + $uuid + '\\z')))) { $cache[$p.Name] = $c } } } } catch { $cache = @{} }",
   "    $heads = @{}",
   "    foreach ($fid in @($files.Keys)) {",
-  "      $stamp = [string]$files[$fid].LastWriteTimeUtc.Ticks",
+  "      $stamp = $files[$fid].LastWriteTimeUtc.Ticks",
   "      $c = $cache[$fid]",
-  "      if ($null -ne $c -and $c.n -eq $files[$fid].Length -and $c.t -ceq $stamp) { $heads[$fid] = @{ owner = $c.o; fork = [bool]$c.f; read = [bool]$c.s; direct = $c.d; fresh = $false }; continue }",
+  "      if ($null -ne $c -and $c.n -eq $files[$fid].Length -and $c.t -eq $stamp) { $heads[$fid] = @{ owner = $c.o; fork = [bool]$c.f; read = [bool]$c.s; direct = $c.d; fresh = $false }; continue }",
   "      $owner = $null; $fork = $false",
   "      $reader = New-Object IO.StreamReader($files[$fid].FullName, [Text.Encoding]::UTF8)",
-  "      try { for ($n = 0; $n -lt 50 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($n -eq 0 -and $row -match '\"type\"\\s*:\\s*\"history-suppression\"') { $fork = $true }; if ($row -match '\"type\"\\s*:\\s*\"session-owner\"') { $a = [regex]::Match($row, '\"accountUuid\"\\s*:\\s*\"(' + $acct + ')\"'); $o = [regex]::Match($row, '\"organizationUuid\"\\s*:\\s*\"(' + $acct + ')\"'); if ($a.Success) { $owner = $a.Groups[1].Value + ':' + $(if ($o.Success) { $o.Groups[1].Value } else { '' }) } } } } finally { $reader.Dispose() }",
+  "      try { for ($n = 0; $n -lt 50 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($n -eq 0 -and $row -match '\"type\"\\s*:\\s*\"history-suppression\"') { $fork = $true }; if ($row -match '\"type\"\\s*:\\s*\"session-owner\"') { $a = [regex]::Match($row, '\"accountUuid\"\\s*:\\s*\"(' + $acct + ')\"'); $o = [regex]::Match($row, '\"organizationUuid\"\\s*:\\s*\"(' + $acct + ')\"'); if ($a.Success) { $key = $a.Groups[1].Value + ':' + $(if ($o.Success) { $o.Groups[1].Value } else { '' }); $hasher = [Security.Cryptography.SHA256]::Create(); try { $owner = [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($key))).Replace('-', '').ToLowerInvariant().Substring(0, 16) } finally { $hasher.Dispose() } } } } } finally { $reader.Dispose(); $row = $null; $a = $null; $o = $null; $key = $null }",
   "      $heads[$fid] = @{ owner = $owner; fork = $fork; read = $false; direct = $null; fresh = $true }",
   "    }",
   "    $family = @{ $id = $null }",
@@ -2213,10 +2214,10 @@ export const ACCOUNT_COPY_RESOLVE = [
   "      try {",
   "        $e = @{}",
   "        if ($cache.Count -le 1000) { foreach ($k in @($cache.Keys)) { $e[$k] = $cache[$k] } }",
-  "        foreach ($fid in @($heads.Keys)) { $h = $heads[$fid]; $e[$fid] = [ordered]@{ n = $files[$fid].Length; t = [string]$files[$fid].LastWriteTimeUtc.Ticks; o = $h.owner; f = $h.fork; s = $h.read; d = $h.direct } }",
+  "        foreach ($fid in @($heads.Keys)) { $h = $heads[$fid]; $e[$fid] = [ordered]@{ n = $files[$fid].Length; t = $files[$fid].LastWriteTimeUtc.Ticks; o = $h.owner; f = $h.fork; s = $h.read; d = $h.direct } }",
   "        $temp = $cacheFile + '.' + [guid]::NewGuid().ToString('N') + '.tmp'",
   "        [void][IO.Directory]::CreateDirectory($state)",
-  "        [IO.File]::WriteAllText($temp, (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ v = 1; e = $e })))",
+  "        [IO.File]::WriteAllText($temp, (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ v = 2; e = $e })))",
   "        try { if ([IO.File]::Exists($cacheFile)) { [IO.File]::Replace($temp, $cacheFile, [NullString]::Value) } else { [IO.File]::Move($temp, $cacheFile) } } catch { [IO.File]::Delete($temp); throw }",
   "      } catch { }",
   "    }",

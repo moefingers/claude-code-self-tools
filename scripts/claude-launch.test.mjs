@@ -868,6 +868,8 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
         const OC = '33333333-3333-4333-8333-333333333333'
         const ORG2 = '88888888-8888-4888-8888-888888888888'
         const stateOf = dirs => join(dirs.local, 'claude-self-tools')
+        // An owner as the resolver keeps it: the first 16 lowercase hex digits of SHA-256 over `account:organization`.
+        const hashOf = raw => createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 16)
         // H1, a copy lists its whole lineage: A (owner X), its same-owner branch A' (a /branch), and A' copied to owner Y as A'c, whose
         // sources are [A, A']. Resuming A stays on A and renames nothing; resuming A' goes to A'c, and A' alone is renamed.
         for (const asked of ['a', 'branch']) {
@@ -1005,10 +1007,44 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           transcript(dirs, b, { owner: OB, from: a, at: T0 + 60_000 })
           await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
           const cache = JSON.parse(readFileSync(join(stateOf(dirs), 'resolve-cache.json'), 'utf8'))
-          assert.equal(cache.v, 1)
-          assert.deepEqual([cache.e[a].n, cache.e[a].o, cache.e[a].f], [size, `${OA}:${ORG}`, false])
-          assert.deepEqual([cache.e[b].o, cache.e[b].f, cache.e[b].s, cache.e[b].d], [`${OB}:${ORG}`, true, true, a], 'the copy: its owner, a fork, its direct source read')
+          assert.equal(cache.v, 2)
+          assert.deepEqual([cache.e[a].n, cache.e[a].o, cache.e[a].f], [size, hashOf(`${OA}:${ORG}`), false])
+          assert.deepEqual([cache.e[b].o, cache.e[b].f, cache.e[b].s, cache.e[b].d], [hashOf(`${OB}:${ORG}`), true, true, a], 'the copy: its owner as a hash, a fork, its direct source read')
           assert.ok(statSync(join(stateOf(dirs), 'resolve-cache.json')).size < 4096)
+          // L-3: the file holds the owners only as hashes: no account:organization pair, no account id, no organization id.
+          const text = readFileSync(join(stateOf(dirs), 'resolve-cache.json'), 'utf8')
+          for (const raw of [`${OA}:${ORG}`, `${OB}:${ORG}`, OA, OB, ORG]) assert.ok(!text.includes(raw), `the cache holds a raw id: ${raw}`)
+        }
+        // L-3: an entry whose boolean is the string "false" is not trusted, so its transcript is read again. The planted entry names
+        // a wrong direct source: a trusted entry leaves the copy out of its family and resumes the original; a fresh read resumes the copy.
+        {
+          const dirs = lab()
+          const [a, b, wrong] = [randomUUID(), randomUUID(), randomUUID()]
+          transcript(dirs, a, { owner: OA, at: T0 })
+          transcript(dirs, b, { owner: OB, from: a, at: T0 + 60_000 })
+          await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          const file = join(stateOf(dirs), 'resolve-cache.json')
+          const cache = JSON.parse(readFileSync(file, 'utf8'))
+          cache.e[b] = { ...cache.e[b], s: 'false', d: wrong }
+          writeFileSync(file, JSON.stringify(cache))
+          const result = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          assert.deepEqual(result.runs.map(r => r.args), [['--resume', b]], result.stdout)
+          const after = JSON.parse(readFileSync(file, 'utf8'))
+          assert.deepEqual([after.e[b].s, after.e[b].d], [true, a], 'the entry was read again and rewritten')
+        }
+        // L-3: a cache of the old version (1) is ignored whole, and what is written in its place holds no raw owner.
+        {
+          const dirs = lab()
+          const [a, b] = [randomUUID(), randomUUID()]
+          transcript(dirs, a, { owner: OA, at: T0 })
+          transcript(dirs, b, { owner: OB, from: a, at: T0 + 60_000 })
+          mkdirSync(stateOf(dirs), { recursive: true })
+          writeFileSync(join(stateOf(dirs), 'resolve-cache.json'), JSON.stringify({ v: 1, e: { [a]: { n: 1, t: '1', o: `${OA}:${ORG}`, f: false, s: false, d: null } } }))
+          const result = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          assert.deepEqual(result.runs.map(r => r.args), [['--resume', b]], result.stdout)
+          const text = readFileSync(join(stateOf(dirs), 'resolve-cache.json'), 'utf8')
+          assert.ok(!text.includes(`${OA}:${ORG}`), 'the old version\'s raw owner is gone after the run')
+          assert.equal(JSON.parse(text).v, 2)
         }
       })
 

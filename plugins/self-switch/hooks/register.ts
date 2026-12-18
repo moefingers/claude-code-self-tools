@@ -2342,7 +2342,7 @@ async function launchShell($: EngineInterface, input: { readonly order?: unknown
  * kept whole in the state folder where the launch scripts and the claude wrapper read it (ACCOUNT_CHECK). Written at each start
  * of this plugin, by this plugin's own code alone: no tool writes it. Nothing is written for an empty list while no file is there
  * (an empty or missing list skips nothing); a file that differs is rewritten, an emptied list included. A write that fails leaves
- * the file as it was, said in the log.
+ * the file as it was: said in the log, and to the session once, at its start (tellModel).
  */
 async function writeSkipOwners($: EngineInterface): Promise<void> {
   try {
@@ -2353,7 +2353,14 @@ async function writeSkipOwners($: EngineInterface): Promise<void> {
     const there = await $.fs.exists(path)
     if (!there && settings.skipOwners.length === 0) return
     if (there && (await $.fs.read(path)) === text) return
-    await $.fs.write(path, text)
+    try {
+      await $.fs.write(path, text)
+    } catch (err) {
+      $.ui.log(`self-switch: skip-owners.json could not be written (${oneLine(why(err), 200)}); the file there, if any, is in force as it was`)
+      // The file layer has no delete, so the list the file last held may still be in force: the session is told so, once.
+      await tellModel($, 'self-switch: skip-owners.json could not be rewritten, so the account list it last held may still be in force. To clear it, empty the skipAccountPromptOwners setting again, or delete that file by hand at the terminal.')
+      return
+    }
   } catch (err) {
     $.ui.log(`self-switch: skip-owners.json could not be written (${oneLine(why(err), 200)}); the file there, if any, is in force as it was`)
   }
