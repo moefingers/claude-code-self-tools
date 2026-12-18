@@ -222,6 +222,15 @@ test("L-2: the give-back names the copy a redirect resumed, when it is a uuid, e
   assert.ok(launcher.includes('$global:ClaudeLaunchRedirect = $copy'), 'the launcher sets the redirect the runner reads')
 })
 
+// The copies the machine code carries (SLOT_SCRIPT_TEXT, LAYOUT_SCRIPT_TEXT) are the two scripts, byte for byte: self-switch
+// places them in the state folder at each start (placeShippedScripts). After an edit, `node scripts/embed-launch.mjs`.
+test('the copies the machine code carries are the two scripts, byte for byte', () => {
+  assert.equal(machine.SLOT_SCRIPT_TEXT, readFileSync(PATH, 'utf8'), 'run `node scripts/embed-launch.mjs` after an edit to claude-slot.ps1')
+  const layout = readFileSync(join(ROOT, 'plugins', 'self-switch', 'slot', 'claude-layout.ps1'), 'utf8')
+  assert.equal(machine.LAYOUT_SCRIPT_TEXT, layout, 'run `node scripts/embed-launch.mjs` after an edit to claude-layout.ps1')
+  assert.equal(createHash('sha256').update(machine.LAYOUT_SCRIPT_TEXT).digest('hex'), machine.LAYOUT_SCRIPT_SHA256)
+})
+
 for (const [name, from, to, expect] of [
   ['the name pattern dropped from -Start', " -and $Name -cnotmatch $AreaName) { $why = '-Name (which -Start takes)", ') { $why = \'-Name (which -Start takes)', /name pattern for -Start/],
   ['the name pattern dropped from a start record', " -or $record.name -cnotmatch $AreaName)", ')', /start record's name pattern/],

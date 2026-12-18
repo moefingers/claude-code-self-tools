@@ -3,9 +3,10 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import { confirmation, GO_IDLE, idleWords, MAY_CONTINUE, WHY_IDLE } from '../hooks/at-idle'
 import { go } from '../hooks/go'
-import type { AgentInfo, AgentStatus, On, PromptOrigin } from 'claude-code'
+import type { AgentInfo, AgentStatus, EngineInterface, On, PromptOrigin } from 'claude-code'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, lanesPath, launchScriptText, launchShellsPath, placementPath, readShellOrder, shellOrderText, skipOwnersOf, skipOwnersPath, skipOwnersText, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
+import { PLACED_SCRIPTS, placeShippedScripts } from '../hooks/register'
 import { decode, ELSEWHERE, elsewhere, entry, ft, inSlot, LAUNCH, leftExit, machine, NOW, OTHER, PERMISSION_FLAGS, PROJECT, type RawProbe, REPO, T, under, W, X } from './fixtures'
 
 const TOOL = 'mcp__self-switch__switch_after_turn'
@@ -123,6 +124,10 @@ type Options = {
   storeFails?: (key: string) => boolean
   /** Paths whose file writes fail (a refused write, as the kit fails a call). */
   fsWriteFails?: (path: string) => boolean
+  /** Paths the file layer reports as symbolic links or junctions (fs.stat's isLink). */
+  links?: readonly string[]
+  /** The PowerShell rename of a placed script fails (its exit code is 1). */
+  renameFails?: boolean
   /** What /resume does: switch the session, leave it as it was, or be refused. */
   resume?: 'takes' | 'stays' | 'refused'
   /** What /exit does: end the process (the call never comes back), come back with the session open, or be refused. */
@@ -206,6 +211,8 @@ function engine(
     onRelease,
     storeFails,
     fsWriteFails,
+    links = [],
+    renameFails = false,
     resume = 'takes',
     exit = 'exits',
     perConversation = false,
@@ -426,7 +433,7 @@ function engine(
     return answer({ value: undefined })
   })
   // An untracked file's stat is one of a fingerprint's reads: a hash still to come stays to come.
-  on('fs.stat', (_, e) => ({ value: { kind: 'file', size: e.path.length, mtimeMs: world.untrackedTime, isLink: false } }))
+  on('fs.stat', (_, e) => ({ value: { kind: 'file', size: e.path.length, mtimeMs: world.untrackedTime, isLink: links.some(link => asked(link) === asked(e.path)) } }))
   on('fs.list', () => answer({ value: [...(git.names ?? []), 'HEAD', 'config'].map(name => ({ name, kind: 'file', size: 1, mtimeMs: NOW, isLink: false })) }))
   const ok = (stdout: string, exitCode = 0) => ({ value: { exitCode, stdout, stderr: exitCode === 0 ? '' : 'failed', isStdoutTruncated: false, isStderrTruncated: false } })
   on('process.run', (_, e) => {
@@ -434,6 +441,14 @@ function engine(
     if (e.init?.stdin === CLOUD_START_SCRIPT) {
       checks.push(cloud)
       return cloud === 'fails' ? { deny: 'the command was refused' } : { value: { exitCode: 0, stdout: `${cloud}\r\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    // A placed script's rename (placeScript in register.ts): the file moves over its target, unless the test fails it.
+    const renamed = /\[IO\.File\]::(?:Replace|Move)\('([^']*)', '([^']*)'/.exec(typeof e.init?.stdin === 'string' ? e.init.stdin : '')
+    if (renamed !== null) {
+      if (renameFails) return ok('', 1)
+      files.set(asked(renamed[2] ?? ''), files.get(asked(renamed[1] ?? '')) ?? '')
+      files.delete(asked(renamed[1] ?? ''))
+      return ok('')
     }
     hashOut = false
     const argv = [...e.argv]
@@ -4083,5 +4098,90 @@ describe('skipAccountPromptOwners: the person\'s own list, kept for the launch s
 
   test("its place is skip-owners.json in the state folder; the setting is owner only (scripts/settings-manifests.test.mjs: settings_set refuses a field off MAY_SET)", () => {
     expect(skipOwnersPath(STATE)).toBe(`${STATE}\\skip-owners.json`)
+  })
+})
+
+describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the state folder at each start', () => {
+  const SLOT = `${STATE}\\claude-slot.ps1`
+  const LAYOUT = `${STATE}\\claude-layout.ps1`
+  const LOG = `${STATE}\\placed.log`
+  const hex = async (text: string): Promise<string> => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))].map(b => b.toString(16).padStart(2, '0')).join('')
+  const lines = (files: Map<string, string>): string[] => (files.get(LOG) ?? '').split('\n').filter(line => line !== '')
+
+  test('the shipped copies are at their pins (the embedded text is the file the pin names)', async () => {
+    for (const script of PLACED_SCRIPTS) expect(await hex(script.text)).toBe(script.pin)
+  })
+
+  test('a missing copy is placed: the shipped text is written beside it and renamed over it, a line goes to placed.log, and the model is told once', async ($, on) => {
+    const { files, writes, session } = engine(on)
+    await $.session.start(start)
+    expect(files.get(SLOT)).toBe(PLACED_SCRIPTS[0]?.text)
+    expect(files.get(LAYOUT)).toBe(PLACED_SCRIPTS[1]?.text)
+    expect(writes.filter(w => /claude-slot\.ps1\.[0-9a-f]{32}\.tmp$/.test(w.path))).toHaveLength(1)
+    expect(lines(files)).toHaveLength(2)
+    expect(lines(files)[0]).toMatch(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\tclaude-slot\.ps1\tnone\t[0-9a-f]{64}$/)
+    expect(texts(session).filter(text => text.includes(`self-switch placed claude-slot.ps1 (${PLACED_SCRIPTS[0]?.pin.slice(0, 12)}) in the state folder.`))).toHaveLength(1)
+  })
+
+  test('a copy with another hash is replaced, and the copy it had is kept as <name>.bak-<first 8 hex of its hash>', async ($, on) => {
+    const { files } = engine(on)
+    files.set(SLOT, 'an older slot runner\n')
+    await $.session.start(start)
+    expect(files.get(SLOT)).toBe(PLACED_SCRIPTS[0]?.text)
+    expect(files.get(`${SLOT}.bak-${(await hex('an older slot runner\n')).slice(0, 8)}`)).toBe('an older slot runner\n')
+    expect(lines(files).filter(line => line.includes('\tclaude-slot.ps1\t'))).toHaveLength(1)
+  })
+
+  test('a copy that already has the pin is left alone: nothing written for it, and no line for it in placed.log', async ($, on) => {
+    const { files, writes } = engine(on)
+    files.set(SLOT, PLACED_SCRIPTS[0]?.text ?? '')
+    await $.session.start(start)
+    expect(writes.filter(w => w.path.startsWith(SLOT))).toEqual([])
+    expect(lines(files).filter(line => line.includes('claude-slot.ps1'))).toEqual([])
+    expect(lines(files)).toHaveLength(1)
+  })
+
+  test('a shipped copy not at its pin: nothing is written, and the model is told the file and both hashes', async ($, on) => {
+    const { files, writes, session } = engine(on)
+    const shipped = PLACED_SCRIPTS[0]?.text ?? ''
+    await placeShippedScripts($ as unknown as EngineInterface, [{ name: 'claude-slot.ps1', pin: '0'.repeat(64), text: shipped }])
+    expect(writes).toEqual([])
+    expect(files.has(SLOT)).toBe(false)
+    const said = texts(session).filter(text => text.includes('claude-slot.ps1 was not placed'))
+    expect(said).toHaveLength(1)
+    expect(said[0]).toContain(`not the pin ${'0'.repeat(64)}`)
+    expect(said[0]).toContain(await hex(shipped))
+  })
+
+  test('a copy that is a symbolic link or junction is refused: nothing written over it', async ($, on) => {
+    const { files, writes, session } = engine(on, { links: [SLOT] })
+    files.set(SLOT, 'an older slot runner\n')
+    await $.session.start(start)
+    expect(writes.filter(w => w.path.startsWith(SLOT))).toEqual([])
+    expect(files.get(SLOT)).toBe('an older slot runner\n')
+    expect(texts(session).filter(text => text.includes(`${SLOT} is a symbolic link or junction`))).toHaveLength(1)
+  })
+
+  test('a state folder that is a link refuses every placement', async ($, on) => {
+    const { files, writes, session } = engine(on, { links: [STATE] })
+    files.set(STATE, '')
+    await $.session.start(start)
+    expect(writes.filter(w => w.path.startsWith(`${STATE}\\claude-`))).toEqual([])
+    expect(texts(session).filter(text => text.includes(`${STATE} is a symbolic link or junction`))).toHaveLength(2)
+  })
+
+  test('a rename that fails places nothing, logs nothing, and says where the new copy is', async ($, on) => {
+    const { files, session } = engine(on, { renameFails: true })
+    await $.session.start(start)
+    expect(files.has(SLOT)).toBe(false)
+    expect(lines(files)).toEqual([])
+    expect(texts(session).filter(text => text.includes('the rename over it failed'))).toHaveLength(2)
+  })
+
+  test('not on Windows, nothing is placed', async ($, on) => {
+    const { files, writes } = engine(on, { env: { ...WINDOWS, OS: 'Linux' } })
+    await $.session.start(start)
+    expect(writes.filter(w => w.path.startsWith(STATE))).toEqual([])
+    expect(files.has(SLOT)).toBe(false)
   })
 })

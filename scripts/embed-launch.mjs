@@ -110,6 +110,29 @@ text = text
   .replace(lines.WRAPPER_SCRIPT_SHA256, () => `export const WRAPPER_SCRIPT_SHA256 = '${wrapperSha}'`)
   .replace(lines.SLOT_SCRIPT_SHA256, () => `export const SLOT_SCRIPT_SHA256 = '${slotSha}'`)
   .replace(lines.LAYOUT_SCRIPT_SHA256, () => `export const LAYOUT_SCRIPT_SHA256 = '${layoutSha}'`)
+// The slot runner and the layout script, byte for byte, embedded after LAYOUT_SCRIPT_SHA256: self-switch places them in the
+// state folder at each start (register.ts placeShippedScripts), and a copy that isn't the pin is never placed.
+const placed = [
+  ['SLOT_SCRIPT_TEXT', 'claude-slot.ps1', slot, 'SLOT_SCRIPT_SHA256'],
+  ['LAYOUT_SCRIPT_TEXT', 'claude-layout.ps1', layout, 'LAYOUT_SCRIPT_SHA256'],
+]
+for (const [constName, fileName, body, pinName] of placed) {
+  const placedHead = `\n/** ${fileName} as this release ships it`
+  const placedBegin = text.indexOf(placedHead)
+  if (placedBegin !== -1) text = text.slice(0, placedBegin) + text.slice(text.indexOf(tail, placedBegin) + tail.length)
+  const placedBlock = [
+    '',
+    `/** ${fileName} as this release ships it, byte for byte (ASCII, LF line ends): the copy self-switch places in the state folder at each start (placeShippedScripts), checked against ${pinName}. scripts/slot-runner.test.mjs holds it equal to plugins/self-switch/slot/${fileName}; after an edit to the script, run \`node scripts/embed-launch.mjs\`. */`,
+    `export const ${constName} = [`,
+    ...plain(fileName, body).split('\n').map(line => `  ${JSON.stringify(line)},`),
+    "].join('\\n')",
+    '',
+  ].join('\n')
+  const placedAnchor = /^export const LAYOUT_SCRIPT_SHA256 = '[0-9a-f]{64}'\n/m
+  if (!placedAnchor.test(text)) throw new Error('LAYOUT_SCRIPT_SHA256 is not where this script expects it')
+  // Functions, never strings, as the replacements (the script's text holds `$'`, which a replacement string reads as a pattern).
+  text = text.replace(placedAnchor, match => match + placedBlock)
+}
 writeFileSync(file, text)
 // The README prints the layout script's hash, for the person to compare.
 const readmeFile = join(ROOT, 'README.md')

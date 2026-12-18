@@ -80,14 +80,9 @@ The gate guards against mistakes, not against a session set on switching: a sess
 
 Windows Terminal can't list its panes or swap the process in one, so a new window would change your layout. A slot keeps it: a pane that runs `slot/claude-slot.ps1`, which runs `claude`, and when Claude Code exits, honours the record a switch or restart left it and resumes that conversation in the same pane. Set it up once:
 
-1. Copy the script, unchanged, to `%LOCALAPPDATA%\claude-self-tools\claude-slot.ps1`:
+1. Nothing to copy. At each start self-switch places `claude-slot.ps1` in `%LOCALAPPDATA%\claude-self-tools`, from the copy this plugin ships (`slot/claude-slot.ps1`), and `claude-layout.ps1` beside it. A copy there that already has the pinned hash is left alone. Another copy is kept beside it as `<name>.bak-<first 8 hex of its hash>` and replaced. Nothing is placed from a shipped copy that isn't its pin (`SLOT_SCRIPT_SHA256` and `LAYOUT_SCRIPT_SHA256` in `hooks/machine.ts`), nor over a symbolic link or junction. Each placement appends one line to `placed.log` in that folder (UTC time, file name, old hash or `none`, new hash), and the session is told once.
 
-   ```
-   New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\claude-self-tools" | Out-Null
-   Copy-Item <this plugin's folder>\slot\claude-slot.ps1 "$env:LOCALAPPDATA\claude-self-tools\claude-slot.ps1"
-   ```
-
-   The plugin checks the copy's SHA-256 before it uses a pane as a slot (the hash is `SLOT_SCRIPT_SHA256` in `hooks/machine.ts`). An edited copy, or one from an older version, is never used as a slot: that pane then gets a new window, as a plain pane does, and the switch or restart says why. After an update, copy it again, and restart the slot panes: a pane keeps running the script it started with, and the hash is checked on the file.
+   The plugin checks the copy's SHA-256 before it uses a pane as a slot. An edited copy, or one from an older version, is never used as a slot: that pane then gets a new window, as a plain pane does, and the switch or restart says why. After an update, restart the slot panes: a pane keeps running the script it started with, and the hash is checked on the file.
 
 2. Give your Windows Terminal profile (or a new "Claude slot" profile) this command line:
 
@@ -161,7 +156,7 @@ Where the guard isn't loaded, nothing changes. See [Under Claude Code's built-in
 - **Names, Remote Control and color:** each session's `name` is its `--name` (a resume's beside `--resume`: its prompt box, terminal title and tab title) and its Remote Control name; each tab carries `-RemoteControl <its name>` whatever the setting for all sessions, so Claude Code connects each session under its own name from the first connect, unless the session says `remoteControl: false`. A `color` is left for self-color, which sets the prompt bar at the session's start. A resume of a conversation another account started skips Claude Code's account prompt only when both accounts are in your `skipAccountPromptOwners` list (see Settings), and a conversation copied to another account resumes its newest copy (see the root README's "Account copies").
 - **Refused:** from a subagent; with no `placement.json`, no `grid`, or a bad file; off Windows; with Windows Terminal older than 1.19 or no `wt.exe`; when the slot runners can't be read; with a `go` that isn't given or lapsed, names a session it wasn't offered for, or names one it opened already.
 - **"registered the tool launch_sessions but no hook answered this call":** Claude Code's own words when a call of a tool this plugin registered reaches its tool server with no hook of the plugin answering it. The plugin's hook answers every call of `launch_sessions` (its tests hold that), so this means the plugin's hooks were not running in that session at that moment: Claude Code passes a plugin's hooks over while they are unloaded, reloading or not admitted. `/reload-plugins` (or a restart) loads them again; then call it again. Claude Code's debug output for that session (`claude --debug`) names why, in a line that starts `hooks module`.
-- **Needs** the slot runner of this release copied to `%LOCALAPPDATA%\claude-self-tools\claude-slot.ps1` (it carries `-Place`, `-Prompt` and `-RemoteControl`), and its panes restarted. An older runner there refuses every tab (`slotscript`), saying to copy it.
+- **Needs** the slot runner of this release in `%LOCALAPPDATA%\claude-self-tools\claude-slot.ps1` (self-switch places it at each start; it carries `-Place`, `-Prompt` and `-RemoteControl`), and its panes restarted. An older runner there refuses every tab (`slotscript`), saying to copy it.
 - **Not yet seen:** no run has launched a list or placed a grid window; the guarded live run is what will show it.
 
 ## launch_shell: the launch shell order

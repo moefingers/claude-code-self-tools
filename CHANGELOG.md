@@ -2,6 +2,10 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-18: self-switch places claude-slot.ps1 and claude-layout.ps1 in the state folder at each start: self-switch 0.7.4
+
+- **Placed, not copied.** At each start on Windows, self-switch writes `claude-slot.ps1` and `claude-layout.ps1` into `%LOCALAPPDATA%\claude-self-tools` from the copies it ships, when the copy there isn't the pinned hash. A copy there with another hash is kept as `<name>.bak-<first 8 hex>`, then replaced by a rename of a temporary file. A shipped copy that isn't its pin, or a target or state folder that is a link, is refused and said to the session. Each placement appends one line to `placed.log` in that folder. The copy-by-hand step is gone from the README.
+
 ## 2026-12-18: sibling launches come up named, reachable, colored and unattended, in the shell order the machine sets; account copies resumed and renamed -old: self-switch 0.7.3, self-restart 0.5.3, self-color 0.1.7, self-check 0.2.21, self-chrome 0.5.3, self-exit 0.2.3, self-wake 0.5.3, self-hierarchy 0.1.8, self-settings 0.1.5
 
 - **What ran, and what didn't.** No test suite, type check or build ran locally: the pull request's Windows check runs the plugins' tests and the scripts' tests. What ran is at this entry's end.
