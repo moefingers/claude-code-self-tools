@@ -1,7 +1,7 @@
 # claude-launch.ps1: starts Claude Code as a top-level session. The one script in
 # claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the
 # coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.
-# claude-launch version 9
+# claude-launch version 10
 #
 # Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody
 # copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\claude-self-tools,
@@ -83,16 +83,18 @@
 #    -Wrapper: a restart from that session then opens in a new window or tab.
 #    For -Resume and -Lane, first the conversation's newest account copy (Resolve-AccountCopy, ACCOUNT_COPY_RESOLVE in
 #    the plugins' machine code): when a resume on another account once took "Copy to <account> and continue", the copy
-#    is resumed, the newest of a chain of them, and said; never a same-owner fork.
+#    is resumed, the newest of a chain of them, and said; never a same-owner fork. A copy joins a conversation only through
+#    its own direct source, and an id renamed -old reaches its copy through renamed.jsonl in the state folder.
 # 4. The last look, for -Resume, -Lane and -Start, as a launch's window and the claude wrapper take it
 #    (RECHECK and LEFT_RECHECK in the plugins' machine code, line for line): no running Claude Code holds
 #    the conversation, read again from the session registry of the config folder and of each -ConfigDir,
 #    and from every process's command line; with a left record's stat, its transcript unchanged since.
 #    Anything it can't read counts as held. Held, it stops, saying by what, and starts nothing: two
 #    copies would both write the conversation. Then each transcript the resumed copy supersedes is renamed
-#    <id>-old (Rename-Superseded, ACCOUNT_COPY_RENAME): only while nothing holds it, read again right then,
-#    never over a file (-old-2, -old-3, ...), its folder with it; a rename Windows refuses is skipped. Each
-#    rename is a line of renamed.jsonl in the state folder.
+#    <id>-old (Rename-Superseded, ACCOUNT_COPY_RENAME): only while nothing holds it, read again right then with its claim
+#    lock held through the look and the move, never over a file (-old-2, -old-3, ...), its folder with it; a rename Windows
+#    refuses is skipped, and a folder it refuses is said. Each rename is a line of renamed.jsonl in the state folder. Before
+#    the renames, the asked conversation's claim lock and color move to the copy resumed (Move-Redirect).
 # 5. Right before claude, the launch environment. It removes the variables Claude Code sets in the
 #    processes it starts (a claude that inherits them is nested, and saves no transcript), NO_COLOR
 #    among them; PSExecutionPolicyPreference (an -ExecutionPolicy on the command line that ran this
@@ -103,10 +105,11 @@
 #    For a resume, when Claude Code's account prompt ("This session belongs to another account") would
 #    stop it (Test-AccountPrompt, ACCOUNT_CHECK in the plugins' machine code: the conversation's
 #    session-owner row is another account or organization than the login's, and the pair is not among
-#    those Claude Code was told not to ask about again), it sets CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 for
-#    this claude, and says so: a launch nobody watches never waits at that prompt. `--allow-account-switch`
+#    those Claude Code was told not to ask about again) and both accounts are in the person's own list (skip-owners.json,
+#    the skipAccountPromptOwners setting), it sets CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 for this claude and what it
+#    starts, and says so; otherwise the prompt shows. `--allow-account-switch`
 #    answers it for `claude -p` alone (measured, 2.1.352). The variable is among those cleared above, so
-#    no later launch inherits it. With -Color, the color's file.
+#    no launch inherits it, and it is removed again once claude returns. With -Color, the color's file.
 # 6. It runs claude with --resume <id>, or --session-id <id>, or neither; --name <name> with any of them
 #    when a name is given (-Name, or -Lane's); then, as asked, --remote-control [<name>]; then '--' and the
 #    prompt. Never a permission flag, so the
@@ -160,7 +163,7 @@ $Set = [ordered]@{ CLAUDE_CODE_FORCE_SESSION_PERSISTENCE = '1'; CLAUDE_CODE_DISA
 $Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'
 $AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'
 # The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.
-$WrapperSha256 = '2017913233254f7aa5004c30e2a3db3f07c9063942d13141fa19b5b2f6d0b892'
+$WrapperSha256 = '589b0afa4afeeba258cfa4a4e92331c856f9427fd48e1b08b622871184fffe81'
 
 function Stop-Launch($why) {
   Write-Host ('claude-launch: ' + $why + ' Nothing was started.')
@@ -254,10 +257,12 @@ function Test-Left($id, $configDirs, $leftSize, $leftMtime, $leftExitAt) {
   return $live
 }
 
-# Whether Claude Code's account prompt would stop a resume of conversation $id in $folder: ACCOUNT_CHECK in the plugins'
+# Whether to skip Claude Code's account prompt for a resume of conversation $id in $folder: ACCOUNT_CHECK in the plugins'
 # machine code, line for line. The conversation's first session-owner row (in its first 2000 lines) against the login in
 # .claude.json (CLAUDE_CONFIG_DIR's, else the profile's) and the pairs remembered there (approvedAccountMoves), each read
-# by a pattern, never the whole file parsed. Anything it can't read is $false: no skip.
+# by a pattern, never the whole file parsed; and, when the prompt would show, only if the conversation's account and the
+# login's both hash (SHA-256, first 10 hex digits) to entries of skip-owners.json, the person's own list. Anything it can't
+# read, and an empty list, is $false: no skip.
 function Test-AccountPrompt($id, $folder, $config) {
   try {
     $acctId = '[A-Za-z0-9-]{8,64}'
@@ -276,34 +281,60 @@ function Test-AccountPrompt($id, $folder, $config) {
     if (-not $a.Success -or -not $o.Success) { return $false }
     if ($a.Groups[1].Value -ceq $owner[0] -and $o.Groups[1].Value -ceq $owner[1]) { return $false }
     $pair = 'login:' + $owner[0] + ':' + $owner[1] + '>login:' + $a.Groups[1].Value + ':' + $o.Groups[1].Value
-    return (-not [regex]::IsMatch($text, '"' + [regex]::Escape($pair) + '"\s*:\s*true'))
+    if ([regex]::IsMatch($text, '"' + [regex]::Escape($pair) + '"\s*:\s*true')) { return $false }
+    $doc = $null
+    try { $doc = [IO.File]::ReadAllText((Join-Path $env:LOCALAPPDATA 'claude-self-tools\skip-owners.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $false }
+    $listed = @($doc.owners)
+    if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^[0-9a-f]{10}\z' }).Count -gt 0) { return $false }
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }
+    return ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1])
   } catch { return $false }
 }
 
-# Where a resume of conversation $id goes, and which transcripts it supersedes: ACCOUNT_COPIES in the plugins' machine code,
+# Where a resume of conversation $id goes, and which transcripts it supersedes: ACCOUNT_COPY_RESOLVE in the plugins' machine code,
 # line for line. An account copy is a transcript Claude Code wrote when a resume on another account took "Copy to <account>
 # and continue" (read on 2.1.352's transcripts): its first row is a history-suppression, its owner (its first
-# session-owner row) is another account than its source's, and a derived-from row names the source with via fork. Followed
-# from $id through copies of copies (an account that comes full circle too), never through a same-owner fork. The newest
-# member by its last write is resumed; each member a copy was made from, but that one, is superseded. Only top-level
-# <uuid>.jsonl files of $folder's own project are read: each one's first rows, for its owner and whether it is a fork, and a
-# fork's derived-from rows only when its owner differs from a member's. Anything it can't read leaves $id as it is.
+# session-owner row: account and organization) is another than its source's, and its own derived-from row lists its sources
+# with via fork, its whole lineage, the direct source last. A copy joins a conversation only through that direct source,
+# never through a same-owner fork. Followed from $id through copies of copies (an account that comes full circle too). The
+# newest member by its last write (a tie to the greater id) is resumed; each member a copy was made from, but that one, is
+# superseded. An $id renamed -old is followed through renamed.jsonl. Only top-level <uuid>.jsonl files of $folder's own
+# project are read: each one's first rows, and a fork's derived-from rows only when its owner differs from a member's, kept by
+# length and last write in resolve-cache.json. Anything it can't read leaves $id as it is.
 function Resolve-AccountCopy($id, $folder, $config) {
   $ErrorActionPreference = 'Stop'
+  $start = $id
   $found = @{ id = $id; superseded = @() }
   try {
     $uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+    $acct = '[A-Za-z0-9-]{8,64}'
     $project = Join-Path $config ('projects\' + ($folder -replace '[^A-Za-z0-9]', '-'))
     if (-not (Test-Path -LiteralPath $project -PathType Container)) { return $found }
     $files = @{}
     foreach ($f in @(Get-ChildItem -LiteralPath $project -Filter '*.jsonl' -File -Force)) { if ($f.Name -cmatch ('^(' + $uuid + ')\.jsonl\z')) { $files[$Matches[1]] = $f } }
+    $state = $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'claude-self-tools' } else { $null })
+    # An id renamed -old reaches its copy: the last line of renamed.jsonl that names it, followed up to 8 times.
+    for ($hop = 0; $hop -lt 8 -and $null -ne $state -and -not $files.ContainsKey($id); $hop++) {
+      $next = $null
+      try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\z')) { $next = $r.resumed } } } } catch { $next = $null }
+      if ($null -eq $next) { break }
+      $id = $next
+    }
     if (-not $files.ContainsKey($id)) { return $found }
+    # Each transcript's head and direct source, kept by its length and last write in the state folder: a resume reads a big copy once.
+    $cacheFile = $(if ($null -ne $state) { Join-Path $state 'resolve-cache.json' } else { $null })
+    $cache = @{}
+    try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 1) { foreach ($p in $doc.e.PSObject.Properties) { $cache[$p.Name] = $p.Value } } } catch { $cache = @{} }
     $heads = @{}
     foreach ($fid in @($files.Keys)) {
+      $stamp = [string]$files[$fid].LastWriteTimeUtc.Ticks
+      $c = $cache[$fid]
+      if ($null -ne $c -and $c.n -eq $files[$fid].Length -and $c.t -ceq $stamp) { $heads[$fid] = @{ owner = $c.o; fork = [bool]$c.f; read = [bool]$c.s; direct = $c.d; fresh = $false }; continue }
       $owner = $null; $fork = $false
       $reader = New-Object IO.StreamReader($files[$fid].FullName, [Text.Encoding]::UTF8)
-      try { for ($n = 0; $n -lt 50 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($n -eq 0 -and $row -match '"type"\s*:\s*"history-suppression"') { $fork = $true }; if ($row -match '"type"\s*:\s*"session-owner"') { $a = [regex]::Match($row, '"accountUuid"\s*:\s*"([A-Za-z0-9-]{8,64})"'); if ($a.Success) { $owner = $a.Groups[1].Value } } } } finally { $reader.Dispose() }
-      $heads[$fid] = @{ owner = $owner; fork = $fork; sources = $null }
+      try { for ($n = 0; $n -lt 50 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($n -eq 0 -and $row -match '"type"\s*:\s*"history-suppression"') { $fork = $true }; if ($row -match '"type"\s*:\s*"session-owner"') { $a = [regex]::Match($row, '"accountUuid"\s*:\s*"(' + $acct + ')"'); $o = [regex]::Match($row, '"organizationUuid"\s*:\s*"(' + $acct + ')"'); if ($a.Success) { $owner = $a.Groups[1].Value + ':' + $(if ($o.Success) { $o.Groups[1].Value } else { '' }) } } } } finally { $reader.Dispose() }
+      $heads[$fid] = @{ owner = $owner; fork = $fork; read = $false; direct = $null; fresh = $true }
     }
     $family = @{ $id = $null }
     $grew = $true
@@ -313,45 +344,96 @@ function Resolve-AccountCopy($id, $folder, $config) {
       foreach ($fid in @($files.Keys)) {
         $h = $heads[$fid]
         if ($family.ContainsKey($fid) -or -not $h.fork -or $null -eq $h.owner) { continue }
-        # A fork's rows are read to its derived-from rows only when its owner differs from a member's: a same-owner branch never is.
+        # A fork's rows are read to its derived-from rows only when its owner (account and organization) differs from a member's: a same-owner branch never is.
         if (@($owners | Where-Object { $null -ne $_ -and $_ -cne $h.owner }).Count -eq 0) { continue }
-        if ($null -eq $h.sources) {
-          $sources = @()
+        if (-not $h.read) {
+          $direct = $null
           $reader = New-Object IO.StreamReader($files[$fid].FullName, [Text.Encoding]::UTF8)
-          try { while ($true) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row.Contains('derived-from') -and $row -match '"type"\s*:\s*"derived-from"') { foreach ($m in [regex]::Matches($row, '\{[^{}]*\}')) { if ($m.Value -match '"via"\s*:\s*"fork"' -and $m.Value -match ('"id"\s*:\s*"(' + $uuid + ')"')) { $sources += $Matches[1] } } } } } finally { $reader.Dispose() }
-          $h.sources = $sources
+          try { while ($true) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row.Contains('derived-from') -and $row -match '"type"\s*:\s*"derived-from"' -and $row -match ('"sessionId"\s*:\s*"' + $fid + '"')) { foreach ($m in [regex]::Matches($row, '\{[^{}]*\}')) { if ($m.Value -match '"via"\s*:\s*"fork"' -and $m.Value -match ('"id"\s*:\s*"(' + $uuid + ')"')) { $direct = $Matches[1] } } } } } finally { $reader.Dispose() }
+          $h.read = $true; $h.direct = $direct; $h.fresh = $true
         }
-        foreach ($s in @($h.sources)) { if ($family.ContainsKey($s) -and $null -ne $heads[$s].owner -and $h.owner -cne $heads[$s].owner) { $family[$fid] = $s; $grew = $true; break } }
+        # A copy lists its whole lineage in its own derived-from row, its direct source last: it joins a member only through that source.
+        $s = $h.direct
+        if ($null -ne $s -and $family.ContainsKey($s) -and $null -ne $heads[$s].owner -and $h.owner -cne $heads[$s].owner) { $family[$fid] = $s; $grew = $true }
       }
     }
+    if ($null -ne $cacheFile -and @($heads.Values | Where-Object { $_.fresh }).Count -gt 0) {
+      try {
+        $e = @{}
+        if ($cache.Count -le 1000) { foreach ($k in @($cache.Keys)) { $e[$k] = $cache[$k] } }
+        foreach ($fid in @($heads.Keys)) { $h = $heads[$fid]; $e[$fid] = [ordered]@{ n = $files[$fid].Length; t = [string]$files[$fid].LastWriteTimeUtc.Ticks; o = $h.owner; f = $h.fork; s = $h.read; d = $h.direct } }
+        $temp = $cacheFile + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+        [void][IO.Directory]::CreateDirectory($state)
+        [IO.File]::WriteAllText($temp, (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ v = 1; e = $e })))
+        try { if ([IO.File]::Exists($cacheFile)) { [IO.File]::Replace($temp, $cacheFile, [NullString]::Value) } else { [IO.File]::Move($temp, $cacheFile) } } catch { [IO.File]::Delete($temp); throw }
+      } catch { }
+    }
     $newest = $id
-    foreach ($fid in @($family.Keys)) { if ($files[$fid].LastWriteTimeUtc -gt $files[$newest].LastWriteTimeUtc) { $newest = $fid } }
+    foreach ($fid in @($family.Keys)) { $t = $files[$fid].LastWriteTimeUtc; $w = $files[$newest].LastWriteTimeUtc; if ($t -gt $w -or ($t -eq $w -and [string]::CompareOrdinal($fid, $newest) -gt 0)) { $newest = $fid } }
     $found.id = $newest
     $found.superseded = @($family.Values | Where-Object { $null -ne $_ -and $_ -cne $newest } | Select-Object -Unique)
-  } catch { $found = @{ id = $id; superseded = @() } }
+  } catch { $found = @{ id = $start; superseded = @() } }
   return $found
 }
 
 # Renames a superseded transcript, <old>.jsonl, to <old>-old.jsonl (else -old-2, -old-3, ...: never over a file), and its
-# folder <old>\ to the same name, only while nothing holds the conversation, read again right then (Get-Live). A rename
-# Windows refuses means something holds it: skipped. Each rename is a line in %LOCALAPPDATA%\claude-self-tools\renamed.jsonl.
-# Never deletes. $null when renamed, else why not.
+# folder <old>\ to the same name, only while nothing holds the conversation, read again right then (Get-Live), with its claim
+# lock held through the look and the move. A rename Windows refuses means something holds it: skipped. Each rename is a line
+# in %LOCALAPPDATA%\claude-self-tools\renamed.jsonl. Never deletes. @{ done; why }: why $null when all of it is renamed.
 function Rename-Superseded($old, $folder, $config, $configDirs, $resumed) {
   $ErrorActionPreference = 'Stop'
+  $done = $false
   try {
     $project = Join-Path $config ('projects\' + ($folder -replace '[^A-Za-z0-9]', '-'))
     $file = Join-Path $project ($old + '.jsonl')
-    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return 'it is not there' }
-    $held = Get-Live $old $configDirs
-    if ($null -ne $held) { return $held }
-    $n = 1
-    do { $suffix = $(if ($n -eq 1) { '-old' } else { '-old-' + $n }); $target = Join-Path $project ($old + $suffix + '.jsonl'); $dirTarget = Join-Path $project ($old + $suffix); $n++ } while ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $dirTarget))
-    try { [IO.File]::Move($file, $target) } catch { return 'Windows refused the rename, so something holds it (' + $_.Exception.Message + ')' }
-    $dir = Join-Path $project $old
-    if (Test-Path -LiteralPath $dir -PathType Container) { try { [IO.Directory]::Move($dir, $dirTarget) } catch { } }
-    try { if ($env:LOCALAPPDATA) { $log = Join-Path $env:LOCALAPPDATA 'claude-self-tools\renamed.jsonl'; [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($log)); [IO.File]::AppendAllText($log, ('{"v":1,"at":' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + ',"from":"' + $old + '.jsonl","to":"' + $old + $suffix + '.jsonl","resumed":"' + $resumed + '"}' + "`n")) } } catch { }
-    return $null
-  } catch { return 'it could not be renamed (' + $_.Exception.Message + ')' }
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return @{ done = $false; why = 'it is not there' } }
+    if (-not $env:LOCALAPPDATA) { return @{ done = $false; why = 'the state folder is not known, so its claim lock cannot be held' } }
+    # Its claim lock is held, through the look and the move: a resume that starts in between finds it claimed.
+    $lockPath = Join-Path $env:LOCALAPPDATA ('claude-self-tools\claims\' + $old + '.lock')
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($lockPath))
+    try { $lock = [IO.File]::Open($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None) } catch { return @{ done = $false; why = 'its claim lock is held, or cannot be taken (' + $_.Exception.Message + ')' } }
+    try {
+      $held = Get-Live $old $configDirs
+      if ($null -ne $held) { return @{ done = $false; why = $held } }
+      $n = 1
+      do { $suffix = $(if ($n -eq 1) { '-old' } else { '-old-' + $n }); $target = Join-Path $project ($old + $suffix + '.jsonl'); $dirTarget = Join-Path $project ($old + $suffix); $n++ } while ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $dirTarget))
+      try { [IO.File]::Move($file, $target) } catch { return @{ done = $false; why = 'Windows refused the rename, so something holds it (' + $_.Exception.Message + ')' } }
+      $done = $true
+      $dirWhy = $null
+      $dir = Join-Path $project $old
+      if (Test-Path -LiteralPath $dir -PathType Container) { try { [IO.Directory]::Move($dir, $dirTarget) } catch { $dirWhy = $_.Exception.Message } }
+      try { $log = Join-Path $env:LOCALAPPDATA 'claude-self-tools\renamed.jsonl'; [IO.File]::AppendAllText($log, ('{"v":1,"at":' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + ',"from":"' + $old + '.jsonl","to":"' + $old + $suffix + '.jsonl","resumed":"' + $resumed + '","dir":' + $(if ($null -eq $dirWhy) { 'true' } else { 'false' }) + '}' + "`n")) } catch { }
+      return @{ done = $true; why = $(if ($null -eq $dirWhy) { $null } else { 'its folder was not renamed (' + $dirWhy + ')' }) }
+    } finally { $lock.Dispose(); try { [IO.File]::Delete($lockPath) } catch { } }
+  } catch { return @{ done = $done; why = 'it could not be renamed (' + $_.Exception.Message + ')' } }
+}
+
+# A resume sent to another conversation (Resolve-AccountCopy) takes the asked conversation's claim lock and color with it:
+# the lock's bytes written to the copy's lock (CreateNew: never over one) and the asked one's deleted; colors\<asked>.json
+# moved to colors\<copy>.json. $global:ClaudeLaunchRedirect names the copy for the window that ran this script, which gives
+# that claim back. Anything it can't move is said, and the launch goes on.
+function Move-Redirect($asked, $copy) {
+  try {
+    if (-not $env:LOCALAPPDATA) { return }
+    $state = Join-Path $env:LOCALAPPDATA 'claude-self-tools'
+    $from = Join-Path $state ('claims\' + $asked + '.lock')
+    $to = Join-Path $state ('claims\' + $copy + '.lock')
+    if (Test-Path -LiteralPath $from -PathType Leaf) {
+      $bytes = [IO.File]::ReadAllBytes($from)
+      $stream = $null
+      try { $stream = [IO.File]::Open($to, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read) } catch { Write-Host ('claude-launch: the claim on ' + $asked + ' stays where it is: ' + $copy + ' has a claim of its own, or its claim cannot be taken (' + $_.Exception.Message + ').') }
+      if ($null -ne $stream) {
+        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+        try { [IO.File]::Delete($from) } catch { Write-Host ('claude-launch: the claim on ' + $asked + ' could not be given back (' + $_.Exception.Message + ').') }
+        $global:ClaudeLaunchRedirect = $copy
+      }
+    }
+    $fromColor = Join-Path $state ('colors\' + $asked + '.json')
+    if (Test-Path -LiteralPath $fromColor -PathType Leaf) {
+      $toColor = Join-Path $state ('colors\' + $copy + '.json')
+      if ([IO.File]::Exists($toColor)) { [IO.File]::Replace($fromColor, $toColor, [NullString]::Value) } else { [IO.File]::Move($fromColor, $toColor) }
+    }
+  } catch { Write-Host ('claude-launch: the claim and the color of ' + $asked + ' did not move to ' + $copy + ' (' + $_.Exception.Message + ').') }
 }
 
 # A first prompt's checks: PROMPT_CHECK in the plugins' machine code, line for line, which a launch runs too,
@@ -563,6 +645,8 @@ if ($Wrapper) {
 # A resume goes to the conversation's newest account copy (Resolve-AccountCopy), said; a left record's stat is the
 # asked conversation's, so it is set aside for another. The ones it supersedes are renamed once the last look holds.
 $superseded = @()
+$asked = $Resume
+$global:ClaudeLaunchRedirect = $null
 if ($Resume -and $null -ne $config) {
   $copy = Resolve-AccountCopy $Resume (Get-Location).ProviderPath $config
   if ($copy.id -cne $Resume) {
@@ -586,11 +670,14 @@ if ($Resume -or $Start) {
   }
   if ($null -ne $why) { Stop-Launch ('conversation ' + $lookId + ' is not run here, so that two copies never write it: ' + $why + '.') }
 }
+# A resume sent to a copy takes the asked conversation's claim lock and color with it, now that the last look holds (Move-Redirect).
+if ($Resume -and $asked -cne $Resume) { Move-Redirect $asked $Resume }
 # The transcripts the resumed copy supersedes, renamed <id>-old (Rename-Superseded: only while nothing holds each, never over a file).
 foreach ($old in $superseded) {
-  $notRenamed = Rename-Superseded $old (Get-Location).ProviderPath $config $lookIn $Resume
-  if ($null -eq $notRenamed) { Write-Host ('claude-launch: ' + $old + '.jsonl, which a copy on another account supersedes, is renamed with an -old name (renamed.jsonl in the state folder says which).') }
-  else { Write-Host ('claude-launch: ' + $old + '.jsonl is not renamed: ' + $notRenamed + '.') }
+  $moved = Rename-Superseded $old (Get-Location).ProviderPath $config $lookIn $Resume
+  if ($null -eq $moved.why) { Write-Host ('claude-launch: ' + $old + '.jsonl, which a copy on another account supersedes, is renamed with an -old name (renamed.jsonl in the state folder says which).') }
+  elseif ($moved.done) { Write-Host ('claude-launch: ' + $old + '.jsonl is renamed with an -old name, but ' + $moved.why + '.') }
+  else { Write-Host ('claude-launch: ' + $old + '.jsonl is not renamed: ' + $moved.why + '.') }
 }
 
 # 5. The launch environment, right before claude. Removed, not set to empty: [NullString]::Value, since
@@ -598,10 +685,10 @@ foreach ($old in $superseded) {
 foreach ($n in $Clear) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value, [EnvironmentVariableTarget]::Process) }
 foreach ($n in $Drop) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value, [EnvironmentVariableTarget]::Process) }
 foreach ($n in $Set.Keys) { [Environment]::SetEnvironmentVariable($n, $Set[$n], [EnvironmentVariableTarget]::Process) }
-# A resume Claude Code's account prompt would stop: the variable that skips it, for this claude alone, and said.
+# A resume Claude Code's account prompt would stop, for two accounts of the person's own list: the variable that skips it, for this claude and what it starts, and said.
 if ($Resume -and $null -ne $config -and (Test-AccountPrompt $Resume (Get-Location).ProviderPath $config)) {
   [Environment]::SetEnvironmentVariable($AccountSkip, '1', [EnvironmentVariableTarget]::Process)
-  Write-Host ('claude-launch: conversation ' + $Resume + ' was started on another account or organization than this login, and that pair is not one Claude Code was told not to ask about again; its account prompt is skipped for this run (' + $AccountSkip + '=1).')
+  Write-Host ('claude-launch: conversation ' + $Resume + ' was started on another account or organization than this login, both are in your skip-owners list, and that pair is not one Claude Code was told not to ask about again; its account prompt is skipped for this run (' + $AccountSkip + '=1).')
 }
 # The color, for self-color to set at the session's start: written whole, by its id; one that can't be is said, and the session starts all the same.
 if ($Color) {
@@ -636,7 +723,11 @@ if ($Wrapper -and $null -eq $wrapperWhy) {
   $global:ClaudeLaunchUnused = $null
   try {
     & $wrapperClaude @claudeArgs
-  } finally { $script:ClaudeWrapperHosted = $null }
+  } finally {
+    $script:ClaudeWrapperHosted = $null
+    # Not left for whatever this session starts next: the variable the account look may have set goes with its claude.
+    [Environment]::SetEnvironmentVariable($AccountSkip, [NullString]::Value, [EnvironmentVariableTarget]::Process)
+  }
   $code = $LASTEXITCODE
   # For the window that ran this script, in the same process: what the wrapper left. A ticket it didn't
   # use ends this script with exit 3 (WRAPPER_UNUSED_EXIT), which the window takes, with
@@ -648,4 +739,6 @@ if ($Wrapper -and $null -eq $wrapperWhy) {
 }
 if ($Wrapper) { Write-Host ('claude-launch: ' + $wrapperWhy + '. Claude starts directly, so a restart from this session opens in a new window or tab.') }
 & $exe @claudeArgs
+# The account look's variable goes with its claude: a script run by hand never leaves it for the next claude typed.
+[Environment]::SetEnvironmentVariable($AccountSkip, [NullString]::Value, [EnvironmentVariableTarget]::Process)
 exit $LASTEXITCODE

@@ -5,7 +5,7 @@ import { confirmation, GO_IDLE, idleWords, MAY_CONTINUE, WHY_IDLE } from '../hoo
 import { go } from '../hooks/go'
 import type { AgentInfo, AgentStatus, On, PromptOrigin } from 'claude-code'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
-import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, lanesPath, launchScriptText, launchShellsPath, placementPath, readShellOrder, shellOrderText, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
+import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, lanesPath, launchScriptText, launchShellsPath, placementPath, readShellOrder, shellOrderText, skipOwnersOf, skipOwnersPath, skipOwnersText, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
 import { decode, ELSEWHERE, elsewhere, entry, ft, inSlot, LAUNCH, leftExit, machine, NOW, OTHER, PERMISSION_FLAGS, PROJECT, type RawProbe, REPO, T, under, W, X } from './fixtures'
 
 const TOOL = 'mcp__self-switch__switch_after_turn'
@@ -3948,5 +3948,64 @@ describe('launch_shell: the launch shell order every launch on this machine walk
     expect(firstLine(await $.tool.run({ tool: SHELL_TOOL, tool_use_id: 't2', agentId: 'a1' }))).toMatch(/^A subagent can't/)
     expect(readShellOrder(files.get(FILE)).order).toEqual(['powershell'])
     expect(reached).toEqual([])
+  })
+
+  test('an order with no PowerShell in it is refused unless the call says allowNoPowerShell: true; one with a PowerShell is not asked', async ($, on) => {
+    const { writes, files } = engine(on)
+    await $.session.start(start)
+    for (const extra of [{}, { allowNoPowerShell: false }, { allowNoPowerShell: 'true' }]) {
+      const refused = await $.tool.call({ tool: SHELL_TOOL, order: ['cmd'], ...extra })
+      expect(String(refused.deny)).toMatch(/^Nothing written: an order of cmd alone would take the claude wrapper .*allowNoPowerShell: true/)
+    }
+    expect(writes.filter(w => w.path === FILE)).toEqual([])
+    expect(firstLine(await $.tool.call({ tool: SHELL_TOOL, order: ['cmd', 'powershell'] }))).toBe(`The launch shell order is now cmd, powershell (written to ${FILE}). Every launch on this machine follows it from its next run.`)
+    expect(firstLine(await $.tool.call({ tool: SHELL_TOOL, order: ['cmd'], allowNoPowerShell: true }))).toBe(`The launch shell order is now cmd (written to ${FILE}). Every launch on this machine follows it from its next run.`)
+    expect(readShellOrder(files.get(FILE)).order).toEqual(['cmd'])
+  })
+})
+
+describe('skipAccountPromptOwners: the person\'s own list, kept for the launch scripts', () => {
+  const FILE = skipOwnersPath(STATE)
+  const A = 'a1b2c3d4e5'
+  const B = '0123456789'
+
+  test('the list is strict: at most 20 owner hashes of 10 lowercase hex digits; anything else is an empty list', () => {
+    expect(skipOwnersOf([A, B])).toEqual([A, B])
+    expect(skipOwnersOf([A, A])).toEqual([A])
+    expect(skipOwnersOf(Array.from({ length: 20 }, (_, i) => `${i}`.padStart(10, '0')))).toHaveLength(20)
+    for (const bad of [undefined, null, 'a1b2c3d4e5', {}, [A, 'A1B2C3D4E5'], [A, 'a1b2c3d4e'], [A, 'a1b2c3d4e55'], [A, 'g1b2c3d4e5'], [A, 1], [A, ' a1b2c3d4e5'], Array.from({ length: 21 }, (_, i) => `${i}`.padStart(10, '0'))]) expect(skipOwnersOf(bad)).toEqual([])
+    expect(skipOwnersText([A, B])).toBe(`{"v":1,"owners":["${A}","${B}"]}\n`)
+    expect(() => skipOwnersText(['nope'])).toThrow(/not a list of owner hashes/)
+  })
+
+  test('an empty or missing setting writes nothing, and the prompt shows (no list, no skip)', async ($, on) => {
+    const { writes } = engine(on)
+    await $.session.start(start)
+    expect(writes.filter(w => w.path === FILE)).toEqual([])
+  })
+
+  test('a list in the setting is written whole to skip-owners.json at the start', { options: { skipAccountPromptOwners: [A, B] } }, async ($, on) => {
+    const { writes, files } = engine(on)
+    await $.session.start(start)
+    expect(writes.filter(w => w.path === FILE).map(w => w.text)).toEqual([skipOwnersText([A, B])])
+    expect(files.get(FILE)).toBe(skipOwnersText([A, B]))
+  })
+
+  test('a bad entry makes the list empty: nothing written while no file is there', { options: { skipAccountPromptOwners: [A, 'not-a-hash'] } }, async ($, on) => {
+    const { writes } = engine(on)
+    await $.session.start(start)
+    expect(writes.filter(w => w.path === FILE)).toEqual([])
+  })
+
+  test('an emptied setting empties a file that was there; a file that is already right is not written again', { options: { skipAccountPromptOwners: [] } }, async ($, on) => {
+    const { writes, files } = engine(on)
+    files.set(FILE, skipOwnersText([A]))
+    await $.session.start(start)
+    expect(writes.filter(w => w.path === FILE).map(w => w.text)).toEqual([skipOwnersText([])])
+    expect(files.get(FILE)).toBe('{"v":1,"owners":[]}\n')
+  })
+
+  test("its place is skip-owners.json in the state folder; the setting is owner only (scripts/settings-manifests.test.mjs: settings_set refuses a field off MAY_SET)", () => {
+    expect(skipOwnersPath(STATE)).toBe(`${STATE}\\skip-owners.json`)
   })
 })

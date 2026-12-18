@@ -144,6 +144,9 @@ import {
   SHELLS,
   shellOrderFault,
   shellOrderText,
+  skipOwnersOf,
+  skipOwnersPath,
+  skipOwnersText,
   AREA_NAME,
   COLORS,
   type LaunchColor,
@@ -337,7 +340,7 @@ const NO_GATE = "requireCoordinator is on and the coordinator's gate file for th
 const UNREADABLE_GATE = "the coordinator's gate file for this session can't be read, so whether the coordinator runs switches here is unknown"
 
 /** The plugin's settings, read once at load. */
-let settings = { requireCoordinator: false, configDirs: [] as readonly unknown[], heavySlotRoot: '' as unknown }
+let settings = { requireCoordinator: false, configDirs: [] as readonly unknown[], heavySlotRoot: '' as unknown, skipOwners: [] as readonly string[] }
 
 /** Whether this session runs in a terminal with a person at its prompt; read at each session.start. */
 let isTerminal = true
@@ -2260,6 +2263,7 @@ const SHELL_DESCRIPTION = [
   "Reads or sets the launch shell order: which shell hosts the window or tab a launch opens on this machine. Every launch made by the self tools' shared launcher on this machine (a restart, a switch, launch_sessions, the coordinator's) and the layout script follow it, from their next run.",
   "Without `order`, it answers the order in force (launch-shells.json's, or the default pwsh7, powershell, cmd, saying which) and what each name means.",
   'With `order` (1 to 3 of pwsh7, powershell and cmd, each once), it writes that order whole to launch-shells.json in %LOCALAPPDATA%\\claude-self-tools, reads it back, and answers the order now in force. A name left out is never used.',
+  'An order with no PowerShell in it (cmd alone) is refused unless the call passes `allowNoPowerShell: true`: it takes from every window on this machine the claude wrapper (a later restart or switch of a session would open a new window), the last look before claude (RECHECK) and the window\'s own place, and refuses every tab and slot.',
   'A launch takes the first shell of the order that can host its place: pwsh7 (PowerShell 7 at its standard path) and powershell (Windows PowerShell 5.1) while their own Group Policy execution policy runs an unsigned script file; cmd (cmd.exe) for a plain window alone: for a start or a resume of another session at its place in the order, and for a restart or a switch only when no PowerShell in the order is usable.',
   "A tab and a named window's tab run in PowerShell alone, and are refused when no PowerShell of the order is usable; a slot is refused under an order that names no PowerShell. A session under cmd has no claude wrapper (its later restarts and switches open new windows), no first prompt and no place of its own, and its window stays at a cmd prompt once claude ends.",
   'Windows only; never from a subagent.',
@@ -2303,7 +2307,7 @@ function orderInForce(read: { readonly text?: string; readonly unread?: string }
  * written whole (shellOrderText), then read back; either way the order in force, where it came from, and what each name
  * means.
  */
-async function launchShell($: EngineInterface, input: { readonly order?: unknown }): Promise<{ readonly result: string } | { readonly deny: string }> {
+async function launchShell($: EngineInterface, input: { readonly order?: unknown; readonly allowNoPowerShell?: unknown }): Promise<{ readonly result: string } | { readonly deny: string }> {
   const at = await machine($)
   if ('refusal' in at) return { deny: `Nothing read or written: ${at.refusal.replace('a switch runs only on Windows so far', 'launch_shell runs only on Windows')}.` }
   const path = launchShellsPath(at.state)
@@ -2312,6 +2316,11 @@ async function launchShell($: EngineInterface, input: { readonly order?: unknown
     const fault = shellOrderFault(asked)
     if (fault !== undefined) return { deny: `Nothing written: \`order\` ${fault}.` }
     const order = asked as ShellName[]
+    // An order with no PowerShell in it takes the claude wrapper, the last look (RECHECK) and the place from every window on this
+    // machine: written only when the call says it means that.
+    if (!order.some(name => name !== 'cmd') && input.allowNoPowerShell !== true) {
+      return { deny: `Nothing written: an order of cmd alone would take the claude wrapper (a later restart or switch of a session would open a new window), the last look before claude (RECHECK, left record) and the window's place from every launch on this machine, and refuse every tab and slot. Put a PowerShell in the order, or pass \`allowNoPowerShell: true\` to write it anyway.` }
+    }
     try {
       await $.fs.write(path, shellOrderText(order, await $.clock.now()))
     } catch (err) {
@@ -2328,8 +2337,30 @@ async function launchShell($: EngineInterface, input: { readonly order?: unknown
   return { result: [`The launch shell order in force: ${now.order.join(', ')} (${from}).`, ...shellMeaningLines()].join('\n') }
 }
 
-/** A call of launch_shell as its hooks read it: the loop it runs in, and its argument, checked by launchShell. */
-type ShellCall = { readonly agentId?: string; readonly order?: unknown }
+/**
+ * skip-owners.json (skipOwnersPath): the `skipAccountPromptOwners` setting, which only the person sets (settings_set refuses it),
+ * kept whole in the state folder where the launch scripts and the claude wrapper read it (ACCOUNT_CHECK). Written at each start
+ * of this plugin, by this plugin's own code alone: no tool writes it. Nothing is written for an empty list while no file is there
+ * (an empty or missing list skips nothing); a file that differs is rewritten, an emptied list included. A write that fails leaves
+ * the file as it was, said in the log.
+ */
+async function writeSkipOwners($: EngineInterface): Promise<void> {
+  try {
+    const at = await machine($)
+    if ('refusal' in at) return
+    const path = skipOwnersPath(at.state)
+    const text = skipOwnersText(settings.skipOwners)
+    const there = await $.fs.exists(path)
+    if (!there && settings.skipOwners.length === 0) return
+    if (there && (await $.fs.read(path)) === text) return
+    await $.fs.write(path, text)
+  } catch (err) {
+    $.ui.log(`self-switch: skip-owners.json could not be written (${oneLine(why(err), 200)}); the file there, if any, is in force as it was`)
+  }
+}
+
+/** A call of launch_shell as its hooks read it: the loop it runs in, and its arguments, checked by launchShell. */
+type ShellCall = { readonly agentId?: string; readonly order?: unknown; readonly allowNoPowerShell?: unknown }
 
 /** One call of launch_shell served, at tool.call or at tool.run (register): refused from a subagent, else answered (launchShell). */
 async function serveShell($: EngineInterface, e: ShellCall): Promise<{ readonly result: string } | { readonly deny: string }> {
@@ -2348,6 +2379,8 @@ export const register: Register = (on, options) => {
     requireCoordinator: options.requireCoordinator === 'on',
     configDirs: Array.isArray(dirs) ? dirs : typeof dirs === 'string' && dirs.trim() !== '' ? [dirs.trim()] : [],
     heavySlotRoot: typeof options.heavySlotRoot === 'string' ? options.heavySlotRoot.trim() : '',
+    // The person's own list (skipAccountPromptOwners), as strictly read as the scripts read the file: anything but a list of at most 20 owner hashes is an empty list.
+    skipOwners: skipOwnersOf(Array.isArray(options.skipAccountPromptOwners) ? options.skipAccountPromptOwners : typeof options.skipAccountPromptOwners === 'string' && options.skipAccountPromptOwners.trim() !== '' ? [options.skipAccountPromptOwners.trim()] : []),
   }
 
   // First, so it is outermost on this plugin's tools: it sees each answer, and adds the update
@@ -2362,6 +2395,8 @@ export const register: Register = (on, options) => {
     await startCloudStart($)
     const started = await next(e)
     isTerminal = e.isInteractive && e.surface === 'terminal'
+    // The person's skipAccountPromptOwners list, kept in the state folder for the launch scripts to read (writeSkipOwners).
+    await writeSkipOwners($)
     // The first start's folder only: a reload starts the plugin again from wherever the session is now, so
     // it takes the one `$.state` kept; with none kept anywhere, its own, provisional until known (settleFolder).
     const { value: first } = await $.state.get(folderKey)
@@ -2455,6 +2490,10 @@ export const register: Register = (on, options) => {
             maxItems: SHELLS.length,
             uniqueItems: true,
             description: 'The order to set: 1 to 3 of pwsh7, powershell and cmd, each once, first tried first. Left out: the order in force is read, and nothing is written.',
+          },
+          allowNoPowerShell: {
+            type: 'boolean',
+            description: 'Needed to write an order with no PowerShell in it (cmd alone): every window then runs with no claude wrapper, no last look before claude and no place of its own, and every tab and slot is refused. Left out or false, such an order is refused.',
           },
         },
         additionalProperties: false,

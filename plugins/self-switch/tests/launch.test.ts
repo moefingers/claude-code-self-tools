@@ -232,7 +232,15 @@ describe('launch(): one powershellCall, the script on standard input', () => {
       // But the stamps a tab's process forwards to it: named, never a variable of the launch environment.
       expect(sets.every(set => ['$env:PSModulePath =', '$env:CLAUDE_SELF_TOOLS_WT_WINDOW =', '$env:CLAUDE_SELF_TOOLS_WT_TAB ='].includes(set))).toBe(true)
       // A cmd window's batch file sets it, line by line, for its own claude; no other line of the launch names one.
-      const outside = script.split('\r\n').filter(line => !/^set "[A-Z_]+=1?"$/.test(line)).join('\r\n')
+      // Exactly these lines (the launch environment, the stamps, the account skip), never any other `set "NAME=..."`.
+      const expectedSets = new Set([
+        'set "CLAUDE_SELF_TOOLS_WT_WINDOW="',
+        'set "CLAUDE_SELF_TOOLS_WT_TAB="',
+        ...[...LAUNCH_ENV_CLEAR, ...LAUNCH_ENV_DROP].map(name => `set "${name}="`),
+        ...Object.entries(LAUNCH_ENV_SET).map(([name, value]) => `set "${name}=${value}"`),
+        'set "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1"',
+      ])
+      const outside = script.split('\r\n').filter(line => !expectedSets.has(line)).join('\r\n')
       for (const name of ['WT_SESSION', 'WT_PROFILE_ID', 'NO_COLOR', 'CLAUDECODE', 'CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP']) expect(outside).not.toContain(name)
     }
   })
@@ -1078,8 +1086,9 @@ describe('launch(): Remote Control at launch, always under a name, at every plac
     const claim = script.indexOf('function New-Claim(')
     const rule = script.indexOf('$pwshOk = $null -ne $pwsh')
     const chosen = script.indexOf("\r\n$pwshOk = $windowHost -ceq 'pwsh7'\r\n")
-    // A first prompt that cmd would host is refused before it is read: cmd would read % ^ & ! in it.
-    const policy = script.indexOf("if ($windowHost -ceq 'cmd') { Refuse 'prompt' ")
+    // A first prompt cmd would host is a fault of cmd's before the prompt is read (cmd would read % ^ & ! in it): the window goes to the next usable PowerShell, never refused `prompt` for it.
+    const policy = script.indexOf("$cmdFault = 'a first prompt goes on claude''s command line, and cmd would read % ^ & ! in it as its own'")
+    expect(script).not.toContain("if ($windowHost -ceq 'cmd') { Refuse 'prompt' ")
     const read = script.indexOf('$promptRead = Read-Prompt $promptFile (-not $pwshOk)')
     const refused = script.indexOf("if ($null -ne $promptRead.why) { Refuse 'prompt' ($tool + ': the first prompt ' + $promptFile + ' ' + $promptRead.why) }")
     const exe = script.indexOf("if ($null -ne $exe) { $exeWhy = Get-PromptExeFault $exe; if ($null -ne $exeWhy) { Refuse 'prompt'")
@@ -1092,7 +1101,7 @@ describe('launch(): Remote Control at launch, always under a name, at every plac
     // before the prompt is checked: the prompt is checked as the interpreter that will hand it on (a PowerShell 7
     // a policy turns away gives Windows PowerShell's checks).
     expect(script.split("GetFolderPath('ProgramFiles').TrimEnd").length - 1).toBe(1)
-    expect([chosen > rule, policy > chosen, read > policy]).toEqual([true, true, true])
+    expect([chosen > rule, policy > 0, read > chosen, read > policy]).toEqual([true, true, true, true])
   })
 
   test('M1: the window records a prompt refused after the launch as that, with its claim given back and no by-hand line', () => {

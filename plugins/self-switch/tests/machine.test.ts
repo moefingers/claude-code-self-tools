@@ -61,6 +61,9 @@ import {
   paneTicket,
   paneTicketPath,
   parsePane,
+  RC_CONNECTED,
+  RC_NOT_CONNECTED,
+  readRemoteControl,
 } from '../hooks/machine'
 import { ELSEWHERE, elsewhere, entry, ft, inSlot, LAUNCH, machine, NOW, OTHER, PERMISSION_FLAGS, PROJECT, type RawProbe, REPO, T, under, W, X } from './fixtures'
 
@@ -1235,4 +1238,32 @@ test("R10: a script's raw error record is never shown, and its own message is", 
   expect(plainOutput(raw)).toBe('Exception calling "Move" with "2" argument(s): "Cannot create a file when that file already exists."')
   expect(plainOutput(`left 1\r\n${raw}`)).toBe('left 1 Exception calling "Move" with "2" argument(s): "Cannot create a file when that file already exists."')
   expect(plainOutput('plain words')).toBe('plain words')
+})
+
+describe('readRemoteControl: the setting for all sessions, as /config remoteControl or remoteControlAtStartup holds it', () => {
+  /** An engine that answers the two lists readRemoteControl asks: the remote-control command, and the config rows. */
+  const engineOf = (description: string, rows: () => Promise<readonly { key: string; value: unknown }[]>) =>
+    ({ command: { list: async () => [{ name: 'remote-control', source: 'builtin', description }] }, config: { list: rows } }) as unknown as Parameters<typeof readRemoteControl>[0]
+  const rowsOf = (...rows: readonly [string, unknown][]) => async () => rows.map(([key, value]) => ({ key, value }))
+
+  test('remoteControlAtStartup true turns it on, as remoteControl true does; false, default and nothing do not', async () => {
+    expect(await readRemoteControl(engineOf(RC_NOT_CONNECTED, rowsOf(['remoteControlAtStartup', 'true'])))).toEqual({ state: 'not connected', forAll: true })
+    expect(await readRemoteControl(engineOf(RC_NOT_CONNECTED, rowsOf(['remoteControlAtStartup', true])))).toEqual({ state: 'not connected', forAll: true })
+    expect(await readRemoteControl(engineOf(RC_NOT_CONNECTED, rowsOf(['remoteControl', 'true'])))).toEqual({ state: 'not connected', forAll: true })
+    for (const value of ['false', 'default', false, undefined]) expect((await readRemoteControl(engineOf(RC_NOT_CONNECTED, rowsOf(['remoteControlAtStartup', value])))).forAll).toBe(false)
+    expect((await readRemoteControl(engineOf(RC_NOT_CONNECTED, rowsOf(['theme', 'true'])))).forAll).toBe(false)
+  })
+
+  test("remoteControl is read first: remoteControlAtStartup is read only when that row is the one there", async () => {
+    expect((await readRemoteControl(engineOf(RC_NOT_CONNECTED, rowsOf(['remoteControl', 'false'], ['remoteControlAtStartup', 'true'])))).forAll).toBe(false)
+    expect((await readRemoteControl(engineOf(RC_NOT_CONNECTED, rowsOf(['remoteControlAtStartup', 'true'], ['remoteControl', 'true'])))).forAll).toBe(true)
+  })
+
+  test('a list that fails is the setting off, and the command decides connected, not connected or unread', async () => {
+    const failing = async (): Promise<never> => {
+      throw new Error('no config')
+    }
+    expect(await readRemoteControl(engineOf(RC_CONNECTED, failing))).toEqual({ state: 'connected', forAll: false })
+    expect(await readRemoteControl(engineOf('something else', rowsOf(['remoteControlAtStartup', 'true'])))).toEqual({ state: 'unread', forAll: true })
+  })
 })

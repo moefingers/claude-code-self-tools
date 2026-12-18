@@ -16,7 +16,7 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { after, before, describe, test } from 'node:test'
@@ -163,7 +163,19 @@ test('its account look is ACCOUNT_CHECK, line for line, as the claude wrapper ta
   }
   // The resolver runs before the last look, the renames after it.
   assert.ok(script.indexOf('$copy = Resolve-AccountCopy $Resume (Get-Location).ProviderPath $config') < script.indexOf('  $why = Get-Live $lookId $lookIn'))
-  assert.ok(script.indexOf('  $notRenamed = Rename-Superseded $old') > script.indexOf('  $why = Get-Live $lookId $lookIn'))
+  assert.ok(script.indexOf('  $moved = Rename-Superseded $old') > script.indexOf('  $why = Get-Live $lookId $lookIn'))
+  // M2: the asked conversation's claim lock and color go with the redirect, after the last look holds and before the renames.
+  const redirect = script.indexOf('if ($Resume -and $asked -cne $Resume) { Move-Redirect $asked $Resume }')
+  assert.ok(redirect > script.indexOf('  $why = Get-Live $lookId $lookIn') && redirect < script.indexOf('  $moved = Rename-Superseded $old'))
+  assert.ok(script.indexOf('$asked = $Resume\n') < script.indexOf('$copy = Resolve-AccountCopy $Resume'))
+  // L3: the variable is removed again once claude returns: through the wrapper (in the finally) and direct.
+  assert.ok(script.includes('    [Environment]::SetEnvironmentVariable($AccountSkip, [NullString]::Value, [EnvironmentVariableTarget]::Process)\n  }\n'))
+  assert.ok(script.includes('& $exe @claudeArgs\n# The account look\'s variable goes with its claude: a script run by hand never leaves it for the next claude typed.\n[Environment]::SetEnvironmentVariable($AccountSkip, [NullString]::Value, [EnvironmentVariableTarget]::Process)\nexit $LASTEXITCODE'))
+  assert.ok(wrapper.includes("      $code = $LASTEXITCODE\n      Remove-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -ErrorAction SilentlyContinue\n"), "the wrapper's claude returns, and the variable goes")
+  // B: only the person's own list skips: read from skip-owners.json, 20 entries of 10 lowercase hex at most.
+  assert.ok(machine.ACCOUNT_CHECK.some(line => line.includes("'claude-self-tools\\skip-owners.json'")))
+  assert.equal(machine.skipOwnersPath('C:\\s'), 'C:\\s\\skip-owners.json')
+  assert.ok(machine.ACCOUNT_CHECK.some(line => line.includes('$listed.Count -lt 1 -or $listed.Count -gt 20') && line.includes("'^[0-9a-f]{10}\\z'")))
   assert.ok(machine.LAUNCH_ENV_CLEAR.includes(machine.ACCOUNT_SKIP_VAR))
   assert.ok(script.includes(`$AccountSkip = '${machine.ACCOUNT_SKIP_VAR}'`))
   assert.ok(script.includes(`$Colors = ${machine.COLORS.map(c => `'${c}'`).join(', ')}\n`))
@@ -246,7 +258,7 @@ test("-Wrapper: the copy's bytes read once, their SHA-256 checked, the function 
   assert.ok(host > via && host < script.indexOf('    & $wrapperClaude @claudeArgs\n'))
   assert.ok(script.includes('  $global:ClaudeLaunchLast = $script:ClaudeWrapperLast\n  $global:ClaudeLaunchUnused = $script:ClaudeWrapperUnused\n'))
   // The flag taken away once the wrapper returns, whatever it threw: a session that ran this by hand doesn't keep it.
-  assert.ok(script.includes('  } finally { $script:ClaudeWrapperHosted = $null }\n'))
+  assert.ok(script.includes('  } finally {\n    $script:ClaudeWrapperHosted = $null\n'))
   assert.ok(script.includes(`  if ($null -ne $script:ClaudeWrapperUnused) { exit ${machine.WRAPPER_UNUSED_EXIT} }\n  exit $code\n`))
   assert.equal(machine.WRAPPER_UNUSED_EXIT, 3)
   for (const flag of ['--permission-mode', '--dangerously-skip-permissions', 'bypassPermissions']) assert.ok(!script.includes(flag))
@@ -365,6 +377,11 @@ test("nothing but claude-launch.ps1 starts claude, but the claude wrapper and a 
   const layout = readFileSync(join(ROOT, 'plugins', 'self-switch', 'slot', 'claude-layout.ps1'), 'utf8')
   const wrapper = readFileSync(join(ROOT, 'tools', 'claude-wrapper', 'claude-wrapper.ps1'), 'utf8')
   assert.ok(!slot.includes('$Markers') && !slot.includes('NO_COLOR'))
+  // No inheritance: every launch path strips the account variable before anything adds it. The slot runner runs claude through the
+  // launcher alone (which clears it first) and names it nowhere; the layout script clears it with the rest; a cmd window's batch
+  // clears it in its head, ahead of the account part.
+  assert.ok(!slot.includes('ACCOUNT_DIALOG') && layout.includes("'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'") && !layout.includes("SetEnvironmentVariable('CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', '1'"))
+  assert.ok(batch.head.includes(`\r\nset "${machine.ACCOUNT_SKIP_VAR}="\r\n`) && batch.account.startsWith(`set "${machine.ACCOUNT_SKIP_VAR}=1"\r\n`))
   assert.ok(layout.includes(`$Clear = ${machine.LAUNCH_ENV_CLEAR.map(name => `'${name}'`).join(', ')}\n`))
   assert.ok(wrapper.includes(`$markers = ${machine.LAUNCH_ENV_CLEAR.map(name => `'${name}'`).join(', ')}\n`))
   // The plugins start no process but Windows PowerShell and git: never claude.
@@ -709,15 +726,28 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
         assert.deepEqual(launched(await run(shell, rc, ['-Resume', id, '-Name', 'lane-r', '-Dir', rc.work, '-RemoteControl']), ['--resume', id, '--name', 'lane-r', '--remote-control', 'lane-r'], rc.work), [])
       })
 
-      test('the account look: CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 for this claude alone when the conversation was started on another account and that pair is not remembered; never otherwise', async () => {
+      test("the account look: CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 for this claude and what it starts only when the prompt would show AND both accounts' owner hashes are in the person's own list; never otherwise, whatever the launching session's environment held", async () => {
         const owner = { account: '11111111-1111-4111-8111-111111111111', org: '22222222-2222-4222-8222-222222222222' }
         const login = { account: '33333333-3333-4333-8333-333333333333', org: '44444444-4444-4444-8444-444444444444' }
+        const hashOf = account => createHash('sha256').update(account).digest('hex').slice(0, 10)
+        const [ownerHash, loginHash] = [hashOf(owner.account), hashOf(login.account)]
         const pair = `login:${owner.account}:${owner.org}>login:${login.account}:${login.org}`
+        const another = { oauthAccount: { accountUuid: login.account, organizationUuid: login.org, emailAddress: 'new@example.com' }, approvedAccountMoves: {} }
+        const both = { v: 1, owners: [ownerHash, loginHash] }
         const cases = [
-          { what: 'another account, not remembered', claude: { oauthAccount: { accountUuid: login.account, organizationUuid: login.org, emailAddress: 'new@example.com' }, approvedAccountMoves: {} }, skip: true },
-          { what: 'another account, remembered', claude: { oauthAccount: { accountUuid: login.account, organizationUuid: login.org, emailAddress: 'new@example.com' }, approvedAccountMoves: { [pair]: true } }, skip: false },
-          { what: 'the same account', claude: { oauthAccount: { accountUuid: owner.account, organizationUuid: owner.org, emailAddress: 'old@example.com' } }, skip: false },
-          { what: 'no login read', claude: null, skip: false },
+          { what: 'another account, not remembered, both in the list', claude: another, list: both, skip: true },
+          { what: 'another account, not remembered, no list file', claude: another, skip: false },
+          { what: 'an empty list', claude: another, list: { v: 1, owners: [] }, skip: false },
+          { what: 'a conversation owned outside the list', claude: another, list: { v: 1, owners: [loginHash, hashOf('55555555-5555-4555-8555-555555555555')] }, skip: false },
+          { what: 'a login outside the list', claude: another, list: { v: 1, owners: [ownerHash] }, skip: false },
+          { what: 'a bad entry (not 10 lowercase hex) makes the list empty', claude: another, list: { v: 1, owners: [ownerHash, loginHash, ownerHash.toUpperCase()] }, skip: false },
+          { what: 'more than 20 entries make the list empty', claude: another, list: { v: 1, owners: [ownerHash, loginHash, ...Array.from({ length: 19 }, (_, i) => `${i}`.padStart(10, '0'))] }, skip: false },
+          { what: 'another version of the file', claude: another, list: { v: 2, owners: [ownerHash, loginHash] }, skip: false },
+          { what: 'a list that is not a list', claude: another, list: { v: 1, owners: `${ownerHash},${loginHash}` }, skip: false },
+          { what: 'a file that is not JSON', claude: another, listText: '[[ not json', skip: false },
+          { what: 'another account, remembered, both in the list', claude: { ...another, approvedAccountMoves: { [pair]: true } }, list: both, skip: false },
+          { what: 'the same account, both in the list', claude: { oauthAccount: { accountUuid: owner.account, organizationUuid: owner.org, emailAddress: 'old@example.com' } }, list: both, skip: false },
+          { what: 'no login read, both in the list', claude: null, list: both, skip: false },
         ]
         for (const c of cases) {
           const dirs = lab()
@@ -726,11 +756,17 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           mkdirSync(project, { recursive: true })
           writeFileSync(join(project, `${id}.jsonl`), `${JSON.stringify({ type: 'custom-title', customTitle: 'x', sessionId: id })}\n${JSON.stringify({ type: 'session-owner', accountUuid: owner.account, organizationUuid: owner.org, sessionId: id })}\n`)
           if (c.claude !== null) writeFileSync(join(dirs.config, '.claude.json'), JSON.stringify(c.claude))
+          if (c.list !== undefined || c.listText !== undefined) {
+            mkdirSync(join(dirs.local, 'claude-self-tools'), { recursive: true })
+            writeFileSync(machine.skipOwnersPath(join(dirs.local, 'claude-self-tools')), c.listText ?? JSON.stringify(c.list))
+          }
+          // The launching session's own environment holds the variable already (envOf sets every marker): it is never inherited.
           const result = await run(shell, dirs, ['-Resume', id, '-Dir', dirs.work])
           assert.equal(result.runs.length, 1, `${c.what}: claude ran (${result.stdout.slice(0, 300)})`)
           assert.deepEqual(result.runs[0].args, ['--resume', id], c.what)
           assert.equal(result.runs[0].env.includes('CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'), c.skip, `${c.what}: the variable ${c.skip ? 'set' : 'not set'}`)
           assert.equal(/its account prompt is skipped/.test(result.stdout), c.skip, `${c.what}: said only when skipped`)
+          assert.ok(!result.stdout.includes(ownerHash) && !result.stdout.includes(owner.account) && !result.stdout.includes(login.account), `${c.what}: no account id or hash is printed`)
         }
       })
 
@@ -740,14 +776,19 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
         const OB = '22222222-2222-4222-8222-222222222222'
         const T0 = Date.now() - 3_600_000
         const projectOf = dirs => join(dirs.config, 'projects', dirs.work.replace(/[^A-Za-z0-9]/g, '-'))
-        /** A transcript in the lab's project: its first row (a history-suppression for a fork), its owner, and a derived-from row naming `from` (via fork); last written at `at`. */
-        const transcript = (dirs, id, { owner, from, at }) => {
+        /**
+         * A transcript in the lab's project: its first row (a history-suppression for a fork), its owner (account `owner`, organization `org`),
+         * and a derived-from row naming `from` (via fork), or `lineage`: every source it lists, its direct source last (a copy lists its whole
+         * lineage, measured on 2.1.352); last written at `at`.
+         */
+        const transcript = (dirs, id, { owner, org = ORG, from, lineage, at }) => {
           mkdirSync(projectOf(dirs), { recursive: true })
+          const sources = lineage ?? (from === undefined ? undefined : [from])
           const rows = [
-            from === undefined ? { type: 'custom-title', customTitle: 'x', sessionId: id } : { type: 'history-suppression', sessionId: id, cause: 'fork_inherit', ts: new Date(at).toISOString() },
-            { type: 'session-owner', accountUuid: owner, organizationUuid: ORG, sessionId: id },
+            sources === undefined ? { type: 'custom-title', customTitle: 'x', sessionId: id } : { type: 'history-suppression', sessionId: id, cause: 'fork_inherit', ts: new Date(at).toISOString() },
+            { type: 'session-owner', accountUuid: owner, organizationUuid: org, sessionId: id },
             { type: 'user', sessionId: id, timestamp: new Date(at).toISOString(), message: { content: 'x' } },
-            ...(from === undefined ? [] : [{ type: 'derived-from', v: 1, sessionId: id, sessions: [{ type: 'claude_code_session', id: from, via: 'fork' }, { type: 'claude_code_session', id: from, via: 'compact' }] }]),
+            ...(sources === undefined ? [] : [{ type: 'derived-from', v: 1, sessionId: id, sessions: [...sources.map(source => ({ type: 'claude_code_session', id: source, via: 'fork' })), { type: 'claude_code_session', id: sources[sources.length - 1], via: 'compact' }] }]),
           ]
           const path = join(projectOf(dirs), `${id}.jsonl`)
           writeFileSync(path, `${rows.map(r => JSON.stringify(r)).join('\n')}\n`)
@@ -822,6 +863,145 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           assert.deepEqual(result.runs.map(r => r.args), [['--resume', b]], result.stdout)
           assert.equal(readFileSync(join(projectOf(dirs), `${a}-old.jsonl`), 'utf8'), 'kept\n')
           assert.ok(there(dirs, `${a}-old-2.jsonl`) && !there(dirs, `${a}.jsonl`), result.stdout)
+        }
+        const OC = '33333333-3333-4333-8333-333333333333'
+        const ORG2 = '88888888-8888-4888-8888-888888888888'
+        const stateOf = dirs => join(dirs.local, 'claude-self-tools')
+        // H1, a copy lists its whole lineage: A (owner X), its same-owner branch A' (a /branch), and A' copied to owner Y as A'c, whose
+        // sources are [A, A']. Resuming A stays on A and renames nothing; resuming A' goes to A'c, and A' alone is renamed.
+        for (const asked of ['a', 'branch']) {
+          const dirs = lab()
+          const ids = { a: randomUUID(), branch: randomUUID(), copy: randomUUID() }
+          transcript(dirs, ids.a, { owner: OA, at: T0 })
+          transcript(dirs, ids.branch, { owner: OA, from: ids.a, at: T0 + 60_000 })
+          transcript(dirs, ids.copy, { owner: OB, lineage: [ids.a, ids.branch], at: T0 + 120_000 })
+          const result = await run(shell, dirs, ['-Resume', ids[asked], '-Dir', dirs.work])
+          if (asked === 'a') {
+            assert.deepEqual(result.runs.map(r => r.args), [['--resume', ids.a]], result.stdout)
+            assert.ok(there(dirs, `${ids.a}.jsonl`) && there(dirs, `${ids.branch}.jsonl`) && there(dirs, `${ids.copy}.jsonl`) && renamed(dirs).length === 0, `the original stays, nothing is renamed: ${result.stdout}`)
+          } else {
+            assert.deepEqual(result.runs.map(r => r.args), [['--resume', ids.copy]], result.stdout)
+            assert.ok(there(dirs, `${ids.branch}-old.jsonl`) && there(dirs, `${ids.a}.jsonl`) && !there(dirs, `${ids.branch}.jsonl`), result.stdout)
+            assert.deepEqual(renamed(dirs).map(r => r.from), [`${ids.branch}.jsonl`])
+          }
+        }
+        // An original newer than its copy stays: it is the newest of the family, and nothing is renamed.
+        {
+          const dirs = lab()
+          const [a, b] = [randomUUID(), randomUUID()]
+          transcript(dirs, a, { owner: OA, at: T0 + 120_000 })
+          transcript(dirs, b, { owner: OB, from: a, at: T0 + 60_000 })
+          const result = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          assert.deepEqual(result.runs.map(r => r.args), [['--resume', a]], result.stdout)
+          assert.ok(there(dirs, `${a}.jsonl`) && there(dirs, `${b}.jsonl`) && renamed(dirs).length === 0, result.stdout)
+        }
+        // Two sibling copies of one original: the newer is resumed, the original is superseded, and the other sibling stays.
+        {
+          const dirs = lab()
+          const [a, older, newer] = [randomUUID(), randomUUID(), randomUUID()]
+          transcript(dirs, a, { owner: OA, at: T0 })
+          transcript(dirs, older, { owner: OB, from: a, at: T0 + 60_000 })
+          transcript(dirs, newer, { owner: OC, from: a, at: T0 + 120_000 })
+          const result = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          assert.deepEqual(result.runs.map(r => r.args), [['--resume', newer]], result.stdout)
+          assert.ok(there(dirs, `${a}-old.jsonl`) && there(dirs, `${older}.jsonl`) && there(dirs, `${newer}.jsonl`) && !there(dirs, `${older}-old.jsonl`), result.stdout)
+          assert.deepEqual(renamed(dirs).map(r => r.from), [`${a}.jsonl`])
+        }
+        // L6: two copies written at the same time: the greater id is resumed, whatever the order the files are listed in.
+        {
+          const dirs = lab()
+          const [a, low, high] = [randomUUID(), '00000000-0000-4000-8000-0000000000aa', 'ffffffff-ffff-4fff-8fff-fffffffffffe']
+          transcript(dirs, a, { owner: OA, at: T0 })
+          transcript(dirs, low, { owner: OB, from: a, at: T0 + 60_000 })
+          transcript(dirs, high, { owner: OC, from: a, at: T0 + 60_000 })
+          const result = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          assert.deepEqual(result.runs.map(r => r.args), [['--resume', high]], result.stdout)
+        }
+        // L5: a copy that changes only the organization is a copy (the account and the organization are compared as a pair).
+        {
+          const dirs = lab()
+          const [a, b] = [randomUUID(), randomUUID()]
+          transcript(dirs, a, { owner: OA, org: ORG, at: T0 })
+          transcript(dirs, b, { owner: OA, org: ORG2, from: a, at: T0 + 60_000 })
+          const result = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          assert.deepEqual(result.runs.map(r => r.args), [['--resume', b]], result.stdout)
+          assert.ok(there(dirs, `${a}-old.jsonl`), result.stdout)
+          assert.ok(!result.stdout.includes(OA) && !result.stdout.includes(ORG2), 'no account or organization id is printed')
+        }
+        // M1: an id renamed -old still reaches its copy, through the last line of renamed.jsonl that names it (a lanes.json entry, a resume line, by hand).
+        {
+          const dirs = lab()
+          const [a, b] = [randomUUID(), randomUUID()]
+          transcript(dirs, a, { owner: OA, at: T0 })
+          transcript(dirs, b, { owner: OB, from: a, at: T0 + 60_000 })
+          await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          assert.ok(!there(dirs, `${a}.jsonl`) && there(dirs, `${a}-old.jsonl`))
+          const again = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          assert.deepEqual(again.runs.map(r => r.args), [['--resume', b], ['--resume', b]], again.stdout)
+          assert.match(again.stdout, new RegExp(`conversation ${a} was copied to another account; its newest copy, ${b}, is resumed`))
+          assert.equal(renamed(dirs).length, 1, 'nothing more is renamed')
+        }
+        // M2, L1: the asked conversation's claim lock and color go with the redirect; a copy that has a claim of its own leaves the asked one's where it is, and then nothing is renamed (its lock is held).
+        for (const copyHeld of [false, true]) {
+          const dirs = lab()
+          const [a, b] = [randomUUID(), randomUUID()]
+          transcript(dirs, a, { owner: OA, at: T0 })
+          transcript(dirs, b, { owner: OB, from: a, at: T0 + 60_000 })
+          const claims = join(stateOf(dirs), 'claims')
+          const colors = join(stateOf(dirs), 'colors')
+          mkdirSync(claims, { recursive: true })
+          mkdirSync(colors, { recursive: true })
+          const claim = JSON.stringify({ v: 1, by: `launch:${randomUUID()}`, pid: 4, created: '1', at: Date.now(), transport: 'window' })
+          const other = JSON.stringify({ v: 1, by: `launch:${randomUUID()}`, pid: 4, created: '1', at: Date.now(), transport: 'window' })
+          const color = JSON.stringify({ v: 1, color: 'cyan', at: Date.now() })
+          writeFileSync(join(claims, `${a}.lock`), claim)
+          writeFileSync(join(colors, `${a}.json`), color)
+          if (copyHeld) writeFileSync(join(claims, `${b}.lock`), other)
+          const result = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          assert.deepEqual(result.runs.map(r => r.args), [['--resume', b]], result.stdout)
+          assert.equal(existsSync(join(colors, `${a}.json`)), false, 'the color left the asked conversation')
+          assert.equal(readFileSync(join(colors, `${b}.json`), 'utf8'), color, 'the color is the copy')
+          if (!copyHeld) {
+            assert.equal(readFileSync(join(claims, `${b}.lock`), 'utf8'), claim, "the copy has the asked conversation's claim")
+            assert.equal(existsSync(join(claims, `${a}.lock`)), false, 'and the asked one holds none')
+            assert.ok(there(dirs, `${a}-old.jsonl`), result.stdout)
+          } else {
+            assert.equal(readFileSync(join(claims, `${b}.lock`), 'utf8'), other, "the copy's own claim is not taken over")
+            assert.equal(readFileSync(join(claims, `${a}.lock`), 'utf8'), claim, "the asked conversation's claim stays")
+            assert.ok(there(dirs, `${a}.jsonl`) && !there(dirs, `${a}-old.jsonl`), `its lock is held, so it is not renamed: ${result.stdout}`)
+            assert.match(result.stdout, new RegExp(`${a}\\.jsonl is not renamed: its claim lock is held, or cannot be taken`))
+          }
+        }
+        // L2: a folder that can't be renamed is said, and logged with "dir":false; the transcript is renamed all the same.
+        {
+          const dirs = lab()
+          const [a, b] = [randomUUID(), randomUUID()]
+          transcript(dirs, a, { owner: OA, at: T0 })
+          transcript(dirs, b, { owner: OB, from: a, at: T0 + 60_000 })
+          mkdirSync(join(projectOf(dirs), a))
+          const handle = openSync(join(projectOf(dirs), a, 'held.txt'), 'w')
+          try {
+            const result = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+            assert.deepEqual(result.runs.map(r => r.args), [['--resume', b]], result.stdout)
+            assert.ok(there(dirs, `${a}-old.jsonl`) && there(dirs, a), result.stdout)
+            assert.match(result.stdout, new RegExp(`${a}\\.jsonl is renamed with an -old name, but its folder was not renamed`))
+            assert.deepEqual(renamed(dirs).map(r => r.dir), [false])
+          } finally {
+            closeSync(handle)
+          }
+        }
+        // L4: what is read of each transcript is kept by its length and last write, in a small file of the state folder.
+        {
+          const dirs = lab()
+          const [a, b] = [randomUUID(), randomUUID()]
+          const size = statSync(transcript(dirs, a, { owner: OA, at: T0 })).size
+          transcript(dirs, b, { owner: OB, from: a, at: T0 + 60_000 })
+          await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          const cache = JSON.parse(readFileSync(join(stateOf(dirs), 'resolve-cache.json'), 'utf8'))
+          assert.equal(cache.v, 1)
+          assert.deepEqual([cache.e[a].n, cache.e[a].o, cache.e[a].f], [size, `${OA}:${ORG}`, false])
+          assert.deepEqual([cache.e[b].o, cache.e[b].f, cache.e[b].s, cache.e[b].d], [`${OB}:${ORG}`, true, true, a], 'the copy: its owner, a fork, its direct source read')
+          assert.ok(statSync(join(stateOf(dirs), 'resolve-cache.json')).size < 4096)
         }
       })
 

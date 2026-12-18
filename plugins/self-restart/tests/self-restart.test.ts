@@ -3,7 +3,7 @@ import type { AgentInfo, AgentStatus, On } from 'claude-code'
 import { GO_IDLE, idleWords } from '../hooks/at-idle'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { encodeCommand, launchScriptText, SESSION_MARKERS } from '../hooks/launcher'
-import { ACCOUNT_CHECK, cmdWindowParts, LAUNCH_ENV_CLEAR, LAUNCH_SCRIPT_SHA256, type LaunchInput, SLOT_SCRIPT_SHA256, STDIN_BOOTSTRAP } from '../hooks/machine'
+import { ACCOUNT_CHECK, cmdWindowParts, LAUNCH_ENV_CLEAR, LAUNCH_ENV_DROP, LAUNCH_ENV_SET, LAUNCH_SCRIPT_SHA256, type LaunchInput, SLOT_SCRIPT_SHA256, STDIN_BOOTSTRAP } from '../hooks/machine'
 
 const TOOL = 'mcp__self-restart__restart_after_turn'
 /** The confirmation the session waits for after the call, word for word. */
@@ -208,7 +208,7 @@ const NEW_ACCOUNT = '22222222-aaaa-4bbb-8ccc-000000000002'
 const loginOf = (accountUuid: string): string => JSON.stringify({ numStartups: 3, oauthAccount: { accountUuid, emailAddress: 'someone@example.com', organizationUuid: 'org' } })
 
 describe('#130: the restart after a login change says its launch skips Claude Code\'s account prompt for the resumed session; nothing when the accounts match or it can\'t tell', () => {
-  const NOTE = " Note: this conversation belongs to another account than the one Claude Code is logged in as now. Its launch skips Claude Code's account prompt (\"This session belongs to another account\") for the resumed session alone (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1), so it resumes unattended; its next turn goes to the account logged in now."
+  const NOTE = " Note: this conversation belongs to another account than the one Claude Code is logged in as now. Its launch skips Claude Code's account prompt (\"This session belongs to another account\") for the resumed claude and what it starts (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1) only when both accounts are in your skipAccountPromptOwners setting, so it then resumes unattended; otherwise the prompt shows and the resume waits at it. Its next turn goes to the account logged in now."
   const rows: [string, { kind: string; accountId?: string } | 'denied', string | undefined, boolean][] = [
     ['this session on another account than the login .claude.json records', { kind: 'claude.ai', accountId: OLD_ACCOUNT }, loginOf(NEW_ACCOUNT), true],
     ['the same account', { kind: 'claude.ai', accountId: NEW_ACCOUNT }, loginOf(NEW_ACCOUNT), false],
@@ -449,7 +449,14 @@ test("the window leaves the launch environment to claude-launch.ps1, and a cmd w
   // The window sets and clears nothing: no marker, no NO_COLOR, no WT_SESSION or WT_PROFILE_ID, no REAP. A cmd window's
   // batch file (the launch shell order's cmd host) does, by its own `set` lines, from the same lists (cmdWindowParts).
   expect(script).not.toContain('SetEnvironmentVariable')
-  const outside = script.split('\r\n').filter(line => !/^set "[A-Z_]+=1?"$/.test(line) && !line.includes(`'set "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1"`)).join('\r\n')
+  // Exactly these lines (the launch environment, the stamps, the account skip), never any other `set "NAME=..."`.
+  const expectedSets = new Set([
+    'set "CLAUDE_SELF_TOOLS_WT_WINDOW="',
+    'set "CLAUDE_SELF_TOOLS_WT_TAB="',
+    ...[...LAUNCH_ENV_CLEAR, ...LAUNCH_ENV_DROP].map(name => `set "${name}="`),
+    ...Object.entries(LAUNCH_ENV_SET).map(([name, value]) => `set "${name}=${value}"`),
+  ])
+  const outside = script.split('\r\n').filter(line => !expectedSets.has(line) && !line.includes(`'set "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1"`)).join('\r\n')
   for (const name of [...SESSION_MARKERS, 'WT_SESSION', 'WT_PROFILE_ID', 'CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP', 'CLAUDE_CODE_FORCE_SESSION_PERSISTENCE']) expect(outside).not.toContain(name)
   const own = restartInput('launch:00000000-0000-4000-a000-000000000004')
   const batch = cmdWindowParts({ id: ID, kind: 'resume', folder: own.folder, state: own.stateDir, by: own.claim, launch: own.claim.slice('launch:'.length), system: 'C:\\Windows\\System32', waitFor: { pid: 100, created: '134062345688901240' } })

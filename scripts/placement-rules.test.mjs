@@ -992,9 +992,9 @@ const CHECKS = {
     assert.ok(s.includes("if ($null -eq $windowHost -and $cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }"), 'a replacing move takes cmd only when no PowerShell of the order is usable')
     const start = m.launchScriptText(launchInput({ kind: 'start', id: FRESH, name: 'lane-x', claim: `launch:${FRESH}`, waitForExit: undefined, checks: { ...FLOOR_CHECKS, fresh: true } }))
     assert.ok(start.includes("\r\nif ($cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }\r\n"), 'a start takes cmd at its place in the order')
-    // A first prompt never runs under cmd: refused `prompt`, and its launch writes no batch file.
+    // A first prompt never runs under cmd: cmd's own fault in the choice, so the launch falls to the next usable PowerShell (or is refused `policy` when none is), never refused `prompt` for it, and writes no batch file.
     const prompted = m.launchScriptText(launchInput({ claim: `launch:${FRESH}`, promptFile: 'C:\\x\\p.md' }))
-    assert.ok(prompted.includes("if ($windowHost -ceq 'cmd') { Refuse 'prompt' ($tool + ': a first prompt goes on claude'") && !prompted.includes('$cmdText'), 'a first prompt under cmd refused, and no batch file for it')
+    assert.ok(prompted.includes("$cmdFault = 'a first prompt goes on claude''s command line, and cmd would read % ^ & ! in it as its own'") && !prompted.includes('$cmdText') && !prompted.includes("Refuse 'prompt' ($tool + ': a first prompt goes on claude'"), 'a first prompt is a reason cmd never hosts it, and no batch file for it')
     const auto = m.launchScriptText(launchInput({ claim: `launch:${FRESH}`, where: 'auto' }))
     assert.ok(auto.includes("\r\nif ($transport -eq 'window') {\r\n  $shellPowershell = $windowShell\r\n"), "'auto' walks the order only when it goes to the window")
     assert.ok(auto.includes("\r\nif ($transport -eq 'window') {\r\n  if ($null -eq $windowHost) { Refuse 'policy' "), "'auto' refuses only when it goes to the window")
@@ -1079,15 +1079,21 @@ const CHECKS = {
     assert.equal(parts.account.split('\r\n')[0], `set "${m.ACCOUNT_SKIP_VAR}=1"`)
     assert.ok(!parts.head.includes(`${m.ACCOUNT_SKIP_VAR}=1`) && !parts.middle.includes(m.ACCOUNT_SKIP_VAR) && !parts.tail.includes(m.ACCOUNT_SKIP_VAR), 'the skip in its own part alone')
     const middle = parts.middle.split('\r\n')
-    assert.deepEqual(middle.slice(1, 10), [':wait', '"C:\\Windows\\System32\\tasklist.exe" /FI "PID eq 100" /NH /FO CSV 2>nul | "C:\\Windows\\System32\\find.exe" """100""" >nul', 'if not errorlevel 1 goto waitmore', '"C:\\Windows\\System32\\tasklist.exe" /FI "PID eq 100" /NH >nul 2>nul', 'if not errorlevel 1 goto gone', ':waitmore', '"C:\\Windows\\System32\\timeout.exe" /t 1 /nobreak >nul', 'goto wait', ':gone'], 'waits while tasklist lists it, and reads it gone only once tasklist answered')
-    assert.deepEqual(middle.slice(10, 15), [`"C:\\Windows\\System32\\findstr.exe" /l /c:"\\"by\\":\\"launch:${FRESH}\\"" "${m.claimPath(STATE, T)}" >nul 2>nul`, 'if errorlevel 1 goto unclaimed', 'if not exist "C:\\work\\my repo\\" goto nofolder', 'cd /d "C:\\work\\my repo\\"', 'if errorlevel 1 goto nofolder'])
+    const claimLook = `"C:\\Windows\\System32\\findstr.exe" /l /c:"\\"by\\":\\"launch:${FRESH}\\"" "${m.claimPath(STATE, T)}" >nul 2>nul`
+    // The wait reads the claim in every round (a move taken back ends it), and stops at WAIT_SECONDS rounds with its own message.
+    assert.deepEqual(middle.slice(1, 15), ['set /a waits=0', ':wait', '"C:\\Windows\\System32\\tasklist.exe" /FI "PID eq 100" /NH /FO CSV 2>nul | "C:\\Windows\\System32\\find.exe" """100""" >nul', 'if not errorlevel 1 goto waitmore', '"C:\\Windows\\System32\\tasklist.exe" /FI "PID eq 100" /NH >nul 2>nul', 'if not errorlevel 1 goto gone', ':waitmore', claimLook, 'if errorlevel 1 goto unclaimed', 'set /a waits+=1', `if %waits% geq ${m.WAIT_SECONDS} goto waitedlong`, '"C:\\Windows\\System32\\timeout.exe" /t 1 /nobreak >nul', 'goto wait', ':gone'], 'waits while tasklist lists it, reads it gone only once tasklist answered, looks at the claim and counts each round')
+    assert.deepEqual(middle.slice(15, 20), [claimLook, 'if errorlevel 1 goto unclaimed', 'if not exist "C:\\work\\my repo\\" goto nofolder', 'cd /d "C:\\work\\my repo\\"', 'if errorlevel 1 goto nofolder'])
+    const tail = parts.tail.split('\r\n')
+    assert.ok(tail.includes(':waitedlong') && tail.some(line => line.startsWith('echo The session is not resumed here: the old Claude Code process 100 had not exited after ') && line.endsWith(' minutes. Nothing was started.')), 'a wait that reaches its cap says so')
     assert.deepEqual(parts.tail.split('\r\n').slice(0, 2), [' --resume 00000000-0000-4000-a000-000000000001', 'if errorlevel 1 pause'])
     // A start: no wait, its new id and its name; Remote Control under its name when asked; a title for a resume with no name.
     const started = m.cmdWindowParts({ ...base, kind: 'start', id: FRESH, name: 'lane-x', waitFor: undefined, remoteControl: 'lane-x' })
     assert.ok(!started.middle.includes(':wait') && !started.middle.includes('tasklist'), "a start's batch waits for nothing")
     assert.equal(started.tail.split('\r\n')[0], ` --session-id ${FRESH} --name lane-x --remote-control lane-x`)
     assert.ok(m.cmdWindowParts({ ...base, name: 'lane-x' }).head.includes('\r\ntitle lane-x\r\n') && m.cmdWindowParts({ ...base, name: 'lane-x' }).tail.startsWith(' --resume 00000000-0000-4000-a000-000000000001 --name lane-x\r\n'), 'a name: its title and --name')
-    for (const part of Object.values(parts)) assert.ok(!part.includes('%') && !/[^\x20-\x7e\r\n]/.test(part), 'no % and nothing past ASCII in its own lines')
+    // No % but the wait's own counter, and nothing past ASCII, in its own lines.
+    for (const part of Object.values(parts)) assert.ok(!part.split('\r\n').filter(line => line !== `if %waits% geq ${m.WAIT_SECONDS} goto waitedlong`).join('\n').includes('%') && !/[^\x20-\x7e\r\n]/.test(part), 'no % and nothing past ASCII in its own lines')
+    assert.ok(!started.middle.includes('waits') && !started.tail.includes('waitedlong'), "a start's batch counts no wait")
     // Every value refused that cmd would read: a % or a " in the folder or the state folder.
     for (const folder of ['C:\\work\\100%\\', 'C:\\a"b']) assert.throws(() => m.cmdWindowParts({ ...base, folder }), /holds a % or a double quote/)
     assert.throws(() => m.cmdWindowParts({ ...base, state: 'C:\\s%x' }), /holds a % or a double quote/)
@@ -1640,7 +1646,7 @@ const FAULTS = [
   ['a place nothing hosts let through', 'windowPolicy', "`if ($null -eq $windowHost) { Refuse 'policy' ", "`if ($false) { Refuse 'policy' "],
   ["a slot's record under an order of cmd alone let through", 'windowPolicy', "transport === 'slot'\n      ? [`if (@($shellOrder", "transport === 'none'\n      ? [`if (@($shellOrder"],
   ["'auto' kept in this pane's slot under an order of cmd alone", 'windowPolicy', "`if ($slotOk -and @($shellOrder | Where-Object { $_ -cne 'cmd' }).Count -eq 0) { $slotOk = $false;", "`if ($false) { $slotOk = $false;"],
-  ['a first prompt let run under cmd', 'windowPolicy', "...(v.promptFile === undefined ? [] : [`if ($windowHost -ceq 'cmd') { Refuse 'prompt'", "...([] ? [] : [`if ($windowHost -ceq 'cmd') { Refuse 'prompt'"],
+  ['a first prompt let run under cmd', 'windowPolicy', ": v.promptFile !== undefined ? literal(\"a first prompt goes on claude's command line", ": false ? literal(\"a first prompt goes on claude's command line"],
   ['$pwshOk left true for a PowerShell 7 not chosen', 'windowPolicy', "  \"$pwshOk = $windowHost -ceq 'pwsh7'\",\n", ''],
   ['a launch shell order naming a shell twice taken', 'shellOrder', '    if (seen.has(name)) return `holds ${name} twice`\n', ''],
   ['launch-shells.json with another key taken', 'shellOrder', "if (key !== 'v' && key !== 'order' && key !== 'at') return fallback(", 'if (false) return fallback('],

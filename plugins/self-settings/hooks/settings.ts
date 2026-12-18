@@ -104,7 +104,7 @@ export const KNOWN: Known = Object.freeze({
   'self-restart': { updateCheck: UPDATE_CHECK },
   'self-secret': { updateCheck: UPDATE_CHECK },
   'self-settings': { updateCheck: UPDATE_CHECK },
-  'self-switch': { updateCheck: UPDATE_CHECK, requireCoordinator: { default: 'off', options: ON_OFF }, configDirs: { default: [] }, heavySlotRoot: { default: '' } },
+  'self-switch': { updateCheck: UPDATE_CHECK, requireCoordinator: { default: 'off', options: ON_OFF }, configDirs: { default: [] }, heavySlotRoot: { default: '' }, skipAccountPromptOwners: { default: [] } },
   'self-update': { updateCheck: UPDATE_CHECK, autoUpdate: { default: '' }, reloadAfterUpdate: { default: 'on', options: ON_OFF } },
   'self-wake': { updateCheck: UPDATE_CHECK },
 })

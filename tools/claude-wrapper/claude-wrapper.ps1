@@ -50,8 +50,9 @@
 #   the variables Claude Code sets in the processes it starts are cleared, NO_COLOR among them, and
 #   CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1 and CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1 are set (the
 #   launch environment, as claude-launch.ps1 sets it). WT_SESSION and WT_PROFILE_ID are left alone. When
-#   Claude Code's account prompt would stop the resume (Test-AccountPrompt, as claude-launch.ps1 takes it),
-#   CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 is set for that claude alone, and said.
+#   Claude Code's account prompt would stop the resume and both accounts are in the person's own list
+#   (Test-AccountPrompt, as claude-launch.ps1 takes it), CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 is set for that claude
+#   and what it starts, and said, and removed again once it returns.
 # - When it returns, your environment and folder are as they were, and the pane file is gone.
 # - With no LOCALAPPDATA (an SSH or remoting shell), it just runs claude: no token, no pane file.
 
@@ -175,8 +176,9 @@ function claude {
     return $live
   }
 
-  # Whether Claude Code's account prompt would stop the resume: claude-launch.ps1's Test-AccountPrompt (ACCOUNT_CHECK in
-  # the plugins' machine code), line for line. Anything it can't read answers $false: no skip.
+  # Whether to skip Claude Code's account prompt for the resume: claude-launch.ps1's Test-AccountPrompt (ACCOUNT_CHECK in
+  # the plugins' machine code), line for line: only when the prompt would show and both accounts are in the person's own
+  # list (skip-owners.json). Anything it can't read, and an empty list, answers $false: no skip.
   function Test-AccountPrompt($id, $folder, $config) {
     $ErrorActionPreference = 'Stop'
     try {
@@ -196,34 +198,60 @@ function claude {
       if (-not $a.Success -or -not $o.Success) { return $false }
       if ($a.Groups[1].Value -ceq $owner[0] -and $o.Groups[1].Value -ceq $owner[1]) { return $false }
       $pair = 'login:' + $owner[0] + ':' + $owner[1] + '>login:' + $a.Groups[1].Value + ':' + $o.Groups[1].Value
-      return (-not [regex]::IsMatch($text, '"' + [regex]::Escape($pair) + '"\s*:\s*true'))
+      if ([regex]::IsMatch($text, '"' + [regex]::Escape($pair) + '"\s*:\s*true')) { return $false }
+      $doc = $null
+      try { $doc = [IO.File]::ReadAllText((Join-Path $env:LOCALAPPDATA 'claude-self-tools\skip-owners.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $false }
+      $listed = @($doc.owners)
+      if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^[0-9a-f]{10}\z' }).Count -gt 0) { return $false }
+      $hasher = [Security.Cryptography.SHA256]::Create()
+      try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }
+      return ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1])
     } catch { return $false }
   }
 
-  # Where a resume of conversation $id goes, and which transcripts it supersedes: ACCOUNT_COPIES in the plugins' machine code,
+  # Where a resume of conversation $id goes, and which transcripts it supersedes: ACCOUNT_COPY_RESOLVE in the plugins' machine code,
   # line for line. An account copy is a transcript Claude Code wrote when a resume on another account took "Copy to <account>
   # and continue" (read on 2.1.352's transcripts): its first row is a history-suppression, its owner (its first
-  # session-owner row) is another account than its source's, and a derived-from row names the source with via fork. Followed
-  # from $id through copies of copies (an account that comes full circle too), never through a same-owner fork. The newest
-  # member by its last write is resumed; each member a copy was made from, but that one, is superseded. Only top-level
-  # <uuid>.jsonl files of $folder's own project are read: each one's first rows, for its owner and whether it is a fork, and a
-  # fork's derived-from rows only when its owner differs from a member's. Anything it can't read leaves $id as it is.
+  # session-owner row: account and organization) is another than its source's, and its own derived-from row lists its sources
+  # with via fork, its whole lineage, the direct source last. A copy joins a conversation only through that direct source,
+  # never through a same-owner fork. Followed from $id through copies of copies (an account that comes full circle too). The
+  # newest member by its last write (a tie to the greater id) is resumed; each member a copy was made from, but that one, is
+  # superseded. An $id renamed -old is followed through renamed.jsonl. Only top-level <uuid>.jsonl files of $folder's own
+  # project are read: each one's first rows, and a fork's derived-from rows only when its owner differs from a member's, kept by
+  # length and last write in resolve-cache.json. Anything it can't read leaves $id as it is.
   function Resolve-AccountCopy($id, $folder, $config) {
     $ErrorActionPreference = 'Stop'
+    $start = $id
     $found = @{ id = $id; superseded = @() }
     try {
       $uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+      $acct = '[A-Za-z0-9-]{8,64}'
       $project = Join-Path $config ('projects\' + ($folder -replace '[^A-Za-z0-9]', '-'))
       if (-not (Test-Path -LiteralPath $project -PathType Container)) { return $found }
       $files = @{}
       foreach ($f in @(Get-ChildItem -LiteralPath $project -Filter '*.jsonl' -File -Force)) { if ($f.Name -cmatch ('^(' + $uuid + ')\.jsonl\z')) { $files[$Matches[1]] = $f } }
+      $state = $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'claude-self-tools' } else { $null })
+      # An id renamed -old reaches its copy: the last line of renamed.jsonl that names it, followed up to 8 times.
+      for ($hop = 0; $hop -lt 8 -and $null -ne $state -and -not $files.ContainsKey($id); $hop++) {
+        $next = $null
+        try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\z')) { $next = $r.resumed } } } } catch { $next = $null }
+        if ($null -eq $next) { break }
+        $id = $next
+      }
       if (-not $files.ContainsKey($id)) { return $found }
+      # Each transcript's head and direct source, kept by its length and last write in the state folder: a resume reads a big copy once.
+      $cacheFile = $(if ($null -ne $state) { Join-Path $state 'resolve-cache.json' } else { $null })
+      $cache = @{}
+      try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 1) { foreach ($p in $doc.e.PSObject.Properties) { $cache[$p.Name] = $p.Value } } } catch { $cache = @{} }
       $heads = @{}
       foreach ($fid in @($files.Keys)) {
+        $stamp = [string]$files[$fid].LastWriteTimeUtc.Ticks
+        $c = $cache[$fid]
+        if ($null -ne $c -and $c.n -eq $files[$fid].Length -and $c.t -ceq $stamp) { $heads[$fid] = @{ owner = $c.o; fork = [bool]$c.f; read = [bool]$c.s; direct = $c.d; fresh = $false }; continue }
         $owner = $null; $fork = $false
         $reader = New-Object IO.StreamReader($files[$fid].FullName, [Text.Encoding]::UTF8)
-        try { for ($n = 0; $n -lt 50 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($n -eq 0 -and $row -match '"type"\s*:\s*"history-suppression"') { $fork = $true }; if ($row -match '"type"\s*:\s*"session-owner"') { $a = [regex]::Match($row, '"accountUuid"\s*:\s*"([A-Za-z0-9-]{8,64})"'); if ($a.Success) { $owner = $a.Groups[1].Value } } } } finally { $reader.Dispose() }
-        $heads[$fid] = @{ owner = $owner; fork = $fork; sources = $null }
+        try { for ($n = 0; $n -lt 50 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($n -eq 0 -and $row -match '"type"\s*:\s*"history-suppression"') { $fork = $true }; if ($row -match '"type"\s*:\s*"session-owner"') { $a = [regex]::Match($row, '"accountUuid"\s*:\s*"(' + $acct + ')"'); $o = [regex]::Match($row, '"organizationUuid"\s*:\s*"(' + $acct + ')"'); if ($a.Success) { $owner = $a.Groups[1].Value + ':' + $(if ($o.Success) { $o.Groups[1].Value } else { '' }) } } } } finally { $reader.Dispose() }
+        $heads[$fid] = @{ owner = $owner; fork = $fork; read = $false; direct = $null; fresh = $true }
       }
       $family = @{ $id = $null }
       $grew = $true
@@ -233,45 +261,68 @@ function claude {
         foreach ($fid in @($files.Keys)) {
           $h = $heads[$fid]
           if ($family.ContainsKey($fid) -or -not $h.fork -or $null -eq $h.owner) { continue }
-          # A fork's rows are read to its derived-from rows only when its owner differs from a member's: a same-owner branch never is.
+          # A fork's rows are read to its derived-from rows only when its owner (account and organization) differs from a member's: a same-owner branch never is.
           if (@($owners | Where-Object { $null -ne $_ -and $_ -cne $h.owner }).Count -eq 0) { continue }
-          if ($null -eq $h.sources) {
-            $sources = @()
+          if (-not $h.read) {
+            $direct = $null
             $reader = New-Object IO.StreamReader($files[$fid].FullName, [Text.Encoding]::UTF8)
-            try { while ($true) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row.Contains('derived-from') -and $row -match '"type"\s*:\s*"derived-from"') { foreach ($m in [regex]::Matches($row, '\{[^{}]*\}')) { if ($m.Value -match '"via"\s*:\s*"fork"' -and $m.Value -match ('"id"\s*:\s*"(' + $uuid + ')"')) { $sources += $Matches[1] } } } } } finally { $reader.Dispose() }
-            $h.sources = $sources
+            try { while ($true) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row.Contains('derived-from') -and $row -match '"type"\s*:\s*"derived-from"' -and $row -match ('"sessionId"\s*:\s*"' + $fid + '"')) { foreach ($m in [regex]::Matches($row, '\{[^{}]*\}')) { if ($m.Value -match '"via"\s*:\s*"fork"' -and $m.Value -match ('"id"\s*:\s*"(' + $uuid + ')"')) { $direct = $Matches[1] } } } } } finally { $reader.Dispose() }
+            $h.read = $true; $h.direct = $direct; $h.fresh = $true
           }
-          foreach ($s in @($h.sources)) { if ($family.ContainsKey($s) -and $null -ne $heads[$s].owner -and $h.owner -cne $heads[$s].owner) { $family[$fid] = $s; $grew = $true; break } }
+          # A copy lists its whole lineage in its own derived-from row, its direct source last: it joins a member only through that source.
+          $s = $h.direct
+          if ($null -ne $s -and $family.ContainsKey($s) -and $null -ne $heads[$s].owner -and $h.owner -cne $heads[$s].owner) { $family[$fid] = $s; $grew = $true }
         }
       }
+      if ($null -ne $cacheFile -and @($heads.Values | Where-Object { $_.fresh }).Count -gt 0) {
+        try {
+          $e = @{}
+          if ($cache.Count -le 1000) { foreach ($k in @($cache.Keys)) { $e[$k] = $cache[$k] } }
+          foreach ($fid in @($heads.Keys)) { $h = $heads[$fid]; $e[$fid] = [ordered]@{ n = $files[$fid].Length; t = [string]$files[$fid].LastWriteTimeUtc.Ticks; o = $h.owner; f = $h.fork; s = $h.read; d = $h.direct } }
+          $temp = $cacheFile + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+          [void][IO.Directory]::CreateDirectory($state)
+          [IO.File]::WriteAllText($temp, (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ v = 1; e = $e })))
+          try { if ([IO.File]::Exists($cacheFile)) { [IO.File]::Replace($temp, $cacheFile, [NullString]::Value) } else { [IO.File]::Move($temp, $cacheFile) } } catch { [IO.File]::Delete($temp); throw }
+        } catch { }
+      }
       $newest = $id
-      foreach ($fid in @($family.Keys)) { if ($files[$fid].LastWriteTimeUtc -gt $files[$newest].LastWriteTimeUtc) { $newest = $fid } }
+      foreach ($fid in @($family.Keys)) { $t = $files[$fid].LastWriteTimeUtc; $w = $files[$newest].LastWriteTimeUtc; if ($t -gt $w -or ($t -eq $w -and [string]::CompareOrdinal($fid, $newest) -gt 0)) { $newest = $fid } }
       $found.id = $newest
       $found.superseded = @($family.Values | Where-Object { $null -ne $_ -and $_ -cne $newest } | Select-Object -Unique)
-    } catch { $found = @{ id = $id; superseded = @() } }
+    } catch { $found = @{ id = $start; superseded = @() } }
     return $found
   }
 
   # Renames a superseded transcript, <old>.jsonl, to <old>-old.jsonl (else -old-2, -old-3, ...: never over a file), and its
-  # folder <old>\ to the same name, only while nothing holds the conversation, read again right then (Get-Live). A rename
-  # Windows refuses means something holds it: skipped. Each rename is a line in %LOCALAPPDATA%\claude-self-tools\renamed.jsonl.
-  # Never deletes. $null when renamed, else why not.
+  # folder <old>\ to the same name, only while nothing holds the conversation, read again right then (Get-Live), with its claim
+  # lock held through the look and the move. A rename Windows refuses means something holds it: skipped. Each rename is a line
+  # in %LOCALAPPDATA%\claude-self-tools\renamed.jsonl. Never deletes. @{ done; why }: why $null when all of it is renamed.
   function Rename-Superseded($old, $folder, $config, $configDirs, $resumed) {
     $ErrorActionPreference = 'Stop'
+    $done = $false
     try {
       $project = Join-Path $config ('projects\' + ($folder -replace '[^A-Za-z0-9]', '-'))
       $file = Join-Path $project ($old + '.jsonl')
-      if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return 'it is not there' }
-      $held = Get-Live $old $configDirs
-      if ($null -ne $held) { return $held }
-      $n = 1
-      do { $suffix = $(if ($n -eq 1) { '-old' } else { '-old-' + $n }); $target = Join-Path $project ($old + $suffix + '.jsonl'); $dirTarget = Join-Path $project ($old + $suffix); $n++ } while ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $dirTarget))
-      try { [IO.File]::Move($file, $target) } catch { return 'Windows refused the rename, so something holds it (' + $_.Exception.Message + ')' }
-      $dir = Join-Path $project $old
-      if (Test-Path -LiteralPath $dir -PathType Container) { try { [IO.Directory]::Move($dir, $dirTarget) } catch { } }
-      try { if ($env:LOCALAPPDATA) { $log = Join-Path $env:LOCALAPPDATA 'claude-self-tools\renamed.jsonl'; [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($log)); [IO.File]::AppendAllText($log, ('{"v":1,"at":' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + ',"from":"' + $old + '.jsonl","to":"' + $old + $suffix + '.jsonl","resumed":"' + $resumed + '"}' + "`n")) } } catch { }
-      return $null
-    } catch { return 'it could not be renamed (' + $_.Exception.Message + ')' }
+      if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return @{ done = $false; why = 'it is not there' } }
+      if (-not $env:LOCALAPPDATA) { return @{ done = $false; why = 'the state folder is not known, so its claim lock cannot be held' } }
+      # Its claim lock is held, through the look and the move: a resume that starts in between finds it claimed.
+      $lockPath = Join-Path $env:LOCALAPPDATA ('claude-self-tools\claims\' + $old + '.lock')
+      [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($lockPath))
+      try { $lock = [IO.File]::Open($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None) } catch { return @{ done = $false; why = 'its claim lock is held, or cannot be taken (' + $_.Exception.Message + ')' } }
+      try {
+        $held = Get-Live $old $configDirs
+        if ($null -ne $held) { return @{ done = $false; why = $held } }
+        $n = 1
+        do { $suffix = $(if ($n -eq 1) { '-old' } else { '-old-' + $n }); $target = Join-Path $project ($old + $suffix + '.jsonl'); $dirTarget = Join-Path $project ($old + $suffix); $n++ } while ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $dirTarget))
+        try { [IO.File]::Move($file, $target) } catch { return @{ done = $false; why = 'Windows refused the rename, so something holds it (' + $_.Exception.Message + ')' } }
+        $done = $true
+        $dirWhy = $null
+        $dir = Join-Path $project $old
+        if (Test-Path -LiteralPath $dir -PathType Container) { try { [IO.Directory]::Move($dir, $dirTarget) } catch { $dirWhy = $_.Exception.Message } }
+        try { $log = Join-Path $env:LOCALAPPDATA 'claude-self-tools\renamed.jsonl'; [IO.File]::AppendAllText($log, ('{"v":1,"at":' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + ',"from":"' + $old + '.jsonl","to":"' + $old + $suffix + '.jsonl","resumed":"' + $resumed + '","dir":' + $(if ($null -eq $dirWhy) { 'true' } else { 'false' }) + '}' + "`n")) } catch { }
+        return @{ done = $true; why = $(if ($null -eq $dirWhy) { $null } else { 'its folder was not renamed (' + $dirWhy + ')' }) }
+      } finally { $lock.Dispose(); try { [IO.File]::Delete($lockPath) } catch { } }
+    } catch { return @{ done = $done; why = 'it could not be renamed (' + $_.Exception.Message + ')' } }
   }
 
   # This run: a fresh token, and the pane file naming this PowerShell by its process id and start time.
@@ -366,18 +417,18 @@ function claude {
       $script:ClaudeWrapperLast = [pscustomobject]@{ resume = $resumeId; dir = $t.dir }
       # The transcripts the resumed copy supersedes, renamed -old (Rename-Superseded: only while nothing holds each).
       foreach ($old in $superseded) {
-        $notRenamed = Rename-Superseded $old $t.dir $config $lookIn $resumeId
-        if ($null -eq $notRenamed) { Write-Host "claude: $old.jsonl, which a copy on another account supersedes, is renamed with an -old name (renamed.jsonl in the state folder says which)." } else { Write-Host "claude: $old.jsonl is not renamed: $notRenamed." }
+        $moved = Rename-Superseded $old $t.dir $config $lookIn $resumeId
+        if ($null -eq $moved.why) { Write-Host "claude: $old.jsonl, which a copy on another account supersedes, is renamed with an -old name (renamed.jsonl in the state folder says which)." } elseif ($moved.done) { Write-Host "claude: $old.jsonl is renamed with an -old name, but $($moved.why)." } else { Write-Host "claude: $old.jsonl is not renamed: $($moved.why)." }
       }
       # The environment a new session gets: Claude Code's markers and NO_COLOR removed (not set to empty,
       # which PowerShell 7 keeps), then the launch environment's set: transcripts on, shells not reaped.
       foreach ($name in $markers) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
       foreach ($name in $launchSet.Keys) { Set-Item -LiteralPath "Env:$name" -Value $launchSet[$name] }
       Set-Location -LiteralPath $t.dir
-      # The account prompt Claude Code would stop this resume at: skipped for this claude alone, and said.
+      # The account prompt Claude Code would stop this resume at, for two accounts of the person's own list: skipped for this claude and what it starts, and said.
       if (Test-AccountPrompt $resumeId $t.dir $config) {
         Set-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -Value '1'
-        Write-Host "claude: $resumeId was started on another account or organization than this login; its account prompt is skipped for this run (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1)."
+        Write-Host "claude: $resumeId was started on another account or organization than this login, both are in your skip-owners list; its account prompt is skipped for this run (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1)."
       }
       Write-Host "Resuming $resumeId here, in $($t.dir)."
       $runStart = [Diagnostics.Stopwatch]::GetTimestamp()
@@ -390,6 +441,7 @@ function claude {
       if ($null -ne $t.rc) { $remote = @('--remote-control', $t.rc) }
       & $exe --resume $resumeId @named @remote
       $code = $LASTEXITCODE
+      Remove-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -ErrorAction SilentlyContinue
       if (([Diagnostics.Stopwatch]::GetTimestamp() - $runStart) / $ticks -lt $shortSecs) { $shortRuns++ } else { $shortRuns = 0 }
     }
   } finally {
