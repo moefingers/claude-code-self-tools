@@ -1,6 +1,6 @@
 {
   "name": "self-switch",
-  "version": "0.7.1",
+  "version": "0.7.3",
   "description": "Lets a session switch its terminal to another conversation on Windows once the current turn ends, for your own use: it checks the other conversation is open nowhere on this machine and nothing runs under this session, then resumes it in place, in the pane's slot, or in a new window. It refuses where the coordinator runs switches. Its launch_sessions tool opens a list of sessions in Windows Terminal windows and tabs where placement.json's grid puts them.",
   "author": { "name": "moefingers", "url": "https://github.com/moefingers" },
   "homepage": "https://github.com/moefingers/claude-code-self-tools/tree/main/plugins/self-switch#readme",
@@ -35,6 +35,13 @@
       "title": "heavy-slot folder",
       "description": "The absolute folder holding heavy-slot.sh's .gate-lock slots, if you use it: a slot whose job runs under this session holds a switch. Empty: none.",
       "default": ""
+    },
+    "skipAccountPromptOwners": {
+      "type": "string",
+      "title": "Accounts whose conversations skip the account prompt",
+      "description": "Owner hashes: the first 10 hex digits (lowercase) of the SHA-256 of an account id, as a conversation's session-owner row carries it. A resume of a conversation owned by one of these accounts, under a login that is another one of them, skips Claude Code's account prompt (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1) for that claude and what it starts; both must be listed. At most 20 entries; anything else is an empty list, and an empty list skips nothing, so the prompt shows. Only you set it, in /config: no tool can.",
+      "multiple": true,
+      "default": []
     }
   }
 }

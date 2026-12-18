@@ -28,6 +28,7 @@
 // The rules are in chrome.ts, pure; this file runs them. It hooks no event Claude Code's built-in guard passes over.
 import type { EngineInterface, Register } from 'claude-code'
 import type { Owed, Queued } from '../types'
+import { readClaudeAccount, readSmall, sessionSignIn } from './account'
 import { followedBy, idleWords, RELOADED_FIRST } from './at-idle'
 import {
   accountFolders,
@@ -43,12 +44,7 @@ import {
   type Browser,
   type ChromeProcess,
   chooseProfile,
-  CLAIM_MAX_BYTES,
-  claimPathOf,
-  type ClaudeAccount,
-  claudeAccountOf,
   type FileFault,
-  fileFault,
   type FlagChoice,
   flagChoice,
   isStaleLock,
@@ -64,7 +60,6 @@ import {
   macOpenArgv,
   macStandard,
   macUserData,
-  mayHoldClaudeAccount,
   missingProfile,
   MKDIR,
   type NamedSource,
@@ -86,7 +81,6 @@ import {
   reconnectsWithin,
   RMDIR,
   SERVER,
-  type SessionSignIn,
   type SilentSetting,
   silentSetting,
   SLEEP,
@@ -600,58 +594,8 @@ async function profileMissing($: EngineInterface, m: Machine, entries: Entries |
 // ---------------------------------------------------------------------------------------------
 // The account match's reads. Each file is read whole, once its stat shows a plain file, no link, within its cap; only
 // the one field chrome.ts takes leaves the function that read it, and its text goes when that function returns. No
-// error's own text is kept: it may hold the path, and the path the person's name.
-
-/** A file's text, read only once its stat shows a plain file, no link, of at most `max` bytes; else why not (fileFault). */
-async function readSmall($: EngineInterface, path: string, max: number): Promise<{ readonly text: string } | { readonly fault: FileFault }> {
-  let fault: FileFault | undefined
-  try {
-    fault = fileFault(await $.fs.stat(path), max)
-  } catch {
-    return { fault: 'missing' }
-  }
-  if (fault !== undefined) return { fault }
-  try {
-    return { text: await $.fs.read(path) }
-  } catch {
-    return { fault: 'unreadable' }
-  }
-}
-
-/**
- * This session's own sign-in (chrome.ts: SessionSignIn): $.session.identity()'s `kind` and `accountId`, and no other
- * field; not asked when the call is refused (privacy and sec-default answer a plugin in the `user` tier with a deny) or
- * fails. The id is only compared with .claude.json's (claudeAccountOf), never kept, returned past it, logged or shown.
- *
- * Its `email` isn't used: it is there only where a managed `forceLoginOrgUUID` lists the account's organization
- * (SessionIdentity, in the engine's types), so on most machines it has none.
- */
-async function sessionSignIn($: EngineInterface): Promise<SessionSignIn> {
-  try {
-    const identity = await $.session.identity()
-    if (identity.deny !== undefined) return { asked: false }
-    return { asked: true, kind: typeof identity.kind === 'string' ? identity.kind : '', accountId: typeof identity.accountId === 'string' ? identity.accountId : undefined }
-  } catch {
-    return { asked: false }
-  }
-}
-
-/**
- * Claude Code's account, from its .claude.json (chrome.ts: claimPathOf, claudeAccountOf): `oauthAccount`'s email, and
- * nothing else of the file, held against the session's own sign-in; or why it can't be read. A session that runs on no
- * Claude account reads no file.
- */
-async function readClaudeAccount($: EngineInterface, platform: Platform, session: SessionSignIn): Promise<ClaudeAccount | { readonly kind: 'unread'; readonly fault: FileFault | 'unplaced' }> {
-  if (!mayHoldClaudeAccount(session)) return { kind: 'session-none' }
-  const path = claimPathOf(platform, {
-    configDir: await env(() => $.env.get('CLAUDE_CONFIG_DIR')),
-    userProfile: platform === 'windows' ? await env(() => $.env.get('USERPROFILE')) : undefined,
-    home: await env(() => $.env.get('HOME')),
-  })
-  if (path === undefined) return { kind: 'unread', fault: 'unplaced' }
-  const read = await readSmall($, path, CLAIM_MAX_BYTES)
-  return 'fault' in read ? { kind: 'unread', fault: read.fault } : claudeAccountOf(read.text, session)
-}
+// error's own text is kept: it may hold the path, and the path the person's name. The session's sign-in and
+// .claude.json's account are the shared account code's reads (account.ts: sessionSignIn, readClaudeAccount, readSmall).
 
 /** What Chrome's Local State says of its profiles: each folder's Google account; why it can't be read; or that it holds no profile list. */
 type LocalStateRead = { readonly pairs: readonly ProfileAccount[] } | { readonly fault: FileFault | 'unplaced' } | { readonly unclear: true }

@@ -3,6 +3,8 @@
 // text. No script runs here.
 import { describe, expect, test } from 'claude-code/testing'
 import {
+  ACCOUNT_CHECK,
+  ACCOUNT_COPY_RESOLVE,
   plainOutput,
   type Baseline,
   countStatus,
@@ -19,9 +21,11 @@ import {
   type Pane,
   isSafeFolder,
   LAUNCH_ENV_CLEAR,
+  LAUNCH_ENV_DROP,
   LAUNCH_ENV_SET,
   launchScriptText,
   type LaunchInput,
+  followRenamed,
   liveness,
   newRegistryKeys,
   oneLine,
@@ -45,6 +49,8 @@ import {
   type TreeState,
   SLOT_NOT_RECOGNISED,
   SLOT_SCRIPT_SHA256,
+  SLOT_SHELL,
+  PWSH_RULE,
   safePoint,
   checkPaneTicket,
   PANE_TICKET_MS,
@@ -59,6 +65,9 @@ import {
   paneTicket,
   paneTicketPath,
   parsePane,
+  RC_CONNECTED,
+  RC_NOT_CONNECTED,
+  readRemoteControl,
 } from '../hooks/machine'
 import { ELSEWHERE, elsewhere, entry, ft, inSlot, LAUNCH, machine, NOW, OTHER, PERMISSION_FLAGS, PROJECT, type RawProbe, REPO, T, under, W, X } from './fixtures'
 
@@ -1026,10 +1035,22 @@ describe('the scripts, as text', () => {
     }
     expect(Object.keys(LAUNCH_ENV_SET)).not.toContain('WT_SESSION')
     expect(Object.keys(LAUNCH_ENV_SET)).not.toContain('WT_PROFILE_ID')
-    // The window and the restart clear and set nothing themselves: claude-launch.ps1 does, right before claude.
+    // The window and the restart clear and set nothing themselves: claude-launch.ps1 does, right before claude. The one
+    // exception is a cmd window's batch file (cmdWindowParts), carried in the launch, which clears and sets the same
+    // names by its own `set` lines (the launch shell order's cmd host, as the batch file's own test rows say).
+    const batchSets = new Set([
+      'set "CLAUDE_SELF_TOOLS_WT_WINDOW="',
+      'set "CLAUDE_SELF_TOOLS_WT_TAB="',
+      ...[...LAUNCH_ENV_CLEAR, ...LAUNCH_ENV_DROP].map(name => `set "${name}="`),
+      ...Object.entries(LAUNCH_ENV_SET).map(([name, value]) => `set "${name}=${value}"`),
+    ])
     for (const script of [restart, window]) {
       expect(script).not.toContain('SetEnvironmentVariable')
-      for (const name of [...SESSION_MARKERS, 'WT_SESSION', 'WT_PROFILE_ID', 'CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP', 'CLAUDE_CODE_FORCE_SESSION_PERSISTENCE']) expect(script).not.toContain(name)
+      const outside = script
+        .split('\r\n')
+        .filter(line => !batchSets.has(line) && !line.includes(`'set "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1"`))
+        .join('\r\n')
+      for (const name of [...SESSION_MARKERS, 'WT_SESSION', 'WT_PROFILE_ID', 'CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP', 'CLAUDE_CODE_FORCE_SESSION_PERSISTENCE']) expect(outside).not.toContain(name)
     }
   })
 
@@ -1060,7 +1081,10 @@ describe('the scripts, as text', () => {
       expect(stops).toBeGreaterThan(0)
       expect(stops).toBeLessThan(recheck)
       expect(script).toContain('if ($null -ne $up -and $up.CreationDate -le $child.CreationDate) { return $up }')
-      expect(script).not.toContain('-replace')
+      // No value escaped at run time, but in the carried blocks a cmd window rests on (ACCOUNT_CHECK,
+      // ACCOUNT_COPY_RESOLVE), each taking the folder's project name.
+      const carried = [...ACCOUNT_CHECK, ...ACCOUNT_COPY_RESOLVE].map(line => line.trim())
+      expect(script.split('\r\n').filter(line => !carried.includes(line.trim())).join('\r\n')).not.toContain('-replace')
       expect(script).not.toContain('Remove-Item')
       // The launch script checks claude-launch.ps1 too, before it takes the claim or opens anything.
       expect(script.indexOf("Refuse 'launcher'")).toBeLessThan(script.indexOf('$taken = New-Claim $claimPath $claimText'))
@@ -1133,7 +1157,28 @@ describe('the scripts, as text', () => {
       expect(script).toContain(seen)
     }
     expect(probe).toContain('if ($slotSeen) { $result["slotSeen"] = $true }')
-    expect(restart).toContain('if ($slotSeen) { $slotFallback = "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, powershell.exe -File with the script" + [char]39 + "s absolute path), so it is no slot" }')
+    expect(restart).toContain('if ($slotSeen) { $slotFallback = "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, or PowerShell 7 at its standard path, with -File and the script" + [char]39 + "s absolute path), so it is no slot" }')
+  })
+
+  test('#145: a slot runner counts in Windows PowerShell, or in PowerShell 7 at its standard path alone, by the path Windows gives the process; the probe and the launch read PowerShell 7 once, before the slot look', () => {
+    // The rows: which parent is a slot runner (Test-SlotShell), as fixed text; scripts/tab-shell.test.mjs runs them in PowerShell.
+    expect(SLOT_SHELL).toEqual([
+      '$slotPwsh = $null',
+      'if ($pwshOk) { $slotPwsh = $pwsh }',
+      'function Test-SlotShell($p) { return ($p.Name -eq "powershell.exe" -or ($p.Name -eq "pwsh.exe" -and $null -ne $slotPwsh -and "$($p.ExecutablePath)" -ieq $slotPwsh)) }',
+    ])
+    for (const [name, script] of [
+      ['the probe', probe],
+      ['the restart', restart],
+    ] as const) {
+      const lines = script.split('\r\n')
+      const rule = lines.indexOf(PWSH_RULE[0] ?? '')
+      const shell = lines.indexOf(SLOT_SHELL[2] ?? '')
+      const look = lines.findIndex(line => line.startsWith('if ($null -ne $session -and $null -ne $up -and (Test-SlotShell $up) -and "$($up.CommandLine)" -match "-File'))
+      expect([name, rule > 0, shell > rule, look > shell, lines.filter(line => line === PWSH_RULE[0]).length]).toEqual([name, true, true, true, 1])
+      // The process table carries the path Windows gives each process.
+      expect([name, lines.some(line => line.startsWith('foreach ($p in (Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, Name, CreationDate, CommandLine, ExecutablePath'))]).toEqual([name, true])
+    }
   })
 
   test('the restart launch says why it passed over a slot runner, on a line of its own after the claim', () => {
@@ -1212,4 +1257,69 @@ test("R10: a script's raw error record is never shown, and its own message is", 
   expect(plainOutput(raw)).toBe('Exception calling "Move" with "2" argument(s): "Cannot create a file when that file already exists."')
   expect(plainOutput(`left 1\r\n${raw}`)).toBe('left 1 Exception calling "Move" with "2" argument(s): "Cannot create a file when that file already exists."')
   expect(plainOutput('plain words')).toBe('plain words')
+})
+
+describe('followRenamed: a renamed -old id reaches its account copy through renamed.jsonl (L-4)', () => {
+  // Made-up ids: uid(n) is the n-th lowercase uuid.
+  const uid = (n: number): string => `00000000-0000-4000-a000-${n.toString(16).padStart(12, '0')}`
+  const line = (from: string, resumed: unknown): string => `${JSON.stringify({ v: 1, at: 1, from: `${from}.jsonl`, to: `${from}-old.jsonl`, resumed, dir: true })}\n`
+
+  test('one hop, and two: the copy of a copy', () => {
+    expect(followRenamed(line(uid(1), uid(2)), uid(1))).toBe(uid(2))
+    expect(followRenamed(line(uid(1), uid(2)) + line(uid(2), uid(3)), uid(1))).toBe(uid(3))
+  })
+
+  test('the last line that names an id wins for that hop', () => {
+    expect(followRenamed(line(uid(1), uid(2)) + line(uid(1), uid(3)), uid(1))).toBe(uid(3))
+  })
+
+  test('a repeat stops the walk at the id before it', () => {
+    expect(followRenamed(line(uid(1), uid(2)) + line(uid(2), uid(1)), uid(1))).toBe(uid(2))
+    expect(followRenamed(line(uid(1), uid(1)), uid(1))).toBe(uid(1))
+  })
+
+  test('at most 8 hops: a chain of 9 lines stops at its eighth copy', () => {
+    const chain = Array.from({ length: 9 }, (_, i) => line(uid(i + 1), uid(i + 2))).join('')
+    expect(followRenamed(chain, uid(1))).toBe(uid(9))
+  })
+
+  test('a resumed that is not a lowercase uuid is ignored, as no line', () => {
+    expect(followRenamed(line(uid(1), 'NOT-A-UUID'), uid(1))).toBe(uid(1))
+    expect(followRenamed(line(uid(1), uid(2).toUpperCase()), uid(1))).toBe(uid(1))
+    expect(followRenamed(line(uid(1), 7), uid(1))).toBe(uid(1))
+  })
+
+  test('no line names the id, or the text is empty or not JSON: the id unchanged', () => {
+    expect(followRenamed(line(uid(5), uid(6)), uid(1))).toBe(uid(1))
+    expect(followRenamed('', uid(1))).toBe(uid(1))
+    expect(followRenamed(`not json ${uid(1)}.jsonl\n`, uid(1))).toBe(uid(1))
+  })
+})
+
+describe('readRemoteControl: the setting for all sessions, as /config remoteControl or remoteControlAtStartup holds it', () => {
+  /** An engine that answers the two lists readRemoteControl asks: the remote-control command, and the config rows. */
+  const engineOf = (description: string, rows: () => Promise<readonly { key: string; value: unknown }[]>) =>
+    ({ command: { list: async () => [{ name: 'remote-control', source: 'builtin', description }] }, config: { list: rows } }) as unknown as Parameters<typeof readRemoteControl>[0]
+  const rowsOf = (...rows: readonly [string, unknown][]) => async () => rows.map(([key, value]) => ({ key, value }))
+
+  test('remoteControlAtStartup true turns it on, as remoteControl true does; false, default and nothing do not', async () => {
+    expect(await readRemoteControl(engineOf(RC_NOT_CONNECTED, rowsOf(['remoteControlAtStartup', 'true'])))).toEqual({ state: 'not connected', forAll: true })
+    expect(await readRemoteControl(engineOf(RC_NOT_CONNECTED, rowsOf(['remoteControlAtStartup', true])))).toEqual({ state: 'not connected', forAll: true })
+    expect(await readRemoteControl(engineOf(RC_NOT_CONNECTED, rowsOf(['remoteControl', 'true'])))).toEqual({ state: 'not connected', forAll: true })
+    for (const value of ['false', 'default', false, undefined]) expect((await readRemoteControl(engineOf(RC_NOT_CONNECTED, rowsOf(['remoteControlAtStartup', value])))).forAll).toBe(false)
+    expect((await readRemoteControl(engineOf(RC_NOT_CONNECTED, rowsOf(['theme', 'true'])))).forAll).toBe(false)
+  })
+
+  test("remoteControl is read first: remoteControlAtStartup is read only when that row is the one there", async () => {
+    expect((await readRemoteControl(engineOf(RC_NOT_CONNECTED, rowsOf(['remoteControl', 'false'], ['remoteControlAtStartup', 'true'])))).forAll).toBe(false)
+    expect((await readRemoteControl(engineOf(RC_NOT_CONNECTED, rowsOf(['remoteControlAtStartup', 'true'], ['remoteControl', 'true'])))).forAll).toBe(true)
+  })
+
+  test('a list that fails is the setting off, and the command decides connected, not connected or unread', async () => {
+    const failing = async (): Promise<never> => {
+      throw new Error('no config')
+    }
+    expect(await readRemoteControl(engineOf(RC_CONNECTED, failing))).toEqual({ state: 'connected', forAll: false })
+    expect(await readRemoteControl(engineOf('something else', rowsOf(['remoteControlAtStartup', 'true'])))).toEqual({ state: 'unread', forAll: true })
+  })
 })

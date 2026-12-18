@@ -41,11 +41,11 @@
 // named window, or its named window, each running the slot runner, which waits for this process to exit;
 // else, or where Windows Terminal or the slot runner isn't up to it, the plain window. A bad file means
 // no placement, said in the log.
-// Remote Control goes with the session: when it reads connected, or the setting for all sessions is on, the
-// slot's record, the tab's ticket and the window turn it on in the process they place, under the session's kept
-// custom title (self-remote-control's `title`, read here, never written) when that title is a session name; a tab
-// whose wrapper passes no name on its resume (pane file version 3) is passed over for it (remoteOf). In place, the
-// process and its Remote Control carry on. Never --name beside --resume.
+// The conversation switched to goes by its own name, the one lanes.json gives it (laneNameOf): its --name beside
+// --resume, its tab's title, and, when Remote Control reads connected here or the setting for all sessions is on, the
+// name it connects under in the process the slot's record, the tab's ticket or the window places; a tab whose wrapper
+// passes no name on its resume (pane file version 3) is passed over for it (remoteOf). With no name in lanes.json, the
+// conversation keeps its own title and Remote Control gets none. In place, the process and its Remote Control carry on.
 // The final command (/resume or /exit) goes through the trampoline when GO_VIA says so (it ships as
 // 'direct'): a command of this plugin's own, self-switch-go, whose hook never reads `next` and checks
 // again when the engine dequeues it; a turn that came first stands the switch down.
@@ -124,6 +124,10 @@
 // outcome; `plan: true` opens nothing. Launches the input check refused get one go the person gives in a prompt of
 // their own, which later calls name to open them with that one check waived, each session once (input-go.ts). Its
 // section is above `register`.
+//
+// A third tool, launch_shell: it reads or writes the launch shell order (launch-shells.json in the state folder), the
+// order of pwsh7, powershell and cmd every launch script walks at its own run to pick the shell that hosts its window
+// or tab. Its section is above `register` too.
 import type { EngineInterface, Register, Timer } from 'claude-code'
 import type { Heartbeat, Queued, Ticket } from '../types'
 import { confirmation, idleWords, notDoneLine, queuedLine, RELOADED_FIRST } from './at-idle'
@@ -132,9 +136,20 @@ import { configureCloudStart, isCloudStart, startCloudStart, unlessCloudStart } 
 import { go } from './go'
 import { runGridSteps, type RunStep, type StepOutcome } from './grid-run'
 import { GO_CODE, GO_ORIGINS, givenBy, goCode, goGivenLine, goRefusalLine, goUsedWords, goVerdict, type InputGo, issueGo, usedFor, waiverLabel } from './input-go'
-import type { AgentLike, GridSession, LaunchChecks, LaunchInput, LaunchWhere, LeftStat, Pane, PlaceSaid, Placement, Probe, ProcessRef, Transport } from './machine'
+import type { AgentLike, GridSession, LaunchChecks, LaunchInput, LaunchWhere, LeftStat, Pane, PlaceSaid, Placement, Probe, ProcessRef, ShellName, ShellOrder, Transport } from './machine'
 import {
+  launchShellsPath,
+  readShellOrder,
+  SHELL_ORDER_DEFAULT,
+  SHELLS,
+  shellOrderFault,
+  shellOrderText,
+  skipOwnersOf,
+  skipOwnersPath,
+  skipOwnersText,
   AREA_NAME,
+  COLORS,
+  type LaunchColor,
   inputCheckMs,
   GRID_SESSIONS_MAX,
   gridPlanLine,
@@ -169,7 +184,8 @@ import {
   readPane,
   readRemoteControl,
   remoteAtMove,
-  remoteTitle,
+  lanesPath,
+  readLanes,
   type Baseline,
   checkTrees,
   CLAIM_CHECK_LIVE,
@@ -191,6 +207,7 @@ import {
   LEFT_WRITTEN,
   leftScript,
   oneLine,
+  followRenamed,
   liveness,
   newRegistryKeys,
   parseLaunch,
@@ -226,8 +243,6 @@ const cancelsKey = { plugin: 'self-switch', key: 'cancels' } as const
 const owedLineKey = { plugin: 'self-switch', key: 'owedLine' } as const
 /** launch_sessions' go, while one waits for the person or lasts (input-go.ts). */
 const inputGoKey = { plugin: 'self-switch', key: 'inputGo' } as const
-/** The session's kept custom title: self-remote-control's own value, read here and never written (any plugin reads any value). */
-const keptTitle = { plugin: 'self-remote-control', key: 'title' } as const
 
 /** After this many cancels in a row by a new turn, the row says the session is busy. */
 const BUSY_AFTER = 3
@@ -326,7 +341,7 @@ const NO_GATE = "requireCoordinator is on and the coordinator's gate file for th
 const UNREADABLE_GATE = "the coordinator's gate file for this session can't be read, so whether the coordinator runs switches here is unknown"
 
 /** The plugin's settings, read once at load. */
-let settings = { requireCoordinator: false, configDirs: [] as readonly unknown[], heavySlotRoot: '' as unknown }
+let settings = { requireCoordinator: false, configDirs: [] as readonly unknown[], heavySlotRoot: '' as unknown, skipOwners: [] as readonly string[] }
 
 /** Whether this session runs in a terminal with a person at its prompt; read at each session.start. */
 let isTerminal = true
@@ -1205,6 +1220,30 @@ function logNewKeys($: EngineInterface, found: Probe): void {
   }
 }
 
+/**
+ * The id `to` reaches through renamed.jsonl in the state folder (followRenamed): `to` itself when no line names it, or when
+ * the file can't be read. Read before the probe, so the probe and the claim are about the id that is resumed.
+ */
+async function followedId($: EngineInterface, state: string, to: string): Promise<string> {
+  try {
+    const text = await $.fs.read(`${state}\\renamed.jsonl`)
+    return typeof text === 'string' ? followRenamed(text, to) : to
+  } catch {
+    return to
+  }
+}
+
+/**
+ * Whether conversation `id` has a transcript on this machine, by a probe that names it (the claim that probe takes on
+ * `id` is given back at once); or why the probe gave no answer.
+ */
+async function transcriptOn($: EngineInterface, ctx: Context, id: string): Promise<boolean | { failure: string }> {
+  const found = await probe($, ctx, id)
+  if ('failure' in found) return found
+  if (found.claim?.taken === true) await release($, ctx.powershell, ctx.state, id, found.claim.by)
+  return found.transcripts.some(t => t.id === id)
+}
+
 /** The probe, with the claim on `to` taken in the same run; or why it gave no answer. */
 async function probe($: EngineInterface, ctx: Context, to: string): Promise<Probe | { failure: string }> {
   try {
@@ -1224,24 +1263,36 @@ async function probe($: EngineInterface, ctx: Context, to: string): Promise<Prob
 }
 
 /**
- * Remote Control at this switch: the name it comes up under in the process a slot, a tab or a window places for
- * the conversation switched to, from its first connect, or why none. The session's kept custom title
- * (self-remote-control's `title`, read here, never written): the name stays with the session as it moves, when it
- * is a session name and the session reads connected now or the setting for all sessions is on (remoteTitle,
- * remoteAtMove). Read the title first: with no name to give, Remote Control isn't read at all.
+ * The name lanes.json (in this session's own config folder) gives conversation `to`: the one entry whose `session` is
+ * it, when its name is a session name; undefined when none or more than one names it, or the file can't be read. Never
+ * throws.
  */
-async function remoteOf($: EngineInterface): Promise<{ readonly name: string } | { readonly none: string }> {
-  let title: unknown
+async function laneNameOf($: EngineInterface, configDir: string, to: string): Promise<string | undefined> {
   try {
-    title = (await $.state.get(keptTitle)).value
-  } catch (err) {
-    // Said as the other reads that fail here are (placement.json's, the wrapper's pane file): in the log, in its own words.
-    const unread = `self-remote-control's kept title for this session couldn't be read (${why(err)})`
-    $.ui.log(`${unread}, so the switch passes Remote Control no name: a process it places connects only if the setting for all sessions connects it, under a title Claude Code gives.`)
-    return { none: unread }
+    const text = await $.fs.read(lanesPath(configDir))
+    if (typeof text !== 'string') return undefined
+    const read = readLanes(text)
+    if ('error' in read) return undefined
+    const names = Object.entries(read.lanes)
+      .filter(([, entry]) => entry.session === to)
+      .map(([name]) => name)
+    const only = names.length === 1 ? names[0] : undefined
+    return only !== undefined && AREA_NAME.test(only) ? only : undefined
+  } catch {
+    return undefined
   }
-  const named = remoteTitle(title)
-  return 'none' in named ? named : remoteAtMove(named.name, await readRemoteControl($))
+}
+
+/**
+ * Remote Control at this switch: the name it comes up under in the process a slot, a tab or a window places for
+ * the conversation switched to, from its first connect, or why none. The conversation's own name (`target`,
+ * lanes.json's), never this session's: the switch moves this terminal to another conversation. Given when this
+ * session reads connected now or the setting for all sessions is on (remoteAtMove); with no name to give, Remote
+ * Control isn't read at all.
+ */
+async function remoteOf($: EngineInterface, target: string | undefined): Promise<{ readonly name: string } | { readonly none: string }> {
+  if (target === undefined) return { none: 'lanes.json names no session for the conversation switched to, so the switch gives it no name' }
+  return remoteAtMove(target, await readRemoteControl($))
 }
 
 /**
@@ -1337,8 +1388,12 @@ function notWritten($: EngineInterface, id: string, reason: string, code?: strin
  * switch's confirmation, which the session that called it waits for: this conversation ends here, so the row is where
  * it reads it, once resumed. Its own reason and notes, quoted all the same: one line each, at most 400 characters.
  */
-const leaving = (own: string, value: Queued, at: number, fallback?: string): string =>
-  `${switchedLine(value.to)} This session was switched away at ${stamp(at)} (switch_after_turn), to conversation ${quoted(value.to)}${fallback === undefined ? '' : `, in a new window, not this pane's slot: ${quoted(fallback)}`}. Its reason: ${quoted(value.reason)}. Its notes: ${quoted(value.notes)}. ${DROPPED_HERE} Its context is untouched: resume it (claude --resume ${own}) to pick up here.`
+const leaving = (own: string, value: Queued, at: number, fallback?: string, renamed?: { readonly asked: string; readonly resumed: string }): string => {
+  // The conversation resumed: the account copy a renamed -old id reached, when it did; the line says so in the row.
+  const target = renamed?.resumed ?? value.to
+  const followed = renamed === undefined ? '' : `${renamed.asked} was renamed -old (an account copy supersedes it); resuming ${renamed.resumed}. `
+  return `${followed}${switchedLine(target)} This session was switched away at ${stamp(at)} (switch_after_turn), to conversation ${quoted(target)}${fallback === undefined ? '' : `, in a new window, not this pane's slot: ${quoted(fallback)}`}. Its reason: ${quoted(value.reason)}. Its notes: ${quoted(value.notes)}. ${DROPPED_HERE} Its context is untouched: resume it (claude --resume ${own}) to pick up here.`
+}
 
 /** What the leaving row says of wake-ups: the switch dropped them. */
 const DROPPED_HERE = 'Wake-ups pending in this process were dropped with the switch: set them again in the conversation switched to, or here when this one is resumed, if they are still needed.'
@@ -1467,7 +1522,9 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
     // The next cancel counts on from it; nothing else depends on it.
   }
   $.ui.status(undefined)
-  const { to } = value
+  let { to } = value
+  /** The asked id, when a renamed -old id was followed to its account copy (`resumed`): said in the leaving row. */
+  let renamed: { readonly asked: string; readonly resumed: string } | undefined
   const notRun = async (said: string): Promise<void> => {
     if (armed === value) armed = undefined
     await notSwitched($, value, `Switch didn't run: ${said}.`, said)
@@ -1495,6 +1552,19 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
   if (armed !== value) return
   await pruneTickets($, await $.clock.now())
 
+  // A renamed -old id reaches its account copy before the probe, so the probe, the claim and the launch are about the copy,
+  // when no transcript of the asked id is on this machine (the wrapper's and the launcher's rule).
+  const followed = await followedId($, ctx.state, to)
+  if (followed !== to) {
+    const own = await transcriptOn($, ctx, to)
+    if (typeof own !== 'boolean') return notRun(`the machine probe failed (${own.failure}), so whether ${to} has a transcript is unknown`)
+    if (!own) {
+      $.ui.log(`${to} was renamed -old (an account copy supersedes it); resuming ${followed}`)
+      if (followed === ctx.own) return notRun(`${to} was renamed -old (an account copy supersedes it), and its account copy is this session's own conversation`)
+      renamed = { asked: to, resumed: followed }
+      to = followed
+    }
+  }
   /**
    * The probe, the claim it took, and the verdict on `to`: with its left record, which may waive L3 and
    * L5 (liveness, \u00a73.4); `plain` is the verdict without it, for a transport whose last look can't check it.
@@ -1555,10 +1625,13 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
   // PowerShell is this claude.exe's own parent, on the probe that judged, and its last look reads every
   // config folder this switch reads (a wrapper of pane file version 2 reads its own alone).
   const tab = await tabOf($, ctx.state)
-  // Remote Control under the session's own name in the process a slot, a tab or a window places, from its first
-  // connect, when it is on: a tab whose claude wrapper passes no name on its resume is passed over for it. An
-  // in-place move keeps this process, and its Remote Control with it.
-  const remote = await remoteOf($)
+  // The conversation switched to by its own name, lanes.json's (never this session's: the switch moves this terminal to
+  // another conversation): its --name, its tab's title, and its Remote Control name in the process a slot, a tab or a
+  // window places, from its first connect, when Remote Control is on here: a tab whose claude wrapper passes no name on
+  // its resume is passed over for it. An in-place move keeps this process, and its Remote Control with it.
+  // A followed copy with no lane name of its own keeps the asked id's (the lane recorded under the old id).
+  const targetName = (await laneNameOf($, ctx.configDirs[0] as string, to)) ?? (renamed === undefined ? undefined : await laneNameOf($, ctx.configDirs[0] as string, renamed.asked))
+  const remote = await remoteOf($, targetName)
   const rcName = 'name' in remote ? remote.name : undefined
   const picked = pickTransport(found, ctx.own, to, beat?.folder === '' ? undefined : beat?.folder, tab !== undefined && 'pane' in tab ? tab : undefined, ctx.configDirs.length, rcName !== undefined)
   if ('refusal' in picked) return held(picked.refusal)
@@ -1573,7 +1646,7 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
   // because its tab or named window was refused goes back to one. A tab you typed `claude` in keeps it.
   const hostedLegs: readonly LaunchWhere[] | undefined = (() => {
     if (picked.transport !== 'pane' || tabNoLeft !== undefined || tab === undefined || !('pane' in tab) || tab.pane.hosted !== true || ctx.placement === null) return undefined
-    const placed = pickLaunchTransport(found, ctx.placement, { replacing: true, using: 'launch', configCount: ctx.configDirs.length, needsLeft: restsOnLeft, remoteControl: rcName !== undefined, title: resumeTitle(to), folder: picked.folder, pane: tab })
+    const placed = pickLaunchTransport(found, ctx.placement, { replacing: true, using: 'launch', configCount: ctx.configDirs.length, needsLeft: restsOnLeft, remoteControl: rcName !== undefined, title: targetName ?? resumeTitle(to), folder: picked.folder, pane: tab })
     if (!('where' in placed) || (typeof placed.where === 'object' && 'pane' in placed.where)) return undefined
     return [placed.where, ...(placed.then ?? [])]
   })()
@@ -1584,7 +1657,7 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
   const legs: readonly LaunchWhere[] = (() => {
     if (hostedLegs !== undefined) return hostedLegs
     if (pick.transport !== 'window' || ctx.placement === null) return [{ window: true } as const]
-    const placed = pickLaunchTransport(found, ctx.placement, { replacing: true, using: 'launch', configCount: ctx.configDirs.length, needsLeft: false, title: resumeTitle(to), folder: pick.folder })
+    const placed = pickLaunchTransport(found, ctx.placement, { replacing: true, using: 'launch', configCount: ctx.configDirs.length, needsLeft: false, title: targetName ?? resumeTitle(to), folder: pick.folder })
     return 'where' in placed ? [placed.where, ...(placed.then ?? [])] : [{ window: true } as const]
   })()
   /** The claim the ticket, the record or the window names. */
@@ -1639,7 +1712,7 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
    * switch back (undo), so its not-done line follows that row. Nothing runs between a kept ticket and the command.
    */
   const commit = async (): Promise<string | undefined> => {
-    await tellModel($, leaving(ctx.own, value, at, fallback))
+    await tellModel($, leaving(ctx.own, value, at, fallback, renamed))
     ownTickets.set(to, ticket.at)
     try {
       await keepTicket($, to, ticket)
@@ -1750,7 +1823,9 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
     waitForExit: own,
     tool: 'self-switch',
     deadline: (await $.clock.now()) + LAUNCH_DEADLINE_MS,
-    // Remote Control under the session's own name from its first connect, at whichever place it goes.
+    // The conversation's own name (--name beside --resume), and Remote Control under it from its first connect, at
+    // whichever place it goes.
+    ...(targetName === undefined ? {} : { name: targetName }),
     ...(rcName === undefined ? {} : { remoteControl: rcName }),
   } as const
   let record: string | undefined
@@ -1773,8 +1848,8 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
     if ('said' in failed) return undo(`this tab's ticket wasn't written (${failed.said})`, record, failed.unclean)
   } else {
     // Each place in turn; only for want of Windows Terminal, the slot runner or a build does the next go; past
-    // a Group Policy execution policy that stops a window's script, only this tab's ticket (placeAfter): every
-    // other place runs a script file the same policy stops.
+    // `policy` (no shell of the launch order can host that place), this tab's ticket, or a later plain window or
+    // 'auto', which may still go to cmd.exe (placeAfter).
     let placed = false
     /** The place tried next (placeAfter): the ones before it are passed over. */
     let from = 0
@@ -1971,7 +2046,7 @@ const LAUNCH_PAUSE_MS = 2000
 
 const LAUNCH_DESCRIPTION = [
   "Opens Windows Terminal windows and tabs on the person's screen, each session of `sessions` where placement.json's grid puts it: a window whose `tabs` name the session (its fixed slot); else a free cell, one window each, in the list's order; past the free cells, as further tabs in them, in turn.",
-  "Each session is `{ name, id?, folder, prompt? }`: with `id` it resumes that conversation; without one it starts a new session under `name`, which is its tab's title either way; `folder` is the conversation's own; `prompt` is a first prompt the session gets once.",
+  "Each session is `{ name, id?, folder, prompt?, remoteControl?, color? }`: with `id` it resumes that conversation; without one it starts a new session; `name` is the session's name either way (claude --name: its prompt box, its terminal title and its tab's title) and its Remote Control name, Remote Control coming on under it from the first connect unless `remoteControl` is false; `folder` is the conversation's own; `prompt` is a first prompt the session gets once; `color` is its prompt bar color, which self-color sets at its start. A resume of a conversation another account started skips Claude Code's account prompt.",
   "A window that isn't open yet opens at the grid's rectangle (its first tab places it) or maximized; one open already gains a tab.",
   '`plan: true` opens nothing: it answers what it would open, one line per session.',
   'Every launch takes its own look first, and one refused never stops the rest: a conversation open elsewhere, too little free memory, the cap of sessions, or the person typing refuses it (with no input for 5 seconds it goes ahead; else it listens to the keyboard for 3 seconds, and a key pressed refuses it; the mouse never does). It answers once every launch has run, one line per session.',
@@ -1983,13 +2058,15 @@ const SUBAGENT_LAUNCH = "A subagent can't open sessions on the person's screen. 
 
 /** The sessions asked for, each checked as the shared launcher checks its own (a name, an id, a folder, a prompt); or why not. */
 function sessionsOf(raw: unknown): { readonly sessions: GridSession[] } | { readonly why: string } {
-  if (!Array.isArray(raw) || raw.length < 1 || raw.length > GRID_SESSIONS_MAX) return { why: `\`sessions\` is a list of 1 to ${GRID_SESSIONS_MAX} sessions, each { name, id?, folder, prompt? }` }
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > GRID_SESSIONS_MAX) return { why: `\`sessions\` is a list of 1 to ${GRID_SESSIONS_MAX} sessions, each { name, id?, folder, prompt?, remoteControl?, color? }` }
   const out: GridSession[] = []
   for (const [at, value] of raw.entries()) {
     const here = `sessions[${at}]`
     if (!isRecord(value)) return { why: `${here} is not an object` }
-    for (const key of Object.keys(value)) if (!['name', 'id', 'folder', 'prompt'].includes(key)) return { why: `${here} has an unknown key ${key}: a session is { name, id?, folder, prompt? }` }
-    const { name, id, folder, prompt } = value
+    for (const key of Object.keys(value)) if (!['name', 'id', 'folder', 'prompt', 'remoteControl', 'color'].includes(key)) return { why: `${here} has an unknown key ${key}: a session is { name, id?, folder, prompt?, remoteControl?, color? }` }
+    const { name, id, folder, prompt, remoteControl, color } = value
+    if (remoteControl !== undefined && typeof remoteControl !== 'boolean') return { why: `${here}.remoteControl is true or false` }
+    if (color !== undefined && !(COLORS as readonly unknown[]).includes(color)) return { why: `${here}.color is one /color takes: ${COLORS.join(', ')}` }
     if (typeof name !== 'string' || !AREA_NAME.test(name)) return { why: `${here}.name is not a session's name: lowercase letters, digits and hyphens, at most 40, as --name takes` }
     if (id !== undefined && (typeof id !== 'string' || !SESSION_ID.test(id))) return { why: `${here}.id is not a session id: the lowercase UUID claude --resume takes` }
     const fault = wtFolderFault(folder)
@@ -1998,7 +2075,7 @@ function sessionsOf(raw: unknown): { readonly sessions: GridSession[] } | { read
     if (promptFault !== undefined) return { why: `${here}.prompt ${promptFault}` }
     if (out.some(s => s.name === name)) return { why: `${here}.name ${name} is in the list twice` }
     if (id !== undefined && out.some(s => s.id === id)) return { why: `${here}.id ${String(id)} is in the list twice` }
-    out.push({ name, folder: folder as string, ...(id === undefined ? {} : { id: id as string }), ...(prompt === undefined ? {} : { prompt: prompt as string }) })
+    out.push({ name, folder: folder as string, ...(id === undefined ? {} : { id: id as string }), ...(prompt === undefined ? {} : { prompt: prompt as string }), ...(remoteControl === undefined ? {} : { remoteControl: remoteControl as boolean }), ...(color === undefined ? {} : { color: color as LaunchColor }) })
   }
   return { sessions: out }
 }
@@ -2024,10 +2101,12 @@ function whereWords(run: RunStep, place: PlaceSaid | undefined): string {
  * a claim of its own, with the checks a launch of another process makes (the floor, the input check, and NOT LIVE for a
  * resume or a new id for a start), and the window's place on its first tab alone. With the person's go (input-go.ts),
  * the input check is waived, named by the go (InputWaiver), and every other check stays. With Remote Control for all
- * sessions on (`rcForAll`, read once by the call), the tab turns it on under the session's name. Its outcome, as one
- * line, whether it answered `launched`, and the launcher's refusal code when it refused.
+ * the session's name is its --name, a start's and a resume's alike, and Remote Control comes on under it unless the
+ * session says `remoteControl: false`, whatever the setting for all sessions; its `color`, when given, is left for
+ * self-color. Its outcome, as one line (its tab stays as an idle slot when the session ends), whether it answered
+ * `launched`, and the launcher's refusal code when it refused.
  */
-async function launchStep($: EngineInterface, at: { readonly powershell: string; readonly state: string }, configDirs: readonly string[], heavySlotRoot: string | null, maxSessions: number, run: RunStep, go: InputGo | undefined, rcForAll: boolean): Promise<StepOutcome & { readonly refused?: string }> {
+async function launchStep($: EngineInterface, at: { readonly powershell: string; readonly state: string }, configDirs: readonly string[], heavySlotRoot: string | null, maxSessions: number, run: RunStep, go: InputGo | undefined): Promise<StepOutcome & { readonly refused?: string }> {
   const s = run.step.session
   const claim = `launch:${crypto.randomUUID()}`
   const id = s.id ?? crypto.randomUUID()
@@ -2037,7 +2116,7 @@ async function launchStep($: EngineInterface, at: { readonly powershell: string;
     powershell: at.powershell,
     kind: s.id === undefined ? 'start' : 'resume',
     id,
-    ...(s.id === undefined ? { name: s.name } : {}),
+    name: s.name,
     folder: s.folder,
     claim,
     configDirs,
@@ -2050,14 +2129,14 @@ async function launchStep($: EngineInterface, at: { readonly powershell: string;
     // The input check's listen and compile get time of their own (INPUT_CHECK_MS), past the deadline every launch has.
     deadline: (await $.clock.now()) + LAUNCH_DEADLINE_MS + inputCheckMs(checks),
     ...(s.prompt === undefined ? {} : { prompt: s.prompt }),
-    // With Remote Control for all sessions on, Claude Code connects each session it opens: under the session's own name
-    // from its first connect, a resume's passed (a resume gets no --name), a start's its own (`true`).
-    ...(rcForAll ? { remoteControl: s.id === undefined ? (true as const) : s.name } : {}),
+    // Remote Control under the session's own name from its first connect, on unless the session turns it off.
+    ...(s.remoteControl === false ? {} : { remoteControl: true as const }),
+    ...(s.color === undefined ? {} : { color: s.color }),
   }
   const tried = await placeLaunch($, input, s.folder)
   if ('placed' in tried) {
     const waived = go === undefined ? '' : ` (${goUsedWords(go)})`
-    return { line: `${s.name}: ${whereWords(run, tried.place)}; its tab ${s.name} ${s.id === undefined ? `starts new session ${id}` : `resumes ${id}`}, after its own last look${waived}.`, launched: true }
+    return { line: `${s.name}: ${whereWords(run, tried.place)}; its tab ${s.name} ${s.id === undefined ? `starts new session ${id}` : `resumes ${id}`}, after its own last look${waived}; the tab stays as an idle slot when the session ends.`, launched: true }
   }
   // A run that ended without a clean answer may have taken its claim: given back now, and once more a moment later.
   if (tried.unclean) {
@@ -2150,9 +2229,6 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
   // when a call may start with it (goVerdict, read above), not how long the call runs.
   const go = held === undefined || plan.steps.length === 0 ? undefined : await spendGo($, held, plan.steps.map(s => s.session))
   if (go === null) return { deny: 'Nothing opened: the go changed while this call read it: another call used it, or a newer refusal replaced it.' }
-  // Remote Control for all sessions, read once for the call: when it is on, each session opened connects under its own
-  // name from its first connect. Off, or unread, none is turned on here.
-  const rcForAll = (await readRemoteControl($)).forAll
   const refusedForInput: GridSession[] = []
   const outcomes = await runGridSteps({
     steps: plan.steps,
@@ -2161,7 +2237,7 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
     ...(signal === undefined ? {} : { signal }),
     pause: stop => $.clock.sleep(LAUNCH_PAUSE_MS, stop === undefined ? undefined : { signal: stop }),
     launch: async run => {
-      const outcome = await launchStep($, at, dirs.configDirs, heavySlotRoot, maxSessions, run, go, rcForAll)
+      const outcome = await launchStep($, at, dirs.configDirs, heavySlotRoot, maxSessions, run, go)
       if (outcome.refused === 'input') refusedForInput.push(run.step.session)
       return outcome
     },
@@ -2220,6 +2296,130 @@ async function takeGo($: EngineInterface, prompt: { readonly origin: string; rea
   if (wrote.isSet) $.ui.log(goGivenLine(given))
 }
 
+// ---------------------------------------------------------------------------------------------
+// launch_shell: the launch shell order (SHELLS in machine.ts), kept whole in launch-shells.json in the state folder
+// (launchShellsPath), which every launch script and the layout script read at their own run (SHELL_ORDER_READ). Read,
+// it answers the order in force; given `order`, it writes the file whole through the engine, this plugin's own write
+// of its own setting, reads it back, and answers the order now in force.
+
+const SHELL_TOOL = 'mcp__self-switch__launch_shell'
+
+const SHELL_DESCRIPTION = [
+  "Reads or sets the launch shell order: which shell hosts the window or tab a launch opens on this machine. Every launch made by the self tools' shared launcher on this machine (a restart, a switch, launch_sessions, the coordinator's) and the layout script follow it, from their next run.",
+  "Without `order`, it answers the order in force (launch-shells.json's, or the default pwsh7, powershell, cmd, saying which) and what each name means.",
+  'With `order` (1 to 3 of pwsh7, powershell and cmd, each once), it writes that order whole to launch-shells.json in %LOCALAPPDATA%\\claude-self-tools, reads it back, and answers the order now in force. A name left out is never used.',
+  'An order with no PowerShell in it (cmd alone) is refused unless the call passes `allowNoPowerShell: true`: it takes from every window on this machine the claude wrapper (a later restart or switch of a session would open a new window), the last look before claude (RECHECK) and the window\'s own place, and refuses every tab and slot.',
+  'A launch takes the first shell of the order that can host its place: pwsh7 (PowerShell 7 at its standard path) and powershell (Windows PowerShell 5.1) while their own Group Policy execution policy runs an unsigned script file; cmd (cmd.exe) for a plain window alone: for a start or a resume of another session at its place in the order, and for a restart or a switch only when no PowerShell in the order is usable.',
+  "A tab and a named window's tab run in PowerShell alone, and are refused when no PowerShell of the order is usable; a slot is refused under an order that names no PowerShell. A session under cmd has no claude wrapper (its later restarts and switches open new windows), no first prompt and no place of its own, and its window stays at a cmd prompt once claude ends.",
+  'Windows only; never from a subagent.',
+].join(' ')
+
+const SUBAGENT_SHELL = "A subagent can't change how this machine's sessions launch. Return the order you'd set to the main session, which can call launch_shell."
+
+/** What each name of the launch shell order means, one line each, in SHELLS' order. */
+const SHELL_MEANINGS: Readonly<Record<ShellName, string>> = {
+  pwsh7: 'pwsh7: PowerShell 7 at its standard path (%ProgramFiles%\\PowerShell\\7\\pwsh.exe), of version 7 or later, while its own Group Policy execution policy runs an unsigned script file.',
+  powershell: 'powershell: Windows PowerShell 5.1 by its known path, while its own Group Policy execution policy runs an unsigned script file.',
+  cmd: 'cmd: cmd.exe, for a plain window alone: a start or a resume of another session at its place in the order, a restart or a switch only when no PowerShell in the order is usable. Under it the session has no claude wrapper (a later restart or switch of it opens a new window), no first prompt and no place of its own, and its window stays at a cmd prompt once claude ends.',
+}
+
+/** The lines after the order: what each name means, and where cmd never hosts. */
+const shellMeaningLines = (): string[] => [
+  'Each launch takes the first of the order that can host its place:',
+  ...SHELLS.map(name => `- ${SHELL_MEANINGS[name]}`),
+  "A tab and a named window's tab run the slot runner, which is PowerShell: with no PowerShell of the order usable they are refused (code policy), as a slot is under an order that names no PowerShell; a caller then tries its next place that may take cmd.",
+]
+
+/** launch-shells.json as the engine reads it: its text, none, or why it couldn't be read. */
+async function readShellFile($: EngineInterface, path: string): Promise<{ readonly text?: string; readonly unread?: string }> {
+  try {
+    if (!(await $.fs.exists(path))) return {}
+    const text = await $.fs.read(path)
+    return typeof text === 'string' ? { text } : { unread: "it can't be read as text" }
+  } catch (err) {
+    return { unread: why(err) }
+  }
+}
+
+/** The order in force, as a launch reads launch-shells.json (readShellOrder), or the default when the file can't be read. */
+function orderInForce(read: { readonly text?: string; readonly unread?: string }): ShellOrder {
+  if (read.unread !== undefined) return { order: SHELL_ORDER_DEFAULT, from: 'default', why: `launch-shells.json could not be read (${oneLine(read.unread, 200)})` }
+  return readShellOrder(read.text)
+}
+
+/**
+ * launch_shell: off Windows nothing; with `order`, the order checked (shellOrderFault, readShellOrder's rules) and the file
+ * written whole (shellOrderText), then read back; either way the order in force, where it came from, and what each name
+ * means.
+ */
+async function launchShell($: EngineInterface, input: { readonly order?: unknown; readonly allowNoPowerShell?: unknown }): Promise<{ readonly result: string } | { readonly deny: string }> {
+  const at = await machine($)
+  if ('refusal' in at) return { deny: `Nothing read or written: ${at.refusal.replace('a switch runs only on Windows so far', 'launch_shell runs only on Windows')}.` }
+  const path = launchShellsPath(at.state)
+  const asked = input.order
+  if (asked !== undefined) {
+    const fault = shellOrderFault(asked)
+    if (fault !== undefined) return { deny: `Nothing written: \`order\` ${fault}.` }
+    const order = asked as ShellName[]
+    // An order with no PowerShell in it takes the claude wrapper, the last look (RECHECK) and the place from every window on this
+    // machine: written only when the call says it means that.
+    if (!order.some(name => name !== 'cmd') && input.allowNoPowerShell !== true) {
+      return { deny: `Nothing written: an order of cmd alone would take the claude wrapper (a later restart or switch of a session would open a new window), the last look before claude (RECHECK, left record) and the window's place from every launch on this machine, and refuse every tab and slot. Put a PowerShell in the order, or pass \`allowNoPowerShell: true\` to write it anyway.` }
+    }
+    try {
+      await $.fs.write(path, shellOrderText(order, await $.clock.now()))
+    } catch (err) {
+      return { deny: `Nothing written: ${path} could not be written (${oneLine(why(err), 300)}), so the order in force is as it was.` }
+    }
+    const back = orderInForce(await readShellFile($, path))
+    if (back.from !== 'file' || back.order.join(',') !== order.join(',')) {
+      return { deny: `Written, but ${path} reads back as the order ${back.order.join(', ')} (${back.from === 'file' ? 'the file' : back.why}), not ${order.join(', ')}: that order is the one in force.` }
+    }
+    return { result: [`The launch shell order is now ${back.order.join(', ')} (written to ${path}). Every launch on this machine follows it from its next run.`, ...shellMeaningLines()].join('\n') }
+  }
+  const now = orderInForce(await readShellFile($, path))
+  const from = now.from === 'file' ? `from ${path}` : `the default: ${now.why}`
+  return { result: [`The launch shell order in force: ${now.order.join(', ')} (${from}).`, ...shellMeaningLines()].join('\n') }
+}
+
+/**
+ * skip-owners.json (skipOwnersPath): the `skipAccountPromptOwners` setting, which only the person sets (settings_set refuses it),
+ * kept whole in the state folder where the launch scripts and the claude wrapper read it (ACCOUNT_CHECK). Written at each start
+ * of this plugin, by this plugin's own code alone: no tool writes it. Nothing is written for an empty list while no file is there
+ * (an empty or missing list skips nothing); a file that differs is rewritten, an emptied list included. A write that fails leaves
+ * the file as it was: said in the log, and to the session once, at its start (tellModel).
+ */
+async function writeSkipOwners($: EngineInterface): Promise<void> {
+  try {
+    const at = await machine($)
+    if ('refusal' in at) return
+    const path = skipOwnersPath(at.state)
+    const text = skipOwnersText(settings.skipOwners)
+    const there = await $.fs.exists(path)
+    if (!there && settings.skipOwners.length === 0) return
+    if (there && (await $.fs.read(path)) === text) return
+    try {
+      await $.fs.write(path, text)
+    } catch (err) {
+      $.ui.log(`self-switch: skip-owners.json could not be written (${oneLine(why(err), 200)}); the file there, if any, is in force as it was`)
+      // The file layer has no delete, so the list the file last held may still be in force: the session is told so, once.
+      await tellModel($, 'self-switch: skip-owners.json could not be rewritten, so the account list it last held may still be in force. To clear it, empty the skipAccountPromptOwners setting again, or delete that file by hand at the terminal.')
+      return
+    }
+  } catch (err) {
+    $.ui.log(`self-switch: skip-owners.json could not be written (${oneLine(why(err), 200)}); the file there, if any, is in force as it was`)
+  }
+}
+
+/** A call of launch_shell as its hooks read it: the loop it runs in, and its arguments, checked by launchShell. */
+type ShellCall = { readonly agentId?: string; readonly order?: unknown; readonly allowNoPowerShell?: unknown }
+
+/** One call of launch_shell served, at tool.call or at tool.run (register): refused from a subagent, else answered (launchShell). */
+async function serveShell($: EngineInterface, e: ShellCall): Promise<{ readonly result: string } | { readonly deny: string }> {
+  if (e.agentId !== undefined) return { deny: SUBAGENT_SHELL }
+  return launchShell($, e)
+}
+
 export const register: Register = (on, options) => {
   configureUpdateCheck('self-switch', options)
   // #53: the classic SessionStart's partners, which act only where no classic hook reaches this process (classic.ts).
@@ -2231,6 +2431,8 @@ export const register: Register = (on, options) => {
     requireCoordinator: options.requireCoordinator === 'on',
     configDirs: Array.isArray(dirs) ? dirs : typeof dirs === 'string' && dirs.trim() !== '' ? [dirs.trim()] : [],
     heavySlotRoot: typeof options.heavySlotRoot === 'string' ? options.heavySlotRoot.trim() : '',
+    // The person's own list (skipAccountPromptOwners), as strictly read as the scripts read the file: anything but a list of at most 20 owner hashes is an empty list.
+    skipOwners: skipOwnersOf(Array.isArray(options.skipAccountPromptOwners) ? options.skipAccountPromptOwners : typeof options.skipAccountPromptOwners === 'string' && options.skipAccountPromptOwners.trim() !== '' ? [options.skipAccountPromptOwners.trim()] : []),
   }
 
   // First, so it is outermost on this plugin's tools: it sees each answer, and adds the update
@@ -2245,6 +2447,8 @@ export const register: Register = (on, options) => {
     await startCloudStart($)
     const started = await next(e)
     isTerminal = e.isInteractive && e.surface === 'terminal'
+    // The person's skipAccountPromptOwners list, kept in the state folder for the launch scripts to read (writeSkipOwners).
+    await writeSkipOwners($)
     // The first start's folder only: a reload starts the plugin again from wherever the session is now, so
     // it takes the one `$.state` kept; with none kept anywhere, its own, provisional until known (settleFolder).
     const { value: first } = await $.state.get(folderKey)
@@ -2305,6 +2509,8 @@ export const register: Register = (on, options) => {
                 id: { type: 'string', description: 'The conversation to resume: a session id, as claude --resume takes it. Left out: a new session starts under the name.' },
                 folder: { type: 'string', description: "The conversation's own folder: an absolute path." },
                 prompt: { type: 'string', description: 'A first prompt the session gets once, as its first message. Optional.' },
+                remoteControl: { type: 'boolean', description: 'Remote Control on under the session\'s name from its first connect (default true); false leaves it to the setting for all sessions.' },
+                color: { type: 'string', enum: [...COLORS], description: 'The prompt bar color self-color sets at the session\'s start, as /color does. Optional; a resumed conversation keeps its own without it.' },
               },
               required: ['name', 'folder'],
               additionalProperties: false,
@@ -2318,6 +2524,30 @@ export const register: Register = (on, options) => {
           },
         },
         required: ['sessions'],
+        additionalProperties: false,
+      },
+      isDeferred: true,
+    })
+    // The launch shell order, read or written. Deferred: it is called seldom, by name.
+    await $.tool.register({
+      name: 'launch_shell',
+      description: SHELL_DESCRIPTION,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          order: {
+            type: 'array',
+            items: { type: 'string', enum: [...SHELLS] },
+            minItems: 1,
+            maxItems: SHELLS.length,
+            uniqueItems: true,
+            description: 'The order to set: 1 to 3 of pwsh7, powershell and cmd, each once, first tried first. Left out: the order in force is read, and nothing is written.',
+          },
+          allowNoPowerShell: {
+            type: 'boolean',
+            description: 'Needed to write an order with no PowerShell in it (cmd alone): every window then runs with no claude wrapper, no last look before claude and no place of its own, and every tab and slot is refused. Left out or false, such an order is refused.',
+          },
+        },
         additionalProperties: false,
       },
       isDeferred: true,
@@ -2491,6 +2721,15 @@ export const register: Register = (on, options) => {
   )
   on('tool.run', { tool: LAUNCH_TOOL }, async ($, e, next) => serveLaunch($, e as LaunchCall, next.signal)).catch(($, e, next) =>
     next.called ? next(e) : { deny: 'self-switch: launch_sessions failed before it answered; what it opened, if anything, is in its own windows.' },
+  )
+
+  // launch_shell answers in the call itself, at tool.call and at tool.run alike, as launch_sessions is served: no call
+  // of it reaches the tool server beneath.
+  on('tool.call', { tool: SHELL_TOOL }, async ($, e) => serveShell($, e as ShellCall)).catch(($, e, next) =>
+    next.called ? next(e) : { deny: 'self-switch: launch_shell failed before it answered; call it again without `order` to read the order in force.' },
+  )
+  on('tool.run', { tool: SHELL_TOOL }, async ($, e) => serveShell($, e as ShellCall)).catch(($, e, next) =>
+    next.called ? next(e) : { deny: 'self-switch: launch_shell failed before it answered; call it again without `order` to read the order in force.' },
   )
 
   // launch_sessions' go (input-go.ts): a prompt of an origin GO_ORIGINS names, once it has entered, gives this

@@ -13,7 +13,7 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
@@ -47,7 +47,7 @@ const PLACEHOLDER = '00000000-0000-4000-8000-000000000000'
 /** The line that reads the ticket's config folders into the last look, once each. */
 const LOOK_IN = String.raw`        if ($null -ne $t.configDirs) { foreach ($dir in @($t.configDirs)) { if (@($lookIn | Where-Object { $_.TrimEnd('\') -eq $dir.TrimEnd('\') }).Count -eq 0) { $lookIn += $dir } } }` + '\n'
 /** The line that takes the left record's last look, after RECHECK found nothing. */
-const LEFT_LOOK = '        if ($null -eq $why -and $null -ne $t.left) { $why = Test-Left $t.resume $lookIn $t.left.size $t.left.mtime $t.left.exitAt }\n'
+const LEFT_LOOK = '        if ($null -eq $why -and $null -ne $t.left -and $resumeId -ceq $t.resume) { $why = Test-Left $t.resume $lookIn $t.left.size $t.left.mtime $t.left.exitAt }\n'
 
 /** The line the wrapper prints for a ticket it doesn't use. */
 const NOT_USED = 'claude: the ticket to resume a session in this tab was not used: '
@@ -86,6 +86,29 @@ function ticketFor(dirs, change = {}) {
   return JSON.stringify({ ...built, token: '{TOKEN}', at: '{NOW}', ...change })
 }
 
+/** The two accounts a copy is made between, and the organization both are in (ids as Claude Code writes them). */
+const OWNER_A = '0a0a0a0a-0000-4000-8000-00000000000a'
+const OWNER_B = '0b0b0b0b-0000-4000-8000-00000000000b'
+const ORG_ID = '0c0c0c0c-0000-4000-8000-00000000000c'
+
+/**
+ * A conversation's transcript in the lab's project, as Claude Code writes it: its session-owner row for `owner`; a copy made
+ * from `from` (on another account) starts with a history-suppression and lists its source in a derived-from row. Last written at `at`.
+ */
+function conversationOf(dirs, id, { owner, from, at }) {
+  const project = join(dirs.config, 'projects', machine.projectName(dirs.work))
+  mkdirSync(project, { recursive: true })
+  const rows = [
+    from === undefined ? { type: 'custom-title', customTitle: 'x', sessionId: id } : { type: 'history-suppression', sessionId: id, cause: 'fork_inherit', ts: new Date(at).toISOString() },
+    { type: 'session-owner', accountUuid: owner, organizationUuid: ORG_ID, sessionId: id },
+    { type: 'user', sessionId: id, timestamp: new Date(at).toISOString(), message: { content: 'x' } },
+    ...(from === undefined ? [] : [{ type: 'derived-from', v: 1, sessionId: id, sessions: [{ type: 'claude_code_session', id: from, via: 'fork' }, { type: 'claude_code_session', id: from, via: 'compact' }] }]),
+  ]
+  const path = join(project, `${id}.jsonl`)
+  writeFileSync(path, `${rows.map(r => JSON.stringify(r)).join('\n')}\n`)
+  utimesSync(path, new Date(at), new Date(at))
+}
+
 /**
  * Another Claude Code holding the run's conversation while the wrapper takes its last look: a stub
  * claude.exe that sleeps, named on its command line (`L2`: --resume <id>), or with a registry file in
@@ -116,6 +139,7 @@ Set-Location -LiteralPath $env:TEST_START
 # A process that names the conversation on its command line and has exited, this shell still holding a handle to it.
 $exited = $null
 if ($env:TEST_HELD_EXITED) { $exited = Start-Process -FilePath $env:ComSpec -ArgumentList '/c', 'exit', '--resume', $env:TEST_HELD_EXITED -PassThru -NoNewWindow; $exited.WaitForExit() }
+if ($env:TEST_PRESET_REDIRECT) { $global:ClaudeLaunchRedirect = $env:TEST_PRESET_REDIRECT }
 if ($env:TEST_FIRST_RESUME) { claude --resume $env:TEST_FIRST_RESUME } else { claude --first 'two words' -c }
 $code = $LASTEXITCODE
 if ($null -ne $exited) { $exited.Dispose() }
@@ -125,6 +149,12 @@ $after = [ordered]@{
   pid = $PID
   created = $created
   lastExit = $code
+  # The window's record of the ticket not used (ClaudeWrapperUnused, which claude-launch.ps1 gives the claim back from and exits 3 on),
+  # and the redirect global as the driver leaves it.
+  unused = $(if ($null -ne $script:ClaudeWrapperUnused) { $true } else { $false })
+  unusedBy = $(if ($null -ne $script:ClaudeWrapperUnused) { $script:ClaudeWrapperUnused.by } else { $null })
+  unusedResume = $(if ($null -ne $script:ClaudeWrapperUnused) { $script:ClaudeWrapperUnused.resume } else { $null })
+  redirect = $global:ClaudeLaunchRedirect
   location = (Get-Location).ProviderPath
   tokenSet = $null -ne [Environment]::GetEnvironmentVariable('CLAUDE_PANE_TOKEN')
   forceSet = $null -ne [Environment]::GetEnvironmentVariable('CLAUDE_CODE_FORCE_SESSION_PERSISTENCE')
@@ -249,16 +279,17 @@ async function resumesOnce(shell, wrapper = WRAPPER, env = {}) {
 
 /**
  * A ticket that carries Remote Control's name (a move out of a session with Remote Control on): the resume runs
- * claude --resume <id> --remote-control <name>, so the session connects under that name from its first connect;
- * never --name beside --resume.
+ * claude --resume <id> --remote-control <name>, so the session connects under that name from its first connect; and
+ * with the session's name as well, --name <name> beside --resume (measured on 2.1.352).
  */
-async function resumesNamed(shell, wrapper = WRAPPER) {
+async function resumesNamed(shell, wrapper = WRAPPER, { name } = {}) {
   const dirs = lab()
-  const result = await run(shell, dirs, { wrapper, plan: { 1: ticketFor(dirs, { rc: 'lane-x' }) } })
+  const result = await run(shell, dirs, { wrapper, plan: { 1: ticketFor(dirs, { rc: 'lane-x', ...(name === undefined ? {} : { name }) }) } })
   const { found, check } = problems()
   const [, second, third] = result.runs
+  const expected = ['--resume', dirs.id, ...(name === undefined ? [] : ['--name', name]), '--remote-control', 'lane-x']
   check(result.runs.length === 2, `claude ran twice, the user's run and one resume (${result.runs.length})`)
-  check(second !== undefined && JSON.stringify(second.args) === JSON.stringify(['--resume', dirs.id, '--remote-control', 'lane-x']), `the resume runs claude --resume <id> --remote-control <name>, nothing more (${JSON.stringify(second?.args)})`)
+  check(second !== undefined && JSON.stringify(second.args) === JSON.stringify(expected), `the resume runs claude ${expected.join(' ')}, nothing more (${JSON.stringify(second?.args)})`)
   check(second?.cwd === dirs.work, `the resume runs in the ticket's folder (${second?.cwd})`)
   check(third === undefined, 'nothing runs after a resume that left no ticket')
   check(!result.stdout.includes(NOT_USED), 'no ticket is refused')
@@ -294,6 +325,8 @@ const BROKEN = [
   { name: 'with a left record stat that is text', why: machine.PANE_WHY.left, pure: true, ticket: dirs => ticketFor(dirs, { left: 'size 1' }) },
   { name: 'with a Remote Control name that is no session name', why: machine.PANE_WHY.rc, pure: true, ticket: dirs => ticketFor(dirs, { rc: 'Lane X' }) },
   { name: 'with a Remote Control name that is no text', why: machine.PANE_WHY.rc, pure: true, ticket: dirs => ticketFor(dirs, { rc: 5 }) },
+  { name: 'with a name that is no session name', why: machine.PANE_WHY.name, pure: true, ticket: dirs => ticketFor(dirs, { name: 'Lane X' }) },
+  { name: 'with a name that is no text', why: machine.PANE_WHY.name, pure: true, ticket: dirs => ticketFor(dirs, { name: 5 }) },
   { name: 'a missing transcript', why: machine.PANE_WHY.transcript, pure: false, ticket: dirs => ticketFor(dirs, { dir: dirs.start }) },
   { name: 'withdrawn', why: machine.PANE_WHY.withdrawn, pure: true, ticket: () => JSON.stringify({ v: 1, cancelled: true }) },
   { name: 'version 2', why: machine.PANE_WHY.version, pure: true, ticket: dirs => ticketFor(dirs, { v: 2 }) },
@@ -680,21 +713,52 @@ describe('the claude wrapper, in each PowerShell', { skip: !isWindows && 'Window
     const unread = "'whether it is open elsewhere is unknown: the registry or the process table could not be read (' + $_.Exception.Message + ')'"
     assert.ok(slot.includes(unread) && text.includes(`} catch { $live = ${unread} }`))
     // Run right before claude, after every other check, in this tab's own config folder and every one the ticket names.
-    const look = text.indexOf('        $why = Get-Live $t.resume $lookIn')
+    const look = text.indexOf('        $why = Get-Live $resumeId $lookIn')
     assert.ok(look > text.indexOf('{ "this $place resumed 3 times within $guardSecs seconds" }'))
+    // F15: the conversation's newest account copy is what the last look and claude take.
+    assert.ok(text.indexOf('        $copy = Resolve-AccountCopy $t.resume $t.dir $config') < look)
+    // L-4: a ticket's renamed -old id is followed through renamed.jsonl before the lock, the transcript check and the last look.
+    const followed = text.indexOf('      # A renamed -old id reaches its copy before the ticket is judged')
+    assert.ok(followed > 0 && followed < text.indexOf('      # The claim lock on the conversation'), 'the follow comes before the ticket is judged')
+    assert.ok(text.includes("          $t.resume = $next\n") && text.includes("if ($line.Contains($t.resume + '.jsonl'))"), 'the follow takes the hops of Resolve-AccountCopy')
+    // The account-copy cache accepts an owner-less entry (no owner row), as null, or 16 lowercase hex digits.
+    assert.ok(text.includes(String.raw`($null -eq $c.o -or ($c.o -is [string] -and $c.o -cmatch '^[0-9a-f]{16}\z')) -and $c.f -is [bool]`))
     // Review round 1, L5: every age on the monotonic clock, never the wall clock.
     assert.ok(!text.includes('[datetime]::UtcNow - $_') && text.includes('$resumes += [Diagnostics.Stopwatch]::GetTimestamp()'), 'Stopwatch ticks, never UtcNow')
-    assert.ok(look < text.indexOf('& $exe --resume $t.resume'))
+    assert.ok(look < text.indexOf('& $exe --resume $resumeId'))
     assert.ok(text.indexOf('        $lookIn = @($config)') < look)
     assert.ok(text.indexOf(LOOK_IN) < look)
     // Then the left record's last look, LEFT_RECHECK line for line, right after it and before claude.
     for (const line of machine.LEFT_RECHECK) assert.ok(text.includes(`      ${line}\n`), `missing from the wrapper's left record check: ${line}`)
     const left = text.indexOf(LEFT_LOOK)
-    assert.ok(left > look && left < text.indexOf('& $exe --resume $t.resume'))
+    assert.ok(left > look && left < text.indexOf('& $exe --resume $resumeId'))
     // The launch environment's set is the machine code's LAUNCH_ENV_SET, applied to a resume.
     const set = Object.entries(machine.LAUNCH_ENV_SET).map(([name, value]) => `${name} = '${value}'`).join('; ')
     assert.ok(text.includes(`  $launchSet = [ordered]@{ ${set} }\n`))
     assert.ok(text.includes('      foreach ($name in $launchSet.Keys) { Set-Item -LiteralPath "Env:$name" -Value $launchSet[$name] }\n'))
+    // The account variable: stripped first (it is one of the markers), set only when the account look says so, removed again once claude returns.
+    const strip = text.indexOf('      foreach ($name in $markers) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }\n')
+    const skip = text.indexOf("        Set-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -Value '1'\n")
+    const gone = text.indexOf("      Remove-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -ErrorAction SilentlyContinue\n")
+    assert.ok(machine.SESSION_MARKERS.includes(machine.ACCOUNT_SKIP_VAR))
+    assert.ok(strip > 0 && skip > strip && gone > text.indexOf('& $exe --resume $resumeId'), 'stripped, then set, then removed after its claude')
+    assert.ok(text.includes('      if (Test-AccountPrompt $resumeId $t.dir $config) {\n'), 'set only by the account look (the pair is not remembered and both accounts are in the list)')
+    // The redirect's resolver, the cache and the claim lock the renamer holds: the launcher's, line for line (the machine code's blocks, above).
+    assert.ok(text.includes("        $moved = Rename-Superseded $old $t.dir $config $lookIn $resumeId\n"))
+    // L-1: a copy resumed takes the claim and color (Move-Redirect) after the last look and before the renames, and a copy another launch
+    // claimed stops the ticket's launch.
+    const moved = text.indexOf('        $moveWhy = Move-Redirect $t.resume $resumeId\n')
+    assert.ok(moved > look && moved < text.indexOf("        $moved = Rename-Superseded $old $t.dir $config $lookIn $resumeId\n"), 'the move after the last look, before the renames')
+    // M-a: a copy another launch holds is a refusal like the others: its sentence is the why, and the refusal block records it
+    // (ClaudeWrapperUnused, so the window gives A's claim back) instead of a bare break.
+    assert.ok(text.includes("        if ($null -ne $moveWhy) { $why = $moveWhy.TrimEnd('.') }\n"), 'the held copy sets the why the refusal block records')
+    assert.ok(!text.includes('Nothing was started.'), 'no bare break after the held copy')
+    // L-b: the global is saved before the move, given back after the ticket's claude (and on a refusal), and in the finally.
+    assert.ok(text.includes('        $redirectBefore = $global:ClaudeLaunchRedirect\n        $redirectSaved = $true\n'), 'saved before the move')
+    assert.ok(text.includes('      $code = $LASTEXITCODE\n      Remove-Item -LiteralPath \'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG\' -ErrorAction SilentlyContinue\n      if ($redirectSaved) { $global:ClaudeLaunchRedirect = $redirectBefore; $redirectSaved = $false }\n'), 'given back after the ticket\'s claude')
+    assert.ok(text.includes('      if ($null -ne $why) {\n        if ($redirectSaved) { $global:ClaudeLaunchRedirect = $redirectBefore; $redirectSaved = $false }\n'), 'given back on a refusal')
+    assert.ok(text.includes('    if ($redirectSaved) { $global:ClaudeLaunchRedirect = $redirectBefore }\n'), 'given back in the finally')
+    assert.ok(text.indexOf('        $redirectBefore = $global:ClaudeLaunchRedirect') < text.indexOf('        $moveWhy = Move-Redirect $t.resume $resumeId\n'), 'saved before the move')
   })
 
   for (const [name, shell] of SHELLS) {
@@ -705,8 +769,137 @@ describe('the claude wrapper, in each PowerShell', { skip: !isWindows && 'Window
       test("under a Restricted execution policy, set for this process alone (Windows' default on a client): the function runs no script file, so a ticket that holds resumes all the same", async () => {
         assert.deepEqual(await resumesOnce(shell, WRAPPER, { PSExecutionPolicyPreference: 'Restricted' }), [])
       })
-      test("a ticket carrying Remote Control's name: claude --resume <id> --remote-control <name>, never --name", async () => {
+      // L-1: a ticket that resumes a newer account copy takes the asked conversation's claim and color to it (Move-Redirect), then resumes the copy.
+      test("a ticket resuming a newer account copy: the asked conversation's claim and color move to the copy, and claude resumes the copy", async () => {
+        const dirs = lab()
+        const copy = randomUUID()
+        const now = Date.now()
+        conversationOf(dirs, dirs.id, { owner: OWNER_A, at: now - 120_000 })
+        conversationOf(dirs, copy, { owner: OWNER_B, from: dirs.id, at: now - 60_000 })
+        const state = join(dirs.local, 'claude-self-tools')
+        mkdirSync(join(state, 'colors'), { recursive: true })
+        writeFileSync(join(state, 'colors', `${dirs.id}.json`), '{"v":1,"color":"cyan"}')
+        const result = await run(shell, dirs, { plan: { 1: ticketFor(dirs) } })
+        const { found, check } = problems()
+        const second = result.runs[1]
+        check(second !== undefined && JSON.stringify(second.args) === JSON.stringify(['--resume', copy]), `claude resumes the copy (${JSON.stringify(second?.args)})`)
+        check(result.stdout.includes(`its newest copy, ${copy}, is resumed`), 'the copy is said')
+        check(!existsSync(join(state, 'claims', `${dirs.id}.lock`)) && JSON.parse(readFileSync(join(state, 'claims', `${copy}.lock`), 'utf8')).by === dirs.by, 'the claim moved to the copy')
+        check(!existsSync(join(state, 'colors', `${dirs.id}.json`)) && readFileSync(join(state, 'colors', `${copy}.json`), 'utf8') === '{"v":1,"color":"cyan"}', 'the color moved to the copy')
+        leftAsItWas(check, dirs, result)
+        assert.deepEqual(found, [])
+      })
+      // L-4: a ticket naming a renamed -old id (its transcript renamed, renamed.jsonl naming its copy) resumes the copy, said in one line.
+      test("a ticket naming a renamed -old id: renamed.jsonl's copy is resumed, said in one line, and its claim lock is the one the ticket names", async () => {
+        const dirs = lab()
+        const copy = randomUUID()
+        const now = Date.now()
+        const project = join(dirs.config, 'projects', machine.projectName(dirs.work))
+        renameSync(join(project, `${dirs.id}.jsonl`), join(project, `${dirs.id}-old.jsonl`))
+        conversationOf(dirs, copy, { owner: OWNER_B, at: now - 60_000 })
+        const state = join(dirs.local, 'claude-self-tools')
+        writeFileSync(join(state, 'renamed.jsonl'), `${JSON.stringify({ v: 1, at: now, from: `${dirs.id}.jsonl`, to: `${dirs.id}-old.jsonl`, resumed: copy, dir: true })}\n`)
+        rmSync(dirs.lock)
+        writeFileSync(join(state, 'claims', `${copy}.lock`), JSON.stringify({ v: 1, by: dirs.by, pid: 4, created: '1', at: now, transport: 'pane' }))
+        const result = await run(shell, dirs, { plan: { 1: ticketFor(dirs) } })
+        const { found, check } = problems()
+        const second = result.runs[1]
+        check(second !== undefined && JSON.stringify(second.args) === JSON.stringify(['--resume', copy]), `claude resumes the copy (${JSON.stringify(second?.args)})`)
+        check(result.stdout.includes(`${dirs.id} was renamed -old (an account copy supersedes it); resuming ${copy}.`), 'one line says it')
+        assert.deepEqual(found, [])
+      })
+      test("a ticket resuming a copy another launch has claimed: nothing is started, said in one line, and the asked conversation keeps its claim and color", async () => {
+        const dirs = lab()
+        const copy = randomUUID()
+        const now = Date.now()
+        conversationOf(dirs, dirs.id, { owner: OWNER_A, at: now - 120_000 })
+        conversationOf(dirs, copy, { owner: OWNER_B, from: dirs.id, at: now - 60_000 })
+        const state = join(dirs.local, 'claude-self-tools')
+        mkdirSync(join(state, 'colors'), { recursive: true })
+        writeFileSync(join(state, 'colors', `${dirs.id}.json`), '{"v":1,"color":"cyan"}')
+        const held = JSON.stringify({ v: 1, by: `launch:${randomUUID()}`, pid: 4, created: '1', at: Date.now(), transport: 'pane' })
+        writeFileSync(join(state, 'claims', `${copy}.lock`), held)
+        const result = await run(shell, dirs, { plan: { 1: ticketFor(dirs) } })
+        const { found, check } = problems()
+        check(result.runs.length === 1, `only the user's run: nothing resumed (${result.runs.length})`)
+        check(result.stdout.split(/\r?\n/).some(line => line.includes(`the newer account copy of ${dirs.id}, is claimed by another launch`) && line.includes('was not used:')), `one line says it (${result.stdout.slice(0, 600)})`)
+        // M-a: the refusal is recorded as the ticket not used (the window's exit 3 and give-back read it): the ticket's by and A.
+        check(result.after?.unused === true && result.after?.unusedBy === dirs.by && result.after?.unusedResume === dirs.id, `the refusal is recorded for the window, naming A's claim (${JSON.stringify(result.after)})`)
+        check(JSON.parse(readFileSync(join(state, 'claims', `${dirs.id}.lock`), 'utf8')).by === dirs.by, 'the asked conversation keeps its claim until the window gives it back')
+        check(readFileSync(join(state, 'claims', `${copy}.lock`), 'utf8') === held, "the copy's own claim is not taken over")
+        check(readFileSync(join(state, 'colors', `${dirs.id}.json`), 'utf8') === '{"v":1,"color":"cyan"}' && !existsSync(join(state, 'colors', `${copy}.json`)), 'no color moved')
+        check(existsSync(join(dirs.config, 'projects', machine.projectName(dirs.work), `${dirs.id}.jsonl`)), 'nothing is renamed')
+        leftAsItWas(check, dirs, result)
+        assert.deepEqual(found, [])
+      })
+      // L-a: a copy's claim lock that is stale (its creator isn't running, and it is older than 15 minutes) is taken over, and the copy resumes.
+      test("a ticket resuming a copy whose claim lock is stale: the lock is taken over (one handle), and claude resumes the copy", async () => {
+        const dirs = lab()
+        const copy = randomUUID()
+        const now = Date.now()
+        conversationOf(dirs, dirs.id, { owner: OWNER_A, at: now - 120_000 })
+        conversationOf(dirs, copy, { owner: OWNER_B, from: dirs.id, at: now - 60_000 })
+        const state = join(dirs.local, 'claude-self-tools')
+        writeFileSync(join(state, 'claims', `${copy}.lock`), JSON.stringify({ v: 1, by: `launch:${randomUUID()}`, pid: 4, created: '1', at: now - 16 * 60_000, transport: 'pane' }))
+        const result = await run(shell, dirs, { plan: { 1: ticketFor(dirs) } })
+        const { found, check } = problems()
+        check(result.runs.length === 2 && JSON.stringify(result.runs[1].args) === JSON.stringify(['--resume', copy]), `the copy is resumed (${JSON.stringify(result.runs[1]?.args)})`)
+        check(!existsSync(join(state, 'claims', `${dirs.id}.lock`)) && JSON.parse(readFileSync(join(state, 'claims', `${copy}.lock`), 'utf8')).by === dirs.by, 'the claim moved over the stale lock')
+        leftAsItWas(check, dirs, result)
+        assert.deepEqual(found, [])
+      })
+      // L-a, running: an old copy lock (16 minutes) whose creator, or whose holder, is running is not taken over; the refusal is
+      // recorded as the ticket not used, as for a held copy. This test's own process (Node's pid, running for the whole test) is the
+      // running one, its creation time read by PowerShell. A Test-Creator that always answers "not running" would take the lock over.
+      for (const who of ['creator', 'holder']) {
+        test(`a ticket resuming a copy whose old claim lock has a running ${who}: the lock is not taken over, and the refusal is recorded`, async () => {
+          const dirs = lab()
+          const copy = randomUUID()
+          const now = Date.now()
+          conversationOf(dirs, dirs.id, { owner: OWNER_A, at: now - 120_000 })
+          conversationOf(dirs, copy, { owner: OWNER_B, from: dirs.id, at: now - 60_000 })
+          const state = join(dirs.local, 'claude-self-tools')
+          const own = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${process.pid}).StartTime.ToFileTimeUtc()`], { encoding: 'utf8', windowsHide: true, timeout: 60_000 })
+          assert.equal(own.status, 0, own.stderr)
+          const created = own.stdout.trim()
+          const held = JSON.stringify({
+            v: 1,
+            by: `launch:${randomUUID()}`,
+            ...(who === 'creator' ? { pid: process.pid, created } : { pid: 4, created: '1', holder: { pid: process.pid, created } }),
+            at: now - 16 * 60_000,
+            transport: 'pane',
+          })
+          writeFileSync(join(state, 'claims', `${copy}.lock`), held)
+          const result = await run(shell, dirs, { plan: { 1: ticketFor(dirs) } })
+          const { found, check } = problems()
+          check(result.runs.length === 1, `only the user's run: nothing resumed (${result.runs.length})`)
+          check(result.stdout.split(/\r?\n/).some(line => line.includes(`the newer account copy of ${dirs.id}, is claimed by another launch`) && line.includes('was not used:')), `one line says it (${result.stdout.slice(0, 600)})`)
+          check(result.after?.unused === true && result.after?.unusedBy === dirs.by && result.after?.unusedResume === dirs.id, `the refusal is recorded for the window (${JSON.stringify(result.after)})`)
+          check(readFileSync(join(state, 'claims', `${copy}.lock`), 'utf8') === held, 'the copy\'s old lock is left as it was')
+          check(existsSync(join(dirs.config, 'projects', machine.projectName(dirs.work), `${dirs.id}.jsonl`)), 'nothing is renamed')
+          leftAsItWas(check, dirs, result)
+          assert.deepEqual(found, [])
+        })
+      }
+      // L-b: the window's own redirect value (set before the wrapper runs) is the value after a ticket that moved the claim to its copy.
+      test("a ticket resuming a copy leaves the redirect global as the window set it: the copy's value does not carry past the ticket", async () => {
+        const dirs = lab()
+        const copy = randomUUID()
+        const now = Date.now()
+        conversationOf(dirs, dirs.id, { owner: OWNER_A, at: now - 120_000 })
+        conversationOf(dirs, copy, { owner: OWNER_B, from: dirs.id, at: now - 60_000 })
+        const result = await run(shell, dirs, { plan: { 1: ticketFor(dirs) }, env: { TEST_PRESET_REDIRECT: 'window-claim' } })
+        const { found, check } = problems()
+        check(result.runs.length === 2 && JSON.stringify(result.runs[1].args) === JSON.stringify(['--resume', copy]), 'the copy is resumed')
+        check(result.after?.redirect === 'window-claim', `the window's value is put back after the ticket's claude (${result.after?.redirect})`)
+        leftAsItWas(check, dirs, result)
+        assert.deepEqual(found, [])
+      })
+      test("a ticket carrying Remote Control's name: claude --resume <id> --remote-control <name>", async () => {
         assert.deepEqual(await resumesNamed(shell), [])
+      })
+      test("a ticket carrying the session's name too: claude --resume <id> --name <name> --remote-control <name>", async () => {
+        assert.deepEqual(await resumesNamed(shell, WRAPPER, { name: 'lane-n' }), [])
       })
       for (const broken of BROKEN) {
         test(`a ticket ${broken.name} is refused, saying "${broken.why}", and deleted`, async () => {
@@ -810,7 +1003,7 @@ function planted(from, to) {
 describe('planted faults, each caught', { skip: !isWindows && 'Windows only', concurrency: 2 }, () => {
   const shell = SHELLS.at(-1)?.[1] ?? WINDOWS_POWERSHELL
   const DELETE = '      try { [IO.File]::Delete($ticketFile) } catch { $deleted = $false }\n'
-  const RESUME = '      & $exe --resume $t.resume @remote\n'
+  const RESUME = '      & $exe --resume $resumeId @named @remote\n'
   const CLEAR = '      foreach ($name in $markers) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }\n'
   const CAP_HOUR = '        elseif (@($resumes | Where-Object { ($now - $_) / $ticks -lt $hourSecs }).Count -ge $hourCap) { "this $place resumed $hourCap times within the last hour" }\n'
   const CAP_30S = '        elseif (@($resumes | Where-Object { ($now - $_) / $ticks -lt $guardSecs }).Count -ge 3) { "this $place resumed 3 times within $guardSecs seconds" }\n'
@@ -873,7 +1066,7 @@ describe('planted faults, each caught', { skip: !isWindows && 'Windows only', co
   })
 
   test('the last look removed: a conversation open elsewhere is resumed a second time', async () => {
-    const path = planted('        $why = Get-Live $t.resume $lookIn\n', '')
+    const path = planted('        $why = Get-Live $resumeId $lookIn\n', '')
     assert.notDeepEqual(await liveElsewhere(shell, 'L2', path), [])
   })
 

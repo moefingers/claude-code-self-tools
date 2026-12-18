@@ -1,10 +1,15 @@
 # claude-slot.ps1: a Windows Terminal pane that runs Claude Code, and runs it again here when told to.
 #
 # Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-slot.ps1). Slot runner
-# version 3. Copy it, unchanged, to %LOCALAPPDATA%\claude-self-tools\claude-slot.ps1, and give a Windows
+# version 4. Copy it, unchanged, to %LOCALAPPDATA%\claude-self-tools\claude-slot.ps1, and give a Windows
 # Terminal profile this command line (the layout script, claude-layout.ps1, makes such tabs too):
 #
 #   powershell.exe -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File "%LOCALAPPDATA%\claude-self-tools\claude-slot.ps1" -Idle
+#
+# or the same line with PowerShell 7 at its standard path, "%ProgramFiles%\PowerShell\7\pwsh.exe", in place of
+# powershell.exe: the plugins use a slot in either, and in no other pwsh.exe. The tabs a launch or the layout script
+# opens run in PowerShell 7 there when its Group Policy execution policy runs an unsigned script file, else in Windows
+# PowerShell 5.1.
 #
 # -Idle starts in the waiting loop: Enter starts a session here, so opening the tab starts nothing.
 # Without -Idle, it starts claude at once. -ExecutionPolicy RemoteSigned lets this unsigned local script
@@ -34,10 +39,10 @@
 #   lock on that id must name that launch's own -Claim, so a later launch that took it over turns this tab
 #   away; console input pending refuses it, or claude would read it as its prompt; the id must be new on this machine, and its floor and cap below must hold; then
 #   claude --session-id <uuid> --name <name> here.
-# - With -Resume <uuid> -Claim launch:<uuid> -Launcher <sha256> (a tab a launch opened): the same claim and input; this folder must be that conversation's
+# - With -Resume <uuid> [-Name <name>] -Claim launch:<uuid> -Launcher <sha256> (a tab a launch opened): the same claim and input; this folder must be that conversation's
 #   own (its project holds its transcript); no running Claude Code holds it (read right then), and, given
 #   a left record's stat (-LeftSize and -LeftMtime, or -LeftExitAt), its transcript is unchanged since; its
-#   floor and cap; then claude --resume <uuid> here. -WaitFor <pid>-<created> first waits for that process to
+#   floor and cap; then claude --resume <uuid> here, with --name <name> when -Name gives one. -WaitFor <pid>-<created> first waits for that process to
 #   exit, as long as this tab's claim holds (read at every look). -ConfigDirs "<folder>|<folder>" names other config folders the look reads.
 # - With -Place r<x>,<y>,<width>,<height> as well (#91: the first tab of a new window of placement.json's grid), it
 #   first places its own window there, before anything else that waits: PLACE_CS in the plugins' machine code, byte
@@ -61,7 +66,8 @@
 # - A record is honoured only when it is at most 120 seconds old, names an id (a UUID), a launcher by its
 #   SHA-256 and an existing folder with no quote or semicolon, and the claim lock on that id names this slot. A `resume` record's
 #   folder must be the conversation's own, no running Claude Code holds the conversation, and with a left
-#   record's stat its transcript is unchanged since; then claude --resume <id> in that folder. A `start`
+#   record's stat its transcript is unchanged since; then claude --resume <id> in that folder, with --name <name>
+#   when the record names one (a session name). A `start`
 #   record names a name too, and its id must be new on this machine; then
 #   claude --session-id <id> --name <name> in that folder. A record's `rc`, when it has one, is a session
 #   name, and Remote Control comes on under it from the first connect (claude-launch.ps1 -RemoteControl <name>).
@@ -77,14 +83,17 @@
 # - With no record it waits: Enter starts a new Claude Code here, and a record that arrives meanwhile is
 #   honoured (it looks every 200 ms). Ctrl+C leaves the slot, at a PowerShell prompt.
 #
-# It passes claude no other argument but --remote-control <name>, when a record or -RemoteControl names
-# one: no permission flag of any kind. A resumed session starts in the mode a new session would.
+# It passes claude no other argument but --name <name> and --remote-control <name>, when a record or its own
+# arguments name them: no permission flag of any kind. A resumed session starts in the mode a new session would.
 
 param([switch]$Idle, [string]$Start, [string]$Name, [string]$Resume, [string]$WaitFor, [string]$ConfigDirs, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [string]$Launcher, [string]$Claim, [string]$Place, [switch]$Prompt, [string]$RemoteControl)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$env:PSModulePath = @([Environment]::GetFolderPath("MyDocuments") + "\WindowsPowerShell\Modules", [Environment]::GetFolderPath("ProgramFiles") + "\WindowsPowerShell\Modules", [Environment]::GetFolderPath("System") + "\WindowsPowerShell\v1.0\Modules") -join ";"
+# Windows PowerShell 5.1's own module folders, in 5.1 alone (PSMODULEPATH_RESET in the plugins' machine code): in a
+# tab whose environment puts PowerShell 7's first, 5.1 loads 7's modules and loses cmdlets; in 7 they would load
+# 5.1's copies of 7's own modules.
+if ($PSVersionTable.PSEdition -ne 'Core') { $env:PSModulePath = @(([Environment]::GetFolderPath("MyDocuments") + "\WindowsPowerShell\Modules"), ([Environment]::GetFolderPath("ProgramFiles") + "\WindowsPowerShell\Modules"), ([Environment]::GetFolderPath("System") + "\WindowsPowerShell\v1.0\Modules")) -join ";" }
 
 $SessionId = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z'
 $AreaName = '^[a-z0-9][a-z0-9-]{0,39}\z'
@@ -301,15 +310,17 @@ function Get-Cli($p) {
 }
 
 # The limits this runner holds a start to: placement.json's, each value checked as readPlacement checks
-# it; absent, or not of its shape, the default.
+# it; absent, or not of its shape, the default. A whole number as ConvertFrom-Json gives one: Int32 in Windows
+# PowerShell 5.1, Int64 in PowerShell 7.
+function Test-WholeIn($value, $low, $high) { return (($value -is [int] -or $value -is [long]) -and $value -ge $low -and $value -le $high) }
 function Get-Limits {
   $limits = @{ minFreeGb = $DefaultMinFreeGb; maxSessions = $DefaultMaxSessions }
   try {
     if (Test-Path -LiteralPath $placementPath -PathType Leaf) {
       $doc = [IO.File]::ReadAllText($placementPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
       $given = $doc.limits
-      if ($given.minFreeGb -is [int] -and $given.minFreeGb -ge 1 -and $given.minFreeGb -le 64) { $limits.minFreeGb = $given.minFreeGb }
-      if ($given.maxSessions -is [int] -and $given.maxSessions -ge 1 -and $given.maxSessions -le 40) { $limits.maxSessions = $given.maxSessions }
+      if (Test-WholeIn $given.minFreeGb 1 64) { $limits.minFreeGb = [int]$given.minFreeGb }
+      if (Test-WholeIn $given.maxSessions 1 40) { $limits.maxSessions = [int]$given.maxSessions }
     }
   } catch { }
   return $limits
@@ -462,6 +473,7 @@ function Get-Next($keyed) {
     if ($isStart -and $null -ne $record.resume) { $why = 'it names both a start and a resume' }
     elseif ($id -isnot [string] -or $id -cnotmatch $SessionId) { $why = 'it names no conversation by its id' }
     elseif ($isStart -and ($record.name -isnot [string] -or $record.name -cnotmatch $AreaName)) { $why = 'it names no session name' }
+    elseif (-not $isStart -and $null -ne $record.name -and ($record.name -isnot [string] -or $record.name -cnotmatch $AreaName)) { $why = 'its name is not a session name' }
   }
   # Which launcher runs it: the SHA-256 the plugin pinned, whose copy the launch put at that hash's name.
   if ($null -eq $why -and ($record.launcher -isnot [string] -or $record.launcher -cnotmatch $Sha256)) { $why = 'it names no launcher by its SHA-256, so a plugin older than this slot runner wrote it: update the plugins, then launch it again' }
@@ -501,7 +513,7 @@ function Get-Next($keyed) {
   }
   $run = @{ Launcher = $record.launcher; Claim = ('slot:' + $slotId); Dir = $record.folder }
   if ($dirs.Count -gt 1) { $run.ConfigDir = @($dirs[1..($dirs.Count - 1)]) }
-  if ($isStart) { $run.Start = $id; $run.Name = $record.name } else { $run.Resume = $id; foreach ($k in $leftArgs.Keys) { $run[$k] = $leftArgs[$k] } }
+  if ($isStart) { $run.Start = $id; $run.Name = $record.name } else { $run.Resume = $id; if ($null -ne $record.name) { $run.Name = $record.name }; foreach ($k in $leftArgs.Keys) { $run[$k] = $leftArgs[$k] } }
   if ($null -ne $record.rc) { $run.RemoteControl = $true; $run.RemoteControlName = $record.rc }
   return $run
 }
@@ -544,12 +556,12 @@ function Remove-Prompt($path) {
 # printed here, and the tab goes on as an idle slot.
 function Get-Asked {
   $why = $null
-  if ($Name -and -not $Start) { $why = '-Name goes with -Start' }
+  if ($Name -and -not $Start -and -not $Resume) { $why = '-Name goes with -Start or -Resume' }
   if ($Start -and $Resume) { $why = 'give one of -Start and -Resume' }
   $id = $Resume
   if ($Start) { $id = $Start }
   if ($null -eq $why -and $id -cnotmatch $SessionId) { $why = 'its id is not a session id (a lowercase UUID)' }
-  if ($null -eq $why -and $Start -and $Name -cnotmatch $AreaName) { $why = '-Start takes -Name: lowercase letters, digits and hyphens' }
+  if ($null -eq $why -and ($Start -or $Name) -and $Name -cnotmatch $AreaName) { $why = '-Name (which -Start takes) is lowercase letters, digits and hyphens' }
   if ($null -eq $why -and $Launcher -cnotmatch $Sha256) { $why = 'it names no launcher by its SHA-256 (-Launcher), so a plugin older than this slot runner opened it: update the plugins, then launch it again' }
   if ($null -eq $why -and $Claim -cnotmatch $LaunchClaim) { $why = 'it names no claim of its own (-Claim), so a plugin older than this slot runner opened it: update the plugins, then launch it again' }
   # Remote Control under a session name (-RemoteControl), handed to the launcher alone.
@@ -625,7 +637,7 @@ function Get-Asked {
   }
   $run = @{ Launcher = $Launcher; Claim = $Claim; Dir = $here }
   if ($dirs.Count -gt 1) { $run.ConfigDir = @($dirs[1..($dirs.Count - 1)]) }
-  if ($Start) { $run.Start = $id; $run.Name = $Name } else { $run.Resume = $id; foreach ($k in $leftArgs.Keys) { $run[$k] = $leftArgs[$k] } }
+  if ($Start) { $run.Start = $id; $run.Name = $Name } else { $run.Resume = $id; if ($Name) { $run.Name = $Name }; foreach ($k in $leftArgs.Keys) { $run[$k] = $leftArgs[$k] } }
   if ($null -ne $promptPath) { $run.PromptFile = $promptPath }
   if ($RemoteControl) { $run.RemoteControl = $true; $run.RemoteControlName = $RemoteControl }
   return $run
@@ -665,6 +677,9 @@ function Start-Claude($run) {
     return
   }
   $launcherPath = Join-Path $state ('claude-launch-' + $sha.Substring(0, 8) + '.ps1')
+  # The redirect this run made, if any (claude-launch.ps1 sets it, and sets it to nothing when it has none): this run's alone.
+  # It is cleared before the hash check, so nothing sits between the check and the run.
+  $global:ClaudeLaunchRedirect = $null
   $actual = $null
   try { $actual = Get-Sha256 $launcherPath } catch { $actual = $null }
   if ($actual -cne $sha) {
@@ -687,7 +702,9 @@ function Start-Claude($run) {
   # else's. A record's, slot:<id>, only on a throw: see the top of this file. Then the line to run it by hand.
   $heldId = if ($run.ContainsKey('Resume')) { $run.Resume } elseif ($run.ContainsKey('Start')) { $run.Start } else { $null }
   $gaveBack = $null -ne $heldId -and ($null -ne $threw -or ($held -cmatch $LaunchClaim -and $code -ne 0))
-  if ($gaveBack) { Give-Back $heldId $held }
+  # A redirect moved the claim to the copy resumed: that copy's claim is the one given back, when it is a uuid.
+  $givenId = if ($global:ClaudeLaunchRedirect -is [string] -and $global:ClaudeLaunchRedirect -cmatch $SessionId) { $global:ClaudeLaunchRedirect } else { $heldId }
+  if ($gaveBack) { Give-Back $givenId $held }
   if ($null -ne $heldId -and ($null -ne $threw -or ($code -eq 2 -and ((Get-Date) - $ranFrom).TotalSeconds -lt 60))) { Write-Refused $heldId $held $(if ($run.ContainsKey('Start')) { 'start' } else { 'resume' }) $run.Dir $(if ($null -ne $threw) { 'claude-launch.ps1 stopped on an error: ' + $threw } else { 'claude-launch.ps1 ended within a minute with exit code 2: its last look refused the conversation (open elsewhere, or no way to tell), or Claude Code could not start' }) }
   if ($null -ne $threw) { Write-Host ('claude-launch.ps1 stopped on an error, so Claude Code may not have started here: ' + $threw) }
   if ($gaveBack) { Say-ByHand $heldId $(if ($run.ContainsKey('Start')) { $run.Name } else { $null }) $run.Dir }

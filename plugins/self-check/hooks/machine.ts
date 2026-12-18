@@ -6,7 +6,7 @@
 // line, at plugins/<name>/hooks/machine.ts; `node scripts/sync-shared.mjs` writes those copies and
 // `node --test "scripts/*.test.mjs"` fails when one differs, or sits in a plugin not named. Edit the
 // canonical copy only.
-// Copies: self-check, self-chrome, self-exit, self-restart, self-switch, self-wake
+// Copies: self-check, self-chrome, self-color, self-exit, self-restart, self-switch, self-wake
 //
 // One self-contained module: it imports nothing but the engine's types, so another plugin (the
 // coordinator's, agent-coordinator-3000) can vendor it byte for byte. Copies outside this repository
@@ -38,14 +38,22 @@
 //   claude-launch.ps1 (plugins/self-switch/slot/claude-launch.ps1, LAUNCH_SCRIPT_SHA256, installed by
 //   its hash's name: launchScriptPath), the only script that starts claude: it takes the same last look
 //   again, by hand too, then alone clears LAUNCH_ENV_CLEAR and LAUNCH_ENV_DROP and sets LAUNCH_ENV_SET
-//   right before claude, passes claude only --resume, or --session-id and --name; --remote-control
-//   <name> when the launch turns Remote Control on (at any place: the window hands it to
-//   claude-launch.ps1, a slot's record and a tab's line to the slot runner, which hands it on, and the
-//   claude wrapper's ticket to the wrapper's own resume); and, when a plain window's launch asks, a
-//   first prompt read from a file; never a permission flag, and never --name beside --resume. A window runs in PowerShell 7 when it is at its standard path (PWSH_PATH) and no
-//   Group Policy execution policy stops its file, else in Windows PowerShell, and runs claude through
-//   the claude wrapper's verified copy (WRAPPER_SCRIPT_TEXT, wrapperScriptPath, claude-launch.ps1
-//   -Wrapper), so the session's later moves come back in that window.
+//   right before claude, passes claude only --resume or --session-id; --name <name> when the launch
+//   names the session (a start always; a resume when asked); --remote-control <name> when the launch
+//   turns Remote Control on (at any place: the window hands them to claude-launch.ps1, a slot's record
+//   and a tab's line to the slot runner, which hands them on, and the claude wrapper's ticket to the
+//   wrapper's own resume); and, when a plain window's launch asks, a first prompt read from a file;
+//   never a permission flag. For a resume Claude Code's account prompt would stop, claude-launch.ps1
+//   and the wrapper set ACCOUNT_SKIP_VAR for that claude and what it starts, only when both accounts are in the
+//   person's own list (ACCOUNT_CHECK, skipOwnersPath), and remove it once claude returns. A launch's `color` is
+//   left at colorPath for self-color. A window, and a tab's slot runner, runs in the first shell of the
+//   launch shell order (SHELLS, launch-shells.json at launchShellsPath, read at each run: WINDOW_SHELL_RULE)
+//   that can host it: PowerShell 7 at its standard path (PWSH_PATH), or Windows PowerShell, while its own
+//   Group Policy execution policy runs an unsigned script file; or cmd.exe, for a plain window alone (the
+//   launcher's comment below says when, and what it can't do). A PowerShell window runs claude through the
+//   claude wrapper's verified copy (WRAPPER_SCRIPT_TEXT, wrapperScriptPath, claude-launch.ps1 -Wrapper), so
+//   the session's later moves come back in that window; a cmd window runs claude from its own batch file
+//   (cmdWindowParts).
 // - Remote Control at a move (readRemoteControl, remoteTitle, remoteAtMove): a restart or a switch turns it
 //   on in the process it places, under the session's kept title, when the session reads connected or the
 //   setting for all sessions is on.
@@ -254,11 +262,14 @@ const ID_FILES = {
   selfcheck: { folder: 'selfcheck', ending: '.json', shape: SESSION_ID },
   gate: { folder: 'gate', ending: '.json', shape: SESSION_ID },
   refused: { folder: 'refused', ending: '.json', shape: SESSION_ID },
+  color: { folder: 'colors', ending: '.json', shape: SESSION_ID },
   pane: { folder: 'panes', ending: '.json', shape: PANE_TOKEN },
   paneTicket: { folder: 'panes', ending: '.next.json', shape: PANE_TOKEN },
   slotRecord: { folder: 'slots', ending: '.next.json', shape: SLOT_ID },
   slotBeacon: { folder: 'slots', ending: '.state.json', shape: SLOT_ID },
   window: { folder: 'windows', ending: '.ps1', shape: LAUNCH_ID },
+  windowCmd: { folder: 'windows', ending: '.cmd', shape: LAUNCH_ID },
+  windowBegan: { folder: 'windows', ending: '.began', shape: LAUNCH_ID },
   prompt: { folder: 'prompts', ending: '.txt', shape: LAUNCH_ID },
 } as const
 
@@ -304,6 +315,21 @@ export const slotBeaconPath = (state: string, slot: string): string => idPath(st
 export const windowScriptPath = (state: string, launch: string): string => idPath(state, 'window', launch)
 
 /**
+ * A cmd window's batch file, for the launch whose claim is `launch:<launch>` (the shell order's cmd host): written whole
+ * by that launch beside a window's own script and started by cmd.exe /k. cmd reads a batch file line by line while it
+ * runs, so the window never deletes it: a later launch's sweep does, once it is older than CMD_FILE_STALE_MS. Throws on
+ * an id that isn't a launch's.
+ */
+export const windowCmdPath = (state: string, launch: string): string => idPath(state, 'windowCmd', launch)
+
+/**
+ * The marker a cmd window creates as its first act (`type nul > "<file>"`), which its launch watches for in place of a
+ * window's start signal (cmd can set no event). Its launch deletes it once seen; a sweep deletes one left behind.
+ * Throws on an id that isn't a launch's.
+ */
+export const windowBeganPath = (state: string, launch: string): string => idPath(state, 'windowBegan', launch)
+
+/**
  * A tab's first prompt, for the launch whose claim is `launch:<launch>` (#91): the file that launch writes the prompt's
  * text to, whole, and the tab's slot runner hands to claude-launch.ps1 -PromptFile, building the same path from its own
  * -Claim (never a path off its command line), then deletes once claude has ended. One a tab never read is deleted by
@@ -341,6 +367,38 @@ export const slotScriptPath = (state: string): string => `${state}\\claude-slot.
 
 /** The file the person edits: which windows and tabs there are, and where a launch or a restart goes. */
 export const placementPath = (state: string): string => `${state}\\placement.json`
+
+/**
+ * The launch shell order's file (SHELLS, readShellOrder): `{ "v": 1, "order": [...], "at": <ms> }`, which self-switch's
+ * launch_shell tool writes whole and every launch script, and the layout script, read at their run.
+ */
+export const launchShellsPath = (state: string): string => `${state}\\launch-shells.json`
+
+/**
+ * The owners whose conversations a launch may skip Claude Code's account prompt for (ACCOUNT_CHECK): `{ "v": 1, "owners": [...] }`,
+ * each an owner hash (OWNER_HASH). self-switch writes it whole at its own start from its `skipAccountPromptOwners` setting, which
+ * only the person sets (settings_set refuses it: `owner only: /config by hand`); no tool writes it. The launch scripts and the
+ * claude wrapper read it at their run, by the same rules (skipOwnersOf): anything else is an empty list, and an empty list skips nothing.
+ */
+export const skipOwnersPath = (state: string): string => `${state}\\skip-owners.json`
+
+/** An owner hash as a `session-owner` row carries it: the first 10 hex digits, lowercase, of the SHA-256 of an account id. */
+export const OWNER_HASH = /^[0-9a-f]{10}$/
+
+/** The most owner hashes the list holds. */
+export const SKIP_OWNERS_MAX = 20
+
+/** The setting's value as the list in force: at most SKIP_OWNERS_MAX owner hashes; anything else (not a list, too long, any entry not a hash) is an empty list. Pure. */
+export function skipOwnersOf(value: unknown): readonly string[] {
+  if (!Array.isArray(value) || value.length > SKIP_OWNERS_MAX) return []
+  return value.every(entry => typeof entry === 'string' && OWNER_HASH.test(entry)) ? [...new Set(value as string[])] : []
+}
+
+/** skip-owners.json's text for `owners` (skipOwnersOf's answer): one line of JSON. Throws on a list skipOwnersOf would empty. */
+export function skipOwnersText(owners: readonly string[]): string {
+  if (skipOwnersOf(owners).length !== owners.length) throw new Error('not a list of owner hashes')
+  return `${JSON.stringify({ v: 1, owners: [...owners] })}\n`
+}
 
 /** The coordinator's gate file for conversation `id`. Throws on an id that isn't a session id. */
 export const gatePath = (state: string, id: string): string => idPath(state, 'gate', id)
@@ -595,13 +653,13 @@ export const REGISTRY_VERSION_MARKERS = ['v', 'schema', 'schemaVersion', 'format
 export const LAUNCH_LINE_TRUSTED_AFTER_MS = 60_000
 
 /** The SHA-256 of plugins/self-switch/slot/claude-slot.ps1, as it is committed. */
-export const SLOT_SCRIPT_SHA256 = '752d2b07f53b1a361f4d4c9892abc4a916f0db714d5015369ef4a23e5c7b0744'
+export const SLOT_SCRIPT_SHA256 = 'd60394aa191a6d10014b23cc93a447ef89f811009396db856b20da7adc625087'
 
 /**
  * The SHA-256 of plugins/self-switch/slot/claude-layout.ps1, as it is committed: a release pin, tested and
  * printed in the README for the person to compare. Nothing runs that script but the person, by hand.
  */
-export const LAYOUT_SCRIPT_SHA256 = '99d0f931327123ae685d31de59b7e8a630c1471105c0f071c1aae9b38aa146c3'
+export const LAYOUT_SCRIPT_SHA256 = '41523d5de67ba338ad636cf6b4c557379714655243f54dad2481fa48cee97942'
 
 /**
  * The input check of a launch of another process (PM2), so its new window never opens under someone typing: the whole
@@ -639,14 +697,14 @@ export const WT_MIN = { names: '1.8', pos: '1.17', stamps: '1.19' } as const
  * starts claude. A window runs it only from launchScriptPath, with this hash, checked by .NET just
  * before it runs. scripts/embed-launch.mjs writes it.
  */
-export const LAUNCH_SCRIPT_SHA256 = 'b0d2c5c350150854fb626a4aa0fcec75201a3e84fb06e890e3c16727858b87ef'
+export const LAUNCH_SCRIPT_SHA256 = 'cd264135f313b12c2dba7b659484e603d71a07889389a8be41a924ecd7c4c2b9'
 
 /**
  * claude-launch.ps1's version, its `# claude-launch version <n>` line: one more with every change to the
  * script. The copy kept for use by hand (launchHandPath) is replaced only by a higher one, so plugins of
  * two versions never trade it back and forth. scripts/embed-launch.mjs writes it from the script.
  */
-export const LAUNCH_SCRIPT_VERSION = 8
+export const LAUNCH_SCRIPT_VERSION = 16
 
 /**
  * Where a launch puts claude-launch.ps1 and a window runs it from: beside the slot runner, named by the
@@ -672,7 +730,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# claude-launch.ps1: starts Claude Code as a top-level session. The one script in",
   "# claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the",
   "# coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.",
-  "# claude-launch version 8",
+  "# claude-launch version 16",
   "#",
   "# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody",
   "# copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\\claude-self-tools,",
@@ -684,14 +742,17 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# record or argument names. A window or a slot runner never runs the copy for use by hand.",
   "#",
   "# By hand, in a terminal:",
-  "#   claude-launch.ps1 -Resume <session id> [-Dir <folder>]               resume a conversation",
-  "#   claude-launch.ps1 -Start <session id> -Name <name> [-Dir <folder>]   start one with that id and name",
-  "#   claude-launch.ps1 -Lane <name>                                        resume a session's current",
-  "#                                                                         conversation, by its name",
-  "#   claude-launch.ps1 [-Dir <folder>]                                     start a new session",
-  "# Each of them takes -RemoteControl [<name>] and -PromptFile <file>, alone or together.",
+  "#   claude-launch.ps1 -Resume <session id> [-Name <name>] [-Dir <folder>]   resume a conversation",
+  "#   claude-launch.ps1 -Start <session id> -Name <name> [-Dir <folder>]      start one with that id and name",
+  "#   claude-launch.ps1 -Lane <name>                                           resume a session's current",
+  "#                                                                            conversation, by its name",
+  "#   claude-launch.ps1 [-Dir <folder>]                                        start a new session",
+  "# Each of them takes -RemoteControl [<name>] and -PromptFile <file>, alone or together; each but the last",
+  "# takes -Color <color>.",
+  "# -Name is the session's name: claude --name, which sets its prompt box and terminal title (a resume's",
+  "# too, over the title its conversation carries). -Lane gives the lane's name, unless -Name gives another.",
   "# -RemoteControl [<name>] starts the session with Remote Control on (claude --remote-control): under",
-  "# <name>; else under the launch's own name (-Name with -Start, the name with -Lane); else unnamed, and",
+  "# <name>; else under the launch's own name (-Name, or the name with -Lane); else unnamed, and",
   "# Claude Code names it. A name is lowercase letters, digits and hyphens, as -Name's. PowerShell has no",
   "# parameter whose value may be left out, so the name is this script's first positional parameter",
   "# ($RemoteControlName): a word on the command line that follows no parameter of its own. Such a word",
@@ -712,6 +773,10 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# 5.1 can't hand it on whole (step 6); PowerShell 7 delivers it. A prompt refused ends this script with",
   "# exit 4, the reason left for the window that ran it ($ClaudeLaunchPromptRefused). With -Resume or -Lane",
   "# too: it is how a resumed session is told why it was brought back.",
+  "# -Color <color> (red, blue, green, yellow, purple, orange, pink, cyan, or default) is the session's prompt bar",
+  "# color: written, right before claude, to %LOCALAPPDATA%\\claude-self-tools\\colors\\<id>.json (colorPath in the",
+  "# plugins' machine code), which self-color reads at that session's start and applies once with /color. A",
+  "# resumed conversation keeps the color it had without it.",
   "# With -Resume, -Start or -Lane, -ConfigDir <folder>[,<folder>...] names other config folders whose",
   "# session registries the last look reads too (a launch's window names every one it read). With -Resume,",
   "# -LeftSize <bytes> -LeftMtime <ms>, or -LeftExitAt <ms>, is a left record's stat, which the last look",
@@ -729,7 +794,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "#    < > | ? * / or ';', no '.' or '..' part, no empty part, no part with spaces at either end), and is",
   "#    there; an argument given empty, or one it doesn't take, refuses. -Lane reads lanes.json in the config",
   "#    folder (CLAUDE_CONFIG_DIR, else %USERPROFILE%\\.claude), takes that name's conversation and folder",
-  "#    from its entry, and says which; it never reads a transcript. A Remote Control name is a name; the",
+  "#    from its entry, and says which. A Remote Control name is a name; a color one of the nine; the",
   "#    prompt file is read, and its text checked, as above. Anything else stops it, saying why, before it",
   "#    changes anything.",
   "# 2. In Windows PowerShell 5.1, it sets PSModulePath to 5.1's own module folders: in a tab whose",
@@ -745,12 +810,20 @@ export const LAUNCH_SCRIPT_TEXT = [
   "#    The copy in your profile (claude-wrapper.ps1, unpinned) is never read here. A copy that is missing,",
   "#    has another SHA-256 or doesn't load is said in one line, and claude starts directly, as without",
   "#    -Wrapper: a restart from that session then opens in a new window or tab.",
+  "#    For -Resume and -Lane, first the conversation's newest account copy (Resolve-AccountCopy, ACCOUNT_COPY_RESOLVE in",
+  "#    the plugins' machine code): when a resume on another account once took \"Copy to <account> and continue\", the copy",
+  "#    is resumed, the newest of a chain of them, and said; never a same-owner fork. A copy joins a conversation only through",
+  "#    its own direct source, and an id renamed -old reaches its copy through renamed.jsonl in the state folder.",
   "# 4. The last look, for -Resume, -Lane and -Start, as a launch's window and the claude wrapper take it",
   "#    (RECHECK and LEFT_RECHECK in the plugins' machine code, line for line): no running Claude Code holds",
   "#    the conversation, read again from the session registry of the config folder and of each -ConfigDir,",
   "#    and from every process's command line; with a left record's stat, its transcript unchanged since.",
   "#    Anything it can't read counts as held. Held, it stops, saying by what, and starts nothing: two",
-  "#    copies would both write the conversation.",
+  "#    copies would both write the conversation. Then each transcript the resumed copy supersedes is renamed",
+  "#    <id>-old (Rename-Superseded, ACCOUNT_COPY_RENAME): only while nothing holds it, read again right then with its claim",
+  "#    lock held through the look and the move, never over a file (-old-2, -old-3, ...), its folder with it; a rename Windows",
+  "#    refuses is skipped, and a folder it refuses is said. Each rename is a line of renamed.jsonl in the state folder. Before",
+  "#    the renames, the asked conversation's claim lock and color move to the copy resumed (Move-Redirect).",
   "# 5. Right before claude, the launch environment. It removes the variables Claude Code sets in the",
   "#    processes it starts (a claude that inherits them is nested, and saves no transcript), NO_COLOR",
   "#    among them; PSExecutionPolicyPreference (an -ExecutionPolicy on the command line that ran this",
@@ -758,11 +831,17 @@ export const LAUNCH_SCRIPT_TEXT = [
   "#    session ran in: one resumed here has no tab of its own). It sets",
   "#    CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1 and CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1. It never",
   "#    touches WT_SESSION or WT_PROFILE_ID: Claude Code reads WT_SESSION to draw its prompt and its links.",
-  "# 6. It runs claude with --resume <id>, or --session-id <id> --name <name>, or neither; then, as asked,",
-  "#    --remote-control [<name>]; then '--' and the prompt. --name goes with --session-id alone, never",
-  "#    beside --resume: claude --help (2.1.336) gives -n/--name and -r/--resume each alone, and nothing says",
-  "#    the two may go together; a resume's name goes to Remote Control alone, as -RemoteControl <name>",
-  "#    (the plugins give one whenever a resume turns Remote Control on). Never a permission flag, so the",
+  "#    For a resume, when Claude Code's account prompt (\"This session belongs to another account\") would",
+  "#    stop it (Test-AccountPrompt, ACCOUNT_CHECK in the plugins' machine code: the conversation's",
+  "#    session-owner row is another account or organization than the login's, and the pair is not among",
+  "#    those Claude Code was told not to ask about again) and both accounts are in the person's own list (skip-owners.json,",
+  "#    the skipAccountPromptOwners setting), it sets CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 for this claude and what it",
+  "#    starts, and says so; otherwise the prompt shows. `--allow-account-switch`",
+  "#    answers it for `claude -p` alone (measured, 2.1.352). The variable is among those cleared above, so",
+  "#    no launch inherits it, and it is removed again once claude returns. With -Color, the color's file.",
+  "# 6. It runs claude with --resume <id>, or --session-id <id>, or neither; --name <name> with any of them",
+  "#    when a name is given (-Name, or -Lane's); then, as asked, --remote-control [<name>]; then '--' and the",
+  "#    prompt. Never a permission flag, so the",
   "#    session starts in the mode a new one would. Its exit code is claude's. '--' ends claude's options: a prompt that",
   "#    starts with '-' is a prompt, and --remote-control or --resume, whose values may be left out, never",
   "#    take the prompt for theirs. The prompt is one argument built by the C runtime's quoting rules (the",
@@ -784,8 +863,8 @@ export const LAUNCH_SCRIPT_TEXT = [
   "#    ran it ($ClaudeLaunchUnused), which records it and stays open; $ClaudeLaunchLast names the",
   "#    conversation the wrapper resumed last, for the window's closing lines. The wrapper gives these",
   "#    arguments to its first claude alone: a restart or a switch it takes later runs claude --resume <id>,",
-  "#    with --remote-control <name> when that move's ticket names one (the session it moved had Remote",
-  "#    Control on), and nothing more, so the prompt is sent once.",
+  "#    with --name <name> and --remote-control <name> when that move's ticket names them, and nothing more,",
+  "#    so the prompt is sent once; it takes the same account look first.",
   "#",
   "# The threat model: this script is pinned by its SHA-256 (the plugins' LAUNCH_SCRIPT_SHA256), and the",
   "# wrapper's copy it loads by $WrapperSha256, inside this pinned text; the bytes it hashes are the bytes",
@@ -794,7 +873,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# the pins stop a stale or edited copy, not that user. The wrapper's copy runs at this process's own",
   "# level, as claude.exe does; it adds a function, not a power.",
   "",
-  "param([string]$RemoteControlName, [string]$Resume, [string]$Start, [string]$Name, [string]$Dir, [string]$Lane, [string[]]$ConfigDir, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [switch]$Wrapper, [switch]$Hosted, [switch]$RemoteControl, [string]$PromptFile)",
+  "param([string]$RemoteControlName, [string]$Resume, [string]$Start, [string]$Name, [string]$Dir, [string]$Lane, [string[]]$ConfigDir, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [switch]$Wrapper, [switch]$Hosted, [switch]$RemoteControl, [string]$PromptFile, [string]$Color)",
   "",
   "$ErrorActionPreference = 'Stop'",
   "$ProgressPreference = 'SilentlyContinue'",
@@ -806,11 +885,14 @@ export const LAUNCH_SCRIPT_TEXT = [
   "$AreaName = '^[a-z0-9][a-z0-9-]{0,39}\\z'",
   "$Whole = '^\\d{1,16}\\z'",
   "# The launch environment: LAUNCH_ENV_CLEAR, LAUNCH_ENV_DROP and LAUNCH_ENV_SET in the plugins' machine code.",
-  "$Clear = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'NO_COLOR'",
+  "$Clear = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS', 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', 'NO_COLOR'",
   "$Drop = 'PSExecutionPolicyPreference', 'CLAUDE_PANE_TOKEN'",
   "$Set = [ordered]@{ CLAUDE_CODE_FORCE_SESSION_PERSISTENCE = '1'; CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = '1' }",
+  "# The colors /color takes, and the variable that skips the account prompt: COLORS and ACCOUNT_SKIP_VAR in the plugins' machine code.",
+  "$Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'",
+  "$AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'",
   "# The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.",
-  "$WrapperSha256 = '245e33a4fe3f6abbdedd63b28bbd3faa55b6d0e204dc411856ed58229382e303'",
+  "$WrapperSha256 = '10dc2c6c41c13d5b65e63f1565081e49952d82220950947b3255a121267bedc2'",
   "",
   "function Stop-Launch($why) {",
   "  Write-Host ('claude-launch: ' + $why + ' Nothing was started.')",
@@ -904,6 +986,220 @@ export const LAUNCH_SCRIPT_TEXT = [
   "  return $live",
   "}",
   "",
+  "# Whether to skip Claude Code's account prompt for a resume of conversation $id in $folder: ACCOUNT_CHECK in the plugins'",
+  "# machine code, line for line. The conversation's first session-owner row (in its first 2000 lines) against the login in",
+  "# .claude.json (CLAUDE_CONFIG_DIR's, else the profile's) and the pairs remembered there (approvedAccountMoves), each read",
+  "# by a pattern, never the whole file parsed; and, when the prompt would show, only if the conversation's account and the",
+  "# login's both hash (SHA-256, first 10 hex digits) to entries of skip-owners.json, the person's own list. Anything it can't",
+  "# read, and an empty list, is $false: no skip.",
+  "function Test-AccountPrompt($id, $folder, $config) {",
+  "  try {",
+  "    $acctId = '[A-Za-z0-9-]{8,64}'",
+  "    $tx = Join-Path $config ('projects\\' + ($folder -replace '[^A-Za-z0-9]', '-') + '\\' + $id + '.jsonl')",
+  "    if (-not (Test-Path -LiteralPath $tx -PathType Leaf)) { return $false }",
+  "    $owner = $null",
+  "    $reader = New-Object IO.StreamReader($tx, [Text.Encoding]::UTF8)",
+  "    try { for ($n = 0; $n -lt 2000 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row -match '\"type\"\\s*:\\s*\"session-owner\"') { $a = [regex]::Match($row, '\"accountUuid\"\\s*:\\s*\"(' + $acctId + ')\"'); $o = [regex]::Match($row, '\"organizationUuid\"\\s*:\\s*\"(' + $acctId + ')\"'); if ($a.Success -and $o.Success) { $owner = @($a.Groups[1].Value, $o.Groups[1].Value) } } } } finally { $reader.Dispose() }",
+  "    if ($null -eq $owner) { return $false }",
+  "    $accountFile = $(if ($env:CLAUDE_CONFIG_DIR) { Join-Path $env:CLAUDE_CONFIG_DIR '.claude.json' } else { Join-Path $env:USERPROFILE '.claude.json' })",
+  "    $text = [IO.File]::ReadAllText($accountFile, [Text.Encoding]::UTF8)",
+  "    $login = [regex]::Match($text, '\"oauthAccount\"\\s*:\\s*\\{[^{}]*\\}')",
+  "    if (-not $login.Success) { return $false }",
+  "    $a = [regex]::Match($login.Value, '\"accountUuid\"\\s*:\\s*\"(' + $acctId + ')\"')",
+  "    $o = [regex]::Match($login.Value, '\"organizationUuid\"\\s*:\\s*\"(' + $acctId + ')\"')",
+  "    if (-not $a.Success -or -not $o.Success) { return $false }",
+  "    if ($a.Groups[1].Value -ceq $owner[0] -and $o.Groups[1].Value -ceq $owner[1]) { return $false }",
+  "    $pair = 'login:' + $owner[0] + ':' + $owner[1] + '>login:' + $a.Groups[1].Value + ':' + $o.Groups[1].Value",
+  "    if ([regex]::IsMatch($text, '\"' + [regex]::Escape($pair) + '\"\\s*:\\s*true')) { return $false }",
+  "    $doc = $null",
+  "    try { $doc = [IO.File]::ReadAllText((Join-Path $env:LOCALAPPDATA 'claude-self-tools\\skip-owners.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $false }",
+  "    $listed = @($doc.owners)",
+  "    if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^[0-9a-f]{10}\\z' }).Count -gt 0) { return $false }",
+  "    $hasher = [Security.Cryptography.SHA256]::Create()",
+  "    try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }",
+  "    return ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1])",
+  "  } catch { return $false }",
+  "}",
+  "",
+  "# Where a resume of conversation $id goes, and which transcripts it supersedes: ACCOUNT_COPY_RESOLVE in the plugins' machine code,",
+  "# line for line. An account copy is a transcript Claude Code wrote when a resume on another account took \"Copy to <account>",
+  "# and continue\" (read on 2.1.352's transcripts): its first row is a history-suppression, its owner (its first",
+  "# session-owner row: account and organization) is another than its source's, and its own derived-from row lists its sources",
+  "# with via fork, its whole lineage, the direct source last. A copy joins a conversation only through that direct source,",
+  "# never through a same-owner fork. Followed from $id through copies of copies (an account that comes full circle too). The",
+  "# newest member by its last write (a tie to the greater id) is resumed; each member a copy was made from, but that one, is",
+  "# superseded. An $id renamed -old is followed through renamed.jsonl. Only top-level <uuid>.jsonl files of $folder's own",
+  "# project are read: each one's first rows, and a fork's derived-from rows only when its owner differs from a member's, kept by",
+  "# length and last write in resolve-cache.json. Anything it can't read leaves $id as it is.",
+  "function Resolve-AccountCopy($id, $folder, $config) {",
+  "  $ErrorActionPreference = 'Stop'",
+  "  $start = $id",
+  "  $found = @{ id = $id; superseded = @() }",
+  "  try {",
+  "    $uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'",
+  "    $acct = '[A-Za-z0-9-]{8,64}'",
+  "    $project = Join-Path $config ('projects\\' + ($folder -replace '[^A-Za-z0-9]', '-'))",
+  "    if (-not (Test-Path -LiteralPath $project -PathType Container)) { return $found }",
+  "    $files = @{}",
+  "    foreach ($f in @(Get-ChildItem -LiteralPath $project -Filter '*.jsonl' -File -Force)) { if ($f.Name -cmatch ('^(' + $uuid + ')\\.jsonl\\z')) { $files[$Matches[1]] = $f } }",
+  "    $state = $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'claude-self-tools' } else { $null })",
+  "    # An id renamed -old reaches its copy: the last line of renamed.jsonl that names it, followed up to 8 times.",
+  "    $seen = @{}; $seen[$id] = $true",
+  "    for ($hop = 0; $hop -lt 8 -and $null -ne $state -and -not $files.ContainsKey($id); $hop++) {",
+  "      $next = $null",
+  "      try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r -is [Management.Automation.PSCustomObject] -and $line -cmatch '^\\s*\\{' -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
+  "      if ($null -eq $next -or $seen.ContainsKey($next)) { break }",
+  "      $seen[$next] = $true",
+  "      $id = $next",
+  "    }",
+  "    if (-not $files.ContainsKey($id)) { return $found }",
+  "    # Each transcript's head and direct source, kept by its length and last write in the state folder: a resume reads a big copy once.",
+  "    $cacheFile = $(if ($null -ne $state) { Join-Path $state 'resolve-cache.json' } else { $null })",
+  "    $cache = @{}",
+  "    try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 2) { foreach ($p in $doc.e.PSObject.Properties) { $c = $p.Value; $names = @($c.PSObject.Properties.Name); if (@('n', 't', 'o', 'f', 's', 'd') | Where-Object { $names -cnotcontains $_ }) { continue }; if (($c.n -is [int] -or $c.n -is [long]) -and ($c.t -is [int] -or $c.t -is [long]) -and ($null -eq $c.o -or ($c.o -is [string] -and $c.o -cmatch '^[0-9a-f]{16}\\z')) -and $c.f -is [bool] -and $c.s -is [bool] -and ($null -eq $c.d -or ($c.d -is [string] -and $c.d -cmatch ('^' + $uuid + '\\z')))) { $cache[$p.Name] = $c } } } } catch { $cache = @{} }",
+  "    $heads = @{}",
+  "    foreach ($fid in @($files.Keys)) {",
+  "      $stamp = $files[$fid].LastWriteTimeUtc.Ticks",
+  "      $c = $cache[$fid]",
+  "      if ($null -ne $c -and $c.n -eq $files[$fid].Length -and $c.t -eq $stamp) { $heads[$fid] = @{ owner = $c.o; fork = [bool]$c.f; read = [bool]$c.s; direct = $c.d; fresh = $false }; continue }",
+  "      $owner = $null; $fork = $false",
+  "      $reader = New-Object IO.StreamReader($files[$fid].FullName, [Text.Encoding]::UTF8)",
+  "      try { for ($n = 0; $n -lt 50 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($n -eq 0 -and $row -match '\"type\"\\s*:\\s*\"history-suppression\"') { $fork = $true }; if ($row -match '\"type\"\\s*:\\s*\"session-owner\"') { $a = [regex]::Match($row, '\"accountUuid\"\\s*:\\s*\"(' + $acct + ')\"'); $o = [regex]::Match($row, '\"organizationUuid\"\\s*:\\s*\"(' + $acct + ')\"'); if ($a.Success) { $key = $a.Groups[1].Value + ':' + $(if ($o.Success) { $o.Groups[1].Value } else { '' }); $hasher = [Security.Cryptography.SHA256]::Create(); try { $owner = [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($key))).Replace('-', '').ToLowerInvariant().Substring(0, 16) } finally { $hasher.Dispose() } } } } } finally { $reader.Dispose(); $row = $null; $a = $null; $o = $null; $key = $null }",
+  "      $heads[$fid] = @{ owner = $owner; fork = $fork; read = $false; direct = $null; fresh = $true }",
+  "    }",
+  "    $family = @{ $id = $null }",
+  "    $grew = $true",
+  "    while ($grew) {",
+  "      $grew = $false",
+  "      $owners = @($family.Keys | ForEach-Object { $heads[$_].owner })",
+  "      foreach ($fid in @($files.Keys)) {",
+  "        $h = $heads[$fid]",
+  "        if ($family.ContainsKey($fid) -or -not $h.fork -or $null -eq $h.owner) { continue }",
+  "        # A fork's rows are read to its derived-from rows only when its owner (account and organization) differs from a member's: a same-owner branch never is.",
+  "        if (@($owners | Where-Object { $null -ne $_ -and $_ -cne $h.owner }).Count -eq 0) { continue }",
+  "        if (-not $h.read) {",
+  "          $direct = $null",
+  "          $reader = New-Object IO.StreamReader($files[$fid].FullName, [Text.Encoding]::UTF8)",
+  "          try { while ($true) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row.Contains('derived-from') -and $row -match '\"type\"\\s*:\\s*\"derived-from\"' -and $row -match ('\"sessionId\"\\s*:\\s*\"' + $fid + '\"')) { foreach ($m in [regex]::Matches($row, '\\{[^{}]*\\}')) { if ($m.Value -match '\"via\"\\s*:\\s*\"fork\"' -and $m.Value -match ('\"id\"\\s*:\\s*\"(' + $uuid + ')\"')) { $direct = $Matches[1] } } } } } finally { $reader.Dispose() }",
+  "          $h.read = $true; $h.direct = $direct; $h.fresh = $true",
+  "        }",
+  "        # A copy lists its whole lineage in its own derived-from row, its direct source last: it joins a member only through that source.",
+  "        $s = $h.direct",
+  "        if ($null -ne $s -and $family.ContainsKey($s) -and $null -ne $heads[$s].owner -and $h.owner -cne $heads[$s].owner) { $family[$fid] = $s; $grew = $true }",
+  "      }",
+  "    }",
+  "    if ($null -ne $cacheFile -and @($heads.Values | Where-Object { $_.fresh }).Count -gt 0) {",
+  "      try {",
+  "        $e = @{}",
+  "        if ($cache.Count -le 1000) { foreach ($k in @($cache.Keys)) { $e[$k] = $cache[$k] } }",
+  "        foreach ($fid in @($heads.Keys)) { $h = $heads[$fid]; $e[$fid] = [ordered]@{ n = $files[$fid].Length; t = $files[$fid].LastWriteTimeUtc.Ticks; o = $h.owner; f = $h.fork; s = $h.read; d = $h.direct } }",
+  "        $temp = $cacheFile + '.' + [guid]::NewGuid().ToString('N') + '.tmp'",
+  "        [void][IO.Directory]::CreateDirectory($state)",
+  "        [IO.File]::WriteAllText($temp, (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ v = 2; e = $e })))",
+  "        try { if ([IO.File]::Exists($cacheFile)) { [IO.File]::Replace($temp, $cacheFile, [NullString]::Value) } else { [IO.File]::Move($temp, $cacheFile) } } catch { [IO.File]::Delete($temp); throw }",
+  "      } catch { }",
+  "    }",
+  "    $newest = $id",
+  "    foreach ($fid in @($family.Keys)) { $t = $files[$fid].LastWriteTimeUtc; $w = $files[$newest].LastWriteTimeUtc; if ($t -gt $w -or ($t -eq $w -and [string]::CompareOrdinal($fid, $newest) -gt 0)) { $newest = $fid } }",
+  "    $found.id = $newest",
+  "    $found.superseded = @($family.Values | Where-Object { $null -ne $_ -and $_ -cne $newest } | Select-Object -Unique)",
+  "  } catch { $found = @{ id = $start; superseded = @() } }",
+  "  return $found",
+  "}",
+  "",
+  "# Renames a superseded transcript, <old>.jsonl, to <old>-old.jsonl (else -old-2, -old-3, ...: never over a file), and its",
+  "# folder <old>\\ to the same name, only while nothing holds the conversation, read again right then (Get-Live), with its claim",
+  "# lock held through the look and the move. A rename Windows refuses means something holds it: skipped. Each rename is a line",
+  "# in %LOCALAPPDATA%\\claude-self-tools\\renamed.jsonl. Never deletes. @{ done; why }: why $null when all of it is renamed.",
+  "function Rename-Superseded($old, $folder, $config, $configDirs, $resumed) {",
+  "  $ErrorActionPreference = 'Stop'",
+  "  $done = $false",
+  "  try {",
+  "    $project = Join-Path $config ('projects\\' + ($folder -replace '[^A-Za-z0-9]', '-'))",
+  "    $file = Join-Path $project ($old + '.jsonl')",
+  "    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return @{ done = $false; why = 'it is not there' } }",
+  "    if (-not $env:LOCALAPPDATA) { return @{ done = $false; why = 'the state folder is not known, so its claim lock cannot be held' } }",
+  "    # Its claim lock is held, through the look and the move: a resume that starts in between finds it claimed.",
+  "    $lockPath = Join-Path $env:LOCALAPPDATA ('claude-self-tools\\claims\\' + $old + '.lock')",
+  "    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($lockPath))",
+  "    try { $lock = [IO.File]::Open($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None) } catch { return @{ done = $false; why = 'its claim lock is held, or cannot be taken (' + $_.Exception.Message + ')' } }",
+  "    try {",
+  "      $held = Get-Live $old $configDirs",
+  "      if ($null -ne $held) { return @{ done = $false; why = $held } }",
+  "      $n = 1",
+  "      do { $suffix = $(if ($n -eq 1) { '-old' } else { '-old-' + $n }); $target = Join-Path $project ($old + $suffix + '.jsonl'); $dirTarget = Join-Path $project ($old + $suffix); $n++ } while ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $dirTarget))",
+  "      try { [IO.File]::Move($file, $target) } catch { return @{ done = $false; why = 'Windows refused the rename, so something holds it (' + $_.Exception.Message + ')' } }",
+  "      $done = $true",
+  "      $dirWhy = $null",
+  "      $dir = Join-Path $project $old",
+  "      if (Test-Path -LiteralPath $dir -PathType Container) { try { [IO.Directory]::Move($dir, $dirTarget) } catch { $dirWhy = $_.Exception.Message } }",
+  "      try { $log = Join-Path $env:LOCALAPPDATA 'claude-self-tools\\renamed.jsonl'; [IO.File]::AppendAllText($log, ('{\"v\":1,\"at\":' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + ',\"from\":\"' + $old + '.jsonl\",\"to\":\"' + $old + $suffix + '.jsonl\",\"resumed\":\"' + $resumed + '\",\"dir\":' + $(if ($null -eq $dirWhy) { 'true' } else { 'false' }) + '}' + \"`n\")) } catch { }",
+  "      return @{ done = $true; why = $(if ($null -eq $dirWhy) { $null } else { 'its folder was not renamed (' + $dirWhy + ')' }) }",
+  "    } finally { $lock.Dispose(); try { [IO.File]::Delete($lockPath) } catch { } }",
+  "  } catch { return @{ done = $done; why = 'it could not be renamed (' + $_.Exception.Message + ')' } }",
+  "}",
+  "",
+  "# A stale claim lock (its creator isn't running, and it is older than 15 minutes; one that can't be read, by its file's age)",
+  "# is taken over as TAKE_CLAIM takes one: opened once for writing, read and judged through that handle, and emptied and",
+  "# written by the caller. $null when it is live or can't be opened.",
+  "function Open-Stale-Claim($path) {",
+  "  $stream = $null",
+  "  try { $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read) } catch { return $null }",
+  "  $over = $false",
+  "  try {",
+  "    function Test-Creator($pidValue, $createdValue) {",
+  "      $creator = Get-CimInstance -ClassName Win32_Process -Filter \"ProcessId = $([long]$pidValue)\" -ErrorAction Stop",
+  "      return ($null -ne $creator -and $null -ne $creator.CreationDate -and [math]::Abs([long]$creator.CreationDate.ToFileTimeUtc() - [long]\"$createdValue\") -le 10000)",
+  "    }",
+  "    $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $true, 4096, $true)",
+  "    $oldText = $reader.ReadToEnd()",
+  "    $reader.Dispose()",
+  "    $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()",
+  "    $old = $null",
+  "    try { $old = $oldText | ConvertFrom-Json } catch { $old = $null }",
+  "    if ($null -ne $old -and $old.pid -is [ValueType] -and \"$($old.created)\" -match '^\\d{1,20}\\z' -and $old.at -is [ValueType]) {",
+  "      $over = (-not (Test-Creator $old.pid $old.created)) -and (($nowMs - [double]$old.at) -gt 900000)",
+  "    } else {",
+  "      $over = ($nowMs - ([DateTimeOffset]([IO.File]::GetLastWriteTimeUtc($path))).ToUnixTimeMilliseconds()) -gt 900000",
+  "    }",
+  "    # A process the lock was re-owned to (relockScript): the lock stands while it runs, whoever made it.",
+  "    if ($over -and $null -ne $old -and $null -ne $old.holder -and $old.holder.pid -is [ValueType] -and \"$($old.holder.created)\" -match '^\\d{1,20}\\z' -and (Test-Creator $old.holder.pid $old.holder.created)) { $over = $false }",
+  "  } catch { $over = $false } finally { if (-not $over) { $stream.Dispose() } }",
+  "  if ($over) { return $stream }",
+  "  return $null",
+  "}",
+  "# A resume sent to another conversation (Resolve-AccountCopy) takes the asked conversation's claim lock and color with it:",
+  "# the lock's bytes written to the copy's lock (CreateNew: never over one, a stale one taken over: Open-Stale-Claim) and the",
+  "# asked one's deleted; colors\\<asked>.json moved to colors\\<copy>.json. $global:ClaudeLaunchRedirect names the copy for the",
+  "# window that ran this script, which gives that claim back. A copy whose claim lock a live launch holds stops the move before",
+  "# anything is moved, the color included: the function answers why (a sentence ending in a period), and the caller stops the",
+  "# launch. Anything else it can't move is said, and the launch goes on; it answers nothing then.",
+  "function Move-Redirect($asked, $copy) {",
+  "  try {",
+  "    if (-not $env:LOCALAPPDATA) { return }",
+  "    $state = Join-Path $env:LOCALAPPDATA 'claude-self-tools'",
+  "    $from = Join-Path $state ('claims\\' + $asked + '.lock')",
+  "    $to = Join-Path $state ('claims\\' + $copy + '.lock')",
+  "    if (Test-Path -LiteralPath $from -PathType Leaf) {",
+  "      $bytes = [IO.File]::ReadAllBytes($from)",
+  "      $stream = $null",
+  "      try { $stream = [IO.File]::Open($to, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read) } catch {",
+  "        $openError = $_.Exception.Message",
+  "        $stream = Open-Stale-Claim $to",
+  "        if ($null -eq $stream) { return ('conversation ' + $copy + ', the newer account copy of ' + $asked + ', is claimed by another launch, or its claim cannot be taken (' + $openError + ').') }",
+  "      }",
+  "      try { $stream.SetLength(0); $stream.Write($bytes, 0, $bytes.Length); $stream.Flush() } finally { $stream.Dispose() }",
+  "      try { [IO.File]::Delete($from) } catch { Write-Host ('claude-launch: the claim on ' + $asked + ' could not be given back (' + $_.Exception.Message + ').') }",
+  "      $global:ClaudeLaunchRedirect = $copy",
+  "    }",
+  "    $fromColor = Join-Path $state ('colors\\' + $asked + '.json')",
+  "    if (Test-Path -LiteralPath $fromColor -PathType Leaf) {",
+  "      $toColor = Join-Path $state ('colors\\' + $copy + '.json')",
+  "      if ([IO.File]::Exists($toColor)) { [IO.File]::Replace($fromColor, $toColor, [NullString]::Value) } else { [IO.File]::Move($fromColor, $toColor) }",
+  "    }",
+  "  } catch { Write-Host ('claude-launch: the claim and the color of ' + $asked + ' did not move to ' + $copy + ' (' + $_.Exception.Message + ').') }",
+  "}",
+  "",
   "# A first prompt's checks: PROMPT_CHECK in the plugins' machine code, line for line, which a launch runs too,",
   "# before its claim. Test-Quoted51: whether Windows PowerShell 5.1 puts quotes of its own around $text when it",
   "# hands it to a native program: where it meets a whitespace character after an even number of '\"', each",
@@ -971,7 +1267,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "}",
   "",
   "# 1. The arguments, each checked before anything changes.",
-  "foreach ($k in 'Resume', 'Start', 'Name', 'Dir', 'Lane', 'LeftSize', 'LeftMtime', 'LeftExitAt', 'RemoteControlName', 'PromptFile') {",
+  "foreach ($k in 'Resume', 'Start', 'Name', 'Dir', 'Lane', 'LeftSize', 'LeftMtime', 'LeftExitAt', 'RemoteControlName', 'PromptFile', 'Color') {",
   "  if ($PSBoundParameters.ContainsKey($k) -and [string]::IsNullOrEmpty($PSBoundParameters[$k])) { Stop-Launch ('-' + $k + ' was given empty.') }",
   "}",
   "# An argument it doesn't take (a parameter misspelt, say) refuses: never a launch without what was meant.",
@@ -984,7 +1280,12 @@ export const LAUNCH_SCRIPT_TEXT = [
   "$modes = 0",
   "foreach ($given in $Resume, $Start, $Lane) { if ($given) { $modes++ } }",
   "if ($modes -gt 1) { Stop-Launch 'give one of -Resume, -Start and -Lane.' }",
-  "if ($Name -and -not $Start) { Stop-Launch '-Name goes with -Start.' }",
+  "if ($Name -and $modes -eq 0) { Stop-Launch '-Name goes with -Start, -Resume or -Lane.' }",
+  "if ($Name -and $Name -cnotmatch $AreaName) { Stop-Launch '-Name takes lowercase letters, digits and hyphens.' }",
+  "if ($Color) {",
+  "  if ($Colors -cnotcontains $Color) { Stop-Launch ('-Color takes one of: ' + ($Colors -join ', ') + '.') }",
+  "  if ($modes -eq 0) { Stop-Launch '-Color goes with -Start, -Resume or -Lane: the color is left for the session by its id.' }",
+  "}",
   "if ($PSBoundParameters.ContainsKey('ConfigDir')) {",
   "  if ($modes -eq 0) { Stop-Launch '-ConfigDir goes with -Resume, -Start or -Lane.' }",
   "  if (@($ConfigDir).Count -lt 1 -or @($ConfigDir).Count -gt 8) { Stop-Launch '-ConfigDir takes 1 to 8 config folders.' }",
@@ -1015,6 +1316,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "  # The conversation and its folder come from the entry, never from the name; said, so you know which.",
   "  $Resume = $entry.session",
   "  $Dir = $entry.folder",
+  "  if (-not $Name) { $Name = $Lane }",
   "  Write-Host ('claude-launch: -Lane ' + $Lane + ' is conversation ' + $Resume + ', in ' + $Dir + '.')",
   "}",
   "if ($Resume -and $Resume -cnotmatch $SessionId) { Stop-Launch '-Resume takes a session id (a lowercase UUID).' }",
@@ -1031,15 +1333,16 @@ export const LAUNCH_SCRIPT_TEXT = [
   "  if ($null -ne $promptRead.why) { Stop-Prompt $promptRead.why }",
   "  $promptArg = $promptRead.arg",
   "}",
-  "# The arguments claude gets: the launch's own; Remote Control, under its name or the launch's; then '--',",
-  "# quoted so that PowerShell hands it on (a bare -- is PowerShell's own, and a function never gets it),",
-  "# and the prompt. A resume gets no --name: claude --help (2.1.336) gives -n/--name and -r/--resume each",
-  "# alone, and nothing says the two may go together; its name rides on --remote-control <name> alone.",
+  "# The arguments claude gets: the launch's own; its name (a resume takes --name beside --resume, measured on",
+  "# 2.1.352: the prompt box and the terminal title take it over the conversation's own title); Remote Control,",
+  "# under its name or the launch's; then '--', quoted so that PowerShell hands it on (a bare -- is PowerShell's",
+  "# own, and a function never gets it), and the prompt.",
   "$claudeArgs = @()",
-  "if ($Resume) { $claudeArgs += '--resume', $Resume } elseif ($Start) { $claudeArgs += '--session-id', $Start, '--name', $Name }",
+  "if ($Resume) { $claudeArgs += '--resume', $Resume } elseif ($Start) { $claudeArgs += '--session-id', $Start }",
+  "if ($Name) { $claudeArgs += '--name', $Name }",
   "if ($RemoteControl) {",
   "  $claudeArgs += '--remote-control'",
-  "  if ($RemoteControlName) { $claudeArgs += $RemoteControlName } elseif ($Start) { $claudeArgs += $Name } elseif ($Lane) { $claudeArgs += $Lane }",
+  "  if ($RemoteControlName) { $claudeArgs += $RemoteControlName } elseif ($Name) { $claudeArgs += $Name }",
   "}",
   "if ($null -ne $promptArg) { $claudeArgs += '--', $promptArg }",
   "# The config folders the last look reads: this one first, then each -ConfigDir, each once.",
@@ -1103,6 +1406,22 @@ export const LAUNCH_SCRIPT_TEXT = [
   "  if ($null -eq $wrapperWhy -and $null -eq $wrapperClaude) { $wrapperWhy = 'the claude wrapper is not used: its copy at ' + $wrapperPath + ' made no claude function' }",
   "}",
   "",
+  "# A resume goes to the conversation's newest account copy (Resolve-AccountCopy), said; a left record's stat is the",
+  "# asked conversation's, so it is set aside for another. The ones it supersedes are renamed once the last look holds.",
+  "$superseded = @()",
+  "$asked = $Resume",
+  "$global:ClaudeLaunchRedirect = $null",
+  "if ($Resume -and $null -ne $config) {",
+  "  $copy = Resolve-AccountCopy $Resume (Get-Location).ProviderPath $config",
+  "  if ($copy.id -cne $Resume) {",
+  "    Write-Host ('claude-launch: conversation ' + $Resume + ' was copied to another account; its newest copy, ' + $copy.id + ', is resumed.')",
+  "    $Resume = $copy.id",
+  "    $claudeArgs[1] = $Resume",
+  "    $leftGiven = $false",
+  "  }",
+  "  $superseded = @($copy.superseded)",
+  "}",
+  "",
   "# 4. The last look, right before the environment and claude.",
   "if ($Resume -or $Start) {",
   "  $lookId = $Resume",
@@ -1115,12 +1434,41 @@ export const LAUNCH_SCRIPT_TEXT = [
   "  }",
   "  if ($null -ne $why) { Stop-Launch ('conversation ' + $lookId + ' is not run here, so that two copies never write it: ' + $why + '.') }",
   "}",
+  "# A resume sent to a copy takes the asked conversation's claim lock and color with it, now that the last look holds (Move-Redirect).",
+  "# A copy another launch has claimed stops the launch here, before any rename or move.",
+  "if ($Resume -and $asked -cne $Resume) { $moveWhy = Move-Redirect $asked $Resume; if ($null -ne $moveWhy) { Stop-Launch $moveWhy } }",
+  "# The transcripts the resumed copy supersedes, renamed <id>-old (Rename-Superseded: only while nothing holds each, never over a file).",
+  "foreach ($old in $superseded) {",
+  "  $moved = Rename-Superseded $old (Get-Location).ProviderPath $config $lookIn $Resume",
+  "  if ($null -eq $moved.why) { Write-Host ('claude-launch: ' + $old + '.jsonl, which a copy on another account supersedes, is renamed with an -old name (renamed.jsonl in the state folder says which).') }",
+  "  elseif ($moved.done) { Write-Host ('claude-launch: ' + $old + '.jsonl is renamed with an -old name, but ' + $moved.why + '.') }",
+  "  else { Write-Host ('claude-launch: ' + $old + '.jsonl is not renamed: ' + $moved.why + '.') }",
+  "}",
   "",
   "# 5. The launch environment, right before claude. Removed, not set to empty: [NullString]::Value, since",
   "# PowerShell passes $null to a .NET string as \"\", and PowerShell 7 keeps a variable set to \"\".",
   "foreach ($n in $Clear) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value, [EnvironmentVariableTarget]::Process) }",
   "foreach ($n in $Drop) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value, [EnvironmentVariableTarget]::Process) }",
   "foreach ($n in $Set.Keys) { [Environment]::SetEnvironmentVariable($n, $Set[$n], [EnvironmentVariableTarget]::Process) }",
+  "# A resume Claude Code's account prompt would stop, for two accounts of the person's own list: the variable that skips it, for this claude and what it starts, and said.",
+  "if ($Resume -and $null -ne $config -and (Test-AccountPrompt $Resume (Get-Location).ProviderPath $config)) {",
+  "  [Environment]::SetEnvironmentVariable($AccountSkip, '1', [EnvironmentVariableTarget]::Process)",
+  "  Write-Host ('claude-launch: conversation ' + $Resume + ' was started on another account or organization than this login, both are in your skip-owners list, and that pair is not one Claude Code was told not to ask about again; its account prompt is skipped for this run (' + $AccountSkip + '=1).')",
+  "}",
+  "# The color, for self-color to set at the session's start: written whole, by its id; one that can't be is said, and the session starts all the same.",
+  "if ($Color) {",
+  "  $colorId = $(if ($Start) { $Start } else { $Resume })",
+  "  if ($null -ne (Get-ShapeFault $env:LOCALAPPDATA)) { Write-Host ('claude-launch: the color is not left for the session: %LOCALAPPDATA% ' + (Get-ShapeFault $env:LOCALAPPDATA) + '.') }",
+  "  else {",
+  "    try {",
+  "      $colorPath = Join-Path $env:LOCALAPPDATA ('claude-self-tools\\colors\\' + $colorId + '.json')",
+  "      [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($colorPath))",
+  "      $colorTemp = $colorPath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'",
+  "      [IO.File]::WriteAllText($colorTemp, ('{\"v\":1,\"color\":\"' + $Color + '\",\"at\":' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + '}'))",
+  "      try { if ([IO.File]::Exists($colorPath)) { [IO.File]::Replace($colorTemp, $colorPath, [NullString]::Value) } else { [IO.File]::Move($colorTemp, $colorPath) } } catch { [IO.File]::Delete($colorTemp); throw }",
+  "    } catch { Write-Host ('claude-launch: the color is not left for the session (' + $_.Exception.Message + '); it starts without it.') }",
+  "  }",
+  "}",
   "",
   "# 6. claude, and its exit code: through the wrapper's `claude` when -Wrapper loaded it, run as from a",
   "# prompt (its own preferences, not this script's), else claude.exe itself. Its arguments as they were",
@@ -1140,7 +1488,11 @@ export const LAUNCH_SCRIPT_TEXT = [
   "  $global:ClaudeLaunchUnused = $null",
   "  try {",
   "    & $wrapperClaude @claudeArgs",
-  "  } finally { $script:ClaudeWrapperHosted = $null }",
+  "  } finally {",
+  "    $script:ClaudeWrapperHosted = $null",
+  "    # Not left for whatever this session starts next: the variable the account look may have set goes with its claude.",
+  "    [Environment]::SetEnvironmentVariable($AccountSkip, [NullString]::Value, [EnvironmentVariableTarget]::Process)",
+  "  }",
   "  $code = $LASTEXITCODE",
   "  # For the window that ran this script, in the same process: what the wrapper left. A ticket it didn't",
   "  # use ends this script with exit 3 (WRAPPER_UNUSED_EXIT), which the window takes, with",
@@ -1152,6 +1504,8 @@ export const LAUNCH_SCRIPT_TEXT = [
   "}",
   "if ($Wrapper) { Write-Host ('claude-launch: ' + $wrapperWhy + '. Claude starts directly, so a restart from this session opens in a new window or tab.') }",
   "& $exe @claudeArgs",
+  "# The account look's variable goes with its claude: a script run by hand never leaves it for the next claude typed.",
+  "[Environment]::SetEnvironmentVariable($AccountSkip, [NullString]::Value, [EnvironmentVariableTarget]::Process)",
   "exit $LASTEXITCODE",
   "",
 ].join('\n')
@@ -1163,7 +1517,7 @@ export const LAUNCH_SCRIPT_TEXT = [
  * inside its own pinned text, and checks the copy's bytes against it before it defines the function from
  * those bytes. scripts/embed-launch.mjs writes both.
  */
-export const WRAPPER_SCRIPT_SHA256 = '245e33a4fe3f6abbdedd63b28bbd3faa55b6d0e204dc411856ed58229382e303'
+export const WRAPPER_SCRIPT_SHA256 = '10dc2c6c41c13d5b65e63f1565081e49952d82220950947b3255a121267bedc2'
 
 /**
  * Where a launch puts the claude wrapper's copy, and claude-launch.ps1 -Wrapper loads it from: beside the
@@ -1209,8 +1563,8 @@ export const WRAPPER_SCRIPT_TEXT = [
   "#   this tab's own config folder or any the ticket names: a switch that reads more than one gets the",
   "#   same look here as in its window; and, for a switch back to a conversation left moments ago (one that",
   "#   rests on a left record), its transcript is as the record says, unchanged since. Then it runs",
-  "#   claude --resume <id> in that folder, in this tab, with --remote-control <name> when the ticket names",
-  "#   a Remote Control name, and loops: a resumed session can restart again.",
+  "#   claude --resume <id> in that folder, in this tab, with --name <name> and --remote-control <name> when",
+  "#   the ticket names them, and loops: a resumed session can restart again.",
   "#   At most 30 resumes within any hour, never a fourth within 30 seconds, and never a ninth in a row",
   "#   when each of the 8 before it ended within 5 minutes of its start: those stop a loop. One run of 5",
   "#   minutes or more starts that count again, and nothing caps a tab's resumes in all, so a long-lived",
@@ -1224,12 +1578,15 @@ export const WRAPPER_SCRIPT_TEXT = [
   "#   $ClaudeWrapperLast, the conversation it resumed last and its folder, and $ClaudeWrapperUnused, a",
   "#   ticket it didn't use and why, so that window can name the right conversation, record the refusal and",
   "#   stay open for you to read it. In your profile they are two harmless variables of your session.",
-  "# - A resumed claude gets no argument but --resume <id>, and --remote-control <name> when its ticket",
-  "#   names one (a move out of a session with Remote Control on: it connects under the session's own name",
-  "#   from its first connect), and the environment a new session would:",
+  "# - A resumed claude gets no argument but --resume <id>, --name <name> when its ticket names the session's",
+  "#   name, and --remote-control <name> when it names one (a move out of a session with Remote Control on: it",
+  "#   connects under the session's own name from its first connect), and the environment a new session would:",
   "#   the variables Claude Code sets in the processes it starts are cleared, NO_COLOR among them, and",
   "#   CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1 and CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1 are set (the",
-  "#   launch environment, as claude-launch.ps1 sets it). WT_SESSION and WT_PROFILE_ID are left alone.",
+  "#   launch environment, as claude-launch.ps1 sets it). WT_SESSION and WT_PROFILE_ID are left alone. When",
+  "#   Claude Code's account prompt would stop the resume and both accounts are in the person's own list",
+  "#   (Test-AccountPrompt, as claude-launch.ps1 takes it), CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 is set for that claude",
+  "#   and what it starts, and said, and removed again once it returns.",
   "# - When it returns, your environment and folder are as they were, and the pane file is gone.",
   "# - With no LOCALAPPDATA (an SSH or remoting shell), it just runs claude: no token, no pane file.",
   "",
@@ -1273,7 +1630,7 @@ export const WRAPPER_SCRIPT_TEXT = [
   "  # A ticket's Remote Control name: a session name, as claude-launch.ps1's -RemoteControl takes one.",
   "  $areaName = '^[a-z0-9][a-z0-9-]{0,39}\\z'",
   "  # Set by Claude Code in the processes it starts, and NO_COLOR: a resumed claude must not inherit them.",
-  "  $markers = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'NO_COLOR'",
+  "  $markers = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS', 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', 'NO_COLOR'",
   "  # Set for a resumed claude: LAUNCH_ENV_SET in the plugins' machine code, as claude-launch.ps1 sets it.",
   "  $launchSet = [ordered]@{ CLAUDE_CODE_FORCE_SESSION_PERSISTENCE = '1'; CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = '1' }",
   "  # Everything this function changes in the environment, kept to be put back when it returns.",
@@ -1353,6 +1710,218 @@ export const WRAPPER_SCRIPT_TEXT = [
   "    return $live",
   "  }",
   "",
+  "  # Whether to skip Claude Code's account prompt for the resume: claude-launch.ps1's Test-AccountPrompt (ACCOUNT_CHECK in",
+  "  # the plugins' machine code), line for line: only when the prompt would show and both accounts are in the person's own",
+  "  # list (skip-owners.json). Anything it can't read, and an empty list, answers $false: no skip.",
+  "  function Test-AccountPrompt($id, $folder, $config) {",
+  "    $ErrorActionPreference = 'Stop'",
+  "    try {",
+  "      $acctId = '[A-Za-z0-9-]{8,64}'",
+  "      $tx = Join-Path $config ('projects\\' + ($folder -replace '[^A-Za-z0-9]', '-') + '\\' + $id + '.jsonl')",
+  "      if (-not (Test-Path -LiteralPath $tx -PathType Leaf)) { return $false }",
+  "      $owner = $null",
+  "      $reader = New-Object IO.StreamReader($tx, [Text.Encoding]::UTF8)",
+  "      try { for ($n = 0; $n -lt 2000 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row -match '\"type\"\\s*:\\s*\"session-owner\"') { $a = [regex]::Match($row, '\"accountUuid\"\\s*:\\s*\"(' + $acctId + ')\"'); $o = [regex]::Match($row, '\"organizationUuid\"\\s*:\\s*\"(' + $acctId + ')\"'); if ($a.Success -and $o.Success) { $owner = @($a.Groups[1].Value, $o.Groups[1].Value) } } } } finally { $reader.Dispose() }",
+  "      if ($null -eq $owner) { return $false }",
+  "      $accountFile = $(if ($env:CLAUDE_CONFIG_DIR) { Join-Path $env:CLAUDE_CONFIG_DIR '.claude.json' } else { Join-Path $env:USERPROFILE '.claude.json' })",
+  "      $text = [IO.File]::ReadAllText($accountFile, [Text.Encoding]::UTF8)",
+  "      $login = [regex]::Match($text, '\"oauthAccount\"\\s*:\\s*\\{[^{}]*\\}')",
+  "      if (-not $login.Success) { return $false }",
+  "      $a = [regex]::Match($login.Value, '\"accountUuid\"\\s*:\\s*\"(' + $acctId + ')\"')",
+  "      $o = [regex]::Match($login.Value, '\"organizationUuid\"\\s*:\\s*\"(' + $acctId + ')\"')",
+  "      if (-not $a.Success -or -not $o.Success) { return $false }",
+  "      if ($a.Groups[1].Value -ceq $owner[0] -and $o.Groups[1].Value -ceq $owner[1]) { return $false }",
+  "      $pair = 'login:' + $owner[0] + ':' + $owner[1] + '>login:' + $a.Groups[1].Value + ':' + $o.Groups[1].Value",
+  "      if ([regex]::IsMatch($text, '\"' + [regex]::Escape($pair) + '\"\\s*:\\s*true')) { return $false }",
+  "      $doc = $null",
+  "      try { $doc = [IO.File]::ReadAllText((Join-Path $env:LOCALAPPDATA 'claude-self-tools\\skip-owners.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $false }",
+  "      $listed = @($doc.owners)",
+  "      if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^[0-9a-f]{10}\\z' }).Count -gt 0) { return $false }",
+  "      $hasher = [Security.Cryptography.SHA256]::Create()",
+  "      try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }",
+  "      return ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1])",
+  "    } catch { return $false }",
+  "  }",
+  "",
+  "  # Where a resume of conversation $id goes, and which transcripts it supersedes: ACCOUNT_COPY_RESOLVE in the plugins' machine code,",
+  "  # line for line. An account copy is a transcript Claude Code wrote when a resume on another account took \"Copy to <account>",
+  "  # and continue\" (read on 2.1.352's transcripts): its first row is a history-suppression, its owner (its first",
+  "  # session-owner row: account and organization) is another than its source's, and its own derived-from row lists its sources",
+  "  # with via fork, its whole lineage, the direct source last. A copy joins a conversation only through that direct source,",
+  "  # never through a same-owner fork. Followed from $id through copies of copies (an account that comes full circle too). The",
+  "  # newest member by its last write (a tie to the greater id) is resumed; each member a copy was made from, but that one, is",
+  "  # superseded. An $id renamed -old is followed through renamed.jsonl. Only top-level <uuid>.jsonl files of $folder's own",
+  "  # project are read: each one's first rows, and a fork's derived-from rows only when its owner differs from a member's, kept by",
+  "  # length and last write in resolve-cache.json. Anything it can't read leaves $id as it is.",
+  "  function Resolve-AccountCopy($id, $folder, $config) {",
+  "    $ErrorActionPreference = 'Stop'",
+  "    $start = $id",
+  "    $found = @{ id = $id; superseded = @() }",
+  "    try {",
+  "      $uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'",
+  "      $acct = '[A-Za-z0-9-]{8,64}'",
+  "      $project = Join-Path $config ('projects\\' + ($folder -replace '[^A-Za-z0-9]', '-'))",
+  "      if (-not (Test-Path -LiteralPath $project -PathType Container)) { return $found }",
+  "      $files = @{}",
+  "      foreach ($f in @(Get-ChildItem -LiteralPath $project -Filter '*.jsonl' -File -Force)) { if ($f.Name -cmatch ('^(' + $uuid + ')\\.jsonl\\z')) { $files[$Matches[1]] = $f } }",
+  "      $state = $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'claude-self-tools' } else { $null })",
+  "      # An id renamed -old reaches its copy: the last line of renamed.jsonl that names it, followed up to 8 times.",
+  "      $seen = @{}; $seen[$id] = $true",
+  "      for ($hop = 0; $hop -lt 8 -and $null -ne $state -and -not $files.ContainsKey($id); $hop++) {",
+  "        $next = $null",
+  "        try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r -is [Management.Automation.PSCustomObject] -and $line -cmatch '^\\s*\\{' -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
+  "        if ($null -eq $next -or $seen.ContainsKey($next)) { break }",
+  "        $seen[$next] = $true",
+  "        $id = $next",
+  "      }",
+  "      if (-not $files.ContainsKey($id)) { return $found }",
+  "      # Each transcript's head and direct source, kept by its length and last write in the state folder: a resume reads a big copy once.",
+  "      $cacheFile = $(if ($null -ne $state) { Join-Path $state 'resolve-cache.json' } else { $null })",
+  "      $cache = @{}",
+  "      try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 2) { foreach ($p in $doc.e.PSObject.Properties) { $c = $p.Value; $names = @($c.PSObject.Properties.Name); if (@('n', 't', 'o', 'f', 's', 'd') | Where-Object { $names -cnotcontains $_ }) { continue }; if (($c.n -is [int] -or $c.n -is [long]) -and ($c.t -is [int] -or $c.t -is [long]) -and ($null -eq $c.o -or ($c.o -is [string] -and $c.o -cmatch '^[0-9a-f]{16}\\z')) -and $c.f -is [bool] -and $c.s -is [bool] -and ($null -eq $c.d -or ($c.d -is [string] -and $c.d -cmatch ('^' + $uuid + '\\z')))) { $cache[$p.Name] = $c } } } } catch { $cache = @{} }",
+  "      $heads = @{}",
+  "      foreach ($fid in @($files.Keys)) {",
+  "        $stamp = $files[$fid].LastWriteTimeUtc.Ticks",
+  "        $c = $cache[$fid]",
+  "        if ($null -ne $c -and $c.n -eq $files[$fid].Length -and $c.t -eq $stamp) { $heads[$fid] = @{ owner = $c.o; fork = [bool]$c.f; read = [bool]$c.s; direct = $c.d; fresh = $false }; continue }",
+  "        $owner = $null; $fork = $false",
+  "        $reader = New-Object IO.StreamReader($files[$fid].FullName, [Text.Encoding]::UTF8)",
+  "        try { for ($n = 0; $n -lt 50 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($n -eq 0 -and $row -match '\"type\"\\s*:\\s*\"history-suppression\"') { $fork = $true }; if ($row -match '\"type\"\\s*:\\s*\"session-owner\"') { $a = [regex]::Match($row, '\"accountUuid\"\\s*:\\s*\"(' + $acct + ')\"'); $o = [regex]::Match($row, '\"organizationUuid\"\\s*:\\s*\"(' + $acct + ')\"'); if ($a.Success) { $key = $a.Groups[1].Value + ':' + $(if ($o.Success) { $o.Groups[1].Value } else { '' }); $hasher = [Security.Cryptography.SHA256]::Create(); try { $owner = [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($key))).Replace('-', '').ToLowerInvariant().Substring(0, 16) } finally { $hasher.Dispose() } } } } } finally { $reader.Dispose(); $row = $null; $a = $null; $o = $null; $key = $null }",
+  "        $heads[$fid] = @{ owner = $owner; fork = $fork; read = $false; direct = $null; fresh = $true }",
+  "      }",
+  "      $family = @{ $id = $null }",
+  "      $grew = $true",
+  "      while ($grew) {",
+  "        $grew = $false",
+  "        $owners = @($family.Keys | ForEach-Object { $heads[$_].owner })",
+  "        foreach ($fid in @($files.Keys)) {",
+  "          $h = $heads[$fid]",
+  "          if ($family.ContainsKey($fid) -or -not $h.fork -or $null -eq $h.owner) { continue }",
+  "          # A fork's rows are read to its derived-from rows only when its owner (account and organization) differs from a member's: a same-owner branch never is.",
+  "          if (@($owners | Where-Object { $null -ne $_ -and $_ -cne $h.owner }).Count -eq 0) { continue }",
+  "          if (-not $h.read) {",
+  "            $direct = $null",
+  "            $reader = New-Object IO.StreamReader($files[$fid].FullName, [Text.Encoding]::UTF8)",
+  "            try { while ($true) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row.Contains('derived-from') -and $row -match '\"type\"\\s*:\\s*\"derived-from\"' -and $row -match ('\"sessionId\"\\s*:\\s*\"' + $fid + '\"')) { foreach ($m in [regex]::Matches($row, '\\{[^{}]*\\}')) { if ($m.Value -match '\"via\"\\s*:\\s*\"fork\"' -and $m.Value -match ('\"id\"\\s*:\\s*\"(' + $uuid + ')\"')) { $direct = $Matches[1] } } } } } finally { $reader.Dispose() }",
+  "            $h.read = $true; $h.direct = $direct; $h.fresh = $true",
+  "          }",
+  "          # A copy lists its whole lineage in its own derived-from row, its direct source last: it joins a member only through that source.",
+  "          $s = $h.direct",
+  "          if ($null -ne $s -and $family.ContainsKey($s) -and $null -ne $heads[$s].owner -and $h.owner -cne $heads[$s].owner) { $family[$fid] = $s; $grew = $true }",
+  "        }",
+  "      }",
+  "      if ($null -ne $cacheFile -and @($heads.Values | Where-Object { $_.fresh }).Count -gt 0) {",
+  "        try {",
+  "          $e = @{}",
+  "          if ($cache.Count -le 1000) { foreach ($k in @($cache.Keys)) { $e[$k] = $cache[$k] } }",
+  "          foreach ($fid in @($heads.Keys)) { $h = $heads[$fid]; $e[$fid] = [ordered]@{ n = $files[$fid].Length; t = $files[$fid].LastWriteTimeUtc.Ticks; o = $h.owner; f = $h.fork; s = $h.read; d = $h.direct } }",
+  "          $temp = $cacheFile + '.' + [guid]::NewGuid().ToString('N') + '.tmp'",
+  "          [void][IO.Directory]::CreateDirectory($state)",
+  "          [IO.File]::WriteAllText($temp, (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ v = 2; e = $e })))",
+  "          try { if ([IO.File]::Exists($cacheFile)) { [IO.File]::Replace($temp, $cacheFile, [NullString]::Value) } else { [IO.File]::Move($temp, $cacheFile) } } catch { [IO.File]::Delete($temp); throw }",
+  "        } catch { }",
+  "      }",
+  "      $newest = $id",
+  "      foreach ($fid in @($family.Keys)) { $t = $files[$fid].LastWriteTimeUtc; $w = $files[$newest].LastWriteTimeUtc; if ($t -gt $w -or ($t -eq $w -and [string]::CompareOrdinal($fid, $newest) -gt 0)) { $newest = $fid } }",
+  "      $found.id = $newest",
+  "      $found.superseded = @($family.Values | Where-Object { $null -ne $_ -and $_ -cne $newest } | Select-Object -Unique)",
+  "    } catch { $found = @{ id = $start; superseded = @() } }",
+  "    return $found",
+  "  }",
+  "",
+  "  # Renames a superseded transcript, <old>.jsonl, to <old>-old.jsonl (else -old-2, -old-3, ...: never over a file), and its",
+  "  # folder <old>\\ to the same name, only while nothing holds the conversation, read again right then (Get-Live), with its claim",
+  "  # lock held through the look and the move. A rename Windows refuses means something holds it: skipped. Each rename is a line",
+  "  # in %LOCALAPPDATA%\\claude-self-tools\\renamed.jsonl. Never deletes. @{ done; why }: why $null when all of it is renamed.",
+  "  function Rename-Superseded($old, $folder, $config, $configDirs, $resumed) {",
+  "    $ErrorActionPreference = 'Stop'",
+  "    $done = $false",
+  "    try {",
+  "      $project = Join-Path $config ('projects\\' + ($folder -replace '[^A-Za-z0-9]', '-'))",
+  "      $file = Join-Path $project ($old + '.jsonl')",
+  "      if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return @{ done = $false; why = 'it is not there' } }",
+  "      if (-not $env:LOCALAPPDATA) { return @{ done = $false; why = 'the state folder is not known, so its claim lock cannot be held' } }",
+  "      # Its claim lock is held, through the look and the move: a resume that starts in between finds it claimed.",
+  "      $lockPath = Join-Path $env:LOCALAPPDATA ('claude-self-tools\\claims\\' + $old + '.lock')",
+  "      [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($lockPath))",
+  "      try { $lock = [IO.File]::Open($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None) } catch { return @{ done = $false; why = 'its claim lock is held, or cannot be taken (' + $_.Exception.Message + ')' } }",
+  "      try {",
+  "        $held = Get-Live $old $configDirs",
+  "        if ($null -ne $held) { return @{ done = $false; why = $held } }",
+  "        $n = 1",
+  "        do { $suffix = $(if ($n -eq 1) { '-old' } else { '-old-' + $n }); $target = Join-Path $project ($old + $suffix + '.jsonl'); $dirTarget = Join-Path $project ($old + $suffix); $n++ } while ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $dirTarget))",
+  "        try { [IO.File]::Move($file, $target) } catch { return @{ done = $false; why = 'Windows refused the rename, so something holds it (' + $_.Exception.Message + ')' } }",
+  "        $done = $true",
+  "        $dirWhy = $null",
+  "        $dir = Join-Path $project $old",
+  "        if (Test-Path -LiteralPath $dir -PathType Container) { try { [IO.Directory]::Move($dir, $dirTarget) } catch { $dirWhy = $_.Exception.Message } }",
+  "        try { $log = Join-Path $env:LOCALAPPDATA 'claude-self-tools\\renamed.jsonl'; [IO.File]::AppendAllText($log, ('{\"v\":1,\"at\":' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + ',\"from\":\"' + $old + '.jsonl\",\"to\":\"' + $old + $suffix + '.jsonl\",\"resumed\":\"' + $resumed + '\",\"dir\":' + $(if ($null -eq $dirWhy) { 'true' } else { 'false' }) + '}' + \"`n\")) } catch { }",
+  "        return @{ done = $true; why = $(if ($null -eq $dirWhy) { $null } else { 'its folder was not renamed (' + $dirWhy + ')' }) }",
+  "      } finally { $lock.Dispose(); try { [IO.File]::Delete($lockPath) } catch { } }",
+  "    } catch { return @{ done = $done; why = 'it could not be renamed (' + $_.Exception.Message + ')' } }",
+  "  }",
+  "",
+  "  # A stale claim lock (its creator isn't running, and it is older than 15 minutes; one that can't be read, by its file's age)",
+  "  # is taken over as TAKE_CLAIM takes one: opened once for writing, read and judged through that handle, and emptied and",
+  "  # written by the caller. $null when it is live or can't be opened.",
+  "  function Open-Stale-Claim($path) {",
+  "    $stream = $null",
+  "    try { $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read) } catch { return $null }",
+  "    $over = $false",
+  "    try {",
+  "      function Test-Creator($pidValue, $createdValue) {",
+  "        $creator = Get-CimInstance -ClassName Win32_Process -Filter \"ProcessId = $([long]$pidValue)\" -ErrorAction Stop",
+  "        return ($null -ne $creator -and $null -ne $creator.CreationDate -and [math]::Abs([long]$creator.CreationDate.ToFileTimeUtc() - [long]\"$createdValue\") -le 10000)",
+  "      }",
+  "      $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $true, 4096, $true)",
+  "      $oldText = $reader.ReadToEnd()",
+  "      $reader.Dispose()",
+  "      $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()",
+  "      $old = $null",
+  "      try { $old = $oldText | ConvertFrom-Json } catch { $old = $null }",
+  "      if ($null -ne $old -and $old.pid -is [ValueType] -and \"$($old.created)\" -match '^\\d{1,20}\\z' -and $old.at -is [ValueType]) {",
+  "        $over = (-not (Test-Creator $old.pid $old.created)) -and (($nowMs - [double]$old.at) -gt 900000)",
+  "      } else {",
+  "        $over = ($nowMs - ([DateTimeOffset]([IO.File]::GetLastWriteTimeUtc($path))).ToUnixTimeMilliseconds()) -gt 900000",
+  "      }",
+  "      # A process the lock was re-owned to (relockScript): the lock stands while it runs, whoever made it.",
+  "      if ($over -and $null -ne $old -and $null -ne $old.holder -and $old.holder.pid -is [ValueType] -and \"$($old.holder.created)\" -match '^\\d{1,20}\\z' -and (Test-Creator $old.holder.pid $old.holder.created)) { $over = $false }",
+  "    } catch { $over = $false } finally { if (-not $over) { $stream.Dispose() } }",
+  "    if ($over) { return $stream }",
+  "    return $null",
+  "  }",
+  "  # A resume sent to another conversation (Resolve-AccountCopy) takes the asked conversation's claim lock and color with it:",
+  "  # the lock's bytes written to the copy's lock (CreateNew: never over one, a stale one taken over: Open-Stale-Claim) and the",
+  "  # asked one's deleted; colors\\<asked>.json moved to colors\\<copy>.json. $global:ClaudeLaunchRedirect names the copy for the",
+  "  # window that ran this script, which gives that claim back. A copy whose claim lock a live launch holds stops the move before",
+  "  # anything is moved, the color included: the function answers why (a sentence ending in a period), and the caller stops the",
+  "  # launch. Anything else it can't move is said, and the launch goes on; it answers nothing then.",
+  "  function Move-Redirect($asked, $copy) {",
+  "    try {",
+  "      if (-not $env:LOCALAPPDATA) { return }",
+  "      $state = Join-Path $env:LOCALAPPDATA 'claude-self-tools'",
+  "      $from = Join-Path $state ('claims\\' + $asked + '.lock')",
+  "      $to = Join-Path $state ('claims\\' + $copy + '.lock')",
+  "      if (Test-Path -LiteralPath $from -PathType Leaf) {",
+  "        $bytes = [IO.File]::ReadAllBytes($from)",
+  "        $stream = $null",
+  "        try { $stream = [IO.File]::Open($to, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read) } catch {",
+  "          $openError = $_.Exception.Message",
+  "          $stream = Open-Stale-Claim $to",
+  "          if ($null -eq $stream) { return ('conversation ' + $copy + ', the newer account copy of ' + $asked + ', is claimed by another launch, or its claim cannot be taken (' + $openError + ').') }",
+  "        }",
+  "        try { $stream.SetLength(0); $stream.Write($bytes, 0, $bytes.Length); $stream.Flush() } finally { $stream.Dispose() }",
+  "        try { [IO.File]::Delete($from) } catch { Write-Host ('claude-launch: the claim on ' + $asked + ' could not be given back (' + $_.Exception.Message + ').') }",
+  "        $global:ClaudeLaunchRedirect = $copy",
+  "      }",
+  "      $fromColor = Join-Path $state ('colors\\' + $asked + '.json')",
+  "      if (Test-Path -LiteralPath $fromColor -PathType Leaf) {",
+  "        $toColor = Join-Path $state ('colors\\' + $copy + '.json')",
+  "        if ([IO.File]::Exists($toColor)) { [IO.File]::Replace($fromColor, $toColor, [NullString]::Value) } else { [IO.File]::Move($fromColor, $toColor) }",
+  "      }",
+  "    } catch { Write-Host ('claude-launch: the claim and the color of ' + $asked + ' did not move to ' + $copy + ' (' + $_.Exception.Message + ').') }",
+  "  }",
+  "",
   "  # This run: a fresh token, and the pane file naming this PowerShell by its process id and start time.",
   "  # If it can't be written, claude runs all the same, without a token: a restart opens a new window.",
   "  $token = [guid]::NewGuid().ToString()",
@@ -1376,6 +1945,8 @@ export const WRAPPER_SCRIPT_TEXT = [
   "  }",
   "",
   "  $resumes = @()",
+  "  # Set when this ticket's Move-Redirect ran: the global's value before it, given back once the ticket is done.",
+  "  $redirectSaved = $false; $redirectBefore = $null",
   "  # The resumes in a row whose session each ended within $shortSecs of its start.",
   "  $shortRuns = 0",
   "  $code = 0",
@@ -1392,6 +1963,21 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      $t = $null",
   "      try { $t = $text | ConvertFrom-Json } catch { }",
   "      $age = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $(if (& $isNumber $t.at) { $t.at } else { 0 })",
+  "      # A renamed -old id reaches its copy before the ticket is judged: the hops of Resolve-AccountCopy (renamed.jsonl's last line",
+  "      # per hop, followed up to 8 times), so the lock, the transcript check and the last look read the copy.",
+  "      if ($t -is [Management.Automation.PSCustomObject] -and $t.resume -is [string] -and $t.resume -cmatch $uuid -and $t.dir -is [string] -and $t.dir -cmatch '^[A-Za-z]:\\\\' -and $t.dir -notmatch '[\\x00-\\x1f\"''\\u2018-\\u201e]' -and $null -ne $state) {",
+  "        $asked = $t.resume",
+  "        $renamedProject = Join-Path $config ('projects\\' + ($t.dir -replace '[^A-Za-z0-9]', '-'))",
+  "        $seen = @{}; $seen[$t.resume] = $true",
+  "        for ($hop = 0; $hop -lt 8 -and -not (Test-Path -LiteralPath (Join-Path $renamedProject ($t.resume + '.jsonl')) -PathType Leaf); $hop++) {",
+  "          $next = $null",
+  "          try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($t.resume + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r -is [Management.Automation.PSCustomObject] -and $line.TrimStart().StartsWith('{') -and $r.from -ceq ($t.resume + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
+  "          if ($null -eq $next -or $seen.ContainsKey($next)) { break }",
+  "          $seen[$next] = $true",
+  "          $t.resume = $next",
+  "        }",
+  "        if ($t.resume -cne $asked) { Write-Host \"claude: $asked was renamed -old (an account copy supersedes it); resuming $($t.resume).\" }",
+  "      }",
   "      # The claim lock on the conversation: a switch or restart took it, and the ticket names it.",
   "      $lock = $null",
   "      if ($t.resume -is [string] -and $t.resume -cmatch $uuid) { try { $lock = [IO.File]::ReadAllText((Join-Path $state \"claims\\$($t.resume).lock\")) | ConvertFrom-Json } catch { } }",
@@ -1408,6 +1994,7 @@ export const WRAPPER_SCRIPT_TEXT = [
   "        elseif ($null -ne $t.configDirs -and -not (& $isFolders $t.configDirs)) { 'its config folders are not absolute folders' }",
   "        elseif ($null -ne $t.left -and -not (& $isLeft $t.left)) { 'its left record''s stat is not a size and a time, or an exit time' }",
   "        elseif ($null -ne $t.rc -and ($t.rc -isnot [string] -or $t.rc -cnotmatch $areaName)) { 'its Remote Control name is not a session name' }",
+  "        elseif ($null -ne $t.name -and ($t.name -isnot [string] -or $t.name -cnotmatch $areaName)) { 'its name is not a session name' }",
   "        elseif (-not (Test-Path -LiteralPath (Join-Path $config ('projects\\' + ($t.dir -replace '[^A-Za-z0-9]', '-') + '\\' + $t.resume + '.jsonl')) -PathType Leaf)) { \"no transcript of it is under its folder's project\" }",
   "        elseif ($null -eq $lock -or $lock.by -cne $t.by) { 'the claim lock on that conversation does not name this ticket' }",
   "        elseif (@($resumes | Where-Object { ($now - $_) / $ticks -lt $hourSecs }).Count -ge $hourCap) { \"this $place resumed $hourCap times within the last hour\" }",
@@ -1417,13 +2004,33 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      # config folder and every one the ticket names, as the switch read them: reading more registries",
   "      # can only find the conversation held, never free it. Then, for a move that rests on a left record,",
   "      # its transcript as the record says.",
+  "      # First, the conversation's newest account copy (Resolve-AccountCopy, as claude-launch.ps1 takes it): the one resumed,",
+  "      # said; a left record's stat is the ticket's conversation's, so it is set aside for another.",
+  "      $resumeId = $t.resume",
+  "      $superseded = @()",
+  "      if ($null -eq $why) {",
+  "        $copy = Resolve-AccountCopy $t.resume $t.dir $config",
+  "        if ($copy.id -cne $t.resume) { Write-Host \"claude: $($t.resume) was copied to another account; its newest copy, $($copy.id), is resumed.\"; $resumeId = $copy.id }",
+  "        $superseded = @($copy.superseded)",
+  "      }",
   "      if ($null -eq $why) {",
   "        $lookIn = @($config)",
   "        if ($null -ne $t.configDirs) { foreach ($dir in @($t.configDirs)) { if (@($lookIn | Where-Object { $_.TrimEnd('\\') -eq $dir.TrimEnd('\\') }).Count -eq 0) { $lookIn += $dir } } }",
-  "        $why = Get-Live $t.resume $lookIn",
-  "        if ($null -eq $why -and $null -ne $t.left) { $why = Test-Left $t.resume $lookIn $t.left.size $t.left.mtime $t.left.exitAt }",
+  "        $why = Get-Live $resumeId $lookIn",
+  "        if ($null -eq $why -and $null -ne $t.left -and $resumeId -ceq $t.resume) { $why = Test-Left $t.resume $lookIn $t.left.size $t.left.mtime $t.left.exitAt }",
+  "      }",
+  "      # A resume sent to a copy takes the asked conversation's claim lock and color with it, now that the last look holds",
+  "      # (Move-Redirect). A copy another launch claimed stops this ticket's launch: nothing is started, and nothing is renamed.",
+  "      # The global is saved here and given back after this ticket's claude (or on a refusal): a window's own give-back never",
+  "      # points at a ticket's copy, and the value does not carry to the next ticket.",
+  "      if ($null -eq $why -and $resumeId -cne $t.resume) {",
+  "        $redirectBefore = $global:ClaudeLaunchRedirect",
+  "        $redirectSaved = $true",
+  "        $moveWhy = Move-Redirect $t.resume $resumeId",
+  "        if ($null -ne $moveWhy) { $why = $moveWhy.TrimEnd('.') }",
   "      }",
   "      if ($null -ne $why) {",
+  "        if ($redirectSaved) { $global:ClaudeLaunchRedirect = $redirectBefore; $redirectSaved = $false }",
   "        $hint = if ($t.resume -is [string] -and $t.resume -cmatch $uuid) { \" Once it is safe, resume it yourself: claude --resume $($t.resume)\" } else { '' }",
   "        Write-Host \"claude: the ticket to resume a session in this tab was not used: $why.$hint\"",
   "        # For the script that called this function (claude-launch.ps1 in a window): the ticket not used, and why.",
@@ -1432,26 +2039,40 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      }",
   "      $resumes += [Diagnostics.Stopwatch]::GetTimestamp()",
   "      # For the script that called this function: the conversation resumed last, and its folder.",
-  "      $script:ClaudeWrapperLast = [pscustomobject]@{ resume = $t.resume; dir = $t.dir }",
+  "      $script:ClaudeWrapperLast = [pscustomobject]@{ resume = $resumeId; dir = $t.dir }",
+  "      # The transcripts the resumed copy supersedes, renamed -old (Rename-Superseded: only while nothing holds each).",
+  "      foreach ($old in $superseded) {",
+  "        $moved = Rename-Superseded $old $t.dir $config $lookIn $resumeId",
+  "        if ($null -eq $moved.why) { Write-Host \"claude: $old.jsonl, which a copy on another account supersedes, is renamed with an -old name (renamed.jsonl in the state folder says which).\" } elseif ($moved.done) { Write-Host \"claude: $old.jsonl is renamed with an -old name, but $($moved.why).\" } else { Write-Host \"claude: $old.jsonl is not renamed: $($moved.why).\" }",
+  "      }",
   "      # The environment a new session gets: Claude Code's markers and NO_COLOR removed (not set to empty,",
   "      # which PowerShell 7 keeps), then the launch environment's set: transcripts on, shells not reaped.",
   "      foreach ($name in $markers) { Remove-Item -LiteralPath \"Env:$name\" -ErrorAction SilentlyContinue }",
   "      foreach ($name in $launchSet.Keys) { Set-Item -LiteralPath \"Env:$name\" -Value $launchSet[$name] }",
   "      Set-Location -LiteralPath $t.dir",
-  "      Write-Host \"Resuming $($t.resume) here, in $($t.dir).\"",
+  "      # The account prompt Claude Code would stop this resume at, for two accounts of the person's own list: skipped for this claude and what it starts, and said.",
+  "      if (Test-AccountPrompt $resumeId $t.dir $config) {",
+  "        Set-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -Value '1'",
+  "        Write-Host \"claude: $resumeId was started on another account or organization than this login, both are in your skip-owners list; its account prompt is skipped for this run (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1).\"",
+  "      }",
+  "      Write-Host \"Resuming $resumeId here, in $($t.dir).\"",
   "      $runStart = [Diagnostics.Stopwatch]::GetTimestamp()",
-  "      # Remote Control under the session's own name, when the move turns it on: --remote-control <name>",
-  "      # beside --resume, so it connects under that name from its first connect. Never --name beside",
-  "      # --resume: claude --help (2.1.336) gives -n/--name and -r/--resume each alone, and nothing says the",
-  "      # two may go together.",
+  "      # The session's name, when the ticket names it: --name beside --resume (measured on 2.1.352: the prompt box and",
+  "      # the terminal title take it). Remote Control under that name, when the move turns it on: --remote-control",
+  "      # <name>, so it connects under it from its first connect.",
+  "      $named = @()",
+  "      if ($null -ne $t.name) { $named = @('--name', $t.name) }",
   "      $remote = @()",
   "      if ($null -ne $t.rc) { $remote = @('--remote-control', $t.rc) }",
-  "      & $exe --resume $t.resume @remote",
+  "      & $exe --resume $resumeId @named @remote",
   "      $code = $LASTEXITCODE",
+  "      Remove-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -ErrorAction SilentlyContinue",
+  "      if ($redirectSaved) { $global:ClaudeLaunchRedirect = $redirectBefore; $redirectSaved = $false }",
   "      if (([Diagnostics.Stopwatch]::GetTimestamp() - $runStart) / $ticks -lt $shortSecs) { $shortRuns++ } else { $shortRuns = 0 }",
   "    }",
   "  } finally {",
   "    Pop-Location",
+  "    if ($redirectSaved) { $global:ClaudeLaunchRedirect = $redirectBefore }",
   "    foreach ($name in $names) {",
   "      if ($null -eq $saved[$name]) { Remove-Item -LiteralPath \"Env:$name\" -ErrorAction SilentlyContinue } else { Set-Item -LiteralPath \"Env:$name\" -Value $saved[$name] }",
   "    }",
@@ -1464,8 +2085,9 @@ export const WRAPPER_SCRIPT_TEXT = [
 
 /**
  * PowerShell 7 by its standard install path, `%ProgramFiles%\PowerShell\7\pwsh.exe`, as powershellPath
- * names Windows PowerShell: a drive, one plain folder, the fixed rest. A launch's window runs in it when
- * it is there, else in Windows PowerShell 5.1 (the window's interpreter rule).
+ * names Windows PowerShell: a drive, one plain folder, the fixed rest. A launch's window and tab run in it
+ * when it is there and allowed and the launch shell order takes it (`pwsh7`, the interpreter rule,
+ * WINDOW_SHELL_RULE); a slot runner counts in it there alone (SLOT_SHELL).
  */
 export const PWSH_PATH = /^[A-Za-z]:\\[A-Za-z0-9_ -]{1,64}\\PowerShell\\7\\pwsh\.exe$/
 
@@ -1473,16 +2095,39 @@ export const PWSH_PATH = /^[A-Za-z]:\\[A-Za-z0-9_ -]{1,64}\\PowerShell\\7\\pwsh\
 export const pwshPath = (programFiles: string): string => `${programFiles.replace(/\\+$/, '')}\\PowerShell\\7\\pwsh.exe`
 
 /**
+ * Whether PowerShell 7 is at its standard path: `$pwshOk`, with its path in `$pwsh`. Its standard path under the
+ * Program Files folder as Windows names it (never the ProgramFiles variable, which a process can set to anything), of
+ * PWSH_PATH's shape, there, and a program of version 7 or later. The interpreter rule (WINDOW_SHELL_RULE) adds its
+ * Group Policy and the launch shell order; the slot look (SLOT_SHELL) takes it as it is. A script runs it once.
+ */
+export const PWSH_RULE = [
+  String.raw`try { $pwsh = [Environment]::GetFolderPath('ProgramFiles').TrimEnd([char]92) + '\PowerShell\7\pwsh.exe' } catch { $pwsh = $null }`,
+  `$pwshOk = $null -ne $pwsh -and $pwsh -cmatch '${PWSH_PATH.source.replace(/\$$/, '\\z')}' -and (Test-Path -LiteralPath $pwsh -PathType Leaf)`,
+  'if ($pwshOk) { try { $pwshOk = [Diagnostics.FileVersionInfo]::GetVersionInfo($pwsh).FileMajorPart -ge 7 } catch { $pwshOk = $false } }',
+]
+
+/**
+ * The PowerShell a slot runner runs in (Test-SlotShell): Windows PowerShell (powershell.exe, by its name), or
+ * PowerShell 7 at its standard path (`$slotPwsh`: PWSH_RULE's path when it passes; its Group Policy is not read, since a
+ * runner already running has passed it), by the path Windows gives the process (ExecutablePath), compared whole,
+ * ignoring case. A pwsh.exe anywhere else (the Store's, scoop's, a preview) runs no slot this code uses. Needs
+ * PWSH_RULE's `$pwsh` and `$pwshOk` just before, and ExecutablePath in the process table.
+ */
+export const SLOT_SHELL = [
+  '$slotPwsh = $null',
+  'if ($pwshOk) { $slotPwsh = $pwsh }',
+  'function Test-SlotShell($p) { return ($p.Name -eq "powershell.exe" -or ($p.Name -eq "pwsh.exe" -and $null -ne $slotPwsh -and "$($p.ExecutablePath)" -ieq $slotPwsh)) }',
+]
+
+/**
  * The first line of every generated script: $env:PSModulePath set to Windows PowerShell 5.1's own
  * module folders (the user's, Program Files', System32's). In a Windows Terminal tab whose environment
  * puts PowerShell 7's folders first, 5.1 loads 7's modules and loses cmdlets (Get-FileHash, live-checks
  * bug 2). Double quotes only, and no variable in them: the line goes inside a single-quoted string too.
  * Each element in parentheses: PowerShell's comma binds tighter than +, so without them the three made
- * one path (a test holds it to three). The window's script, which PowerShell 7 may run, sets it only in
- * Windows PowerShell, as claude-launch.ps1 does: in 7 it would load 5.1's copies of 7's own modules through
- * a hidden Windows PowerShell. claude-slot.ps1 and claude-layout.ps1 keep their one-path line, and their
- * pins, until a release that re-vendors the coordinator: harmless in 5.1, which loads its core modules from
- * $PSHOME whatever the path.
+ * one path (a test holds it to three). The window's script, claude-slot.ps1 and claude-layout.ps1, which
+ * PowerShell 7 may run, set it only in Windows PowerShell, as claude-launch.ps1 does: in 7 it would load
+ * 5.1's copies of 7's own modules through a hidden Windows PowerShell.
  */
 export const PSMODULEPATH_RESET =
   '$env:PSModulePath = @(([Environment]::GetFolderPath("MyDocuments") + "\\WindowsPowerShell\\Modules"), ([Environment]::GetFolderPath("ProgramFiles") + "\\WindowsPowerShell\\Modules"), ([Environment]::GetFolderPath("System") + "\\WindowsPowerShell\\v1.0\\Modules")) -join ";"'
@@ -1500,7 +2145,12 @@ export const PSMODULEPATH_RESET =
  * CLAUDE_CODE_EXECPATH, CLAUDE_CODE_SESSION_ATTENDED. And CLAUDE_CODE_SSE_PORT, which an IDE's terminal sets:
  * a session restarted or switched out of one would hand the old process's IDE link to the new one.
  * And NO_COLOR, which Claude Code sets to 1 in its tool shells: a session started from one would draw
- * no colour. claude-launch.ps1 clears these (LAUNCH_ENV_CLEAR), and no other; the claude wrapper and the
+ * no colour. Set by Claude Code 2.1.352 in its tools' processes too: CLAUDE_CODE_CHILD_NOTES_DIR and
+ * CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS. And ACCOUNT_SKIP_VAR, which a launch sets only when ACCOUNT_CHECK
+ * passes for that launch: every launch path strips it first, and claude-launch.ps1 removes it after claude
+ * returns (a cmd window's copy lives in that window's own cmd process), so a session's own later launches
+ * never inherit it.
+ * claude-launch.ps1 clears these (LAUNCH_ENV_CLEAR), and no other; the claude wrapper and the
  * layout script keep the same list (it is the person's own `claude`, and its tabs start idle). Never one a person sets otherwise; never
  * CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP (LAUNCH_ENV_SET keeps it on: the owner's choice); never
  * WT_SESSION or WT_PROFILE_ID (Claude Code's terminal detection reads WT_SESSION on Windows to draw its
@@ -1523,8 +2173,315 @@ export const SESSION_MARKERS = [
   'CLAUDE_CODE_EXECPATH',
   'CLAUDE_CODE_SESSION_ATTENDED',
   'CLAUDE_CODE_SSE_PORT',
+  'CLAUDE_CODE_CHILD_NOTES_DIR',
+  'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS',
+  'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG',
   'NO_COLOR',
 ] as const
+
+/**
+ * The variable that turns Claude Code's account prompt off ("This session belongs to another account"), named in its
+ * changelog (2.1.339, 2.1.341) and not in its env-vars page. Measured on 2.1.352 (launch-refine, 2026-12-18): it skips
+ * the prompt for an interactive `claude --resume`, where `--allow-account-switch` is ignored (it answers `claude -p`
+ * alone). Set only when ACCOUNT_CHECK passes for a launch; a session marker, stripped first by every launch path.
+ */
+export const ACCOUNT_SKIP_VAR = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'
+
+/**
+ * Whether a launch skips Claude Code's account prompt for a resume of conversation `$id` in `$folder`, run with the config
+ * folder `$config` (PowerShell, a function: Test-AccountPrompt, answering $true to skip). claude-launch.ps1 and the claude
+ * wrapper carry it line for line (the wrapper's indented in its function). It skips only when the prompt would show AND both
+ * owners are in the person's own list. The prompt shows when the conversation was started on another account or
+ * organization than the login's and that pair is not among those Claude Code was told not to ask about again: the
+ * conversation's first `session-owner` row (in its first 2000 lines: its account and organization) against
+ * `.claude.json`'s `oauthAccount` (CLAUDE_CONFIG_DIR's, else the profile's) and its `approvedAccountMoves` key
+ * `login:<account>:<org>>login:<account>:<org>` (read on 2.1.352). Each is found by a pattern: the file is never parsed
+ * whole (Windows PowerShell's ConvertFrom-Json refuses two keys that differ only in case, which a projects map can hold).
+ * The list is skip-owners.json (skipOwnersPath, from the `skipAccountPromptOwners` setting): the conversation's account and
+ * the login's account must each hash (SHA-256, the first 10 hex digits: OWNER_HASH) to an entry of it; a file that is not
+ * `{ "v": 1, "owners": [1 to 20 owner hashes] }` is an empty list. Anything it can't read, and an empty list, answers $false:
+ * no skip, and the prompt shows. No account id is shown or kept: only its hash is compared.
+ */
+export const ACCOUNT_CHECK = [
+  'function Test-AccountPrompt($id, $folder, $config) {',
+  '  try {',
+  "    $acctId = '[A-Za-z0-9-]{8,64}'",
+  "    $tx = Join-Path $config ('projects\\' + ($folder -replace '[^A-Za-z0-9]', '-') + '\\' + $id + '.jsonl')",
+  '    if (-not (Test-Path -LiteralPath $tx -PathType Leaf)) { return $false }',
+  '    $owner = $null',
+  '    $reader = New-Object IO.StreamReader($tx, [Text.Encoding]::UTF8)',
+  `    try { for ($n = 0; $n -lt 2000 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row -match '"type"\\s*:\\s*"session-owner"') { $a = [regex]::Match($row, '"accountUuid"\\s*:\\s*"(' + $acctId + ')"'); $o = [regex]::Match($row, '"organizationUuid"\\s*:\\s*"(' + $acctId + ')"'); if ($a.Success -and $o.Success) { $owner = @($a.Groups[1].Value, $o.Groups[1].Value) } } } } finally { $reader.Dispose() }`,
+  '    if ($null -eq $owner) { return $false }',
+  "    $accountFile = $(if ($env:CLAUDE_CONFIG_DIR) { Join-Path $env:CLAUDE_CONFIG_DIR '.claude.json' } else { Join-Path $env:USERPROFILE '.claude.json' })",
+  '    $text = [IO.File]::ReadAllText($accountFile, [Text.Encoding]::UTF8)',
+  `    $login = [regex]::Match($text, '"oauthAccount"\\s*:\\s*\\{[^{}]*\\}')`,
+  '    if (-not $login.Success) { return $false }',
+  `    $a = [regex]::Match($login.Value, '"accountUuid"\\s*:\\s*"(' + $acctId + ')"')`,
+  `    $o = [regex]::Match($login.Value, '"organizationUuid"\\s*:\\s*"(' + $acctId + ')"')`,
+  '    if (-not $a.Success -or -not $o.Success) { return $false }',
+  '    if ($a.Groups[1].Value -ceq $owner[0] -and $o.Groups[1].Value -ceq $owner[1]) { return $false }',
+  "    $pair = 'login:' + $owner[0] + ':' + $owner[1] + '>login:' + $a.Groups[1].Value + ':' + $o.Groups[1].Value",
+  `    if ([regex]::IsMatch($text, '"' + [regex]::Escape($pair) + '"\\s*:\\s*true')) { return $false }`,
+  '    $doc = $null',
+  "    try { $doc = [IO.File]::ReadAllText((Join-Path $env:LOCALAPPDATA 'claude-self-tools\\skip-owners.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $false }",
+  '    $listed = @($doc.owners)',
+  `    if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^[0-9a-f]{10}\\z' }).Count -gt 0) { return $false }`,
+  '    $hasher = [Security.Cryptography.SHA256]::Create()',
+  "    try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }",
+  '    return ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1])',
+  '  } catch { return $false }',
+  '}',
+] as const
+
+/**
+ * Where a resume of conversation `$id` goes, and which transcripts it supersedes (PowerShell, a function:
+ * Resolve-AccountCopy $id $folder $config, answering @{ id; superseded }). claude-launch.ps1 and the claude wrapper carry it
+ * line for line, before their last look. An account copy is the transcript Claude Code writes when a resume on another
+ * account takes "Copy to <account> and continue" (read on 2.1.352's transcripts): its first row is a history-suppression,
+ * its first session-owner row another account or organization than its source's (the pair, compared whole), and its own
+ * derived-from row (the one whose sessionId is its own) lists its sources with `via: "fork"`, its whole lineage, the direct
+ * source last. A copy joins a conversation only through that direct source. A same-owner fork (a /branch, a --fork-session)
+ * is never followed. From `$id` through copies of copies, an account that comes full circle too; the newest member by its
+ * last write (a tie to the greater id) is resumed, and each member a copy was made from, but that one, is superseded
+ * (ACCOUNT_COPY_RENAME). An `$id` whose transcript is renamed -old is followed through the last line of renamed.jsonl
+ * that names it. Only the top-level <uuid>.jsonl files of the folder's own project are read: each one's first rows, and a
+ * fork's derived-from rows only when its owner differs from a member's; what is read of each, by its length and last
+ * write, is kept in resolve-cache.json in the state folder (version 2). Owners are compared and kept only as hashes: the first
+ * 16 lowercase hex digits of SHA-256 over `account:organization`, never an id. Anything it can't read
+ * leaves `$id` as it is.
+ */
+export const ACCOUNT_COPY_RESOLVE = [
+  "function Resolve-AccountCopy($id, $folder, $config) {",
+  "  $ErrorActionPreference = 'Stop'",
+  "  $start = $id",
+  "  $found = @{ id = $id; superseded = @() }",
+  "  try {",
+  "    $uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'",
+  "    $acct = '[A-Za-z0-9-]{8,64}'",
+  "    $project = Join-Path $config ('projects\\' + ($folder -replace '[^A-Za-z0-9]', '-'))",
+  "    if (-not (Test-Path -LiteralPath $project -PathType Container)) { return $found }",
+  "    $files = @{}",
+  "    foreach ($f in @(Get-ChildItem -LiteralPath $project -Filter '*.jsonl' -File -Force)) { if ($f.Name -cmatch ('^(' + $uuid + ')\\.jsonl\\z')) { $files[$Matches[1]] = $f } }",
+  "    $state = $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'claude-self-tools' } else { $null })",
+  "    # An id renamed -old reaches its copy: the last line of renamed.jsonl that names it, followed up to 8 times.",
+  "    $seen = @{}; $seen[$id] = $true",
+  "    for ($hop = 0; $hop -lt 8 -and $null -ne $state -and -not $files.ContainsKey($id); $hop++) {",
+  "      $next = $null",
+  "      try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r -is [Management.Automation.PSCustomObject] -and $line -cmatch '^\\s*\\{' -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
+  "      if ($null -eq $next -or $seen.ContainsKey($next)) { break }",
+  "      $seen[$next] = $true",
+  "      $id = $next",
+  "    }",
+  "    if (-not $files.ContainsKey($id)) { return $found }",
+  "    # Each transcript's head and direct source, kept by its length and last write in the state folder: a resume reads a big copy once.",
+  "    $cacheFile = $(if ($null -ne $state) { Join-Path $state 'resolve-cache.json' } else { $null })",
+  "    $cache = @{}",
+  "    try { $doc = [IO.File]::ReadAllText($cacheFile, [Text.Encoding]::UTF8) | ConvertFrom-Json; if ($doc.v -eq 2) { foreach ($p in $doc.e.PSObject.Properties) { $c = $p.Value; $names = @($c.PSObject.Properties.Name); if (@('n', 't', 'o', 'f', 's', 'd') | Where-Object { $names -cnotcontains $_ }) { continue }; if (($c.n -is [int] -or $c.n -is [long]) -and ($c.t -is [int] -or $c.t -is [long]) -and ($null -eq $c.o -or ($c.o -is [string] -and $c.o -cmatch '^[0-9a-f]{16}\\z')) -and $c.f -is [bool] -and $c.s -is [bool] -and ($null -eq $c.d -or ($c.d -is [string] -and $c.d -cmatch ('^' + $uuid + '\\z')))) { $cache[$p.Name] = $c } } } } catch { $cache = @{} }",
+  "    $heads = @{}",
+  "    foreach ($fid in @($files.Keys)) {",
+  "      $stamp = $files[$fid].LastWriteTimeUtc.Ticks",
+  "      $c = $cache[$fid]",
+  "      if ($null -ne $c -and $c.n -eq $files[$fid].Length -and $c.t -eq $stamp) { $heads[$fid] = @{ owner = $c.o; fork = [bool]$c.f; read = [bool]$c.s; direct = $c.d; fresh = $false }; continue }",
+  "      $owner = $null; $fork = $false",
+  "      $reader = New-Object IO.StreamReader($files[$fid].FullName, [Text.Encoding]::UTF8)",
+  "      try { for ($n = 0; $n -lt 50 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($n -eq 0 -and $row -match '\"type\"\\s*:\\s*\"history-suppression\"') { $fork = $true }; if ($row -match '\"type\"\\s*:\\s*\"session-owner\"') { $a = [regex]::Match($row, '\"accountUuid\"\\s*:\\s*\"(' + $acct + ')\"'); $o = [regex]::Match($row, '\"organizationUuid\"\\s*:\\s*\"(' + $acct + ')\"'); if ($a.Success) { $key = $a.Groups[1].Value + ':' + $(if ($o.Success) { $o.Groups[1].Value } else { '' }); $hasher = [Security.Cryptography.SHA256]::Create(); try { $owner = [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($key))).Replace('-', '').ToLowerInvariant().Substring(0, 16) } finally { $hasher.Dispose() } } } } } finally { $reader.Dispose(); $row = $null; $a = $null; $o = $null; $key = $null }",
+  "      $heads[$fid] = @{ owner = $owner; fork = $fork; read = $false; direct = $null; fresh = $true }",
+  "    }",
+  "    $family = @{ $id = $null }",
+  "    $grew = $true",
+  "    while ($grew) {",
+  "      $grew = $false",
+  "      $owners = @($family.Keys | ForEach-Object { $heads[$_].owner })",
+  "      foreach ($fid in @($files.Keys)) {",
+  "        $h = $heads[$fid]",
+  "        if ($family.ContainsKey($fid) -or -not $h.fork -or $null -eq $h.owner) { continue }",
+  "        # A fork's rows are read to its derived-from rows only when its owner (account and organization) differs from a member's: a same-owner branch never is.",
+  "        if (@($owners | Where-Object { $null -ne $_ -and $_ -cne $h.owner }).Count -eq 0) { continue }",
+  "        if (-not $h.read) {",
+  "          $direct = $null",
+  "          $reader = New-Object IO.StreamReader($files[$fid].FullName, [Text.Encoding]::UTF8)",
+  "          try { while ($true) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row.Contains('derived-from') -and $row -match '\"type\"\\s*:\\s*\"derived-from\"' -and $row -match ('\"sessionId\"\\s*:\\s*\"' + $fid + '\"')) { foreach ($m in [regex]::Matches($row, '\\{[^{}]*\\}')) { if ($m.Value -match '\"via\"\\s*:\\s*\"fork\"' -and $m.Value -match ('\"id\"\\s*:\\s*\"(' + $uuid + ')\"')) { $direct = $Matches[1] } } } } } finally { $reader.Dispose() }",
+  "          $h.read = $true; $h.direct = $direct; $h.fresh = $true",
+  "        }",
+  "        # A copy lists its whole lineage in its own derived-from row, its direct source last: it joins a member only through that source.",
+  "        $s = $h.direct",
+  "        if ($null -ne $s -and $family.ContainsKey($s) -and $null -ne $heads[$s].owner -and $h.owner -cne $heads[$s].owner) { $family[$fid] = $s; $grew = $true }",
+  "      }",
+  "    }",
+  "    if ($null -ne $cacheFile -and @($heads.Values | Where-Object { $_.fresh }).Count -gt 0) {",
+  "      try {",
+  "        $e = @{}",
+  "        if ($cache.Count -le 1000) { foreach ($k in @($cache.Keys)) { $e[$k] = $cache[$k] } }",
+  "        foreach ($fid in @($heads.Keys)) { $h = $heads[$fid]; $e[$fid] = [ordered]@{ n = $files[$fid].Length; t = $files[$fid].LastWriteTimeUtc.Ticks; o = $h.owner; f = $h.fork; s = $h.read; d = $h.direct } }",
+  "        $temp = $cacheFile + '.' + [guid]::NewGuid().ToString('N') + '.tmp'",
+  "        [void][IO.Directory]::CreateDirectory($state)",
+  "        [IO.File]::WriteAllText($temp, (ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ v = 2; e = $e })))",
+  "        try { if ([IO.File]::Exists($cacheFile)) { [IO.File]::Replace($temp, $cacheFile, [NullString]::Value) } else { [IO.File]::Move($temp, $cacheFile) } } catch { [IO.File]::Delete($temp); throw }",
+  "      } catch { }",
+  "    }",
+  "    $newest = $id",
+  "    foreach ($fid in @($family.Keys)) { $t = $files[$fid].LastWriteTimeUtc; $w = $files[$newest].LastWriteTimeUtc; if ($t -gt $w -or ($t -eq $w -and [string]::CompareOrdinal($fid, $newest) -gt 0)) { $newest = $fid } }",
+  "    $found.id = $newest",
+  "    $found.superseded = @($family.Values | Where-Object { $null -ne $_ -and $_ -cne $newest } | Select-Object -Unique)",
+  "  } catch { $found = @{ id = $start; superseded = @() } }",
+  "  return $found",
+  "}",
+] as const
+
+/**
+ * The id a resume of `id` reaches through renamed.jsonl's `text`, by the rule ACCOUNT_COPY_RESOLVE follows in PowerShell:
+ * each hop takes the last line whose `from` is exactly `<id>.jsonl` and whose `resumed` is a lowercase uuid, up to 8 hops,
+ * and stops at a repeat. `id` unchanged when no line names it.
+ */
+export function followRenamed(text: string, id: string): string {
+  let current = id
+  const seen = new Set<string>([id])
+  for (let hop = 0; hop < 8; hop += 1) {
+    let next: string | undefined
+    for (const line of text.split('\n')) {
+      if (!line.includes(`${current}.jsonl`)) continue
+      let row: unknown
+      try {
+        row = JSON.parse(line)
+      } catch {
+        continue
+      }
+      if (typeof row !== 'object' || row === null) continue
+      const { from, resumed } = row as { readonly from?: unknown; readonly resumed?: unknown }
+      if (from === `${current}.jsonl` && typeof resumed === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(resumed)) next = resumed
+    }
+    if (next === undefined || seen.has(next)) break
+    seen.add(next)
+    current = next
+  }
+  return current
+}
+
+/**
+ * Renames a superseded transcript `<old>.jsonl` to `<old>-old.jsonl` (else `-old-2`, `-old-3`, ...: never over a file), and its
+ * folder `<old>\` to the same name, only while nothing holds the conversation, read again right then (Get-Live, RECHECK); a
+ * rename Windows refuses means something holds it, and is skipped. The conversation's claim lock is taken (CreateNew, no
+ * sharing) before that look and held through the move, so a resume can't start in between; one already there skips the
+ * rename. Each rename is a line of %LOCALAPPDATA%\claude-self-tools\renamed.jsonl, `"dir":false` when the folder's rename
+ * failed. Never deletes. PowerShell, a function: Rename-Superseded $old $folder $config $configDirs $resumed, answering
+ * @{ done; why }: `why` $null when all of it is renamed, else why not, `done` true when the transcript is renamed but not
+ * its folder. Carried line for line as ACCOUNT_COPY_RESOLVE is.
+ */
+export const ACCOUNT_COPY_RENAME = [
+  "function Rename-Superseded($old, $folder, $config, $configDirs, $resumed) {",
+  "  $ErrorActionPreference = 'Stop'",
+  "  $done = $false",
+  "  try {",
+  "    $project = Join-Path $config ('projects\\' + ($folder -replace '[^A-Za-z0-9]', '-'))",
+  "    $file = Join-Path $project ($old + '.jsonl')",
+  "    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return @{ done = $false; why = 'it is not there' } }",
+  "    if (-not $env:LOCALAPPDATA) { return @{ done = $false; why = 'the state folder is not known, so its claim lock cannot be held' } }",
+  "    # Its claim lock is held, through the look and the move: a resume that starts in between finds it claimed.",
+  "    $lockPath = Join-Path $env:LOCALAPPDATA ('claude-self-tools\\claims\\' + $old + '.lock')",
+  "    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($lockPath))",
+  "    try { $lock = [IO.File]::Open($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None) } catch { return @{ done = $false; why = 'its claim lock is held, or cannot be taken (' + $_.Exception.Message + ')' } }",
+  "    try {",
+  "      $held = Get-Live $old $configDirs",
+  "      if ($null -ne $held) { return @{ done = $false; why = $held } }",
+  "      $n = 1",
+  "      do { $suffix = $(if ($n -eq 1) { '-old' } else { '-old-' + $n }); $target = Join-Path $project ($old + $suffix + '.jsonl'); $dirTarget = Join-Path $project ($old + $suffix); $n++ } while ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $dirTarget))",
+  "      try { [IO.File]::Move($file, $target) } catch { return @{ done = $false; why = 'Windows refused the rename, so something holds it (' + $_.Exception.Message + ')' } }",
+  "      $done = $true",
+  "      $dirWhy = $null",
+  "      $dir = Join-Path $project $old",
+  "      if (Test-Path -LiteralPath $dir -PathType Container) { try { [IO.Directory]::Move($dir, $dirTarget) } catch { $dirWhy = $_.Exception.Message } }",
+  "      try { $log = Join-Path $env:LOCALAPPDATA 'claude-self-tools\\renamed.jsonl'; [IO.File]::AppendAllText($log, ('{\"v\":1,\"at\":' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + ',\"from\":\"' + $old + '.jsonl\",\"to\":\"' + $old + $suffix + '.jsonl\",\"resumed\":\"' + $resumed + '\",\"dir\":' + $(if ($null -eq $dirWhy) { 'true' } else { 'false' }) + '}' + \"`n\")) } catch { }",
+  "      return @{ done = $true; why = $(if ($null -eq $dirWhy) { $null } else { 'its folder was not renamed (' + $dirWhy + ')' }) }",
+  "    } finally { $lock.Dispose(); try { [IO.File]::Delete($lockPath) } catch { } }",
+  "  } catch { return @{ done = $done; why = 'it could not be renamed (' + $_.Exception.Message + ')' } }",
+  "}",
+] as const
+
+/**
+ * A resume sent to another conversation (Resolve-AccountCopy) takes the asked conversation's claim lock and color with it:
+ * the lock's bytes written to the copy's lock (CreateNew, never over a live one) and the asked one's deleted; colors\<asked>.json
+ * moved to colors\<copy>.json. `$global:ClaudeLaunchRedirect` names the copy for the window that ran the script, which gives
+ * that claim back. A copy whose claim lock a live launch holds stops the move before anything is moved, the color
+ * included: the function answers why (a sentence ending in a period), and the caller stops the launch. A stale lock on the
+ * copy is taken over (Open-Stale-Claim, TAKE_CLAIM's rule). Anything else it can't move is said, and the launch goes on;
+ * it answers nothing then. PowerShell, a function: Move-Redirect $asked $copy.
+ * Carried line for line as ACCOUNT_COPY_RESOLVE is, in claude-launch.ps1 and the claude wrapper (indented there).
+ */
+export const MOVE_REDIRECT = [
+  String.raw`# A stale claim lock (its creator isn't running, and it is older than 15 minutes; one that can't be read, by its file's age)`,
+  String.raw`# is taken over as TAKE_CLAIM takes one: opened once for writing, read and judged through that handle, and emptied and`,
+  String.raw`# written by the caller. $null when it is live or can't be opened.`,
+  String.raw`function Open-Stale-Claim($path) {`,
+  String.raw`  $stream = $null`,
+  String.raw`  try { $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read) } catch { return $null }`,
+  String.raw`  $over = $false`,
+  String.raw`  try {`,
+  String.raw`    function Test-Creator($pidValue, $createdValue) {`,
+  String.raw`      $creator = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $([long]$pidValue)" -ErrorAction Stop`,
+  String.raw`      return ($null -ne $creator -and $null -ne $creator.CreationDate -and [math]::Abs([long]$creator.CreationDate.ToFileTimeUtc() - [long]"$createdValue") -le ${PROC_START_TOLERANCE})`,
+  String.raw`    }`,
+  String.raw`    $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $true, 4096, $true)`,
+  String.raw`    $oldText = $reader.ReadToEnd()`,
+  String.raw`    $reader.Dispose()`,
+  String.raw`    $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()`,
+  String.raw`    $old = $null`,
+  String.raw`    try { $old = $oldText | ConvertFrom-Json } catch { $old = $null }`,
+  String.raw`    if ($null -ne $old -and $old.pid -is [ValueType] -and "$($old.created)" -match '^\d{1,20}\z' -and $old.at -is [ValueType]) {`,
+  String.raw`      $over = (-not (Test-Creator $old.pid $old.created)) -and (($nowMs - [double]$old.at) -gt ${CLAIM_STALE_MS})`,
+  String.raw`    } else {`,
+  String.raw`      $over = ($nowMs - ([DateTimeOffset]([IO.File]::GetLastWriteTimeUtc($path))).ToUnixTimeMilliseconds()) -gt ${CLAIM_STALE_MS}`,
+  String.raw`    }`,
+  String.raw`    # A process the lock was re-owned to (relockScript): the lock stands while it runs, whoever made it.`,
+  String.raw`    if ($over -and $null -ne $old -and $null -ne $old.holder -and $old.holder.pid -is [ValueType] -and "$($old.holder.created)" -match '^\d{1,20}\z' -and (Test-Creator $old.holder.pid $old.holder.created)) { $over = $false }`,
+  String.raw`  } catch { $over = $false } finally { if (-not $over) { $stream.Dispose() } }`,
+  String.raw`  if ($over) { return $stream }`,
+  String.raw`  return $null`,
+  String.raw`}`,
+  "# A resume sent to another conversation (Resolve-AccountCopy) takes the asked conversation's claim lock and color with it:",
+  "# the lock's bytes written to the copy's lock (CreateNew: never over one, a stale one taken over: Open-Stale-Claim) and the",
+  "# asked one's deleted; colors\\<asked>.json moved to colors\\<copy>.json. $global:ClaudeLaunchRedirect names the copy for the",
+  "# window that ran this script, which gives that claim back. A copy whose claim lock a live launch holds stops the move before",
+  "# anything is moved, the color included: the function answers why (a sentence ending in a period), and the caller stops the",
+  "# launch. Anything else it can't move is said, and the launch goes on; it answers nothing then.",
+  "function Move-Redirect($asked, $copy) {",
+  "  try {",
+  "    if (-not $env:LOCALAPPDATA) { return }",
+  "    $state = Join-Path $env:LOCALAPPDATA 'claude-self-tools'",
+  "    $from = Join-Path $state ('claims\\' + $asked + '.lock')",
+  "    $to = Join-Path $state ('claims\\' + $copy + '.lock')",
+  "    if (Test-Path -LiteralPath $from -PathType Leaf) {",
+  "      $bytes = [IO.File]::ReadAllBytes($from)",
+  "      $stream = $null",
+  "      try { $stream = [IO.File]::Open($to, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read) } catch {",
+  "        $openError = $_.Exception.Message",
+  "        $stream = Open-Stale-Claim $to",
+  "        if ($null -eq $stream) { return ('conversation ' + $copy + ', the newer account copy of ' + $asked + ', is claimed by another launch, or its claim cannot be taken (' + $openError + ').') }",
+  "      }",
+  "      try { $stream.SetLength(0); $stream.Write($bytes, 0, $bytes.Length); $stream.Flush() } finally { $stream.Dispose() }",
+  "      try { [IO.File]::Delete($from) } catch { Write-Host ('claude-launch: the claim on ' + $asked + ' could not be given back (' + $_.Exception.Message + ').') }",
+  "      $global:ClaudeLaunchRedirect = $copy",
+  "    }",
+  "    $fromColor = Join-Path $state ('colors\\' + $asked + '.json')",
+  "    if (Test-Path -LiteralPath $fromColor -PathType Leaf) {",
+  "      $toColor = Join-Path $state ('colors\\' + $copy + '.json')",
+  "      if ([IO.File]::Exists($toColor)) { [IO.File]::Replace($fromColor, $toColor, [NullString]::Value) } else { [IO.File]::Move($fromColor, $toColor) }",
+  "    }",
+  "  } catch { Write-Host ('claude-launch: the claim and the color of ' + $asked + ' did not move to ' + $copy + ' (' + $_.Exception.Message + ').') }",
+  "}",
+] as const
+
+/** The colors /color takes (Claude Code's own list, 2.1.319), and `default`, which resets the prompt bar: a launch's `color`, and self-color's. */
+export const COLORS = ['red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'] as const
+
+/** A prompt bar color /color takes. */
+export type LaunchColor = (typeof COLORS)[number]
+
+/**
+ * Where a launch leaves a session's prompt bar color, by the session's id (idPath), for self-color to read at that
+ * session's start and apply once: `{ "v": 1, "color": "<color>", "at": <ms> }`, written whole. Throws on an id that
+ * isn't a session id.
+ */
+export const colorPath = (state: string, id: string): string => idPath(state, 'color', id)
 
 /**
  * The launch environment (\u00a75.9, D55), applied by claude-launch.ps1 alone, right before claude: these
@@ -1592,21 +2549,22 @@ const GET_CREATED = ['function Get-Created($p) { if ($null -eq $p.CreationDate) 
 
 /**
  * The slot runner this session's claude.exe runs under, when its parent is one: `$up` is that parent
- * (from the walk), and it counts only when it is Windows PowerShell running `-File ...\claude-slot.ps1`.
+ * (from the walk), and it counts only when it is Windows PowerShell, or PowerShell 7 at its standard path
+ * (Test-SlotShell, SLOT_SHELL), running `-File ...\claude-slot.ps1`.
  * Sets `$slot` (pid, created, id = `<pid>-<created>`, path, sha256, and hashError when it couldn't be
  * hashed; created and id strings) and `$slotOk` (its script has the shipped hash). The hash is .NET's,
  * never Get-FileHash: in a Windows Terminal tab whose PSModulePath puts PowerShell 7's folders first,
  * Windows PowerShell 5.1 loads 7's Utility module, which has no Get-FileHash. A file over 64 KB isn't
  * read: it is no slot runner, and its hash error says so. `$slotSeen`: the parent runs claude-slot.ps1
- * some other way (pwsh.exe, -f, a path the match doesn't take), so it is no slot this code uses, and the
- * fallback says so.
+ * some other way (a pwsh.exe elsewhere than its standard path, -f, a path the match doesn't take), so it is
+ * no slot this code uses, and the fallback says so. Needs SLOT_SHELL.
  */
 const FIND_SLOT = [
   '$slot = $null',
   '$slotOk = $false',
   '$slotStale = $false',
   '$slotSeen = $false',
-  String.raw`if ($null -ne $session -and $null -ne $up -and $up.Name -eq "powershell.exe" -and "$($up.CommandLine)" -match "-File\s+(\x22?)(?<path>[A-Za-z]:\\[^\x22]*?\\claude-slot\.ps1)\1(\s|\z)") {`,
+  String.raw`if ($null -ne $session -and $null -ne $up -and (Test-SlotShell $up) -and "$($up.CommandLine)" -match "-File\s+(\x22?)(?<path>[A-Za-z]:\\[^\x22]*?\\claude-slot\.ps1)\1(\s|\z)") {`,
   '  $slotPath = $Matches["path"]',
   '  $slotHash = $null',
   '  $slotHashError = $null',
@@ -2132,11 +3090,11 @@ const GET_BEACON = [
 ]
 
 /**
- * Every slot runner on the machine: each powershell.exe whose command line runs `-File <absolute>\claude-slot.ps1`
- * (its path stays here, read to be hashed, one .NET SHA-256 per distinct path), with its id, the claude.exe
- * it runs now, and its beacon, read only for a runner found running, by its own pid and creation time, so
- * a closed tab's beacon is never read. `$slotsOut`. Needs `$table`, `$state`, Get-Created, Get-Parent,
- * Get-Sha256 and Get-Beacon.
+ * Every slot runner on the machine: each powershell.exe, or pwsh.exe at its standard path (Test-SlotShell), whose
+ * command line runs `-File <absolute>\claude-slot.ps1` (its path stays here, read to be hashed, one .NET SHA-256 per
+ * distinct path), with its id, the claude.exe it runs now, and its beacon, read only for a runner found running, by
+ * its own pid and creation time, so a closed tab's beacon is never read. `$slotsOut`. Needs `$table`, `$state`,
+ * Get-Created, Get-Parent, Get-Sha256, Get-Beacon and SLOT_SHELL.
  */
 const READ_SLOTS = [
   '$slotsOut = New-Object System.Collections.ArrayList',
@@ -2144,7 +3102,7 @@ const READ_SLOTS = [
   '$childOf = @{}',
   'foreach ($p in @($table.Values)) { if ($p.Name -eq "claude.exe") { $above = Get-Parent $p; if ($null -ne $above) { $childOf[[int]$above.ProcessId] = [long]$p.ProcessId } } }',
   'foreach ($p in @($table.Values)) {',
-  String.raw`  if ($p.Name -ne "powershell.exe" -or "$($p.CommandLine)" -notmatch "-File\s+(\x22?)(?<path>[A-Za-z]:\\[^\x22]*?\\claude-slot\.ps1)\1(\s|\z)") { continue }`,
+  String.raw`  if (-not (Test-SlotShell $p) -or "$($p.CommandLine)" -notmatch "-File\s+(\x22?)(?<path>[A-Za-z]:\\[^\x22]*?\\claude-slot\.ps1)\1(\s|\z)") { continue }`,
   '  $slotPath = $Matches["path"]',
   '  if (-not $hashes.ContainsKey($slotPath)) { $slotHash = $null; try { $slotHash = Get-Sha256 $slotPath } catch { $slotHash = $null }; $hashes[$slotPath] = $slotHash }',
   '  $runnerCreated = Get-Created $p',
@@ -2419,6 +3377,8 @@ export function probeScript(input: ProbeInput): string {
     '  }',
     '}',
     ...READ_SHELL_AGAIN,
+    ...PWSH_RULE,
+    ...SLOT_SHELL,
     ...FIND_SLOT,
     // Each process: its id, parent, creation time, name, class, whether it is a Claude Code command
     // (Get-Cli), and which asked-about ids its command line names after --resume, -r or --session-id.
@@ -3752,7 +4712,7 @@ export type Transport =
 
 /** Why a parent that runs claude-slot.ps1 some other way isn't used as a slot. */
 export const SLOT_NOT_RECOGNISED =
-  "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, powershell.exe -File with the script's absolute path), so it is no slot"
+  "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, or PowerShell 7 at its standard path, with -File and the script's absolute path), so it is no slot"
 
 /** Why a slot runner found under this session isn't used, as the leaving row and the toast say it. */
 export const SLOT_NOT_LIVE = "this pane's slot runner doesn't say it reads records at the shipped hash: it was left with Ctrl+C, or it runs an older copy (restart the pane)"
@@ -3817,7 +4777,7 @@ export function pickTransport(
 export const RC_CONNECTED = 'Disconnect Remote Control'
 export const RC_NOT_CONNECTED = 'Control this session from your phone or claude.ai/code'
 
-/** This session's Remote Control as a move reads it: connected or not, by the remote-control command's description (`unread` for anything else), and whether the setting for all sessions (`/config remoteControl`) turns it on. */
+/** This session's Remote Control as a move reads it: connected or not, by the remote-control command's description (`unread` for anything else), and whether the setting for all sessions (`/config remoteControl`, or `remoteControlAtStartup`) turns it on. */
 export type RemoteReading = { readonly state: 'connected' | 'not connected' | 'unread'; readonly forAll: boolean }
 
 /** This session's Remote Control, read; never throws: a list that can't be read is `unread`, or the setting off. */
@@ -3831,7 +4791,9 @@ export async function readRemoteControl($: EngineInterface): Promise<RemoteReadi
   }
   let forAll = false
   try {
-    const row = (await $.config.list()).find(r => r.key === 'remoteControl')
+    // `/config remoteControl` (read so on 2.1.352); the docs name the setting `remoteControlAtStartup`, read when that row is the one there.
+    const rows = await $.config.list()
+    const row = rows.find(r => r.key === 'remoteControl') ?? rows.find(r => r.key === 'remoteControlAtStartup')
     forAll = row !== undefined && String(row.value) === 'true'
   } catch {
     forAll = false
@@ -3876,10 +4838,8 @@ export function remoteAtMove(name: string, reading: RemoteReading): { readonly n
 // - `tab`: a tab in a named window of Windows Terminal (Start-Process of its full path with one quoted string),
 //   running the slot runner with -Resume or -Start, -Claim and -Launcher, by the one place and hash it is run from;
 // - `window`: a new window. With a name: as the tab, where Windows Terminal is new enough and the slot
-//   runner in place; else, or with `true`, Start-Process of PowerShell 7 by its standard path when it is
-//   there and its Group Policy execution policy runs an unsigned script file, else of Windows PowerShell by
-//   its known path when its own does (else refused `policy`, before anything is written or claimed, and
-//   only where a window would open), with -File and the window's own script, written
+//   runner in place; else, or with `true`, Start-Process of the host the launch shell order takes (below):
+//   a PowerShell, with -File and the window's own script, written
 //   whole for this launch alone at windowScriptPath (the uuid of its claim); that script sets its launch's
 //   start signal (windowSignalName), then deletes its file, as it starts, waits for the caller's process
 //   when asked, then RECHECKs (and the left record's stat), checks
@@ -3891,6 +4851,28 @@ export function remoteAtMove(name: string, reading: RemoteReading): { readonly n
 //   runs; the wrapper's copy beside it at its own hash's name (wrapperScriptPath), never refused on;
 // - `auto`: this pane's slot when its runner is verified and takes the folder, else the window, decided
 //   in the script (self-restart's choice).
+// The launch shell order (SHELLS: pwsh7, powershell, cmd by default; launch-shells.json at launchShellsPath, which
+// self-switch's launch_shell writes) is read in the launch's own run, never by its caller, and walked before anything is
+// written or claimed. A PowerShell hosts while its own Group Policy execution policy runs an unsigned script file (a
+// policy of AllSigned or Restricted would end the window on its error before the script's first line). A tab, a named
+// window's tab and a slot's record run the slot runner, which is PowerShell: with no PowerShell of the order usable, a
+// tab and a named window are refused `policy`, and a slot's record (or 'auto''s slot, which then goes to its window) is
+// when the order names no PowerShell at all. cmd.exe hosts a plain window (a named window's plain fallback, 'auto''s
+// window) alone: for a start or a resume of another process (no waitForExit), at its place in the order; for a move that
+// replaces its caller (a restart, a switch: waitForExit), only when no PowerShell of the order is usable. Its window is
+// `cmd.exe /d /v:off /s /k` of a batch file this launch writes at windowCmdPath (cmdWindowParts, from checked literals
+// and claude.exe's path as FIND_CLAUDE finds it; a launch whose folder, state folder or claude path holds `%` never
+// takes cmd), whose first act is a start marker (windowBeganPath) the watch takes for the start signal; it sets the
+// console's code page to UTF-8, clears LAUNCH_ENV_CLEAR and LAUNCH_ENV_DROP and sets LAUNCH_ENV_SET (and ACCOUNT_SKIP_VAR
+// when this run's ACCOUNT_CHECK says the account prompt would show), waits for the caller's process by tasklist when
+// asked, checks the claim and the folder, and runs claude.exe with --resume or --session-id, --name and
+// --remote-control as asked. What a cmd host can't do: the claude wrapper (a later restart or switch of that session
+// opens a new window); a reusable slot (the window stays at a cmd prompt once claude ends, by /k); the last look
+// (RECHECK and the left record need .NET: it rests on this launch's look a moment before, and the claim); a first prompt
+// (cmd reads % ^ & ! in it: a launch with one never takes cmd, and falls to the next shell of the order that can host it); its own place (the plain window's
+// `rect` and `maximized` are PowerShell's). A launch under cmd answers a `host cmd <why>` line (HOST_SAID). With nothing
+// in the order able to host the place, the launch is refused `policy`, naming each shell passed over and why, before
+// anything is written or claimed, and only where a window would open.
 // Remote Control (`remoteControl`) goes to every place, always under a name (a session name): the window
 // hands claude-launch.ps1 -RemoteControl <name>; a slot's record carries `rc`, and a tab's line -RemoteControl
 // <name>, which the slot runner hands claude-launch.ps1; the claude wrapper's ticket carries `rc`, which the
@@ -3961,6 +4943,12 @@ export const PLACE_SAID = /^place (placed|unplaced|unconfirmed)(?: (.{1,300}?))?
 
 /** What a tab's launch said of its window's place (PLACE_SAID). */
 export type PlaceSaid = { readonly said: 'placed' | 'unplaced' | 'unconfirmed'; readonly why?: string }
+
+/** The line a window's launch adds when cmd hosts the window (the launch shell order's), and why, for a caller to relay. */
+export const HOST_SAID = /^host (cmd) (.{1,1000}?)\s*$/m
+
+/** What a window's launch said of its host when it isn't PowerShell (HOST_SAID). */
+export type HostSaid = { readonly shell: 'cmd'; readonly why: string }
 
 /**
  * Where a launch goes, in the order a caller tries them (the coordinating note, \u00a72):
@@ -4062,11 +5050,13 @@ function checkInputCheck(value: unknown): void {
 export type LaunchInput = {
   /** Windows PowerShell by its known path: powershellPath(SystemRoot). */
   readonly powershell: string
-  /** Resume a conversation (`--resume <id>`), or start a new one (`--session-id <id> --name <name>`). */
+  /** Resume a conversation (`--resume <id>`), or start a new one (`--session-id <id>`). */
   readonly kind: 'resume' | 'start'
   readonly id: string
-  /** A start's name: AREA_NAME. */
+  /** The session's name (AREA_NAME), `--name <name>`: a start's, required; a resume's, optional (without it, the conversation keeps its own title). */
   readonly name?: string
+  /** A prompt bar color (COLORS): the launch leaves it at colorPath, by the id, for self-color to set at the session's start. */
+  readonly color?: LaunchColor
   /** The conversation's own folder: an absolute folder without quotes, control characters or `;`. */
   readonly folder: string
   /** The claimant the claim lock names: `launch:<uuid>` (a window, a pane), or `slot:<id>` (that slot). */
@@ -4104,10 +5094,8 @@ export type LaunchInput = {
    */
   readonly noPlainFallback?: boolean
   /**
-   * Remote Control at launch, under a name from its first connect: a session name (AREA_NAME), or `true` for a
-   * start's own `name`. A resume names it: `true` throws, as a resume has no name of its own to fall back on,
-   * and never gets one beside --resume (claude --help, 2.1.336, gives -n/--name and -r/--resume each alone, and
-   * nothing says the two may go together). At every place: the window passes claude-launch.ps1 -RemoteControl
+   * Remote Control at launch, under a name from its first connect: a session name (AREA_NAME), or `true` for the
+   * launch's own `name` (`true` without one throws). At every place: the window passes claude-launch.ps1 -RemoteControl
    * <name>; a slot's record carries `rc` and a tab's line -RemoteControl <name>, for the slot runner to pass on;
    * the claude wrapper's ticket carries `rc`, which a wrapper of pane file version PANE_VERSION passes as
    * --remote-control <name> (the launch refuses `pane` for an older one).
@@ -4117,8 +5105,9 @@ export type LaunchInput = {
    * A first prompt (claude-launch.ps1 -PromptFile): the path of a UTF-8 file whose text claude gets once, as
    * its first prompt. A path of launchFolderFault's shape (absolute, no quote, control character or `;`): it
    * travels as a path, never the text. The launch reads it before the claim, by claude-launch.ps1's own checks
-   * (PROMPT_CHECK), and refuses (`prompt`), saying why, what the window would refuse. Only with a plain
-   * window, placed or not: the claude wrapper's ticket, a slot's record and a tab's line carry none.
+   * (PROMPT_CHECK), and refuses (`prompt`), saying why, what the window would refuse, and a window the launch shell
+   * order gives to cmd (cmd would read % ^ & ! in the prompt). Only with a plain window, placed or not: the claude
+   * wrapper's ticket, a slot's record and a tab's line carry none.
    */
   readonly promptFile?: string
   /**
@@ -4160,24 +5149,24 @@ export const paneAfter = (legs: readonly LaunchWhere[], n: number): boolean => l
 /**
  * The place a caller tries next, by its index in `legs`, once the `n`th was refused with `code`; undefined:
  * none, the refusal stands. For want of Windows Terminal or the slot runner (`wt`, `slotscript`), or a launch
- * that couldn't be built (`build`): the next place. For a Group Policy execution policy that runs no unsigned
- * script file under Windows PowerShell (`policy`): the next place that is this tab's ticket, alone. The claude
- * wrapper there runs claude.exe itself (`& $exe --resume`) inside the PowerShell already running, never a
- * script file. Every other place runs one by its path under Windows PowerShell, which the same policy stops:
- * a window, plain or named (its own script by -File); a tab (wt runs `powershell.exe -File claude-slot.ps1`);
- * a slot's record (its runner runs `& $launcherPath`, claude-launch.ps1); and 'auto' (this pane's slot or a
- * window). Any other refusal stands.
+ * that couldn't be built (`build`): the next place. For nothing in the launch shell order able to host the place
+ * (`policy`: no PowerShell in it usable here, a Group Policy execution policy of AllSigned or Restricted stopping
+ * the script file each would run, and cmd not able to host that place): the next place that is this tab's ticket, a
+ * plain window or 'auto'. The claude wrapper of the ticket runs claude.exe itself (`& $exe --resume`) inside the
+ * PowerShell already running, never a script file; a plain window, and 'auto''s window, may run under cmd where the
+ * order names it (the launcher's comment says when). A tab, a named window and a slot's record run the slot runner,
+ * which is PowerShell, so the same order stops them too: passed over. Any other refusal stands.
  */
 export function placeAfter(legs: readonly LaunchWhere[], n: number, code: string | undefined): number | undefined {
   if (code === 'wt' || code === 'slotscript' || code === 'build') return n + 1 < legs.length ? n + 1 : undefined
   if (code !== 'policy') return undefined
-  const next = legs.findIndex((leg, at) => at > n && typeof leg === 'object' && 'pane' in leg)
+  const next = legs.findIndex((leg, at) => at > n && (leg === 'auto' || 'pane' in leg || isPlainWindow(leg)))
   return next === -1 ? undefined : next
 }
 
 /** A launch's answer, read from the launch script's output. */
 export type LaunchAnswer =
-  | { readonly launched: { readonly transport: 'pane' | 'slot' | 'window' | 'tab'; readonly label: string; readonly pid?: number }; readonly claim?: string; readonly fallback?: string; readonly place?: PlaceSaid }
+  | { readonly launched: { readonly transport: 'pane' | 'slot' | 'window' | 'tab'; readonly label: string; readonly pid?: number }; readonly claim?: string; readonly fallback?: string; readonly place?: PlaceSaid; readonly host?: HostSaid }
   | { readonly refused: { readonly code: string; readonly why: string }; readonly claim?: string }
   | { readonly error: string; readonly claim?: string }
 
@@ -4191,11 +5180,13 @@ export function parseLaunch(stdout: string): LaunchAnswer {
   if (launched === null) return { error: 'the launch script printed no answer', ...withClaim }
   const fallback = FALLBACK.exec(stdout)?.[1]
   const place = PLACE_SAID.exec(stdout)
+  const host = HOST_SAID.exec(stdout)
   return {
     launched: { transport: launched[1] as 'pane' | 'slot' | 'window' | 'tab', label: launched[2] as string, ...(launched[3] === undefined ? {} : { pid: Number(launched[3]) }) },
     ...withClaim,
     ...(fallback === undefined ? {} : { fallback: oneLine(fallback, 1000) }),
     ...(place === null ? {} : { place: { said: place[1] as PlaceSaid['said'], ...(place[2] === undefined ? {} : { why: oneLine(place[2], 300) }) } }),
+    ...(host === null ? {} : { host: { shell: 'cmd' as const, why: oneLine(host[2] as string, 1000) } }),
   }
 }
 
@@ -4446,17 +5437,6 @@ export const PROMPT_CHECK = [
   '}',
 ]
 
-/**
- * Whether a launch's window can run in PowerShell 7: `$pwshOk`, with its path in `$pwsh`. Its standard path under the
- * Program Files folder as Windows names it (never the ProgramFiles variable, which a process can set to anything), of
- * PWSH_PATH's shape, there, and a program of version 7 or later.
- */
-const PWSH_RULE = [
-  String.raw`try { $pwsh = [Environment]::GetFolderPath('ProgramFiles').TrimEnd([char]92) + '\PowerShell\7\pwsh.exe' } catch { $pwsh = $null }`,
-  `$pwshOk = $null -ne $pwsh -and $pwsh -cmatch '${PWSH_PATH.source.replace(/\$$/, '\\z')}' -and (Test-Path -LiteralPath $pwsh -PathType Leaf)`,
-  'if ($pwshOk) { try { $pwshOk = [Diagnostics.FileVersionInfo]::GetVersionInfo($pwsh).FileMajorPart -ge 7 } catch { $pwshOk = $false } }',
-]
-
 /** claude-launch.ps1's exit code for a first prompt it refused (PROMPT_CHECK, or its path's shape), with `$ClaudeLaunchPromptRefused` saying why in the same process: never the last look's 2. */
 export const PROMPT_REFUSED_EXIT = 4
 
@@ -4554,7 +5534,7 @@ export const wtFolder = (folder: string): string => (folder.length > 3 ? folder.
 export type TabRun =
   | { readonly idle: true }
   | { readonly start: string; readonly name: string; readonly claim: string; readonly configDirs?: readonly string[]; readonly place?: PixelRect; readonly prompt?: true; readonly remoteControl?: string }
-  | { readonly resume: string; readonly claim: string; readonly waitFor?: ProcessRef; readonly configDirs?: readonly string[]; readonly left?: LeftStat; readonly place?: PixelRect; readonly prompt?: true; readonly remoteControl?: string }
+  | { readonly resume: string; readonly name?: string; readonly claim: string; readonly waitFor?: ProcessRef; readonly configDirs?: readonly string[]; readonly left?: LeftStat; readonly place?: PixelRect; readonly prompt?: true; readonly remoteControl?: string }
 
 /**
  * A rect as the slot runner's -Place takes it: `r<x>,<y>,<width>,<height>`, checked by isRect first. The leading `r`
@@ -4570,14 +5550,30 @@ export function placeArgument(rect: PixelRect): string {
  * The one string wt.exe is given for a tab (Start-Process's -ArgumentList, which joins an array with
  * spaces and quotes nothing): the window by name, its place when it isn't there yet (`-M`, maximized, then
  * `--pos` and `--size`: wt ignores all three for a window that is there already, #5's table), `nt` with the
- * title and the folder, `--`, then Windows PowerShell by its known path running the slot script from its one
- * place, and what the tab is opened to do, each value pattern-checked, with the launcher it runs by this
- * release's pin. Nothing else: no prompt, no assignment, no permission flag. `-M` is `--maximized`, "Launches
- * the terminal maximized" (https://learn.microsoft.com/en-us/windows/terminal/command-line-arguments); with
- * `--pos`, maximized on the monitor that holds that point (measured in #5 on Windows Terminal 1.24, two monitors).
+ * title and the folder, `--`, then the tab's PowerShell (`powershell`: PowerShell 7 at its standard path, PWSH_PATH,
+ * or Windows PowerShell by its known path; any other refused) running the slot script from its one place, and what
+ * the tab is opened to do, each value pattern-checked, with the launcher it runs by this release's pin. Nothing else:
+ * no prompt, no assignment, no permission flag. `-M` is `--maximized`, "Launches the terminal maximized"
+ * (https://learn.microsoft.com/en-us/windows/terminal/command-line-arguments); with `--pos`, maximized on the monitor
+ * that holds that point (measured in #5 on Windows Terminal 1.24, two monitors). The line is wtTabParts' head, the
+ * PowerShell as one wt argument (wtArgument), and its tail: a launch script builds it the same way (wtTabLines), from
+ * the PowerShell its interpreter rule chose.
  */
-export function wtTabLine(input: { readonly powershell: string; readonly stateDir: string; readonly window: string; readonly title: string; readonly pos?: readonly [number, number]; readonly size?: readonly [number, number]; readonly maximized?: true; readonly folder: string; readonly run: TabRun }): string {
-  if (!POWERSHELL_PATH.test(input.powershell)) throw new Error(`not Windows PowerShell by its known path: ${JSON.stringify(input.powershell)}`)
+export function wtTabLine(input: WtTabInput & { readonly powershell: string }): string {
+  if (!POWERSHELL_PATH.test(input.powershell) && !PWSH_PATH.test(input.powershell)) throw new Error(`not PowerShell 7 at its standard path, or Windows PowerShell by its known path: ${JSON.stringify(input.powershell)}`)
+  const parts = wtTabParts(input)
+  return `${parts.head} ${wtArgument(input.powershell)} ${parts.tail}`
+}
+
+/** What a tab's line is built from, but its PowerShell (wtTabLine). */
+export type WtTabInput = { readonly stateDir: string; readonly window: string; readonly title: string; readonly pos?: readonly [number, number]; readonly size?: readonly [number, number]; readonly maximized?: true; readonly folder: string; readonly run: TabRun }
+
+/**
+ * A tab's line (wtTabLine) on either side of its PowerShell: `head`, the window, its place, `nt`, the title, the
+ * folder and `--`; `tail`, the slot script and what the tab is opened to do. Each element checked and quoted as
+ * wtArgument does; throws on anything that isn't what it must be.
+ */
+export function wtTabParts(input: WtTabInput): { readonly head: string; readonly tail: string } {
   if (!isWindowName(input.window)) throw new Error(`not a window Windows Terminal takes by name: ${JSON.stringify(input.window)}`)
   if (!TAB_LABEL.test(input.title)) throw new Error(`not a tab's label: ${JSON.stringify(input.title)}`)
   for (const [what, path] of [['the folder', input.folder], ['the state folder', input.stateDir]] as const) {
@@ -4614,14 +5610,15 @@ export function wtTabLine(input: { readonly powershell: string; readonly stateDi
     doing = ['-Start', run.start, '-Name', run.name, ...named, ...claim(run.claim), '-Launcher', LAUNCH_SCRIPT_SHA256, ...extra(run)]
   } else {
     if (!SESSION_ID.test(run.resume)) throw new Error('a tab resumes a session id')
+    if (run.name !== undefined && !AREA_NAME.test(run.name)) throw new Error("a resume's name is a session name")
     const waits = run.waitFor === undefined ? [] : ['-WaitFor', `${run.waitFor.pid}-${run.waitFor.created}`]
     const left = run.left === undefined ? [] : 'size' in run.left ? ['-LeftSize', String(run.left.size), '-LeftMtime', String(run.left.mtime)] : ['-LeftExitAt', String(run.left.exitAt)]
-    doing = ['-Resume', run.resume, ...waits, ...named, ...left, ...claim(run.claim), '-Launcher', LAUNCH_SCRIPT_SHA256, ...extra(run)]
+    doing = ['-Resume', run.resume, ...(run.name === undefined ? [] : ['-Name', run.name]), ...waits, ...named, ...left, ...claim(run.claim), '-Launcher', LAUNCH_SCRIPT_SHA256, ...extra(run)]
   }
   if (input.maximized !== undefined && input.maximized !== true) throw new Error(`maximized is true or left out: ${JSON.stringify(input.maximized)}`)
   // A window placed by its first tab takes wt's place of no other kind: one place, set one way.
   if (!('idle' in run) && run.place !== undefined && (input.pos !== undefined || input.size !== undefined || input.maximized !== undefined)) throw new Error("a tab that places its own window (-Place) takes no pos, size or maximized for wt")
-  return [
+  const head = [
     '-w',
     input.window,
     ...(input.maximized === true ? ['-M'] : []),
@@ -4634,7 +5631,8 @@ export function wtTabLine(input: { readonly powershell: string; readonly stateDi
     '-d',
     wtFolder(input.folder),
     '--',
-    input.powershell,
+  ]
+  const tail = [
     '-NoExit',
     '-NoProfile',
     '-ExecutionPolicy',
@@ -4643,9 +5641,19 @@ export function wtTabLine(input: { readonly powershell: string; readonly stateDi
     slotScriptPath(input.stateDir),
     ...doing,
   ]
-    .map(wtArgument)
-    .join(' ')
+  return { head: head.map(wtArgument).join(' '), tail: tail.map(wtArgument).join(' ') }
 }
+
+/**
+ * A tab's line in a launch script (`$wtLine`): wtTabParts' head, the PowerShell the interpreter rule chose
+ * (`$windowShell`: Windows PowerShell by its known path, checked here, or PWSH_RULE's path, checked there) as one wt
+ * argument, quoted as wtArgument quotes it (neither path can hold a quote, a semicolon or a percent sign, and each ends
+ * in .exe), and the tail. wtTabLine with that PowerShell, built where the choice is made.
+ */
+export const wtTabLines = (parts: { readonly head: string; readonly tail: string }): string[] => [
+  String.raw`$wtShell = $(if ($windowShell -match '\s') { [char]34 + $windowShell + [char]34 } else { $windowShell })`,
+  `$wtLine = ${literal(parts.head)} + ' ' + $wtShell + ' ' + ${literal(parts.tail)}`,
+]
 
 /** A launch's input, checked; throws on anything that isn't what it must be, so nothing else is spliced in. */
 function checkLaunch(input: LaunchInput) {
@@ -4682,21 +5690,22 @@ function checkLaunch(input: LaunchInput) {
     if (typeof where === 'object' && waitFor !== undefined && ('tab' in where || ('window' in where && !isPlainWindow(where)))) throw new Error('a start in a tab waits for nothing: only a resume in one does')
     if (input.left !== undefined) throw new Error('a left record is a resumed conversation\'s')
   } else if (input.kind === 'resume') {
-    // Never --name beside --resume: claude --help (2.1.336) gives -n/--name and -r/--resume each alone, and nothing
-    // says the two may go together. A resume's name goes to Remote Control alone (`remoteControl`).
-    if (input.name !== undefined) throw new Error('a resume takes no name')
+    // A resume's name goes beside --resume (--name), measured on 2.1.352: the prompt box and the terminal title take it
+    // over the title the conversation carries. Optional: without one, the conversation keeps its own.
+    if (input.name !== undefined && (typeof input.name !== 'string' || !AREA_NAME.test(input.name))) throw new Error(`a resume's name is not a session name: ${JSON.stringify(input.name)}`)
     if (checks.fresh === true) throw new Error('a resume is not of a new id')
   } else throw new Error(`not a launch's kind: ${JSON.stringify(input.kind)}`)
-  // Remote Control's name from the first connect, at every place: a session name, or a start's own for `true`. A
-  // resume has no name of its own to fall back on, so it names one.
+  // Remote Control's name from the first connect, at every place: a session name, or the launch's own `name` for `true`.
   const remoteControl = input.remoteControl
   if (remoteControl !== undefined && remoteControl !== true && (typeof remoteControl !== 'string' || !AREA_NAME.test(remoteControl))) throw new Error(`Remote Control at launch is true or a session name: ${JSON.stringify(remoteControl)}`)
-  if (remoteControl === true && input.kind !== 'start') throw new Error("a resume's Remote Control names the session: `remoteControl` takes its name, as a resume has no name of its own (and gets no --name beside --resume)")
+  if (remoteControl === true && input.name === undefined) throw new Error('Remote Control at launch is `true` only with the launch\'s own `name`, which it comes up under: give the name, or Remote Control\'s own')
   const rcName = remoteControl === undefined ? undefined : remoteControl === true ? (input.name as string) : remoteControl
+  // A prompt bar color for self-color to set at the session's start: one /color takes.
+  if (input.color !== undefined && !(COLORS as readonly string[]).includes(input.color)) throw new Error(`a launch's color is one /color takes (${COLORS.join(', ')}): ${JSON.stringify(input.color)}`)
   let label: string | undefined
   let ticket: string | undefined
-  /** The string wt.exe is given, for a tab or a named window. */
-  let wtLine: string | undefined
+  /** The string wt.exe is given, for a tab or a named window, on either side of its PowerShell (wtTabParts). */
+  let wtParts: { readonly head: string; readonly tail: string } | undefined
   /** The tab's stamp, for a tab or a named window. */
   let stamp: { readonly window: string; readonly tab: string } | undefined
   // #91: a tab's own window's place (a grid window's rect) and its first prompt ride on its line; and Remote Control's name.
@@ -4704,11 +5713,11 @@ function checkLaunch(input: LaunchInput) {
   const tabRun = (place?: PixelRect): TabRun =>
     input.kind === 'start'
       ? { start: id, name: input.name as string, claim: input.claim, configDirs, ...tabExtra(place) }
-      : { resume: id, claim: input.claim, ...(waitFor === undefined ? {} : { waitFor }), configDirs, ...(input.left === undefined ? {} : { left: input.left }), ...tabExtra(place) }
-  const tabOf = (tab: WtTab): string => {
+      : { resume: id, ...(input.name === undefined ? {} : { name: input.name }), claim: input.claim, ...(waitFor === undefined ? {} : { waitFor }), configDirs, ...(input.left === undefined ? {} : { left: input.left }), ...tabExtra(place) }
+  const tabOf = (tab: WtTab): { readonly head: string; readonly tail: string } => {
     if (!LAUNCH_CLAIM.test(input.claim)) throw new Error("a tab's or a named window's slot runner takes only a launch's own claim, launch:<uuid>")
     if (tab.rect !== undefined && !isRect(tab.rect)) throw new Error(`a tab's window's rect is not four whole numbers [x, y, width, height] in RECT_LIMITS: ${JSON.stringify(tab.rect)}`)
-    return wtTabLine({ powershell: input.powershell, stateDir: state, window: tab.window, title: tab.title, ...(tab.pos === undefined ? {} : { pos: tab.pos }), ...(tab.size === undefined ? {} : { size: tab.size }), ...(tab.maximized === undefined ? {} : { maximized: tab.maximized }), folder, run: tabRun(tab.rect) })
+    return wtTabParts({ stateDir: state, window: tab.window, title: tab.title, ...(tab.pos === undefined ? {} : { pos: tab.pos }), ...(tab.size === undefined ? {} : { size: tab.size }), ...(tab.maximized === undefined ? {} : { maximized: tab.maximized }), folder, run: tabRun(tab.rect) })
   }
   /** The plain window's place, checked again here (readPlacement checked it): only checked numbers reach its script. */
   let place: PlainPlace | undefined
@@ -4716,7 +5725,7 @@ function checkLaunch(input: LaunchInput) {
     if (waitFor === undefined) throw new Error("'auto' is for a launch that replaces its caller (waitForExit)")
     if (!input.claim.startsWith('launch:')) throw new Error("'auto' names a launch's claim; the slot's is its own")
   } else if ('tab' in where) {
-    wtLine = tabOf(where.tab)
+    wtParts = tabOf(where.tab)
     stamp = { window: where.tab.window, tab: where.tab.title }
     label = where.tab.window
   } else if ('pane' in where) {
@@ -4725,8 +5734,9 @@ function checkLaunch(input: LaunchInput) {
     if (typeof input.now !== 'number') throw new Error("the pane's ticket needs the time")
     // The ticket names every config folder this launch reads, and the left record's stat when there is
     // one: the wrapper's last look (pane file version 3 and later) reads them all, and checks the transcript.
-    // And Remote Control's name, which the wrapper of pane file version PANE_VERSION passes beside --resume.
-    ticket = paneTicket({ token: where.pane.token, resume: id, by: input.claim, dir: folder, at: input.now, configDirs, ...(input.left === undefined ? {} : { left: input.left }), ...(rcName === undefined ? {} : { rc: rcName }) })
+    // And Remote Control's name, which the wrapper of pane file version PANE_VERSION passes beside --resume; and the
+    // session's name, which the current wrapper passes as --name (an older one resumes without it).
+    ticket = paneTicket({ token: where.pane.token, resume: id, by: input.claim, dir: folder, at: input.now, configDirs, ...(input.left === undefined ? {} : { left: input.left }), ...(rcName === undefined ? {} : { rc: rcName }), ...(input.name === undefined ? {} : { name: input.name }) })
     label = where.pane.token
   } else if ('slot' in where) {
     idPath(state, 'slotRecord', where.slot)
@@ -4738,7 +5748,7 @@ function checkLaunch(input: LaunchInput) {
       const named = where.window
       // A named window's rect is not built: a tab in it places it ({ tab: { window, title, rect } }, #91).
       if ('rect' in named) throw new Error('a named window takes no rect (not built): a tab in it takes one, { tab: { window, title, rect } }')
-      wtLine = tabOf({ window: named.name, title: input.name ?? `resume-${id.slice(0, 8)}`, ...(named.pos === undefined ? {} : { pos: named.pos }), ...(named.size === undefined ? {} : { size: named.size }), ...(named.maximized === undefined ? {} : { maximized: named.maximized }) })
+      wtParts = tabOf({ window: named.name, title: input.name ?? `resume-${id.slice(0, 8)}`, ...(named.pos === undefined ? {} : { pos: named.pos }), ...(named.size === undefined ? {} : { size: named.size }), ...(named.maximized === undefined ? {} : { maximized: named.maximized }) })
       stamp = { window: named.name, tab: input.name ?? `resume-${id.slice(0, 8)}` }
       label = named.name
     } else if (where.window !== true) place = checkPlainPlace(where.window)
@@ -4763,7 +5773,7 @@ function checkLaunch(input: LaunchInput) {
   }
   /** A tab's own window's place (#91): the first tab of a new window sets it, and the launch waits for its word. */
   const tabPlace = typeof where === 'object' && 'tab' in where ? where.tab.rect : undefined
-  return { id, folder, state, configDirs, tool, checks, where, waitFor, label, ticket, wtLine, stamp, maxSessions, heavyRoot, deadline: input.deadline, remoteControl: rcName, promptFile, place, prompt, tabPlace }
+  return { id, folder, state, configDirs, tool, checks, where, waitFor, label, ticket, wtParts, stamp, maxSessions, heavyRoot, deadline: input.deadline, remoteControl: rcName, promptFile, place, prompt, tabPlace, color: input.color }
 }
 
 /** A plain window's place, checked: a rect within RECT_LIMITS, maximized true, at least one, nothing else. Throws otherwise. */
@@ -4850,9 +5860,10 @@ export const INPUT_LINES: readonly string[] = [
 ]
 
 /**
- * An idle slot elsewhere, in the launch script's own run: the runner by its id is running with that start,
- * runs `-File ...\claude-slot.ps1` of the shipped hash, has no claude.exe under it, and its beacon has said
- * idle for at least 10 s. Sets `$slot`. Needs `$table`, Get-Created, Get-Sha256, Get-Beacon, Refuse.
+ * An idle slot elsewhere, in the launch script's own run: the runner by its id is running with that start, in
+ * Windows PowerShell or PowerShell 7 at its standard path (Test-SlotShell), runs `-File ...\claude-slot.ps1` of the
+ * shipped hash, has no claude.exe under it, and its beacon has said idle for at least 10 s. Sets `$slot`. Needs
+ * `$table`, Get-Created, Get-Sha256, Get-Beacon, SLOT_SHELL, Refuse.
  */
 function slotIdleLines(state: string, slot: string): string[] {
   const dash = slot.indexOf('-')
@@ -4860,7 +5871,7 @@ function slotIdleLines(state: string, slot: string): string[] {
   const created = slot.slice(dash + 1)
   return [
     `$runner = $table[[int]${pid}]`,
-    `if ($null -eq $runner -or $runner.Name -ne 'powershell.exe' -or (Get-Created $runner) -cne '${created}') { Refuse 'slot' 'that slot runner is no longer running' }`,
+    `if ($null -eq $runner -or -not (Test-SlotShell $runner) -or (Get-Created $runner) -cne '${created}') { Refuse 'slot' 'that slot runner is no longer running' }`,
     String.raw`if ("$($runner.CommandLine)" -notmatch "-File\s+(\x22?)(?<path>[A-Za-z]:\\[^\x22]*?\\claude-slot\.ps1)\1(\s|\z)") { Refuse 'slot' 'that process runs no slot runner' }`,
     `if ((Get-Sha256 $Matches["path"]) -cne '${SLOT_SCRIPT_SHA256}') { Refuse 'slot' 'that slot runner has another SHA-256 than the one shipped' }`,
     `foreach ($p in @($table.Values)) { if ($p.Name -eq 'claude.exe' -and [long]$p.ParentProcessId -eq ${pid}) { Refuse 'slot' 'that slot runs a Claude Code already' } }`,
@@ -5170,8 +6181,8 @@ export function windowPlaceLines(place: PlainPlace): string[] {
 }
 
 /**
- * The new window's script, run by PowerShell 7 or Windows PowerShell 5.1 (the window's interpreter
- * rule: PWSH_PATH when it is there) from its own file (`file`, windowScriptPath) after the launch script
+ * The new window's script, run by PowerShell 7 or Windows PowerShell 5.1 (the PowerShell the launch shell
+ * order takes: WINDOW_SHELL_RULE) from its own file (`file`, windowScriptPath) after the launch script
  * has placed it: it sets its launch's start signal first (`signal`, windowSignalName), then deletes that
  * file, then waits
  * for the caller's process when asked; then, right before claude, reads the registry and the process
@@ -5185,7 +6196,9 @@ export function windowPlaceLines(place: PlainPlace): string[] {
  * given back, said, and the window waits; once it resumed anything, the closing lines name the last
  * conversation. A run that
  * throws (a claude.exe an update holds, say) is caught and said, with the
- * way to resume by hand, never a window that closes on it. Values only as single-quoted literals or
+ * way to resume by hand, never a window that closes on it. A clean end hands the window to the slot runner
+ * (-Idle, from its pinned place and hash, as a child of this window's PowerShell), so it stays as an idle slot a
+ * later launch may use. Values only as single-quoted literals or
  * checked numbers. With a `place`, the window places itself (windowPlaceLines) right after its module path, before
  * anything waits; without one, not a line of it is there.
  */
@@ -5210,7 +6223,7 @@ function windowScript(v: { id: string; kind: 'resume' | 'start'; name?: string; 
   // path, never its text; claude-launch.ps1 checks both again, reads the file, and gives claude its text once.
   // The by-hand lines name neither: they are a way back into the conversation, and a prompt goes once, by the launch.
   const asked = `${v.remoteControl === undefined ? '' : ' -RemoteControl $rcName'}${v.promptFile === undefined ? '' : ' -PromptFile $promptFile'}`
-  const runs = resume ? `& $launchPath -Resume $id -Dir $folder -ConfigDir $configDirs${leftArgs} -Wrapper -Hosted${asked}` : `& $launchPath -Start $id -Name $name -Dir $folder -ConfigDir $configDirs -Wrapper -Hosted${asked}`
+  const runs = resume ? `& $launchPath -Resume $id${v.name === undefined ? '' : ' -Name $name'} -Dir $folder -ConfigDir $configDirs${leftArgs} -Wrapper -Hosted${asked}` : `& $launchPath -Start $id -Name $name -Dir $folder -ConfigDir $configDirs -Wrapper -Hosted${asked}`
   return [
     // The window began: its launch's start signal, set first, before anything that could fail or wait. The
     // event exists only while that launch watches for it: a window run by hand, or one that reaches this line
@@ -5232,7 +6245,7 @@ function windowScript(v: { id: string; kind: 'resume' | 'start'; name?: string; 
     '$env:CLAUDE_SELF_TOOLS_WT_WINDOW = $null',
     '$env:CLAUDE_SELF_TOOLS_WT_TAB = $null',
     `$id = '${v.id}'`,
-    ...(resume ? [] : [`$name = '${v.name}'`]),
+    ...(v.name === undefined ? [] : [`$name = '${v.name}'`]),
     `$by = '${v.by}'`,
     `$folder = ${literal(v.folder)}`,
     `$configDirs = @(${v.configDirs.map(literal).join(', ')})`,
@@ -5315,11 +6328,17 @@ function windowScript(v: { id: string; kind: 'resume' | 'start'; name?: string; 
     // resumed last, and a ticket it didn't use. Emptied first, so nothing older is read.
     '$global:ClaudeLaunchLast = $null',
     '$global:ClaudeLaunchUnused = $null',
+    // A resume the launcher sent to the conversation's newest account copy took this window's claim with it: the copy's
+    // claim is the one this window gives back, not the asked conversation's.
+    '$global:ClaudeLaunchRedirect = $null',
+    String.raw`function Use-Redirect { $copy = $global:ClaudeLaunchRedirect; if ($copy -is [string] -and $copy -cmatch "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z") { $script:claimPath = Join-Path $stateDir ("claims\" + $copy + ".lock") } }`,
     ...(v.promptFile === undefined ? [] : ['$global:ClaudeLaunchPromptRefused = $null']),
     'try {',
     `  ${runs}`,
     '  $code = $LASTEXITCODE',
+    '  Use-Redirect',
     '} catch {',
+    '  Use-Redirect',
     `  Write-Refused ("claude-launch.ps1 stopped on an error: " + $_.Exception.Message)`,
     `  Write-Host ("claude-launch.ps1 stopped on an error, so the session may not have ${resume ? 'resumed' : 'started'} here: " + $_.Exception.Message)`,
     `  Write-Host ("Once it is safe, ${resume ? 'resume' : 'start'} it yourself: " + ${byHand})`,
@@ -5379,6 +6398,17 @@ function windowScript(v: { id: string; kind: 'resume' | 'start'; name?: string; 
     // The launcher refused (its exit 2: nothing ran), or what ran has ended: this launch's own claim, so no one else's.
     '  if ($code -ne 0) { Release-Claim }',
     '  Read-Host "Press Enter to close this window" | Out-Null',
+    '} else {',
+    // A clean end: the window stays, as an idle slot. The slot runner from its one place, with the SHA-256 this release
+    // ships (read right before), in this window's own PowerShell, as a child, so the plugins know it as a slot runner by
+    // its command line, as they know a tab's; Enter there starts a session, and a later launch may use it. Otherwise the
+    // window closes, saying why.
+    `  $slotScript = ${literal(slotScriptPath(v.state))}`,
+    `  if ((Get-Sha256 $slotScript) -ceq '${SLOT_SCRIPT_SHA256}') {`,
+    '    Write-Host "This window stays as an idle slot: Enter starts a new session here, and a later launch may use it; Ctrl+C leaves it."',
+    '    $ownShell = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName',
+    '    & $ownShell -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File $slotScript -Idle',
+    '  } else { Write-Host ("This window closes: the slot runner is not at " + $slotScript + " with the SHA-256 this release ships, so it does not stay as a slot.") }',
     '}',
     'exit $code',
   ].join('\r\n')
@@ -5417,27 +6447,153 @@ export const READ_GROUP_POLICY = [
 ]
 
 /**
- * The window's interpreter rule, the lines a launch runs where a window opens: `$windowShell` (Windows PowerShell by
- * its known path, set first) becomes PowerShell 7 when PWSH_RULE finds it and its own Group Policy execution policy
- * runs an unsigned script file. Needs READ_GROUP_POLICY's Read-GroupPolicy. Exported for the live tests, which run
+ * The shells a launch may host a session in, by the names the launch shell order takes (launch-shells.json, self-switch's
+ * launch_shell tool): `pwsh7`, PowerShell 7 at its standard path (PWSH_RULE) while its own Group Policy execution policy
+ * runs an unsigned script file; `powershell`, Windows PowerShell 5.1 by its known path while its own does; `cmd`, cmd.exe
+ * from the System32 folder, for a plain window alone (the launcher's comment says when, and what it can't do there).
+ */
+export const SHELLS = ['pwsh7', 'powershell', 'cmd'] as const
+
+/** One of SHELLS. */
+export type ShellName = (typeof SHELLS)[number]
+
+/** The launch shell order when launch-shells.json is missing or not of its shape: SHELLS, in that order. */
+export const SHELL_ORDER_DEFAULT: readonly ShellName[] = SHELLS
+
+/** The launch shell order in force: the file's, or the default, with why the file's isn't. */
+export type ShellOrder = { readonly order: readonly ShellName[]; readonly from: 'file' } | { readonly order: readonly ShellName[]; readonly from: 'default'; readonly why: string }
+
+/** Why `order` is no launch shell order (1 to 3 of SHELLS, each once), to follow "it" in a sentence; undefined when it is one. */
+export function shellOrderFault(order: unknown): string | undefined {
+  if (!Array.isArray(order) || order.length < 1 || order.length > SHELLS.length) return `is not a list of 1 to ${SHELLS.length} of ${SHELLS.join(', ')}`
+  const seen = new Set<string>()
+  for (const name of order as unknown[]) {
+    if (typeof name !== 'string' || !(SHELLS as readonly string[]).includes(name)) return `holds ${JSON.stringify(name)}, which is none of ${SHELLS.join(', ')}`
+    if (seen.has(name)) return `holds ${name} twice`
+    seen.add(name)
+  }
+  return undefined
+}
+
+/**
+ * launch-shells.json's text read as the launch scripts read it (SHELL_ORDER_READ, the same rules): `{ "v": 1, "order":
+ * [...], "at"?: <a number> }`, no other key, `order` 1 to 3 of SHELLS, each once; a byte order mark first is no part of
+ * it. Anything else, or no file (`undefined`), is the default order, saying why. Pure.
+ */
+export function readShellOrder(text: string | undefined): ShellOrder {
+  const fallback = (why: string): ShellOrder => ({ order: SHELL_ORDER_DEFAULT, from: 'default', why })
+  if (text === undefined) return fallback('there is no launch-shells.json')
+  let raw: unknown
+  try {
+    raw = JSON.parse(text.replace(/^\ufeff/, ''))
+  } catch {
+    return fallback('launch-shells.json is not JSON')
+  }
+  if (!isRecord(raw)) return fallback('launch-shells.json is not a JSON object')
+  for (const key of Object.keys(raw)) if (key !== 'v' && key !== 'order' && key !== 'at') return fallback(`launch-shells.json has an unknown key ${key}`)
+  if (raw.v !== 1) return fallback('launch-shells.json is not version 1')
+  if (raw.at !== undefined && (typeof raw.at !== 'number' || !Number.isFinite(raw.at))) return fallback("launch-shells.json's at is not a number")
+  const fault = shellOrderFault(raw.order)
+  if (fault !== undefined) return fallback(`launch-shells.json's order ${fault}`)
+  return { order: [...(raw.order as ShellName[])], from: 'file' }
+}
+
+/** launch-shells.json's text for `order`, written at `at` (ms since the epoch): one line of JSON. Throws on an order shellOrderFault refuses. */
+export function shellOrderText(order: readonly ShellName[], at: number): string {
+  const fault = shellOrderFault(order)
+  if (fault !== undefined) throw new Error(`not a launch shell order: it ${fault}`)
+  if (!Number.isFinite(at)) throw new Error(`not a time: ${JSON.stringify(at)}`)
+  return `${JSON.stringify({ v: 1, order: [...order], at })}\n`
+}
+
+/**
+ * The launch shell order, read at the script's run (readShellOrder's rules, line for line): `$shellOrder`, the names in
+ * force, and `$shellOrderFrom`, where they came from (launch-shells.json, or the default and why). It never throws: a
+ * file that is missing, unreadable or not of its shape is the default order. Reads `$state` (the state folder; unset,
+ * the default order).
+ */
+export const SHELL_ORDER_READ = [
+  `$shellOrder = @(${SHELL_ORDER_DEFAULT.map(name => `'${name}'`).join(', ')})`,
+  "$shellOrderFrom = 'the default order, as there is no launch-shells.json'",
+  '$shellsDoc = $null',
+  String.raw`try { if ($state -is [string] -and $state -ne '') { $shellsFile = $state.TrimEnd([char]92) + '\launch-shells.json'; if ([IO.File]::Exists($shellsFile)) { $shellOrderFrom = 'the default order, as launch-shells.json is not of its shape'; $shellsDoc = [IO.File]::ReadAllText($shellsFile) | ConvertFrom-Json } } } catch { $shellsDoc = $null }`,
+  "function Test-ShellNumber($value) { return ($null -ne $value -and @('System.Int32', 'System.Int64', 'System.Decimal', 'System.Double', 'System.Numerics.BigInteger') -contains $value.GetType().FullName) }",
+  '$shellsOk = $shellsDoc -is [Management.Automation.PSCustomObject]',
+  "if ($shellsOk) { foreach ($shellsKey in @($shellsDoc.PSObject.Properties | ForEach-Object { $_.Name })) { if (@('v', 'order', 'at') -cnotcontains $shellsKey) { $shellsOk = $false } } }",
+  "if ($shellsOk) { $shellsOk = (Test-ShellNumber $shellsDoc.v) -and [double]$shellsDoc.v -eq 1 -and ($null -eq $shellsDoc.PSObject.Properties['at'] -or (Test-ShellNumber $shellsDoc.at)) -and $shellsDoc.order -is [array] -and $shellsDoc.order.Count -ge 1 -and $shellsDoc.order.Count -le 3 }",
+  `if ($shellsOk) { $shellsSeen = @(); foreach ($shellsName in $shellsDoc.order) { if ($shellsName -isnot [string] -or @(${SHELLS.map(name => `'${name}'`).join(', ')}) -cnotcontains $shellsName -or $shellsSeen -ccontains $shellsName) { $shellsOk = $false } else { $shellsSeen += $shellsName } } }`,
+  "if ($shellsOk) { $shellOrder = @($shellsDoc.order); $shellOrderFrom = 'launch-shells.json' }",
+]
+
+/**
+ * The walk of the launch shell order over the PowerShells (after SHELL_ORDER_READ and PWSH_RULE): `$windowHost` becomes
+ * the first of `pwsh7` and `powershell`, in the order's order, that is usable here (pwsh7: PWSH_RULE's `$pwshOk`, then
+ * its own Group Policy execution policy runs an unsigned script file; powershell: its own does), and `$windowShell` its
+ * path; neither usable, both are $null. `$windowShell` holds Windows PowerShell's path when the walk starts.
+ * `$cmdBefore`: the order names cmd before the PowerShell chosen, or names it and none is chosen; the walk itself never
+ * takes cmd (the launch decides where cmd may host, after it). `$shellPassed`: each PowerShell passed over, and why.
+ * `$pwshOk` ends true only when pwsh7 is chosen, for the first prompt's checks. -File runs under the execution policy,
+ * and a Group Policy one wins over -ExecutionPolicy Bypass, so a PowerShell whose policy is AllSigned or Restricted
+ * would end the window on its error before its script's first line. Needs READ_GROUP_POLICY's Read-GroupPolicy.
+ */
+export const SHELL_ORDER_WALK = [
+  '$shellPowershell = $windowShell',
+  '$windowShell = $null',
+  '$windowHost = $null',
+  '$pwshPolicy = $null',
+  '$windowsPolicy = $null',
+  '$cmdBefore = $false',
+  '$shellPassed = @()',
+  'foreach ($shellName in $shellOrder) {',
+  '  if ($null -ne $windowHost) { break }',
+  "  if ($shellName -ceq 'cmd') { $cmdBefore = $true }",
+  "  elseif ($shellName -ceq 'pwsh7' -and -not $pwshOk) { $shellPassed += 'pwsh7: PowerShell 7 is not at its standard path, of version 7 or later' }",
+  "  elseif ($shellName -ceq 'pwsh7') {",
+  `    $pwshPolicy = Read-GroupPolicy '${PWSH_POLICY_KEY}' $true`,
+  "    if ($pwshPolicy -eq 'AllSigned' -or $pwshPolicy -eq 'Restricted') { $shellPassed += ('pwsh7: its Group Policy execution policy is ' + $pwshPolicy + ', which runs no unsigned script file') }",
+  "    else { $windowHost = 'pwsh7'; $windowShell = $pwsh }",
+  '  }',
+  "  elseif ($shellName -ceq 'powershell') {",
+  `    $windowsPolicy = Read-GroupPolicy '${WINDOWS_POLICY_KEY}' $false`,
+  "    if ($windowsPolicy -eq 'AllSigned' -or $windowsPolicy -eq 'Restricted') { $shellPassed += ('powershell: its Group Policy execution policy is ' + $windowsPolicy + ', which runs no unsigned script file') }",
+  "    else { $windowHost = 'powershell'; $windowShell = $shellPowershell }",
+  '  }',
+  '}',
+  "$pwshOk = $windowHost -ceq 'pwsh7'",
+]
+
+/** The launch shell order, read and walked over the PowerShells: SHELL_ORDER_READ, then SHELL_ORDER_WALK. */
+export const SHELL_ORDER_RULE = [...SHELL_ORDER_READ, ...SHELL_ORDER_WALK]
+
+/**
+ * The interpreter rule, the lines a launch runs where a window or a tab opens, and the layout script carries for its
+ * tabs (scripts/embed-launch.mjs writes them between its marker lines): PWSH_RULE, then SHELL_ORDER_RULE, from
+ * `$windowShell` set to Windows PowerShell by its known path, and `$state` to the state folder. It ends with the
+ * PowerShell the order takes here in `$windowShell` ($null: none), never cmd: the layout's tabs and a launch's tabs run
+ * the slot runner, which is PowerShell. Needs READ_GROUP_POLICY's Read-GroupPolicy. Exported for the live tests, which run
  * their windows in the shell a launch would give them by these very lines.
  */
-export const WINDOW_SHELL_RULE = [
-  ...PWSH_RULE,
-  '$pwshPolicy = $null',
-  `if ($pwshOk) { $pwshPolicy = Read-GroupPolicy '${PWSH_POLICY_KEY}' $true; if ($pwshPolicy -eq 'AllSigned' -or $pwshPolicy -eq 'Restricted') { $pwshOk = $false } }`,
-  'if ($pwshOk) { $windowShell = $pwsh }',
-]
+export const WINDOW_SHELL_RULE = [...PWSH_RULE, ...SHELL_ORDER_RULE]
+
+/**
+ * How old a cmd window's batch file (or its start marker) must be before a later launch sweeps it: a day. cmd reads its
+ * batch file line by line while the window runs (a wait for the old process, then claude, then its last lines), so one
+ * swept while its window still ran would leave that window without its next line.
+ */
+export const CMD_FILE_STALE_MS = 24 * 60 * 60 * 1000
 
 /**
  * Deletes the window scripts no window ran from `$windowDir` (one left by a launch whose caller's timeout killed
  * it between its write and its watch's end, or by a window killed by someone else before its first line): each
  * window deletes its own as it starts, and its launch deletes it on every refusal, so one older
  * than a stale claim is no one's. Only names of their shape (LAUNCH_ID's and the ending idPath gives them,
- * or the temporary's beside it), and never refused on.
+ * or the temporary's beside it), and never refused on. Then a cmd window's files the same way (windowCmdPath and its
+ * temporary, windowBeganPath), once older than CMD_FILE_STALE_MS: cmd reads its batch file line by line while the window
+ * runs, so the file stays while its session may.
  */
 const SWEEP_WINDOW_FILES = [
   String.raw`try { if ([IO.Directory]::Exists($windowDir)) { foreach ($staleFile in [IO.Directory]::GetFiles($windowDir)) { if ([IO.Path]::GetFileName($staleFile) -cmatch '${LAUNCH_ID.source.replace(/\$$/, '')}${ID_FILES.window.ending.replace(/\./g, '\\.')}(\.[0-9a-f]{32}\.tmp)?\z' -and ([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($staleFile)).TotalMilliseconds -gt ${CLAIM_STALE_MS}) { try { [IO.File]::Delete($staleFile) } catch { } } } } } catch { }`,
+  String.raw`try { if ([IO.Directory]::Exists($windowDir)) { foreach ($staleFile in [IO.Directory]::GetFiles($windowDir)) { if ([IO.Path]::GetFileName($staleFile) -cmatch '${LAUNCH_ID.source.replace(/\$$/, '')}(${ID_FILES.windowCmd.ending.replace(/\./g, '\\.')}(\.[0-9a-f]{32}\.tmp)?|${ID_FILES.windowBegan.ending.replace(/\./g, '\\.')})\z' -and ([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($staleFile)).TotalMilliseconds -gt ${CMD_FILE_STALE_MS}) { try { [IO.File]::Delete($staleFile) } catch { } } } } } catch { }`,
 ]
 
 /**
@@ -5486,6 +6642,120 @@ const WRITE_WINDOW_FILE = [
 ]
 
 /**
+ * A cmd window's batch file, as WRITE_WINDOW_FILE writes a window's script: `$cmdText` whole to `$cmdPath` through a
+ * temporary created for this run alone, then `$windowFile`. UTF-8 with no byte order mark (cmd would read one as part of
+ * its first command); the batch file's second line sets the console's code page to UTF-8 (65001), so the lines after it
+ * read a folder's non-ASCII name whole.
+ */
+const WRITE_CMD_FILE = [
+  '$windowTemp = $cmdPath + "." + [guid]::NewGuid().ToString("N") + ".tmp"',
+  '[void][IO.Directory]::CreateDirectory($windowDir)',
+  '[byte[]]$windowBytes = [Text.UTF8Encoding]::new($false).GetBytes($cmdText)',
+  '$windowStream = [IO.File]::Open($windowTemp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)',
+  'try {',
+  '  try { $windowStream.Write($windowBytes, 0, $windowBytes.Length); $windowStream.Flush($true) } finally { $windowStream.Dispose() }',
+  '  [IO.File]::Move($windowTemp, $cmdPath)',
+  '} catch { try { [IO.File]::Delete($windowTemp) } catch { }; throw }',
+  '$windowFile = $cmdPath',
+]
+
+/** A value a cmd window's batch file may not hold: cmd expands `%` in every line, and `"` would end a quoted path. */
+const CMD_UNSAFE = /[%"]/
+
+/**
+ * A cmd window's batch file, from checked literals: `head` (the code page, the start marker, the title and the launch
+ * environment), `account` (the account prompt's skip, put in only when the launch's own run of ACCOUNT_CHECK says the
+ * prompt would show), `middle` (the wait for the old process, the claim, the folder) and, around claude.exe's path, which
+ * the launch's run finds (FIND_CLAUDE), `tail` (its arguments, then the closing lines). Each part ends with CRLF. Throws on
+ * a value that holds `%` or `"` (the caller checks first: such a launch never takes cmd).
+ */
+export function cmdWindowParts(v: { id: string; kind: 'resume' | 'start'; name?: string; folder: string; state: string; by: string; launch: string; system: string; waitFor?: ProcessRef; remoteControl?: string }): { readonly head: string; readonly account: string; readonly middle: string; readonly tail: string } {
+  for (const [what, value] of [['the folder', v.folder], ['the state folder', v.state], ['the System32 folder', v.system]] as const) {
+    if (CMD_UNSAFE.test(value)) throw new Error(`${what} ${JSON.stringify(value)} holds a % or a double quote, which a cmd window's batch file can't carry`)
+  }
+  if (!SESSION_ID.test(v.id) || !LAUNCH_ID.test(v.launch) || !CLAIM_BY.test(v.by)) throw new Error("a cmd window takes a session id and a launch's own claim")
+  if (v.name !== undefined && !AREA_NAME.test(v.name)) throw new Error(`not a session name: ${JSON.stringify(v.name)}`)
+  if (v.remoteControl !== undefined && !AREA_NAME.test(v.remoteControl)) throw new Error(`not a session name: ${JSON.stringify(v.remoteControl)}`)
+  if (v.waitFor !== undefined && !isPid(v.waitFor.pid)) throw new Error('the process to wait for is not a pid')
+  const sys = v.system.replace(/\\+$/, '')
+  const resume = v.kind === 'resume'
+  const doing = resume ? 'resumed' : 'started'
+  const lines = (...all: string[]): string => all.map(line => `${line}\r\n`).join('')
+  // The folder as `if exist` reads a folder: with its trailing backslash.
+  const folderDir = v.folder.endsWith('\\') ? v.folder : `${v.folder}\\`
+  const head = lines(
+    '@echo off',
+    `"${sys}\\chcp.com" 65001 >nul`,
+    `type nul > "${windowBeganPath(v.state, v.launch)}"`,
+    'setlocal',
+    `title ${v.name ?? `resume-${v.id.slice(0, 8)}`}`,
+    // Its session is in no tab of a named window, as a plain window's script says.
+    'set "CLAUDE_SELF_TOOLS_WT_WINDOW="',
+    'set "CLAUDE_SELF_TOOLS_WT_TAB="',
+    ...[...LAUNCH_ENV_CLEAR, ...LAUNCH_ENV_DROP].map(name => `set "${name}="`),
+    ...Object.entries(LAUNCH_ENV_SET).map(([name, value]) => `set "${name}=${value}"`),
+  )
+  const account = lines(`set "${ACCOUNT_SKIP_VAR}=1"`, 'echo This conversation was started on another account or organization than this login, so its account prompt is skipped for this run.')
+  const pid = v.waitFor?.pid
+  /** The line that looks for this launch's claim in the lock file: errorlevel 1 when the lock is gone or names another. */
+  const claimLook = `"${sys}\\findstr.exe" /l /c:"\\"by\\":\\"${v.by}\\"" "${claimPath(v.state, v.id)}" >nul 2>nul`
+  const middle = lines(
+    ...(pid === undefined
+      ? []
+      : [
+          `echo Waiting for the old Claude Code process ${pid} to exit, then ${resume ? 'resuming' : 'starting'} session ${v.id} here.`,
+          // Running while tasklist lists it; gone only once tasklist, which answered, lists it no more: a tasklist that
+          // fails is no reading that it has gone, and the wait goes on, at most WAIT_SECONDS rounds, one second each at least.
+          // Each round reads the claim: a move taken back (its claim gone, or naming another) ends the wait at once.
+          'set /a waits=0',
+          ':wait',
+          `"${sys}\\tasklist.exe" /FI "PID eq ${pid}" /NH /FO CSV 2>nul | "${sys}\\find.exe" """${pid}""" >nul`,
+          'if not errorlevel 1 goto waitmore',
+          `"${sys}\\tasklist.exe" /FI "PID eq ${pid}" /NH >nul 2>nul`,
+          'if not errorlevel 1 goto gone',
+          ':waitmore',
+          claimLook,
+          'if errorlevel 1 goto unclaimed',
+          'set /a waits+=1',
+          `if %waits% geq ${WAIT_SECONDS} goto waitedlong`,
+          `"${sys}\\timeout.exe" /t 1 /nobreak >nul`,
+          'goto wait',
+          ':gone',
+        ]),
+    // The claim must still name this launch: another switch, restart or launch that took it over wins.
+    claimLook,
+    'if errorlevel 1 goto unclaimed',
+    `if not exist "${folderDir}" goto nofolder`,
+    `cd /d "${v.folder}"`,
+    'if errorlevel 1 goto nofolder',
+  )
+  const args = [resume ? `--resume ${v.id}` : `--session-id ${v.id}`, ...(v.name === undefined ? [] : [`--name ${v.name}`]), ...(v.remoteControl === undefined ? [] : [`--remote-control ${v.remoteControl}`])].join(' ')
+  const tail = lines(
+    ` ${args}`,
+    'if errorlevel 1 pause',
+    'echo Claude Code ended. This window stays at a cmd prompt: close it, or type exit.',
+    'goto :eof',
+    ':unclaimed',
+    `echo The session is not ${doing} here: the claim on it no longer names this window. Nothing was started.`,
+    'pause',
+    'exit /b 1',
+    ...(pid === undefined
+      ? []
+      : [
+          ':waitedlong',
+          `echo The session is not ${doing} here: the old Claude Code process ${pid} had not exited after ${WAIT_SECONDS / 60} minutes. Nothing was started.`,
+          'pause',
+          'exit /b 1',
+        ]),
+    ':nofolder',
+    `echo The session is not ${doing} here: its folder "${v.folder}" is not there. Nothing was started.`,
+    'pause',
+    'exit /b 1',
+  )
+  return { head, account, middle, tail }
+}
+
+/**
  * Watches `$window` until it begins: its first line sets `$windowSignal`, the event this launch alone created,
  * which nothing else can set for it (a file someone else removed could look like a begun window; this can't).
  * Each look reads whether the window has ended before whether the signal is set, so a window that ended
@@ -5499,7 +6769,9 @@ const WRITE_WINDOW_FILE = [
  * nothing. Both the ended and the unbegun window throw, the words saying what happened, "ended" only when it
  * has gone: the place's catch deletes the file if it is there and refuses `place`, its claim given back, and
  * the caller's session goes on. `$windowHeld` is whether the window's Handle was read, taken at once so its
- * end and exit code are its own, never a later process's.
+ * end and exit code are its own, never a later process's. A cmd window (the shell order's cmd host) can set no
+ * event: its first act creates its start marker, `$windowBegan` (windowBeganPath, a file this run made sure was not
+ * there before it started the window), and the watch takes either as the window begun, read after its end alike.
  */
 function watchWindowStart(deadline: number | undefined): string[] {
   return [
@@ -5511,7 +6783,7 @@ function watchWindowStart(deadline: number | undefined): string[] {
     'while ($true) {',
     '  $windowEnded = $false',
     '  try { $windowEnded = $true -eq $window.HasExited } catch { $windowEnded = $false }',
-    '  if ($windowSignal.WaitOne(0)) { break }',
+    '  if ($windowSignal.WaitOne(0) -or ($null -ne $windowBegan -and [IO.File]::Exists($windowBegan))) { break }',
     '  if ($windowEnded) { $windowCode = "unknown"; if ($windowHeld) { try { $windowExit = $window.ExitCode; if ($null -ne $windowExit) { $windowCode = "" + $windowExit } } catch { } }; throw ("the window ended before its first line ran (exit code " + $windowCode + "; an antivirus or an execution policy may have stopped it)") }',
     '  if ($windowWatch.ElapsedMilliseconds -ge $windowLimit) {',
     '    $windowSecs = [math]::Round($windowWatch.Elapsed.TotalSeconds, 1)',
@@ -5559,41 +6831,130 @@ export function launchScriptText(input: LaunchInput): string {
    * window opens one only when it falls back to the plain window ($slotFallback says why); 'auto' only when
    * it doesn't go to this pane's slot. A ticket, a slot's record and a tab open none.
    */
-  const opensWindow = transport === 'auto' ? "$transport -eq 'window'" : transport === 'window' && v.wtLine !== undefined ? '$null -ne $slotFallback' : undefined
+  const opensWindow = transport === 'auto' ? "$transport -eq 'window'" : transport === 'window' && v.wtParts !== undefined ? '$null -ne $slotFallback' : undefined
   /** Lines that run only where a window opens: as they are for a plain window's launch, else inside the script's own test (opensWindow). */
   const whereWindowOpens = (body: readonly string[]): string[] => (opensWindow === undefined ? [...body] : [`if (${opensWindow}) {`, ...body.map(line => `  ${line}`), '}'])
+  /** Whether this launch looks at a slot runner (this pane's, 'auto''s, or an idle one elsewhere): PWSH_RULE, SLOT_SHELL and the launch shell order's read run first, once. */
+  const looksAtSlot = transport === 'slot' || transport === 'auto'
+  /** Whether this launch may start a shell of its own: a window (plain, named or 'auto''s) or a tab. */
+  const picksShell = windowed !== undefined || v.wtParts !== undefined
   /**
-   * The window's interpreter, chosen before anything is written or claimed, and only where a window opens:
-   * PowerShell 7 by its standard path when it is there (PWSH_RULE) and its own Group Policy execution policy
-   * lets an unsigned script file run; else Windows PowerShell by its known path. -File runs under the
-   * execution policy, and a Group Policy one wins over -ExecutionPolicy Bypass. The window script,
-   * claude-launch.ps1 and the claude wrapper run in either; the wrapper's pane file names it. A first
-   * prompt's checks read `$pwshOk` as chosen here.
+   * The host of a window or a tab, chosen before anything is claimed (the account-copy check it reads may first write
+   * resolve-cache.json and create the state folder), by the launch shell order (SHELLS,
+   * launch-shells.json, read at this run): its PowerShells walked in its order (WINDOW_SHELL_RULE: PowerShell 7 by its
+   * standard path while its own Group Policy execution policy runs an unsigned script file; Windows PowerShell by its
+   * known path while its own does). The window script, claude-launch.ps1, the claude wrapper and the slot runner run in
+   * either; the wrapper's pane file names it. A tab and a named window choose always (a named window's tab and its plain
+   * fallback both run in it); 'auto' only where its window opens, from the PWSH_RULE and the order its slot look read.
+   * Where a window opens, cmd may then host it (cmdChoice). A first prompt's checks read `$pwshOk` as chosen here.
    */
-  const chooseShell =
-    windowed === undefined
-      ? []
-      : [
-          '$windowShell = ' + literal(input.powershell),
-          ...whereWindowOpens(WINDOW_SHELL_RULE),
-        ]
+  const chooseShell = !picksShell
+    ? []
+    : [
+        '$windowShell = ' + literal(input.powershell),
+        ...(transport === 'auto' ? whereWindowOpens(SHELL_ORDER_WALK) : WINDOW_SHELL_RULE),
+      ]
+  /** Windows' System32 folder, from Windows PowerShell's known path (POWERSHELL_PATH): cmd.exe's, and its tools'. */
+  const system32 = input.powershell.slice(0, -'\\WindowsPowerShell\\v1.0\\powershell.exe'.length)
+  /** A launch whose window cmd may host, as the order says: its folder and state folder hold no `%` (nor `"`, which no folder holds); else why not. */
+  const cmdValueFault = [v.folder, v.state].find(value => CMD_UNSAFE.test(value))
+  /** The folder and the first config folder a cmd window's account checks read: the same for the copy check (cmdChoice) and the prompt check (cmdWrite). */
+  const cmdFolder = v.folder.length > 3 ? v.folder.replace(/\\+$/, '') : v.folder
+  const cmdConfig = v.configDirs[0] as string
   /**
-   * The refusal `policy`, where a window opens: the window would run in Windows PowerShell, and its Group
-   * Policy execution policy runs no unsigned script file (AllSigned, Restricted), which would close the window
-   * on PowerShell's error before its own script's first line, with the old process gone. Refused before
-   * anything is written or claimed, the old process still running.
+   * A cmd window's batch file (cmdWindowParts), for a launch whose window cmd may host: none for a first prompt's
+   * launch (cmd would read % ^ & ! in the prompt: cmdChoice leaves cmd out for it, so its window never runs under cmd).
    */
-  const refusePolicy =
+  const cmdParts =
+    windowed === undefined || cmdValueFault !== undefined || v.promptFile !== undefined
+      ? undefined
+      : cmdWindowParts({ id: v.id, kind: input.kind, ...(input.name === undefined ? {} : { name: input.name }), folder: v.folder, state: v.state, by: input.claim, launch: input.claim.slice('launch:'.length), system: system32, ...(v.waitFor === undefined ? {} : { waitFor: v.waitFor }), ...(v.remoteControl === undefined ? {} : { remoteControl: v.remoteControl }) })
+  /**
+   * Where a window opens, whether cmd hosts it (the launch shell order's cmd): for a start or a resume of another
+   * process (no waitForExit), when the order names cmd before every PowerShell usable here; for a move that replaces its
+   * caller (a restart, a switch), only when no PowerShell in the order is usable. And only when its batch file can carry
+   * this launch (no `%` in the folder or the state folder), cmd.exe is in System32, and the claude it would run is a
+   * claude.exe (FIND_CLAUDE, as claude-launch.ps1 finds it) whose path holds no `%`. A window under cmd runs claude itself
+   * from its batch file (cmdWindowParts). `$hostWhy` says why, for the answer's `host cmd` line.
+   */
+  const cmdChoice =
     windowed === undefined
       ? []
       : whereWindowOpens([
-          `if (-not $pwshOk) { $windowsPolicy = Read-GroupPolicy '${WINDOWS_POLICY_KEY}' $false; if ($windowsPolicy -eq 'AllSigned' -or $windowsPolicy -eq 'Restricted') { $policySaid = 'Windows PowerShell ' + $windowsPolicy; if ($null -ne $pwshPolicy) { $policySaid = 'PowerShell 7 ' + $pwshPolicy + ', ' + $policySaid }; Refuse 'policy' ($tool + ': a Group Policy execution policy runs no unsigned script file (' + $policySaid + '), and a new window runs its own script from one, so none is opened') } }`,
+          `$cmdExe = ${literal(`${system32}\\cmd.exe`)}`,
+          `$cmdFault = ${cmdValueFault !== undefined ? literal(`the folder or the state folder (${cmdValueFault}) holds a %, which cmd reads as its own`) : v.promptFile !== undefined ? literal("a first prompt goes on claude's command line, and cmd would read % ^ & ! in it as its own") : '$null'}`,
+          "if ($cmdBefore -and $null -eq $cmdFault -and -not (Test-Path -LiteralPath $cmdExe -PathType Leaf)) { $cmdFault = 'cmd.exe is not at ' + $cmdExe }",
+          'if ($cmdBefore -and $null -eq $cmdFault) {',
+          ...FIND_CLAUDE.map(line => `  ${line}`),
+          "  if ($null -eq $exe) { $cmdFault = 'no claude.exe was found (in %USERPROFILE%\\.local\\bin, or on PATH) for it to run' }",
+          "  elseif ([IO.Path]::GetExtension([string]$exe) -ine '.exe') { $cmdFault = 'the claude found here is ' + $exe + ', and a cmd window runs a claude.exe alone' }",
+          "  elseif ($exe.IndexOf('%') -ge 0 -or $exe.IndexOf([char]34) -ge 0) { $cmdFault = 'the path of the claude found here, ' + $exe + ', holds a % or a double quote, which a batch file cannot carry' }",
+          '}',
+          // A resume goes to the conversation's newest account copy (ACCOUNT_COPY_RESOLVE, as claude-launch.ps1 takes it). A cmd
+          // window has no resolver, so a copy that moves the id keeps cmd out: the window goes to the next PowerShell, or is refused.
+          ...(input.kind === 'resume'
+            ? [
+                ...ACCOUNT_COPY_RESOLVE,
+                'if ($cmdBefore -and $null -eq $cmdFault) {',
+                `  try { $cmdCopy = Resolve-AccountCopy $id ${literal(cmdFolder)} ${literal(cmdConfig)}; if ($cmdCopy.id -cne $id) { $cmdFault = ${literal('a newer account copy of this conversation is what a resume opens, and a cmd window has no resolver for it')} } } catch { $cmdFault = 'the account copy check could not run (' + $_.Exception.Message + ')' }`,
+                '}',
+              ]
+            : []),
+          v.waitFor === undefined ? "if ($cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }" :"if ($null -eq $windowHost -and $cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }",
+          "if ($windowHost -ceq 'cmd') { $hostWhy = 'the launch order (' + ($shellOrder -join ', ') + '; ' + $shellOrderFrom + ') ' + $(if ($null -ne $windowShell) { 'puts cmd before ' + $windowShell } else { 'has no PowerShell usable here' + $(if ($shellPassed.Count -gt 0) { ' (' + ($shellPassed -join '; ') + ')' } else { '' }) }) + '. Under cmd the session has no claude wrapper (a later restart or switch of it opens a new window), no place of its own and no first prompt, and its window stays at a cmd prompt once claude ends' }",
         ])
+  /** What cmd says when nothing hosts a place: not in the order, or why it can't host it there. */
+  const cmdSaid = (here: string | undefined): string => `$(if (-not $cmdBefore) { 'cmd: not in the order' } else { 'cmd: ' + ${here === undefined ? '$cmdFault' : literal(here)} })`
+  /** The refusal `policy` where nothing in the order hosts a place: each shell passed over, and why. */
+  const refuseNoHost = (place: string, cmd: string): string =>
+    `if ($null -eq $windowHost) { Refuse 'policy' ($tool + ': no shell in the launch order (' + ($shellOrder -join ', ') + '; ' + $shellOrderFrom + ') can host ${place} here: ' + ((@($shellPassed) + @(${cmd})) -join '; ')) }`
+  /**
+   * The refusal `policy`, before anything is claimed, the old process still running (the account-copy check may first write
+   * resolve-cache.json): nothing in the launch
+   * order can host the place. A PowerShell whose Group Policy execution policy runs no unsigned script file (AllSigned,
+   * Restricted) would end the window on its error before its script's first line, with the old process gone; a tab, a
+   * named window's tab and a slot run the slot runner, which is PowerShell, so cmd never hosts them. A plain window, or
+   * a named window's or 'auto''s where it opens one, refuses only where cmd can't host it either. A first prompt is never
+   * hosted by cmd (cmd would read % ^ & ! in it as its own): cmdChoice names that as cmd's fault, and the window goes to the
+   * next usable PowerShell, or is refused `policy` when there is none.
+   */
+  const refusePolicy =
+    windowed === undefined
+      ? v.wtParts === undefined
+        ? []
+        : [refuseNoHost('a tab', cmdSaid('a tab runs its session through the slot runner, which is PowerShell'))]
+      : v.wtParts !== undefined
+        ? [refuseNoHost('a named window', `$(if ($null -ne $slotFallback) { ${cmdSaid(undefined)} } else { ${cmdSaid("a named window's tab runs its session through the slot runner, which is PowerShell")} })`)]
+        : whereWindowOpens([refuseNoHost('a new window', cmdSaid(undefined))])
+  /** A slot's record under a launch order with no PowerShell in it: refused `policy` (a slot runs the slot runner, which is PowerShell). */
+  const refuseSlot =
+    transport === 'slot'
+      ? [`if (@($shellOrder | Where-Object { $_ -cne 'cmd' }).Count -eq 0) { Refuse 'policy' ($tool + ': the launch order (' + ($shellOrder -join ', ') + '; ' + $shellOrderFrom + ') names no PowerShell, and a slot runs its session through the slot runner, which is PowerShell') }`]
+      : []
+  /**
+   * A cmd window's batch file, written in the place's own run (after the claim), as a window's script is: the account
+   * prompt's skip put in only when this run's own look (ACCOUNT_CHECK, on the first config folder) says the prompt would
+   * stop the resume, and claude.exe's path as cmdChoice found and checked it.
+   */
+  const cmdWrite =
+    cmdParts === undefined || windowed === undefined
+      ? []
+      : [
+          `$windowBegan = ${literal(windowBeganPath(v.state, input.claim.slice('launch:'.length)))}`,
+          `$cmdPath = ${literal(windowCmdPath(v.state, input.claim.slice('launch:'.length)))}`,
+          '$cmdAccount = $false',
+          ...(input.kind === 'resume'
+            ? [...ACCOUNT_CHECK, `try { $cmdAccount = Test-AccountPrompt $id ${literal(cmdFolder)} ${literal(cmdConfig)} } catch { $cmdAccount = $false }`]
+            : []),
+          `$cmdText = ${literal(cmdParts.head)} + $(if ($cmdAccount) { ${literal(cmdParts.account)} } else { '' }) + ${literal(cmdParts.middle)} + [char]34 + $exe + [char]34 + ${literal(cmdParts.tail)}`,
+          ...WRITE_CMD_FILE,
+        ]
   /**
    * The window, placed: its script written whole to its own file, then started by Start-Process with -File,
    * then watched until it begins. Never a self-unpacking -EncodedCommand (GZip, base64, [scriptblock]::Create),
    * which an antivirus hooked into AMSI blocks before a line runs; nor the script itself on the command line,
-   * which as -EncodedCommand is past Windows' 32,767 characters.
+   * which as -EncodedCommand is past Windows' 32,767 characters. Under cmd (the launch shell order's), its batch file
+   * in place of the script, started by cmd.exe /d /v:off /s /k, and watched for its start marker too.
    */
   const openWindow =
     windowed === undefined
@@ -5603,7 +6964,7 @@ export function launchScriptText(input: LaunchInput): string {
           `$windowPath = ${literal(windowed.file)}`,
           '$windowDir = [IO.Path]::GetDirectoryName($windowPath)',
           ...SWEEP_WINDOW_FILES,
-          ...WRITE_WINDOW_FILE,
+          ...(cmdParts === undefined ? WRITE_WINDOW_FILE : ["if ($windowHost -cne 'cmd') {", ...WRITE_WINDOW_FILE.map(line => `  ${line}`), '} else {', ...cmdWrite.map(line => `  ${line}`), '}']),
           // The window's start signal (windowSignalName): a named event, manual reset and not set, created now for
           // this launch alone. An event of that name already there is not this run's own: the place is refused, as
           // CreateNew refuses a file already there. Disposed on every path once the watch is over. .NET calls, in
@@ -5621,10 +6982,23 @@ export function launchScriptText(input: LaunchInput): string {
           // asks no policy at all: claude-launch.ps1 checks its bytes and runs them. Windows PowerShell's
           // Start-Process joins the arguments into one command line as they are: the path goes in quotes (the
           // state folder holds none, and the path ends in .ps1, never a backslash).
-          `  $window = Start-Process -FilePath $windowShell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $windowFile + '"') -PassThru`,
+          ...(cmdParts === undefined
+            ? [`  $window = Start-Process -FilePath $windowShell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $windowFile + '"') -PassThru`]
+            : [
+                "  if ($windowHost -cne 'cmd') {",
+                `    $window = Start-Process -FilePath $windowShell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $windowFile + '"') -PassThru`,
+                '  } else {',
+                // Its start marker, which only its window makes: one there already is not this launch's.
+                "    if ([IO.File]::Exists($windowBegan)) { throw ('the start marker ' + $windowBegan + ' was there already, and only a marker this launch' + [char]39 + 's window makes is its own') }",
+                // /d: no AutoRun; /v:off: ! is no expansion; /s /k with the path in doubled quotes: cmd strips the outer
+                // pair and runs the quoted path, whatever it holds but % and ", and stays at its prompt once the file ends.
+                `    $window = Start-Process -FilePath $cmdExe -ArgumentList '/d', '/v:off', '/s', '/k', ('""' + $windowFile + '""') -PassThru`,
+                '  }',
+              ]),
           ...watchWindowStart(v.deadline).map(line => `  ${line}`),
           '} finally { $windowSignal.Dispose() }',
           `$placed = "window - " + $window.Id`,
+          ...(cmdParts === undefined ? [] : ['if ($null -ne $windowBegan) { try { [IO.File]::Delete($windowBegan) } catch { } }']),
         ]
   /** The uuid of a launch's own claim (launch:<uuid>): it names a tab's prompt file and its place's events. */
   const launchUuid = input.claim.startsWith('launch:') ? input.claim.slice('launch:'.length) : undefined
@@ -5657,12 +7031,12 @@ export function launchScriptText(input: LaunchInput): string {
           '$placedSignal.Dispose()',
           '$unplacedSignal.Dispose()',
         ]
-  /** A tab or a named window: its stamp set first (wt forwards it), the slot script's hash checked right before, then wt.exe with one string. */
+  /** A tab or a named window: its line in the PowerShell chosen (wtTabLines), its stamp set first (wt forwards it), the slot script's hash checked right before, then wt.exe with one string. */
   const openWt =
-    v.wtLine === undefined || v.stamp === undefined
+    v.wtParts === undefined || v.stamp === undefined
       ? []
       : [
-          `$wtLine = ${literal(v.wtLine)}`,
+          ...wtTabLines(v.wtParts),
           `$env:CLAUDE_SELF_TOOLS_WT_WINDOW = ${literal(v.stamp.window)}`,
           `$env:CLAUDE_SELF_TOOLS_WT_TAB = ${literal(v.stamp.tab)}`,
           ...makePlaceEvents,
@@ -5681,7 +7055,7 @@ export function launchScriptText(input: LaunchInput): string {
     where !== 'auto' && 'slot' in where ? `$final = ${literal(slotRecordPath(v.state, where.slot))}` : '$final = Join-Path $state ("slots\\" + $slot["id"] + ".next.json")',
     input.kind === 'start'
       ? `$text = [ordered]@{ v = 1; start = $id; name = '${input.name}'; folder = $folder; at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); ${rcField}configDirs = [object[]]$configDirs; launcher = '${LAUNCH_SCRIPT_SHA256}' } | ConvertTo-Json -Compress`
-      : `$text = [ordered]@{ v = 1; resume = $id; folder = $folder; at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); ${rcField}configDirs = [object[]]$configDirs; launcher = '${LAUNCH_SCRIPT_SHA256}'${leftField} } | ConvertTo-Json -Compress -Depth 3`,
+      : `$text = [ordered]@{ v = 1; resume = $id; ${input.name === undefined ? '' : `name = '${input.name}'; `}folder = $folder; at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); ${rcField}configDirs = [object[]]$configDirs; launcher = '${LAUNCH_SCRIPT_SHA256}'${leftField} } | ConvertTo-Json -Compress -Depth 3`,
     // A slot elsewhere: CreateNew, so that of a switch and a launch racing for it, one wins, and a record
     // already there refuses; the runner reads it only once this handle lets go. This pane's own: whole, by
     // a move or a replace (a withdrawn record of its own may sit there until claude exits).
@@ -5707,7 +7081,7 @@ export function launchScriptText(input: LaunchInput): string {
     ...FIND_SLOT,
     '$slotFallback = $null',
     'if ($null -ne $slot -and -not $slotOk) { if ($null -ne $slotHashError) { $slotFallback = "slot hash unreadable: " + $slotHashError } elseif ($slotStale) { $slotFallback = "this pane" + [char]39 + "s slot runner does not say it reads records at the shipped hash: it was left with Ctrl+C, or it runs an older copy (restart the pane)" } else { $slotFallback = "this pane" + [char]39 + "s claude-slot.ps1 has another SHA-256 than the one shipped" } }',
-    'if ($slotSeen) { $slotFallback = "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, powershell.exe -File with the script" + [char]39 + "s absolute path), so it is no slot" }',
+    'if ($slotSeen) { $slotFallback = "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, or PowerShell 7 at its standard path, with -File and the script" + [char]39 + "s absolute path), so it is no slot" }',
     ...(input.kind === 'start'
       ? []
       : [
@@ -5721,7 +7095,7 @@ export function launchScriptText(input: LaunchInput): string {
   ]
   /** A tab or a named window: Windows Terminal new enough for a stamp, read after the module path's reset, and the slot script in its one place with the shipped hash. */
   const wtCheck =
-    v.wtLine === undefined
+    v.wtParts === undefined
       ? []
       : [
           ...READ_WT_VERSION,
@@ -5768,6 +7142,8 @@ export function launchScriptText(input: LaunchInput): string {
     // The window's own file, once this run has put it in place: what a failed place and a withdrawn window
     // delete, and never a file this run didn't write.
     ...(usesWindow ? ['$windowFile = $null'] : []),
+    // A cmd window's start marker, once this run has named it (the shell order's cmd host): what the watch looks for.
+    ...(usesWindow ? ['$windowBegan = $null'] : []),
     ...RELEASE_CLAIM,
     // A refusal: the lock this run took given back first, then one line, and nothing else.
     'function Refuse($code, $why) {',
@@ -5777,9 +7153,9 @@ export function launchScriptText(input: LaunchInput): string {
     '  exit 0',
     '}',
     ...GET_SHA256,
-    // Every process once, by id: the walk up and the checks read only this table.
+    // Every process once, by id: the walk up and the checks read only this table (ExecutablePath: which PowerShell a slot runner runs in).
     '$table = @{}',
-    `foreach ($p in (Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, Name, CreationDate, CommandLine${v.checks.floor === true ? ', PrivatePageCount' : ''})) { $table[[int]$p.ProcessId] = $p }`,
+    `foreach ($p in (Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, Name, CreationDate, CommandLine, ExecutablePath${v.checks.floor === true ? ', PrivatePageCount' : ''})) { $table[[int]$p.ProcessId] = $p }`,
     ...GET_PARENT,
     ...GET_CREATED,
     ...FIND_SESSION,
@@ -5793,8 +7169,14 @@ export function launchScriptText(input: LaunchInput): string {
     // The floor and the cap, read here, in the run that writes the record or opens the tab (the same-run
     // must-check): never a probe a moment before. The input check comes last, below.
     ...(v.checks.floor === true ? [...GET_CLI, ...floorLines(v.heavyRoot, v.maxSessions)] : []),
+    // The PowerShell a slot runner may run in (SLOT_SHELL), from PowerShell 7's standard path (PWSH_RULE), read once;
+    // and the launch shell order, read once: a slot runs its session in PowerShell, which an order of cmd alone excludes.
+    ...(looksAtSlot ? [...PWSH_RULE, ...SLOT_SHELL, ...SHELL_ORDER_READ] : []),
+    ...refuseSlot,
     ...(elsewhere ? [...GET_BEACON, ...slotIdleLines(v.state, where.slot), "$transport = 'slot'"] : []),
     ...((transport === 'slot' && !elsewhere) || transport === 'auto' ? slotCheck : []),
+    // 'auto' under an order of cmd alone: this pane's slot runs PowerShell, so the window, where the order decides.
+    ...(transport === 'auto' ? [`if ($slotOk -and @($shellOrder | Where-Object { $_ -cne 'cmd' }).Count -eq 0) { $slotOk = $false; $slotFallback = 'the launch order (' + ($shellOrder -join ', ') + '; ' + $shellOrderFrom + ') names no PowerShell, and this pane' + [char]39 + 's slot runs its session in PowerShell' }`] : []),
     ...(transport === 'slot' && !elsewhere
       ? [
           `if (-not $slotOk -or $slot["id"] -cne '${v.label}') { if ($null -eq $slotFallback) { $slotFallback = "this pane runs no slot runner, or another than the one asked for" }; Refuse 'slot' ($tool + ': ' + $slotFallback) }`,
@@ -5826,10 +7208,12 @@ export function launchScriptText(input: LaunchInput): string {
             : `if ($null -eq $paneV -or $paneV -lt ${PANE_VERSION}) { Refuse 'pane' ($tool + ': this tab' + [char]39 + 's claude wrapper is not of pane file version ${PANE_VERSION}, which passes the Remote Control name beside its resume, and this move turns Remote Control on under one: copy the current claude-wrapper.ps1 into place') }`,
         ]
       : []),
-    // A window's interpreter, and a Group Policy execution policy that would stop its script's file: refused
-    // here, before anything is written or claimed, and only where a window opens.
-    ...(windowed === undefined ? [] : READ_GROUP_POLICY),
+    // A window's or a tab's host, by the launch shell order: refused here, before anything is written or claimed, when
+    // nothing in the order can host it (a Group Policy execution policy that would stop a PowerShell's script file, a
+    // place cmd can't host).
+    ...(picksShell ? READ_GROUP_POLICY : []),
     ...chooseShell,
+    ...cmdChoice,
     ...refusePolicy,
     // claude-launch.ps1 in place at its own name, with the shipped hash, before anything is taken or
     // opened: the copy this launch carries is put there when the file is missing or has another hash;
@@ -5883,8 +7267,8 @@ export function launchScriptText(input: LaunchInput): string {
         ]),
     // #91: a tab's first prompt as text: written whole to this launch's own file (promptPath, by its claim's uuid; its
     // folder swept above, in every tab's launch), created new (CreateNew: never over a file already there, which is no
-    // file of this run's), then read back by claude-launch.ps1's own checks as Windows PowerShell will hand it on (the
-    // tab's slot runner runs in it). A prompt the tab would refuse opens no tab, and says why; a refusal after this
+    // file of this run's), then read back by claude-launch.ps1's own checks as the tab's PowerShell will hand it on (the
+    // interpreter rule's choice: its slot runner runs in it). A prompt the tab would refuse opens no tab, and says why; a refusal after this
     // deletes the file (Refuse). The text travels on this script's standard input, on no wt or PowerShell command line;
     // claude-launch.ps1 gives it to claude after `--`, as -PromptFile does, so it is in claude.exe's command line.
     ...(v.prompt === undefined || launchUuid === undefined
@@ -5894,7 +7278,7 @@ export function launchScriptText(input: LaunchInput): string {
           `$promptText = ${literal(v.prompt)}`,
           "try { [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($promptFile)); [byte[]]$promptBytes = [Text.UTF8Encoding]::new($false).GetBytes($promptText); $promptStream = [IO.File]::Open($promptFile, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None); $promptMade = $promptFile; try { $promptStream.Write($promptBytes, 0, $promptBytes.Length); $promptStream.Flush($true) } finally { $promptStream.Dispose() } } catch { Refuse 'prompt' ($tool + ': the first prompt could not be written to ' + $promptFile + ': ' + $_.Exception.Message) }",
           ...PROMPT_CHECK,
-          '$promptRead = Read-Prompt $promptFile $true',
+          '$promptRead = Read-Prompt $promptFile (-not $pwshOk)',
           "if ($null -ne $promptRead.why) { Refuse 'prompt' ($tool + ': the first prompt ' + $promptRead.why) }",
           ...FIND_CLAUDE,
           "if ($null -ne $exe) { $exeWhy = Get-PromptExeFault $exe; if ($null -ne $exeWhy) { Refuse 'prompt' ($tool + ': the first prompt ' + $exeWhy) } }",
@@ -5909,9 +7293,17 @@ export function launchScriptText(input: LaunchInput): string {
     ...TAKE_CLAIM,
     "if (-not $taken) { Refuse 'claim' ($tool + ': another switch, restart or launch holds the claim on this conversation') }",
     say('"claim " + $by'),
+    // The session's prompt bar color, left by its id for self-color to set at its start (colorPath): written whole, and
+    // never a reason to refuse the launch.
+    ...(v.color === undefined
+      ? []
+      : [
+          `$colorPath = ${literal(colorPath(v.state, v.id))}`,
+          `try { [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($colorPath)); $colorTemp = $colorPath + "." + [guid]::NewGuid().ToString("N") + ".tmp"; [IO.File]::WriteAllText($colorTemp, ('{"v":1,"color":"${v.color}","at":' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + '}')); try { if ([IO.File]::Exists($colorPath)) { [IO.File]::Replace($colorTemp, $colorPath, [NullString]::Value) } else { [IO.File]::Move($colorTemp, $colorPath) } } catch { [IO.File]::Delete($colorTemp); throw } } catch { }`,
+        ]),
     'try {',
-    ...(transport === 'pane' ? writeTicket : transport === 'slot' ? writeRecord : transport === 'tab' ? openWt : transport === 'window' && v.wtLine === undefined ? openWindow : []).map(line => `  ${line}`),
-    ...(transport === 'window' && v.wtLine !== undefined
+    ...(transport === 'pane' ? writeTicket : transport === 'slot' ? writeRecord : transport === 'tab' ? openWt : transport === 'window' && v.wtParts === undefined ? openWindow : []).map(line => `  ${line}`),
+    ...(transport === 'window' && v.wtParts !== undefined
       ? ['  if ($null -eq $slotFallback) {', ...openWt.map(line => `    ${line}`), '  } else {', ...openWindow.map(line => `    ${line}`), '  }']
       : []),
     ...(transport === 'auto'
@@ -5942,8 +7334,10 @@ export function launchScriptText(input: LaunchInput): string {
           "  Refuse 'late' ($tool + ': the launch was placed past its deadline, or its claim was taken back meanwhile, so it is withdrawn')",
           '}',
         ]),
-    ...(transport === 'auto' || (transport === 'window' && v.wtLine !== undefined) ? [`if ($transport -eq 'window' -and $null -ne $slotFallback) { ${say('"fallback " + ($slotFallback -split "\\r?\\n")[0]')} }`] : []),
+    ...(transport === 'auto' || (transport === 'window' && v.wtParts !== undefined) ? [`if ($transport -eq 'window' -and $null -ne $slotFallback) { ${say('"fallback " + ($slotFallback -split "\\r?\\n")[0]')} }`] : []),
     ...(placeEvents === undefined ? [] : [say('"place " + $placeSaid')]),
+    // A window under cmd (the launch shell order's): said, with why, for the caller to relay (HOST_SAID).
+    ...(cmdParts === undefined ? [] : [`if ($windowHost -ceq 'cmd') { ${say('"host cmd " + ($hostWhy -split "\\r?\\n")[0]')} }`]),
     say('"launched " + $placed'),
   ]
   return lines.join('\r\n')
@@ -6476,8 +7870,12 @@ export const resumeTitle = (id: string): string => `resume-${id.slice(0, 8)}`
 // ---------------------------------------------------------------------------------------------
 // The grid (#91): where launch_sessions opens each session of a list, a pure function of the list, the grid and the probe.
 
-/** A session launch_sessions is asked to open: its name (AREA_NAME), the conversation to resume (`id`) or none (a new one under that name), its folder, and a first prompt. */
-export type GridSession = { readonly name: string; readonly id?: string; readonly folder: string; readonly prompt?: string }
+/**
+ * A session launch_sessions is asked to open: its name (AREA_NAME), the conversation to resume (`id`) or none (a new one
+ * under that name), its folder, a first prompt, whether Remote Control stays off (`remoteControl: false`; on by
+ * default), and its prompt bar color.
+ */
+export type GridSession = { readonly name: string; readonly id?: string; readonly folder: string; readonly prompt?: string; readonly remoteControl?: boolean; readonly color?: LaunchColor }
 
 /**
  * Where planGrid puts one session: its grid window; `new`, the first tab of a window that isn't open, which opens it at
@@ -6966,6 +8364,8 @@ export type PaneTicket = {
    * passes it as --remote-control <name> beside its --resume, so the session connects under it from its first connect.
    */
   readonly rc?: string
+  /** The session's name (AREA_NAME): the wrapper passes it as --name <name> beside its --resume; an older wrapper resumes without it. */
+  readonly name?: string
 }
 
 
@@ -6986,6 +8386,7 @@ export const PANE_WHY = {
   configs: 'its config folders are not absolute folders',
   left: "its left record's stat is not a size and a time, or an exit time",
   rc: 'its Remote Control name is not a session name',
+  name: 'its name is not a session name',
   transcript: "no transcript of it is under its folder's project",
   lock: 'the claim lock on that conversation does not name this ticket',
 } as const
@@ -7033,6 +8434,9 @@ export function checkPaneTicket(text: string, token: string, now: number): { rea
   // No Remote Control name, or null, as the wrapper reads it ($null): --resume alone.
   const rc = raw.rc === undefined || raw.rc === null ? undefined : raw.rc
   if (rc !== undefined && (typeof rc !== 'string' || !AREA_NAME.test(rc))) return { why: PANE_WHY.rc }
+  // No name, or null: --resume without --name.
+  const name = raw.name === undefined || raw.name === null ? undefined : raw.name
+  if (name !== undefined && (typeof name !== 'string' || !AREA_NAME.test(name))) return { why: PANE_WHY.name }
   return {
     ticket: {
       v: 1,
@@ -7044,6 +8448,7 @@ export function checkPaneTicket(text: string, token: string, now: number): { rea
       ...(dirs === undefined ? {} : { configDirs: dirs as string[] }),
       ...(left === undefined ? {} : { left }),
       ...(rc === undefined ? {} : { rc: rc as string }),
+      ...(name === undefined ? {} : { name: name as string }),
     },
   }
 }
@@ -7079,6 +8484,7 @@ export function paneTicket(input: PaneTicketInput): string {
     ...(input.configDirs === undefined ? {} : { configDirs: input.configDirs }),
     ...(input.left === undefined ? {} : { left: 'size' in input.left ? { size: input.left.size, mtime: input.left.mtime } : { exitAt: input.left.exitAt } }),
     ...(input.rc === undefined ? {} : { rc: input.rc }),
+    ...(input.name === undefined ? {} : { name: input.name }),
   })
   const checked = checkPaneTicket(text, input.token, input.at)
   if ('why' in checked) throw new Error(`not a ticket the claude wrapper takes: ${checked.why}`)

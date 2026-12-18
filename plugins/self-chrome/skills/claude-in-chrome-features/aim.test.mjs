@@ -218,20 +218,26 @@ test('aim.py: SEND and the GUARD are what the header\'s rules give, at 100%, 110
       }
     }
 
-    // Written down, not fixed: this change moves aim.py as it was measured. At a devicePixelRatio such as 1.1,
-    // --mark takes the device pixel where its CSS pixel starts, and when that CSS pixel starts past the device
-    // pixel's middle, the device pixel shows the CSS pixel before it: the box and SEND are one CSS pixel short.
-    // The box and SEND still agree, and the view shows it; --shift corrects it.
-    await t.test('110%: --mark alone boxes the CSS pixel it lands on', { todo: 'at devicePixelRatio 1.1, --mark alone can box the CSS pixel before it (reasoned from aim.py; read the view and --shift)' }, () => {
+    // At a devicePixelRatio such as 1.1, --mark takes the device pixel where its CSS pixel starts (aim.py: "the device
+    // pixel at the start of the CSS pixel that click would land on"), and when that CSS pixel starts past the device
+    // pixel's middle, the device pixel shows the CSS pixel before it. So the box and SEND are that one, and agree; the
+    // view shows it, and --shift by one column and one row lands on the pixel marked, as aim.py's step 3 says.
+    await t.test("110%: --mark alone on a CSS pixel that starts past a device pixel's middle boxes the one before it, the box and SEND agree, and --shift=1,1 lands on it", () => {
       const c = CASES[3]
       const l = layout(c)
       // A CSS pixel that starts past the middle of a device pixel, on both axes.
       const late = (a, size) => Array.from({ length: size }, (_, i) => a.cssOf(i)).find(k => k * l.dpr - Math.floor(k * l.dpr) > 0.5 + 1e-9 && k > a.cssOf(2) && k < a.cssOf(size - 3))
       const k = { x: late(l.xs, l.xs.size), y: late(l.ys, l.ys.size) }
       assert.ok(k.x !== undefined && k.y !== undefined)
-      const said = aim(dir, capture(dir, 'late', l), [...l.args, '--mark', `${l.xs.send(k.x)},${l.ys.send(k.y)}`])
+      const image = capture(dir, 'late', l)
+      const mark = ['--mark', `${l.xs.send(k.x)},${l.ys.send(k.y)}`]
+      const said = aim(dir, image, [...l.args, ...mark])
       assert.equal(said.status, 0, said.stderr)
-      assert.ok(said.lines.includes(`SEND: ${fixed2(l.xs.send(k.x))}, ${fixed2(l.ys.send(k.y))}`), said.stdout)
+      assert.ok(said.lines.some(line => line.startsWith('mark:') && line.includes(`CSS pixel (${k.x - 1}, ${k.y - 1})`)), `the box is the CSS pixel before the one marked:\n${said.stdout}`)
+      assert.ok(said.lines.includes(`SEND: ${fixed2(l.xs.send(k.x - 1))}, ${fixed2(l.ys.send(k.y - 1))}`), `SEND agrees with the box:\n${said.stdout}`)
+      const shifted = aim(dir, image, [...l.args, ...mark, '--shift=1,1'])
+      assert.equal(shifted.status, 0, shifted.stderr)
+      assert.ok(shifted.lines.includes(`SEND: ${fixed2(l.xs.send(k.x))}, ${fixed2(l.ys.send(k.y))}`), `--shift=1,1 lands on the pixel marked:\n${shifted.stdout}`)
     })
   } finally {
     rmSync(dir, { recursive: true, force: true })

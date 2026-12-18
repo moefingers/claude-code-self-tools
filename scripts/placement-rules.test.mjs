@@ -79,7 +79,18 @@ const scriptsOf = m => ({
   named: m.launchScriptText(launchInput({ where: { window: { name: 'claude-overflow', pos: [1920, 0], size: [140, 60] } } })),
   plain: m.launchScriptText(launchInput({ claim: `launch:${FRESH}` })),
 })
-const wtLineOf = script => /^\s*\$wtLine = '(.*)'\r?$/m.exec(script)?.[1]?.split("''").join("'")
+/** PowerShell 7 at its standard path, as the interpreter rule finds it on a machine whose Program Files is C:\Program Files. */
+const PWSH = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'
+/**
+ * A tab's line as its launch script builds it (machine.wtTabLines): the head, the PowerShell the interpreter rule chose
+ * (`shell`: Windows PowerShell, or PowerShell 7 when the rule takes it) as one wt argument, then the tail.
+ */
+const wtLineOf = (script, shell = POWERSHELL) => {
+  const built = /^\s*\$wtLine = '((?:[^']|'')*)' \+ ' ' \+ \$wtShell \+ ' ' \+ '((?:[^']|'')*)'\r?$/m.exec(script)
+  if (built === null) return undefined
+  const text = literal => literal.split("''").join("'")
+  return `${text(built[1])} ${/\s/.test(shell) ? `"${shell}"` : shell} ${text(built[2])}`
+}
 
 /** Where the window's own script sits in a launch script: its single-quoted literal's first character and its closing quote. */
 function innerAt(script) {
@@ -959,22 +970,165 @@ const CHECKS = {
     assert.ok(late.includes('try { $window.Kill() } catch { }; if ($null -ne $windowFile) { try { [void]$window.WaitForExit(2000) } catch { }; try { [IO.File]::Delete($windowFile) } catch { } } }'), 'a withdrawn window deletes the file')
   },
   windowPolicy(m) {
-    // A Group Policy execution policy that runs no unsigned script file: read for whichever PowerShell the window
-    // would run in (PowerShell 7's own key, or Windows PowerShell's where it defers), before anything is written or
-    // claimed, refused as `policy`; and only where a window opens ('auto' going to the window, a named window
-    // falling back to the plain one).
+    // The launch shell order (SHELLS, launch-shells.json read at the run) walked over the PowerShells, each taken only
+    // while its own Group Policy execution policy runs an unsigned script file (PowerShell 7's own key, or Windows
+    // PowerShell's where it defers), before anything is written or claimed; a place nothing in the order can host refused
+    // as `policy`, and only where a window opens ('auto' going to the window); cmd for a plain window alone.
     const s = scriptsOf(m).plain
-    const pwsh = s.indexOf("if ($pwshOk) { $pwshPolicy = Read-GroupPolicy 'Software\\Policies\\Microsoft\\PowerShellCore' $true; if ($pwshPolicy -eq 'AllSigned' -or $pwshPolicy -eq 'Restricted') { $pwshOk = $false } }")
-    assert.ok(pwsh > 0, "PowerShell 7's own policy read, and it passed over when it runs no unsigned file")
-    const refused = s.indexOf("if (-not $pwshOk) { $windowsPolicy = Read-GroupPolicy 'Software\\Policies\\Microsoft\\Windows\\PowerShell' $false; if ($windowsPolicy -eq 'AllSigned' -or $windowsPolicy -eq 'Restricted') {")
-    assert.ok(refused > pwsh && s.indexOf("Refuse 'policy'", refused) > refused, "Windows PowerShell's policy read when PowerShell 7 isn't the window's, and refused on")
-    assert.ok(s.indexOf("Refuse 'policy'") < s.indexOf('$installWhy = Install-Launcher') && s.indexOf("Refuse 'policy'") < s.indexOf('$taken = New-Claim'), 'refused before anything is written or claimed')
+    for (const line of [...m.SHELL_ORDER_READ, ...m.SHELL_ORDER_WALK]) assert.ok(s.includes(`\r\n${line}\r\n`), `the order's line, as it is: ${line}`)
+    const pwsh = s.indexOf("    if ($pwshPolicy -eq 'AllSigned' -or $pwshPolicy -eq 'Restricted') { $shellPassed += ('pwsh7: its Group Policy execution policy is ' + $pwshPolicy + ', which runs no unsigned script file') }")
+    const windows = s.indexOf("    if ($windowsPolicy -eq 'AllSigned' -or $windowsPolicy -eq 'Restricted') { $shellPassed += ('powershell: its Group Policy execution policy is ' + $windowsPolicy + ', which runs no unsigned script file') }")
+    assert.ok(pwsh > 0 && windows > pwsh, "each PowerShell's own policy read, and it passed over when it runs no unsigned file")
+    assert.ok(s.indexOf("    $pwshPolicy = Read-GroupPolicy 'Software\\Policies\\Microsoft\\PowerShellCore' $true") < pwsh && s.indexOf("    $windowsPolicy = Read-GroupPolicy 'Software\\Policies\\Microsoft\\Windows\\PowerShell' $false") < windows, 'each read by its own key')
+    assert.ok(s.includes("  elseif ($shellName -ceq 'pwsh7' -and -not $pwshOk) { $shellPassed += "), 'PowerShell 7 passed over where it is not at its standard path')
+    assert.ok(s.includes("  if ($shellName -ceq 'cmd') { $cmdBefore = $true }"), 'the walk never takes cmd itself')
+    assert.ok(s.includes("\r\n$pwshOk = $windowHost -ceq 'pwsh7'\r\n"), "$pwshOk true only when PowerShell 7 is the choice")
+    const refused = s.indexOf("if ($null -eq $windowHost) { Refuse 'policy' ($tool + ': no shell in the launch order (' + ($shellOrder -join ', ') + '; ' + $shellOrderFrom + ') can host a new window here: ' + ((@($shellPassed) + @(")
+    assert.ok(refused > windows, 'refused when nothing in the order hosts it, naming each shell passed over')
+    assert.ok(refused < s.indexOf('$installWhy = Install-Launcher') && refused < s.indexOf('$taken = New-Claim'), 'refused before anything is written or claimed')
     assert.ok(s.includes("if ($defer -is [int] -and $defer -eq 1) { $key.Dispose(); $key = $null; $key = $root.OpenSubKey('Software\\Policies\\Microsoft\\Windows\\PowerShell') }"), "PowerShell 7's key defers to Windows PowerShell's")
     assert.ok(s.includes("} catch { $policy = 'Undefined' } finally {"), 'a read that fails is Undefined, never refused on')
+    // cmd: a move that replaces its caller takes it only when no PowerShell is usable; a launch of another process at its place in the order.
+    assert.ok(s.includes("if ($null -eq $windowHost -and $cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }"), 'a replacing move takes cmd only when no PowerShell of the order is usable')
+    const start = m.launchScriptText(launchInput({ kind: 'start', id: FRESH, name: 'lane-x', claim: `launch:${FRESH}`, waitForExit: undefined, checks: { ...FLOOR_CHECKS, fresh: true } }))
+    assert.ok(start.includes("\r\nif ($cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }\r\n"), 'a start takes cmd at its place in the order')
+    // A first prompt never runs under cmd: cmd's own fault in the choice, so the launch falls to the next usable PowerShell (or is refused `policy` when none is), never refused `prompt` for it, and writes no batch file.
+    const prompted = m.launchScriptText(launchInput({ claim: `launch:${FRESH}`, promptFile: 'C:\\x\\p.md' }))
+    assert.ok(prompted.includes("$cmdFault = 'a first prompt goes on claude''s command line, and cmd would read % ^ & ! in it as its own'") && !prompted.includes('$cmdText') && !prompted.includes("Refuse 'prompt' ($tool + ': a first prompt goes on claude'"), 'a first prompt is a reason cmd never hosts it, and no batch file for it')
     const auto = m.launchScriptText(launchInput({ claim: `launch:${FRESH}`, where: 'auto' }))
-    assert.ok(auto.includes("\r\nif ($transport -eq 'window') {\r\n  try { $pwsh = "), "'auto' reads it only when it goes to the window")
-    assert.ok(scriptsOf(m).named.includes('\r\nif ($null -ne $slotFallback) {\r\n  try { $pwsh = '), 'a named window reads it only when it falls back to the plain one')
-    for (const [name, script] of Object.entries(scriptsOf(m)).filter(([name]) => name.startsWith('slot') || name.startsWith('tab'))) assert.ok(!script.includes("Refuse 'policy'"), `${name} opens no window and is never refused for it`)
+    assert.ok(auto.includes("\r\nif ($transport -eq 'window') {\r\n  $shellPowershell = $windowShell\r\n"), "'auto' walks the order only when it goes to the window")
+    assert.ok(auto.includes("\r\nif ($transport -eq 'window') {\r\n  if ($null -eq $windowHost) { Refuse 'policy' "), "'auto' refuses only when it goes to the window")
+    assert.ok(auto.includes("if ($slotOk -and @($shellOrder | Where-Object { $_ -cne 'cmd' }).Count -eq 0) { $slotOk = $false; $slotFallback = "), "'auto' goes to its window, not this pane's slot, under an order of cmd alone")
+    // A named window chooses its host whichever way it opens (its tab runs in it too); cmd only for its plain fallback.
+    const named = scriptsOf(m).named
+    assert.ok(!named.includes('\r\nif ($null -ne $slotFallback) {\r\n  $shellPowershell'), "a named window's choice is not held to its fallback")
+    assert.ok(named.includes('\r\nif ($null -ne $slotFallback) {\r\n  $cmdExe = '), "cmd only for a named window's plain fallback, never its tab")
+    assert.ok(named.includes("if ($null -eq $windowHost) { Refuse 'policy' ($tool + ': no shell in the launch order (' + ($shellOrder -join ', ') + '; ' + $shellOrderFrom + ') can host a named window here: '"), 'a named window refused when nothing hosts it, its tab or its fallback')
+    // A tab: its PowerShell by the order, refused when none is usable; cmd never.
+    for (const name of ['tabStart', 'tabResume']) {
+      const t = scriptsOf(m)[name]
+      assert.ok(t.includes("    $pwshPolicy = Read-GroupPolicy 'Software\\Policies\\Microsoft\\PowerShellCore' $true"), `${name} reads PowerShell 7's policy`)
+      assert.ok(t.includes("if ($null -eq $windowHost) { Refuse 'policy' ($tool + ': no shell in the launch order (' + ($shellOrder -join ', ') + '; ' + $shellOrderFrom + ') can host a tab here: '") && t.includes("'cmd: ' + 'a tab runs its session through the slot runner, which is PowerShell'"), `${name}: refused when no PowerShell of the order can host it`)
+      assert.ok(!t.includes('$cmdExe') && !t.includes("$windowHost = 'cmd'"), `${name} never takes cmd`)
+    }
+    // A slot's record reads no Group Policy (its runner runs already), and is refused under an order of cmd alone.
+    for (const name of ['slotStart', 'slotResume']) {
+      const t = scriptsOf(m)[name]
+      assert.ok(!t.includes('Read-GroupPolicy'), `${name} reads none`)
+      const at = t.indexOf("if (@($shellOrder | Where-Object { $_ -cne 'cmd' }).Count -eq 0) { Refuse 'policy' ($tool + ': the launch order (")
+      assert.ok(at > t.indexOf(m.SHELL_ORDER_READ.at(-1)) && at < t.indexOf('$taken = New-Claim'), `${name}: refused under an order with no PowerShell, before the claim`)
+    }
+  },
+  shellOrder(m) {
+    // The launch shell order's file: read the same way by readShellOrder and the scripts (SHELL_ORDER_READ), written by shellOrderText.
+    assert.deepEqual([...m.SHELLS], ['pwsh7', 'powershell', 'cmd'])
+    assert.deepEqual([...m.SHELL_ORDER_DEFAULT], ['pwsh7', 'powershell', 'cmd'])
+    assert.equal(m.launchShellsPath(STATE), `${STATE}\\launch-shells.json`)
+    const read = text => m.readShellOrder(text)
+    assert.deepEqual(read(undefined), { order: ['pwsh7', 'powershell', 'cmd'], from: 'default', why: 'there is no launch-shells.json' })
+    for (const [text, order] of [
+      ['{"v":1,"order":["cmd"]}', ['cmd']],
+      ['{"v":1,"order":["powershell","pwsh7"],"at":5}', ['powershell', 'pwsh7']],
+      ['\ufeff{"v":1.0,"order":["cmd","pwsh7","powershell"]}', ['cmd', 'pwsh7', 'powershell']],
+    ]) assert.deepEqual(read(text), { order, from: 'file' }, text)
+    const bad = [
+      ['not json', /is not JSON/],
+      ['["cmd"]', /is not a JSON object/],
+      ['{"v":2,"order":["cmd"]}', /is not version 1/],
+      ['{"v":"1","order":["cmd"]}', /is not version 1/],
+      ['{"v":1,"order":["cmd"],"shells":1}', /has an unknown key shells/],
+      ['{"v":1,"order":["cmd"],"at":"now"}', /at is not a number/],
+      ['{"v":1,"order":[]}', /order is not a list of 1 to 3/],
+      ['{"v":1,"order":"cmd"}', /order is not a list of 1 to 3/],
+      ['{"v":1}', /order is not a list of 1 to 3/],
+      ['{"v":1,"order":["cmd","pwsh7","powershell","cmd"]}', /order is not a list of 1 to 3/],
+      ['{"v":1,"order":["cmd","cmd"]}', /order holds cmd twice/],
+      ['{"v":1,"order":["bash"]}', /order holds "bash", which is none of pwsh7, powershell, cmd/],
+      ['{"v":1,"order":["Cmd"]}', /order holds "Cmd"/],
+    ]
+    for (const [text, why] of bad) {
+      const got = read(text)
+      assert.deepEqual([text, got.from, got.order], [text, 'default', ['pwsh7', 'powershell', 'cmd']])
+      assert.match(got.why, why, text)
+    }
+    // Written whole, one line, read back as written.
+    assert.equal(m.shellOrderText(['cmd', 'pwsh7'], NOW), `{"v":1,"order":["cmd","pwsh7"],"at":${NOW}}\n`)
+    assert.deepEqual(read(m.shellOrderText(['cmd', 'pwsh7'], NOW)), { order: ['cmd', 'pwsh7'], from: 'file' })
+    for (const [order, at] of [[[], NOW], [['cmd', 'cmd'], NOW], [['bash'], NOW], [['cmd'], Number.NaN]]) assert.throws(() => m.shellOrderText(order, at), JSON.stringify(order))
+    assert.equal(m.shellOrderFault(['pwsh7']), undefined)
+    // The scripts' reader: the same rules, line for line (tab-shell.test.mjs runs it against readShellOrder on Windows).
+    const reader = m.SHELL_ORDER_READ.join('\n')
+    assert.ok(reader.includes("if (@('v', 'order', 'at') -cnotcontains $shellsKey) { $shellsOk = $false }"), 'another key refuses the file')
+    assert.ok(reader.includes('(Test-ShellNumber $shellsDoc.v) -and [double]$shellsDoc.v -eq 1'), 'version 1, a number')
+    assert.ok(reader.includes("-and $shellsDoc.order -is [array] -and $shellsDoc.order.Count -ge 1 -and $shellsDoc.order.Count -le 3"), 'a list of 1 to 3')
+    assert.ok(reader.includes("if ($shellsName -isnot [string] -or @('pwsh7', 'powershell', 'cmd') -cnotcontains $shellsName -or $shellsSeen -ccontains $shellsName) { $shellsOk = $false }"), 'names of SHELLS, by case, each once')
+    assert.ok(reader.includes("$shellsFile = $state.TrimEnd([char]92) + '\\launch-shells.json'") && reader.includes('} catch { $shellsDoc = $null }'), 'from the state folder, and a read that fails is the default')
+  },
+  cmdWindow(m) {
+    // A cmd window (the launch shell order's cmd): its batch file from checked literals, the start marker first, the launch
+    // environment, the wait for the old process only when the launch waits, the claim, the folder, then claude.exe.
+    const psq = text => text.split("'").join("''")
+    const s = scriptsOf(m).plain
+    const base = { id: T, kind: 'resume', folder: 'C:\\work\\my repo\\', state: STATE, by: `launch:${FRESH}`, launch: FRESH, system: 'C:\\Windows\\System32', waitFor: { pid: 100, created: '134062345688901240' } }
+    const parts = m.cmdWindowParts(base)
+    assert.ok(s.includes(`$cmdText = '${psq(parts.head)}' + $(if ($cmdAccount) { '${psq(parts.account)}' } else { '' }) + '${psq(parts.middle)}' + [char]34 + $exe + [char]34 + '${psq(parts.tail)}'`), "the batch file from its parts, claude.exe's path at run time, the account line only when this run's own look says so")
+    const head = parts.head.split('\r\n')
+    assert.deepEqual(head.slice(0, 5), ['@echo off', '"C:\\Windows\\System32\\chcp.com" 65001 >nul', `type nul > "${m.windowBeganPath(STATE, FRESH)}"`, 'setlocal', 'title resume-00000000'])
+    const sets = head.filter(line => line.startsWith('set '))
+    assert.deepEqual(sets, ['set "CLAUDE_SELF_TOOLS_WT_WINDOW="', 'set "CLAUDE_SELF_TOOLS_WT_TAB="', ...[...m.LAUNCH_ENV_CLEAR, ...m.LAUNCH_ENV_DROP].map(name => `set "${name}="`), ...Object.entries(m.LAUNCH_ENV_SET).map(([name, value]) => `set "${name}=${value}"`)], 'the launch environment, every name, and nothing else')
+    assert.equal(parts.account.split('\r\n')[0], `set "${m.ACCOUNT_SKIP_VAR}=1"`)
+    assert.ok(!parts.head.includes(`${m.ACCOUNT_SKIP_VAR}=1`) && !parts.middle.includes(m.ACCOUNT_SKIP_VAR) && !parts.tail.includes(m.ACCOUNT_SKIP_VAR), 'the skip in its own part alone')
+    const middle = parts.middle.split('\r\n')
+    const claimLook = `"C:\\Windows\\System32\\findstr.exe" /l /c:"\\"by\\":\\"launch:${FRESH}\\"" "${m.claimPath(STATE, T)}" >nul 2>nul`
+    // The wait reads the claim in every round (a move taken back ends it), and stops at WAIT_SECONDS rounds with its own message.
+    assert.deepEqual(middle.slice(1, 15), ['set /a waits=0', ':wait', '"C:\\Windows\\System32\\tasklist.exe" /FI "PID eq 100" /NH /FO CSV 2>nul | "C:\\Windows\\System32\\find.exe" """100""" >nul', 'if not errorlevel 1 goto waitmore', '"C:\\Windows\\System32\\tasklist.exe" /FI "PID eq 100" /NH >nul 2>nul', 'if not errorlevel 1 goto gone', ':waitmore', claimLook, 'if errorlevel 1 goto unclaimed', 'set /a waits+=1', `if %waits% geq ${m.WAIT_SECONDS} goto waitedlong`, '"C:\\Windows\\System32\\timeout.exe" /t 1 /nobreak >nul', 'goto wait', ':gone'], 'waits while tasklist lists it, reads it gone only once tasklist answered, looks at the claim and counts each round')
+    assert.deepEqual(middle.slice(15, 20), [claimLook, 'if errorlevel 1 goto unclaimed', 'if not exist "C:\\work\\my repo\\" goto nofolder', 'cd /d "C:\\work\\my repo\\"', 'if errorlevel 1 goto nofolder'])
+    const tail = parts.tail.split('\r\n')
+    assert.ok(tail.includes(':waitedlong') && tail.some(line => line.startsWith('echo The session is not resumed here: the old Claude Code process 100 had not exited after ') && line.endsWith(' minutes. Nothing was started.')), 'a wait that reaches its cap says so')
+    assert.deepEqual(parts.tail.split('\r\n').slice(0, 2), [' --resume 00000000-0000-4000-a000-000000000001', 'if errorlevel 1 pause'])
+    // A start: no wait, its new id and its name; Remote Control under its name when asked; a title for a resume with no name.
+    const started = m.cmdWindowParts({ ...base, kind: 'start', id: FRESH, name: 'lane-x', waitFor: undefined, remoteControl: 'lane-x' })
+    assert.ok(!started.middle.includes(':wait') && !started.middle.includes('tasklist'), "a start's batch waits for nothing")
+    assert.equal(started.tail.split('\r\n')[0], ` --session-id ${FRESH} --name lane-x --remote-control lane-x`)
+    assert.ok(m.cmdWindowParts({ ...base, name: 'lane-x' }).head.includes('\r\ntitle lane-x\r\n') && m.cmdWindowParts({ ...base, name: 'lane-x' }).tail.startsWith(' --resume 00000000-0000-4000-a000-000000000001 --name lane-x\r\n'), 'a name: its title and --name')
+    // No % but the wait's own counter, and nothing past ASCII, in its own lines.
+    for (const part of Object.values(parts)) assert.ok(!part.split('\r\n').filter(line => line !== `if %waits% geq ${m.WAIT_SECONDS} goto waitedlong`).join('\n').includes('%') && !/[^\x20-\x7e\r\n]/.test(part), 'no % and nothing past ASCII in its own lines')
+    assert.ok(!started.middle.includes('waits') && !started.tail.includes('waitedlong'), "a start's batch counts no wait")
+    // Every value refused that cmd would read: a % or a " in the folder or the state folder.
+    for (const folder of ['C:\\work\\100%\\', 'C:\\a"b']) assert.throws(() => m.cmdWindowParts({ ...base, folder }), /holds a % or a double quote/)
+    assert.throws(() => m.cmdWindowParts({ ...base, state: 'C:\\s%x' }), /holds a % or a double quote/)
+    const percent = m.launchScriptText(launchInput({ claim: `launch:${FRESH}`, folder: 'C:\\work\\100%\\' }))
+    assert.ok(percent.includes("$cmdFault = 'the folder or the state folder (C:\\work\\100%\\) holds a %, which cmd reads as its own'") && !percent.includes('$cmdText'), 'a launch whose folder holds % never takes cmd, and says so when it is refused')
+    // claude.exe's path, found and checked at run time; the account prompt's look only for a resume, at run time.
+    assert.ok(s.includes("  elseif ($exe.IndexOf('%') -ge 0 -or $exe.IndexOf([char]34) -ge 0) { $cmdFault = ") && s.includes("  elseif ([IO.Path]::GetExtension([string]$exe) -ine '.exe') { $cmdFault = "))
+    assert.ok(s.includes(`try { $cmdAccount = Test-AccountPrompt $id 'C:\\work\\my repo' '${CONFIG}' } catch { $cmdAccount = $false }`), 'the account look on the first config folder, the folder as Claude Code names its project')
+    const start = m.launchScriptText(launchInput({ kind: 'start', id: FRESH, name: 'lane-x', claim: `launch:${FRESH}`, waitForExit: undefined, checks: { ...FLOOR_CHECKS, fresh: true } }))
+    assert.ok(!start.includes('Test-AccountPrompt') && start.includes('$cmdText = '), 'a start makes no account look')
+    // Written as a window's script is, with no byte order mark; started by cmd.exe from System32; watched for its marker.
+    assert.ok(s.includes('    [byte[]]$windowBytes = [Text.UTF8Encoding]::new($false).GetBytes($cmdText)') && s.includes('    [IO.File]::Move($windowTemp, $cmdPath)') && s.includes('    $windowFile = $cmdPath'))
+    assert.ok(s.includes("$cmdExe = 'C:\\Windows\\System32\\cmd.exe'"))
+    const marker = s.indexOf("    if ([IO.File]::Exists($windowBegan)) { throw ('the start marker ")
+    const started2 = s.indexOf("    $window = Start-Process -FilePath $cmdExe -ArgumentList '/d', '/v:off', '/s', '/k', ('\"\"' + $windowFile + '\"\"') -PassThru")
+    assert.ok(marker > 0 && started2 > marker, 'a marker there already refuses the place, before cmd starts')
+    assert.ok(s.includes(`-cmatch '${m.LAUNCH_ID.source.replace(/\$$/, '')}(\\.cmd(\\.[0-9a-f]{32}\\.tmp)?|\\.began)\\z' -and ([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($staleFile)).TotalMilliseconds -gt ${m.CMD_FILE_STALE_MS})`) && m.CMD_FILE_STALE_MS === 86_400_000, "a cmd window's files swept after a day, by their shape")
+    // Said in the answer, for a caller to relay.
+    assert.ok(s.includes(`if ($windowHost -ceq 'cmd') { [Console]::Out.WriteLine("host cmd " + ($hostWhy -split "\\r?\\n")[0]) }\r\n[Console]::Out.WriteLine("launched " + $placed)`))
+    assert.deepEqual(m.parseLaunch('claim x\r\nhost cmd the launch order (cmd; launch-shells.json) puts cmd first\r\nlaunched window - 5\r\n').host, { shell: 'cmd', why: 'the launch order (cmd; launch-shells.json) puts cmd first' })
+    assert.equal(m.parseLaunch('launched window - 5\r\n').host, undefined)
+    // A tab, a slot's record and this tab's ticket write none.
+    for (const name of ['tabStart', 'tabResume', 'slotStart', 'slotResume']) assert.ok(!scriptsOf(m)[name].includes('$cmdText'), name)
+  },
+  placeAfterPolicy(m) {
+    // Past `policy` (nothing in the order hosts that place), a later ticket, plain window or 'auto' (cmd may host a plain
+    // window); a tab, a named window and a slot run PowerShell, and are passed over.
+    const named = { window: { name: 'w' } }
+    const tab = { tab: { window: 'w', title: 't' } }
+    const pane = { pane: { token: T } }
+    assert.equal(m.placeAfter([named, { window: true }], 0, 'policy'), 1)
+    assert.equal(m.placeAfter([tab, named, 'auto'], 0, 'policy'), 2)
+    assert.equal(m.placeAfter([named, { window: { rect: [0, 0, 800, 600] } }], 0, 'policy'), 1)
+    assert.equal(m.placeAfter([tab, { slot: SLOT }, pane], 0, 'policy'), 2)
+    assert.equal(m.placeAfter([named, tab, { slot: SLOT }], 0, 'policy'), undefined)
   },
   windowSignal(m) {
     // WF-M-1: the window's start signal, which nothing but the window can give: an event created for this launch
@@ -992,7 +1146,9 @@ const CHECKS = {
     const start = lines.findIndex(line => line.startsWith('$window = Start-Process -FilePath'))
     const disposed = lines.indexOf('} finally { $windowSignal.Dispose() }')
     const placed = lines.indexOf('$placed = "window - " + $window.Id')
-    assert.ok(own > 0 && named > own && created > named && ours === created + 2 && start === ours + 1 && disposed > start && placed === disposed + 1, 'created once the file is in place, refused when not its own, before the window; disposed before placed')
+    // The window's host by the launch shell order: a PowerShell's start, else cmd's, each right after the signal is known its own.
+    assert.ok(own > 0 && named > own && created > named && ours === created + 2 && lines[ours + 1] === "if ($windowHost -cne 'cmd') {" && start === ours + 2 && disposed > start && placed === disposed + 1, 'created once the file is in place, refused when not its own, before the window; disposed before placed')
+    assert.ok(lines[start + 3].startsWith('$window = Start-Process -FilePath $cmdExe') && lines[start + 2].startsWith('if ([IO.File]::Exists($windowBegan)) { throw ('), "cmd's start, after its marker is known not there")
     assert.ok(s.includes(`$inner = 'try { $launchSignal = [Threading.EventWaitHandle]::OpenExisting(''${name}''); try { [void]$launchSignal.Set() } finally { $launchSignal.Dispose() } } catch { }\r\ntry { [IO.File]::Delete(''${m.windowScriptPath(STATE, FRESH)}'') } catch { }\r\n`), 'the window sets it as its first line, then deletes its file')
   },
   windowStart(m) {
@@ -1002,12 +1158,14 @@ const CHECKS = {
     // none held. The place's catch turns each into `refused place`. Never placed without its signal.
     const late = m.launchScriptText(launchInput({ claim: `launch:${FRESH}`, deadline: NOW }))
     const lines = late.split('\r\n').map(line => line.trim())
-    const start = lines.findIndex(line => line.startsWith('$window = Start-Process -FilePath'))
+    // The last start of the two (a PowerShell's, then cmd's), and the end of their choice.
+    const start = lines.findIndex(line => line.startsWith('$window = Start-Process -FilePath $cmdExe')) + 1
     const held = lines.indexOf('try { $windowHeld = $null -ne $window.Handle } catch { $windowHeld = $false }')
     const limit = lines.indexOf(`$windowLimit = ${m.WINDOW_START_MS}`)
     const capped = lines.indexOf(`$windowLimit = [math]::Min($windowLimit, [math]::Max(0, ${NOW} - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))`)
     const ended = lines.indexOf('try { $windowEnded = $true -eq $window.HasExited } catch { $windowEnded = $false }')
-    const signal = lines.indexOf('if ($windowSignal.WaitOne(0)) { break }')
+    // A cmd window sets no event: its start marker, a file this run made sure was not there, counts the same, read after its end alike.
+    const signal = lines.indexOf('if ($windowSignal.WaitOne(0) -or ($null -ne $windowBegan -and [IO.File]::Exists($windowBegan))) { break }')
     const thrown = lines.findIndex(line => line.startsWith('if ($windowEnded) {') && line.includes('throw ("the window ended before its first line ran'))
     const bound = lines.indexOf('if ($windowWatch.ElapsedMilliseconds -ge $windowLimit) {')
     const kill = lines.indexOf('if ($windowHeld) { try { $window.Kill() } catch { }; try { [void]$window.WaitForExit(2000) } catch { }; try { $windowGone = $true -eq $window.HasExited } catch { $windowGone = $false } }')
@@ -1227,8 +1385,10 @@ const CHECKS = {
     assert.ok(p.includes(`$promptText = '${PROMPT.split("'").join("''")}'`), 'the text as a single-quoted literal on standard input')
     // Created new (CreateNew), as the window's file is: never over a file already there, which is no file of this run's.
     const wrote = p.indexOf('$promptStream = [IO.File]::Open($promptFile, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None); $promptMade = $promptFile')
-    const checked = p.indexOf('$promptRead = Read-Prompt $promptFile $true')
-    assert.ok(wrote > 0 && wrote < checked && checked < p.indexOf('function New-Claim('), 'written, then read back as Windows PowerShell hands it on, before the claim')
+    const checked = p.indexOf('$promptRead = Read-Prompt $promptFile (-not $pwshOk)')
+    assert.ok(wrote > 0 && wrote < checked && checked < p.indexOf('function New-Claim('), "written, then read back as the tab's PowerShell hands it on, before the claim")
+    const chosen = p.indexOf("\r\n$pwshOk = $windowHost -ceq 'pwsh7'\r\n")
+    assert.ok(chosen > 0 && chosen < checked, 'its PowerShell chosen first, by the launch shell order')
     assert.ok(p.includes('  if ($null -ne $promptMade) { try { [IO.File]::Delete($promptMade) } catch { } }'), 'a refusal deletes the file it wrote')
     assert.ok(p.includes("[IO.Path]::GetFileName($staleFile) -cmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.txt\\z'"), 'old prompt files swept, by their shape')
     assert.ok(!s.includes('$promptText') && !s.includes('$promptMade'), 'no prompt: none of it')
@@ -1473,17 +1633,44 @@ const FAULTS = [
   ['a fresh window script swept', 'windowFile', '.TotalMilliseconds -gt ${CLAIM_STALE_MS})', '.TotalMilliseconds -gt 0)'],
   ['a failed place leaving its window script', 'windowFile', "if ($null -ne $windowFile) { try { [IO.File]::Delete($windowFile) } catch { } }; Refuse 'place'", "Refuse 'place'"],
   ['a withdrawn window leaving its script', 'windowFile', '; try { [IO.File]::Delete($windowFile) } catch { } } }', ' } }'],
-  ["PowerShell 7's policy left unread", 'windowPolicy', "if ($pwshPolicy -eq 'AllSigned' -or $pwshPolicy -eq 'Restricted') { $pwshOk = $false }", 'if ($false) { $pwshOk = $false }'],
-  ["Windows PowerShell's policy let through to the window", 'windowPolicy', "if ($windowsPolicy -eq 'AllSigned' -or $windowsPolicy -eq 'Restricted') {", 'if ($false) {'],
+  ["PowerShell 7's policy left unread", 'windowPolicy', "if ($pwshPolicy -eq 'AllSigned' -or $pwshPolicy -eq 'Restricted') { $shellPassed", 'if ($false) { $shellPassed'],
+  ["Windows PowerShell's policy let through to the window", 'windowPolicy', "if ($windowsPolicy -eq 'AllSigned' -or $windowsPolicy -eq 'Restricted') { $shellPassed", 'if ($false) { $shellPassed'],
   ['the policy read after the claim (or not at all)', 'windowPolicy', '    ...chooseShell,\n', ''],
   ['the policy refusal left out', 'windowPolicy', '    ...refusePolicy,\n', ''],
   ['PowerShell 7 deferring to no one', 'windowPolicy', 'if ($defer -is [int] -and $defer -eq 1)', 'if ($false)'],
   ['a policy that could not be read refused on', 'windowPolicy', "} catch { $policy = 'Undefined' } finally {", "} catch { $policy = 'Restricted' } finally {"],
-  ["'auto' refused for the policy when it goes to this pane's slot", 'windowPolicy', `transport === 'auto' ? "$transport -eq 'window'" :`, "transport === 'auto' ? undefined :"],
-  ['a named window refused for the policy when Windows Terminal opens it', 'windowPolicy', "'$null -ne $slotFallback' : undefined", 'undefined : undefined'],
+  ["'auto' walking the order when it goes to this pane's slot", 'windowPolicy', `transport === 'auto' ? "$transport -eq 'window'" :`, "transport === 'auto' ? undefined :"],
+  ["cmd let host a named window's tab", 'windowPolicy', "'$null -ne $slotFallback' : undefined", 'undefined : undefined'],
+  ['cmd taken before a usable PowerShell for a move that replaces its caller', 'windowPolicy', ":\"if ($null -eq $windowHost -and $cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }\"", ":\"if ($cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }\""],
+  ['the walk taking cmd itself, for a tab too', 'windowPolicy', "\"  if ($shellName -ceq 'cmd') { $cmdBefore = $true }\",", "\"  if ($shellName -ceq 'cmd') { $cmdBefore = $true; $windowHost = 'cmd' }\","],
+  ['a place nothing hosts let through', 'windowPolicy', "`if ($null -eq $windowHost) { Refuse 'policy' ", "`if ($false) { Refuse 'policy' "],
+  ["a slot's record under an order of cmd alone let through", 'windowPolicy', "transport === 'slot'\n      ? [`if (@($shellOrder", "transport === 'none'\n      ? [`if (@($shellOrder"],
+  ["'auto' kept in this pane's slot under an order of cmd alone", 'windowPolicy', "`if ($slotOk -and @($shellOrder | Where-Object { $_ -cne 'cmd' }).Count -eq 0) { $slotOk = $false;", "`if ($false) { $slotOk = $false;"],
+  ['a first prompt let run under cmd', 'windowPolicy', ": v.promptFile !== undefined ? literal(\"a first prompt goes on claude's command line", ": false ? literal(\"a first prompt goes on claude's command line"],
+  ['$pwshOk left true for a PowerShell 7 not chosen', 'windowPolicy', "  \"$pwshOk = $windowHost -ceq 'pwsh7'\",\n", ''],
+  ['a launch shell order naming a shell twice taken', 'shellOrder', '    if (seen.has(name)) return `holds ${name} twice`\n', ''],
+  ['launch-shells.json with another key taken', 'shellOrder', "if (key !== 'v' && key !== 'order' && key !== 'at') return fallback(", 'if (false) return fallback('],
+  ['launch-shells.json of another version taken', 'shellOrder', '  if (raw.v !== 1) return fallback(', '  if (false) return fallback('],
+  ["the scripts' reader taking a name twice", 'shellOrder', ' -or $shellsSeen -ccontains $shellsName', ''],
+  ["the scripts' reader taking another key", 'shellOrder', "if (@('v', 'order', 'at') -cnotcontains $shellsKey) { $shellsOk = $false }", 'if ($false) { $shellsOk = $false }'],
+  ["the wait loop in a start's batch", 'cmdWindow', '    ...(pid === undefined\n      ? []\n', '    ...(false\n      ? []\n'],
+  ['the claim not checked in the batch', 'cmdWindow', "    'if errorlevel 1 goto unclaimed',\n", ''],
+  ['tasklist failing read as gone', 'cmdWindow', "          'if not errorlevel 1 goto gone',\n", "          'goto gone',\n"],
+  ['the account prompt skipped whatever the look says', 'cmdWindow', "$(if ($cmdAccount) { ${literal(cmdParts.account)} } else { '' })", '${literal(cmdParts.account)}'],
+  ['the launch environment left out of the batch', 'cmdWindow', '    ...[...LAUNCH_ENV_CLEAR, ...LAUNCH_ENV_DROP].map(name => `set "${name}="`),\n', '    ...LAUNCH_ENV_DROP.map(name => `set "${name}="`),\n'],
+  ['a % let into the batch file', 'cmdWindow', '    if (CMD_UNSAFE.test(value)) throw', '    if (false) throw'],
+  ["a % folder's launch writing a batch all the same", 'cmdWindow', 'windowed === undefined || cmdValueFault !== undefined || v.promptFile !== undefined', 'windowed === undefined || v.promptFile !== undefined'],
+  ["claude.exe's path not checked for %", 'cmdWindow', "  elseif ($exe.IndexOf('%') -ge 0", '  elseif ($false'],
+  ['cmd started with its AutoRun', 'cmdWindow', "'/d', '/v:off', '/s', '/k'", "'/v:off', '/s', '/k'"],
+  ['a start marker there already taken as its own', 'cmdWindow', '"    if ([IO.File]::Exists($windowBegan)) { throw (', '"    if ($false) { throw ('],
+  ['the batch written with a byte order mark', 'cmdWindow', "'[byte[]]$windowBytes = [Text.UTF8Encoding]::new($false).GetBytes($cmdText)'", "'[byte[]]$windowBytes = [Text.UTF8Encoding]::new($true).GetPreamble() + [Text.UTF8Encoding]::new($true).GetBytes($cmdText)'"],
+  ['the host line left out', 'cmdWindow', "...(cmdParts === undefined ? [] : [`if ($windowHost -ceq 'cmd') { ${say(", "...([] ? [] : [`if ($windowHost -ceq 'cmd') { ${say("],
+  ["cmd's files swept at a stale claim's age", 'cmdWindow', '.TotalMilliseconds -gt ${CMD_FILE_STALE_MS})', '.TotalMilliseconds -gt ${CLAIM_STALE_MS})'],
+  ['past policy, a plain window passed over again', 'placeAfterPolicy', "(leg === 'auto' || 'pane' in leg || isPlainWindow(leg))", "(typeof leg === 'object' && 'pane' in leg)"],
   ['WF-M-1: a window that ended without its start signal taken as placed', 'windowStart', 'throw ("the window ended before its first line ran', 'break; ("the window ended before its first line ran'],
-  ['WF-M-1: the signal read before the end (a window that began, then ended at once, refused)', 'windowStart', "    '  try { $windowEnded = $true -eq $window.HasExited } catch { $windowEnded = $false }',\n    '  if ($windowSignal.WaitOne(0)) { break }',\n", "    '  if ($windowSignal.WaitOne(0)) { break }',\n    '  try { $windowEnded = $true -eq $window.HasExited } catch { $windowEnded = $false }',\n"],
-  ['WF-M-1: the file going taken as the window begun again', 'windowStart', "    '  if ($windowSignal.WaitOne(0)) { break }',\n", "    '  if (-not [IO.File]::Exists($windowFile)) { break }',\n"],
+  ['WF-M-1: the signal read before the end (a window that began, then ended at once, refused)', 'windowStart', "    '  try { $windowEnded = $true -eq $window.HasExited } catch { $windowEnded = $false }',\n    '  if ($windowSignal.WaitOne(0) -or ($null -ne $windowBegan -and [IO.File]::Exists($windowBegan))) { break }',\n", "    '  if ($windowSignal.WaitOne(0) -or ($null -ne $windowBegan -and [IO.File]::Exists($windowBegan))) { break }',\n    '  try { $windowEnded = $true -eq $window.HasExited } catch { $windowEnded = $false }',\n"],
+  ['WF-M-1: the file going taken as the window begun again', 'windowStart', "    '  if ($windowSignal.WaitOne(0) -or ($null -ne $windowBegan -and [IO.File]::Exists($windowBegan))) { break }',\n", "    '  if (-not [IO.File]::Exists($windowFile)) { break }',\n"],
+  ["a cmd window's start marker never looked for", 'windowStart', ' -or ($null -ne $windowBegan -and [IO.File]::Exists($windowBegan))', ''],
   ['WF-M-2: a window not begun by the bound placed anyway', 'windowStart', 'throw ("the window had not begun " + $windowSecs + " s after it started, so it was ended', 'break; ("the window had not begun " + $windowSecs + " s after it started, so it was ended'],
   ['R2-I-2: "ended" said without reading that the window has gone', 'windowStart', 'try { $windowGone = $true -eq $window.HasExited } catch { $windowGone = $false }', '$windowGone = $true'],
   ['R2-I-2: a window that could not be ended placed anyway', 'windowStart', `'    throw ("the window had not begun " + $windowSecs + " s after it started, and could not be ended;`, `'    break; ("the window had not begun " + $windowSecs + " s after it started, and could not be ended;`],
@@ -1571,7 +1758,7 @@ const FAULTS = [
   ['#91: the wait for the place past the deadline', 'tabPlace', '[math]::Max(0, ${v.deadline} - ${PLACE_DEADLINE_MARGIN_MS} - [DateTimeOffset]', '[math]::Max(0, ${v.deadline} - [DateTimeOffset]'],
   ['#91: a joining tab told to place its window', 'tabPlace', 'run: tabRun(tab.rect) })', 'run: tabRun(tab.rect ?? [0, 0, 800, 600]) })'],
   ['#91: a prompt on the tab\'s line', 'tabPlace', "...(r.prompt === true ? ['-Prompt'] : [])", "...(r.prompt === true ? ['-Prompt', 'x'] : [])"],
-  ['#91: a prompt read as 7 reads it, not 5.1', 'tabPlace', "'$promptRead = Read-Prompt $promptFile $true',", "'$promptRead = Read-Prompt $promptFile $false',"],
+  ["#91: a tab's prompt read as 7 reads it, whatever its PowerShell", 'tabPlace', "'$promptRead = Read-Prompt $promptFile (-not $pwshOk)',\n          \"if ($null -ne $promptRead.why) { Refuse 'prompt' ($tool + ': the first prompt ' + $promptRead.why) }\",", "'$promptRead = Read-Prompt $promptFile $false',\n          \"if ($null -ne $promptRead.why) { Refuse 'prompt' ($tool + ': the first prompt ' + $promptRead.why) }\","],
   ['#91: a refusal leaving the prompt file', 'tabPlace', "['  if ($null -ne $promptMade) { try { [IO.File]::Delete($promptMade) } catch { } }']", '[]'],
   ['#91: a prompt to a plain window as text', 'tabPlace', "if (typeof where !== 'object' || !('tab' in where)) throw new Error(\"a first prompt's text", "if (false) throw new Error(\"a first prompt's text"],
   ['#91: a slash command let through as a prompt', 'tabPlace', "if (lead.startsWith('/') || lead.startsWith('!')) return", "if (lead.startsWith('!')) return"],

@@ -24,12 +24,10 @@ test("the hash the plugins check is the runner's own, and the runner is plain AS
 })
 
 /**
- * The module path line claude-slot.ps1 and claude-layout.ps1 keep this release, their pins unchanged
- * since 5b4f138: one path made of three, harmless in Windows PowerShell 5.1, which loads its core modules
- * from $PSHOME whatever the path. PSMODULEPATH_RESET is the fixed line; these two take it in a release that
- * re-vendors the coordinator.
+ * The module path line of claude-slot.ps1 and claude-layout.ps1: PSMODULEPATH_RESET, in Windows PowerShell 5.1 alone,
+ * as claude-launch.ps1 and a window's script set it. In PowerShell 7 it would load 5.1's copies of 7's own modules.
  */
-const KEPT_RESET = '$env:PSModulePath = @([Environment]::GetFolderPath("MyDocuments") + "\\WindowsPowerShell\\Modules", [Environment]::GetFolderPath("ProgramFiles") + "\\WindowsPowerShell\\Modules", [Environment]::GetFolderPath("System") + "\\WindowsPowerShell\\v1.0\\Modules") -join ";"'
+const EDITION_RESET = `if ($PSVersionTable.PSEdition -ne 'Core') { ${machine.PSMODULEPATH_RESET} }`
 
 /** Every check of the runner, each problem found. */
 function runnerProblems(text) {
@@ -71,7 +69,8 @@ function runnerProblems(text) {
   need(refusedAt > text.indexOf('function Get-Asked {') && refusedAt < text.indexOf('function Get-NewestLauncher'), 'the prompt file deleted when the tab refuses')
   const hashAt = text.indexOf("    if ($run.ContainsKey('PromptFile')) { Remove-Prompt $run.PromptFile }; return\n")
   need(hashAt > text.indexOf('if ($actual -cne $sha) {') && hashAt < text.indexOf('try { & $launcherPath @run }'), 'the prompt file deleted when the launcher has another hash')
-  need(text.indexOf(KEPT_RESET) > 0 && text.indexOf(KEPT_RESET) < text.indexOf('$me = Get-CimInstance'), 'PSModulePath reset at the top')
+  need(text.indexOf(EDITION_RESET) > 0 && text.indexOf(EDITION_RESET) < text.indexOf('$me = Get-CimInstance'), 'PSModulePath reset at the top, in Windows PowerShell alone')
+  need((code.match(/\$env:PSModulePath\s*=/g) ?? []).length === 1, 'no other PSModulePath line')
   need(!code.includes('Get-FileHash') && !/\bbash\b|\bmsys\b|\/proc\//i.test(code), 'no Get-FileHash, no bash')
   for (const flag of ['--permission-mode', '--dangerously-skip-permissions', 'bypassPermissions', '--allow-dangerously', 'acceptEdits']) need(!has(flag), `no ${flag}`)
   need(has('$slotId = \'{0}-{1}\' -f $PID, $me.CreationDate.ToFileTimeUtc()'), 'its id')
@@ -104,7 +103,8 @@ function runnerProblems(text) {
 
   // -Start, -Name, -Resume, each with its checks.
   need(has("if ($null -eq $why -and $id -cnotmatch $SessionId) { $why = 'its id is not a session id (a lowercase UUID)' }"), 'an argument\'s id checked')
-  need(has("if ($null -eq $why -and $Start -and $Name -cnotmatch $AreaName) { $why = '-Start takes -Name: lowercase letters, digits and hyphens' }"), 'the name pattern for -Start')
+  need(has("if ($null -eq $why -and ($Start -or $Name) -and $Name -cnotmatch $AreaName) { $why = '-Name (which -Start takes) is lowercase letters, digits and hyphens' }"), 'the name pattern for -Start, and for -Resume when it names one')
+  need(has("if ($Name -and -not $Start -and -not $Resume) { $why = '-Name goes with -Start or -Resume' }") && has('$run.Resume = $id; if ($Name) { $run.Name = $Name }'), "-Resume's name handed to the launcher")
   need(has("if ($null -eq $why -and -not (Test-Claim $id $Claim)) { $why = 'the claim lock on that conversation does not name this tab''s launch' }"), "-Start and -Resume need the lock naming this launch's own -Claim")
   need(has("if ($null -eq $why -and $Claim -cnotmatch $LaunchClaim) { $why = 'it names no claim of its own (-Claim),"), "-Claim of a launch's shape required")
   // A tab that waits isn't idle (F2); keys typed meanwhile never reach claude (F5); a refusal gives the claim back and says the line (F7).
@@ -117,7 +117,7 @@ function runnerProblems(text) {
   need(has("if (Test-Shape $folder) { \" -Dir '\" + $folder + \"'\" }"), 'the line names its folder')
   // The launcher refusing or throwing: a tab's claim back on either, a record's on a throw alone, before anything is said (D2).
   const judgedRun = text.indexOf('$gaveBack = $null -ne $heldId -and ($null -ne $threw -or ($held -cmatch $LaunchClaim -and $code -ne 0))')
-  const gaveBack = text.indexOf('if ($gaveBack) { Give-Back $heldId $held }')
+  const gaveBack = text.indexOf('if ($gaveBack) { Give-Back $givenId $held }')
   const errorSaid = text.indexOf("if ($null -ne $threw) { Write-Host ('claude-launch.ps1 stopped on an error")
   const lineSaid = text.indexOf('if ($gaveBack) { Say-ByHand $heldId $(if ($run.ContainsKey(\'Start\')) { $run.Name } else { $null }) $run.Dir }')
   need(judgedRun > text.indexOf('$code = $LASTEXITCODE') && text.indexOf('$code = $LASTEXITCODE') > text.indexOf('try { & $launcherPath @run }') && has('catch { $threw = $_.Exception.Message }'), "a launcher that refused or threw: a tab's claim back on either, a record's on a throw alone")
@@ -159,6 +159,7 @@ function runnerProblems(text) {
   need(read > 0 && read < deleted && deleted < judged, 'the record deleted before anything in it is checked')
   need(has("elseif ($id -isnot [string] -or $id -cnotmatch $SessionId) { $why = 'it names no conversation by its id' }"), "a record's id")
   need(has("elseif ($isStart -and ($record.name -isnot [string] -or $record.name -cnotmatch $AreaName)) { $why = 'it names no session name' }"), "a start record's name pattern")
+  need(has("elseif (-not $isStart -and $null -ne $record.name -and ($record.name -isnot [string] -or $record.name -cnotmatch $AreaName)) { $why = 'its name is not a session name' }") && has('$run.Resume = $id; if ($null -ne $record.name) { $run.Name = $record.name }'), "a resume record's name checked and handed on")
   need(has('$MaxAgeMs = 120000') && has('($now - [double]$record.at) -gt $MaxAgeMs'), 'at most 120 seconds old')
   need(has("if ($null -eq $why -and -not (Test-Folder $record.folder)) { $why ="), 'an existing folder with no quote or semicolon')
   need(has("if ($null -eq $why -and -not (Test-Claim $id ('slot:' + $slotId))) { $why = 'the claim lock on that conversation does not name this slot' }"), 'the claim names this slot')
@@ -179,7 +180,8 @@ function runnerProblems(text) {
   need(has('if ($null -eq $why) { $why = Get-FloorWhy $isStart }'), 'a start record its floor and cap; a resume record the cap only')
   need(has('if ($null -eq $why) { $why = Get-FloorWhy $true }'), '-Start and -Resume, the floor and the cap')
   need(has('$DefaultMinFreeGb = 5') && has('$DefaultMaxSessions = 12'), 'the defaults')
-  need(has('if ($given.minFreeGb -is [int] -and $given.minFreeGb -ge 1 -and $given.minFreeGb -le 64)') && has('if ($given.maxSessions -is [int] -and $given.maxSessions -ge 1 -and $given.maxSessions -le 40)'), 'limits checked as readPlacement checks them')
+  need(has('if (Test-WholeIn $given.minFreeGb 1 64) {') && has('if (Test-WholeIn $given.maxSessions 1 40) {'), 'limits checked as readPlacement checks them')
+  need(has('function Test-WholeIn($value, $low, $high) { return (($value -is [int] -or $value -is [long]) -and $value -ge $low -and $value -le $high) }'), 'a whole number as either PowerShell reads one: Int32 in 5.1, Int64 in 7')
   need(has('if ($freeKb -lt ([long]$limits.minFreeGb * 1024 * 1024))') && has('if ($count -ge $limits.maxSessions)'), 'each compared')
 
   // Beacons.
@@ -211,8 +213,17 @@ test('its record is written by a launch with CreateNew, held open while it is wr
   assert.ok(script.includes('} catch { return $null }\n  # You win'))
 })
 
+// L-2: a launch that moved the claim to the copy it resumed (claude-launch.ps1 sets $global:ClaudeLaunchRedirect) has that copy's claim
+// given back on a non-zero exit, not the asked id's, which the move already gave away. This run's redirect is cleared before it runs.
+test("L-2: the give-back names the copy a redirect resumed, when it is a uuid, else the asked id; this run's redirect is cleared first", () => {
+  assert.ok(script.includes('  $global:ClaudeLaunchRedirect = $null\n  $actual = $null\n'), 'cleared before the hash check')
+  assert.ok(script.includes('  $threw = $null; $ranFrom = Get-Date\n  try { & $launcherPath @run }'), 'the run follows its own bookkeeping')
+  assert.ok(script.includes('  $givenId = if ($global:ClaudeLaunchRedirect -is [string] -and $global:ClaudeLaunchRedirect -cmatch $SessionId) { $global:ClaudeLaunchRedirect } else { $heldId }\n  if ($gaveBack) { Give-Back $givenId $held }\n'))
+  assert.ok(launcher.includes('$global:ClaudeLaunchRedirect = $copy'), 'the launcher sets the redirect the runner reads')
+})
+
 for (const [name, from, to, expect] of [
-  ['the name pattern dropped from -Start', " -and $Name -cnotmatch $AreaName) { $why = '-Start takes -Name", ') { $why = \'-Start takes -Name', /name pattern for -Start/],
+  ['the name pattern dropped from -Start', " -and $Name -cnotmatch $AreaName) { $why = '-Name (which -Start takes)", ') { $why = \'-Name (which -Start takes)', /name pattern for -Start/],
   ['the name pattern dropped from a start record', " -or $record.name -cnotmatch $AreaName)", ')', /start record's name pattern/],
   ['the KeyAvailable refusal removed', 'if ($keyed -or (Test-KeyPending)) {', 'if ($false) {', /console input is pending/],
   ['Enter in the same poll no longer refusing the record', 'if ($keyed) { [void](Get-Next $true) }', '', /same poll as a record/],
@@ -250,6 +261,8 @@ for (const [name, from, to, expect] of [
   ['a start record without its claim check', "if ($null -eq $why -and -not (Test-Claim $id ('slot:' + $slotId))) {", 'if ($false) {', /names this slot/],
   ['the record deleted after it is judged', '    [IO.File]::Delete($recordPath)\n', '', /deleted before anything/],
   ['the left look removed from a resume record', 'if ($null -eq $why -and $leftArgs.Count -gt 0) {', 'if ($false) {', /left record's stat in both/],
+  ['#145: the module path reset in PowerShell 7 too', "if ($PSVersionTable.PSEdition -ne 'Core') { $env:PSModulePath = ", 'if ($true) { $env:PSModulePath = ', /in Windows PowerShell alone/],
+  ["#145: PowerShell 7's Int64 limits read as none", '($value -is [int] -or $value -is [long])', '($value -is [int])', /Int32 in 5.1, Int64 in 7/],
   ['Get-FileHash used', '$me = Get-CimInstance', '$x = Get-FileHash $PSCommandPath; $me = Get-CimInstance', /Get-FileHash/],
   ['a bash call added', '$me = Get-CimInstance', 'bash -c true; $me = Get-CimInstance', /no bash/],
   ['claude started by the runner itself', 'try { & $launcherPath @run }', 'try { & $exe --resume $run.Resume }', /no claude itself|through claude-launch/],
@@ -278,7 +291,7 @@ for (const [name, from, to, expect] of [
   ["a record's Remote Control name taken unchecked", " -or $record.rc -cnotmatch $AreaName)) { $why = 'its Remote Control name", ")) { $why = 'its Remote Control name", /a record's Remote Control name checked/],
   ["a tab's Remote Control name dropped on the way to the launcher", '  if ($RemoteControl) { $run.RemoteControl = $true; $run.RemoteControlName = $RemoteControl }\n', '', /handed to the launcher/],
   ["a record's Remote Control name dropped on the way to the launcher", '  if ($null -ne $record.rc) { $run.RemoteControl = $true; $run.RemoteControlName = $record.rc }\n', '', /handed to the launcher/],
-  ['--name passed beside a resume by the runner itself', "$run.Resume = $id; foreach", "$run.Resume = $id; $run.Name = '--name'; foreach", /no argument for claude of its own/],
+  ['--name passed beside a resume by the runner itself', '$run.Resume = $id; if ($null -ne $record.name)', "$run.Resume = $id; $run.Name = '--name'; if ($null -ne $record.name)", /no argument for claude of its own/],
 ]) {
   test(`planted: ${name}`, () => {
     const faulty = script.split(from).join(to)

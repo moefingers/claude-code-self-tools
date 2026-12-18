@@ -29,6 +29,13 @@
 #   -M when it is maximized, its position and size, on the first tab only, and the tab running the slot runner with -Idle. So no
 #   tab starts a Claude Code: Enter does that, or a launch. 2 seconds between calls, since Windows Terminal
 #   creates a window by name asynchronously. A window of that name that is there already simply gains tabs.
+# - Each tab runs the slot runner in the PowerShell a launch's tab gets, by the plugins' own interpreter rule: the
+#   first of the launch shell order (%LOCALAPPDATA%\claude-self-tools\launch-shells.json, which self-switch's
+#   launch_shell tool writes; pwsh7, then powershell, by default) that can run it: PowerShell 7 at its standard path
+#   (%ProgramFiles%\PowerShell\7\pwsh.exe, as Windows names Program Files), of version 7 or later, or Windows
+#   PowerShell, by its full path, each while its own Group Policy execution policy runs an unsigned script file. It
+#   says which. A tab runs the slot runner, which is PowerShell, so cmd never hosts one: with no PowerShell of the
+#   order usable, it stops, naming the order and why each was passed over.
 # - It clears NO_COLOR and the variables Claude Code sets in the processes it starts in its own process
 #   first, so the tabs don't inherit them when you run this from a session's shell. It never touches
 #   WT_SESSION or WT_PROFILE_ID. It never closes or changes a window; it never starts claude.
@@ -40,12 +47,15 @@ param([switch]$Apply, [switch]$WhatIf, [string]$Placement)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$env:PSModulePath = @([Environment]::GetFolderPath("MyDocuments") + "\WindowsPowerShell\Modules", [Environment]::GetFolderPath("ProgramFiles") + "\WindowsPowerShell\Modules", [Environment]::GetFolderPath("System") + "\WindowsPowerShell\v1.0\Modules") -join ";"
+# Windows PowerShell 5.1's own module folders, in 5.1 alone (PSMODULEPATH_RESET in the plugins' machine code): in a
+# tab whose environment puts PowerShell 7's first, 5.1 loads 7's modules and loses cmdlets; in 7 they would load
+# 5.1's copies of 7's own modules.
+if ($PSVersionTable.PSEdition -ne 'Core') { $env:PSModulePath = @(([Environment]::GetFolderPath("MyDocuments") + "\WindowsPowerShell\Modules"), ([Environment]::GetFolderPath("ProgramFiles") + "\WindowsPowerShell\Modules"), ([Environment]::GetFolderPath("System") + "\WindowsPowerShell\v1.0\Modules")) -join ";" }
 
 # The slot runner this release ships.
-$SlotSha = '752d2b07f53b1a361f4d4c9892abc4a916f0db714d5015369ef4a23e5c7b0744'
+$SlotSha = 'd60394aa191a6d10014b23cc93a447ef89f811009396db856b20da7adc625087'
 # Set by Claude Code in the processes it starts, and NO_COLOR: LAUNCH_ENV_CLEAR in the plugins' machine code.
-$Clear = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'NO_COLOR'
+$Clear = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS', 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', 'NO_COLOR'
 foreach ($n in $Clear) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value, [EnvironmentVariableTarget]::Process) }
 
 function Stop-Layout($why) {
@@ -284,6 +294,64 @@ $slotScript = Join-Path $state 'claude-slot.ps1'
 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 if (-not (Test-WtFolder $slotScript)) { Stop-Layout ('the slot runner''s path holds a quote, a semicolon or a %: ' + $slotScript + '.') }
 if (-not (Test-WtFolder $powershell)) { Stop-Layout ('Windows PowerShell''s path holds a quote, a semicolon or a %: ' + $powershell + '.') }
+# The PowerShell each tab runs the slot runner in: READ_GROUP_POLICY and WINDOW_SHELL_RULE in the plugins' machine
+# code, line for line, written between the two marker lines below by scripts/embed-launch.mjs, never by hand. It reads
+# the launch shell order from $state, and leaves $windowShell $null when no PowerShell of the order can run a tab.
+$windowShell = $powershell
+# The interpreter rule begins.
+$policyRoots = @([Microsoft.Win32.Registry]::LocalMachine, [Microsoft.Win32.Registry]::CurrentUser)
+function Read-GroupPolicy($path, $core) {
+  foreach ($root in $policyRoots) {
+    $policy = 'Undefined'
+    $key = $null
+    try {
+      $key = $root.OpenSubKey($path)
+      if ($null -ne $key -and $core) { $defer = $key.GetValue('UseWindowsPowerShellPolicySetting'); if ($defer -is [int] -and $defer -eq 1) { $key.Dispose(); $key = $null; $key = $root.OpenSubKey('Software\Policies\Microsoft\Windows\PowerShell') } }
+      if ($null -ne $key) { $enable = '' + $key.GetValue('EnableScripts'); if ($enable -eq '0') { $policy = 'Restricted' } elseif ($enable -eq '1') { $named = '' + $key.GetValue('ExecutionPolicy'); if ($named -ne '') { $policy = $named } } }
+    } catch { $policy = 'Undefined' } finally { if ($null -ne $key) { try { $key.Dispose() } catch { } } }
+    if ($policy -ne 'Undefined') { return $policy }
+  }
+  return 'Undefined'
+}
+try { $pwsh = [Environment]::GetFolderPath('ProgramFiles').TrimEnd([char]92) + '\PowerShell\7\pwsh.exe' } catch { $pwsh = $null }
+$pwshOk = $null -ne $pwsh -and $pwsh -cmatch '^[A-Za-z]:\\[A-Za-z0-9_ -]{1,64}\\PowerShell\\7\\pwsh\.exe\z' -and (Test-Path -LiteralPath $pwsh -PathType Leaf)
+if ($pwshOk) { try { $pwshOk = [Diagnostics.FileVersionInfo]::GetVersionInfo($pwsh).FileMajorPart -ge 7 } catch { $pwshOk = $false } }
+$shellOrder = @('pwsh7', 'powershell', 'cmd')
+$shellOrderFrom = 'the default order, as there is no launch-shells.json'
+$shellsDoc = $null
+try { if ($state -is [string] -and $state -ne '') { $shellsFile = $state.TrimEnd([char]92) + '\launch-shells.json'; if ([IO.File]::Exists($shellsFile)) { $shellOrderFrom = 'the default order, as launch-shells.json is not of its shape'; $shellsDoc = [IO.File]::ReadAllText($shellsFile) | ConvertFrom-Json } } } catch { $shellsDoc = $null }
+function Test-ShellNumber($value) { return ($null -ne $value -and @('System.Int32', 'System.Int64', 'System.Decimal', 'System.Double', 'System.Numerics.BigInteger') -contains $value.GetType().FullName) }
+$shellsOk = $shellsDoc -is [Management.Automation.PSCustomObject]
+if ($shellsOk) { foreach ($shellsKey in @($shellsDoc.PSObject.Properties | ForEach-Object { $_.Name })) { if (@('v', 'order', 'at') -cnotcontains $shellsKey) { $shellsOk = $false } } }
+if ($shellsOk) { $shellsOk = (Test-ShellNumber $shellsDoc.v) -and [double]$shellsDoc.v -eq 1 -and ($null -eq $shellsDoc.PSObject.Properties['at'] -or (Test-ShellNumber $shellsDoc.at)) -and $shellsDoc.order -is [array] -and $shellsDoc.order.Count -ge 1 -and $shellsDoc.order.Count -le 3 }
+if ($shellsOk) { $shellsSeen = @(); foreach ($shellsName in $shellsDoc.order) { if ($shellsName -isnot [string] -or @('pwsh7', 'powershell', 'cmd') -cnotcontains $shellsName -or $shellsSeen -ccontains $shellsName) { $shellsOk = $false } else { $shellsSeen += $shellsName } } }
+if ($shellsOk) { $shellOrder = @($shellsDoc.order); $shellOrderFrom = 'launch-shells.json' }
+$shellPowershell = $windowShell
+$windowShell = $null
+$windowHost = $null
+$pwshPolicy = $null
+$windowsPolicy = $null
+$cmdBefore = $false
+$shellPassed = @()
+foreach ($shellName in $shellOrder) {
+  if ($null -ne $windowHost) { break }
+  if ($shellName -ceq 'cmd') { $cmdBefore = $true }
+  elseif ($shellName -ceq 'pwsh7' -and -not $pwshOk) { $shellPassed += 'pwsh7: PowerShell 7 is not at its standard path, of version 7 or later' }
+  elseif ($shellName -ceq 'pwsh7') {
+    $pwshPolicy = Read-GroupPolicy 'Software\Policies\Microsoft\PowerShellCore' $true
+    if ($pwshPolicy -eq 'AllSigned' -or $pwshPolicy -eq 'Restricted') { $shellPassed += ('pwsh7: its Group Policy execution policy is ' + $pwshPolicy + ', which runs no unsigned script file') }
+    else { $windowHost = 'pwsh7'; $windowShell = $pwsh }
+  }
+  elseif ($shellName -ceq 'powershell') {
+    $windowsPolicy = Read-GroupPolicy 'Software\Policies\Microsoft\Windows\PowerShell' $false
+    if ($windowsPolicy -eq 'AllSigned' -or $windowsPolicy -eq 'Restricted') { $shellPassed += ('powershell: its Group Policy execution policy is ' + $windowsPolicy + ', which runs no unsigned script file') }
+    else { $windowHost = 'powershell'; $windowShell = $shellPowershell }
+  }
+}
+$pwshOk = $windowHost -ceq 'pwsh7'
+# The interpreter rule ends.
+$shell = $windowShell
+if ($null -eq $shell) { Stop-Layout ('no PowerShell in the launch order (' + ($shellOrder -join ', ') + '; ' + $shellOrderFrom + ') can run a tab''s slot runner here: ' + ((@($shellPassed) + @('cmd: a tab runs the slot runner, which is PowerShell')) -join '; ') + '. Put pwsh7 or powershell in the order (self-switch''s launch_shell), or allow its script files.') }
 # By its full path: a bare name would search the current folder too.
 $wtExe = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\wt.exe'
 
@@ -299,7 +367,7 @@ foreach ($w in $doc.layout) {
     # Checked whole above, however the JSON wrote them (100.0, 1e2): written to wt as whole numbers, as wtTabLine writes them.
     if ($first -and $null -ne $w.pos) { $elements += @('--pos', ('{0},{1}' -f [long][double]$w.pos[0], [long][double]$w.pos[1])) }
     if ($first -and $null -ne $w.size) { $elements += @('--size', ('{0},{1}' -f [long][double]$w.size[0], [long][double]$w.size[1])) }
-    $elements += @('nt', '--title', $tab, '--suppressApplicationTitle', '-d', $folder, '--', $powershell, '-NoExit', '-NoProfile', '-ExecutionPolicy', 'RemoteSigned', '-File', $slotScript, '-Idle')
+    $elements += @('nt', '--title', $tab, '--suppressApplicationTitle', '-d', $folder, '--', $shell, '-NoExit', '-NoProfile', '-ExecutionPolicy', 'RemoteSigned', '-File', $slotScript, '-Idle')
     $line = (@($elements | ForEach-Object { ConvertTo-WtArgument $_ }) -join ' ')
     [void]$commands.Add([ordered]@{ window = $w.window; tab = $tab; line = $line })
     $first = $false
@@ -308,6 +376,7 @@ foreach ($w in $doc.layout) {
 
 if (-not $Apply) {
   Write-Host ('claude-layout: -WhatIf, the default: ' + $commands.Count + ' tabs from ' + $Placement + ', nothing is run. -Apply runs these.')
+  Write-Host ('claude-layout: each tab runs the slot runner in ' + $shell)
   if ((Get-Sha256 $slotScript) -cne $SlotSha) { Write-Host ('note: the slot runner is not at ' + $slotScript + ' with the SHA-256 this release ships; -Apply refuses until it is.') }
   foreach ($c in $commands) { Write-Host ('[' + $c.window + ' / ' + $c.tab + '] wt.exe ' + $c.line) }
   exit 0
@@ -323,6 +392,7 @@ try {
 if ($null -eq $terminal -or $terminal -lt [version]'1.19') { Stop-Layout 'Windows Terminal of 1.19 or later is not installed: a tab''s stamp needs it to forward the environment.' }
 if (-not (Test-Path -LiteralPath $wtExe -PathType Leaf)) { Stop-Layout ('Windows Terminal is not at ' + $wtExe + ', where this script runs it from.') }
 
+Write-Host ('claude-layout: each tab runs the slot runner in ' + $shell)
 foreach ($c in $commands) {
   $env:CLAUDE_SELF_TOOLS_WT_WINDOW = $c.window
   $env:CLAUDE_SELF_TOOLS_WT_TAB = $c.tab

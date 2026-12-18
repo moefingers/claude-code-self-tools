@@ -38,7 +38,8 @@ before(() => {
 })
 
 after(() => {
-  if (work !== undefined) rmSync(work, { recursive: true, force: true })
+  // A process still closing its window can hold a file for a moment on Windows (EPERM): retried, and a failure still throws.
+  if (work !== undefined) rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 })
 })
 
 /**
@@ -1049,6 +1050,24 @@ describe("the window's own script file: left ones swept by a later launch", { sk
 /** No PowerShell 7 (the Windows folder, of the standard shape and with none in it), and the hives given. */
 const windowsOnly = hives => script => withPolicy(withProgramFiles(script, SYSTEM_ROOT), hives)
 
+/**
+ * A launch script with the floor's lines taken out: from `$freeKb = $null` through the cap's refusal (machine.ts
+ * floorLines and COUNT_SESSIONS), so a case doesn't depend on this runner's memory or session count. The
+ * `Test-Exited` definition among them stays, as RECHECK and other lines read it. Throws unless the whole floor is
+ * there once, so a changed floor fails the case rather than passing a half-stripped script.
+ */
+const withoutFloor = script => {
+  const lines = script.split('\n')
+  const bare = line => line.replace(/\r$/, '')
+  const start = lines.findIndex(line => bare(line) === '$freeKb = $null')
+  const end = lines.findIndex(line => bare(line).startsWith("if ($room -ge 12) { Refuse 'cap'"))
+  assert.ok(start >= 0 && end > start, 'the floor is in the launch script, from its memory line to its cap line')
+  assert.equal(lines.filter(line => bare(line) === '$freeKb = $null').length, 1, 'the floor is there once')
+  const floor = lines.slice(start, end + 1)
+  assert.ok(floor.some(line => bare(line) === '$room = 0') && floor.some(line => bare(line).startsWith('$needBytes = ')), 'the floor holds its memory and session lines')
+  return [...lines.slice(0, start), ...floor.filter(line => bare(line).startsWith('function Test-Exited(')), ...lines.slice(end + 1)].join('\n')
+}
+
 /** Nothing of the launch's in the state folder: no claim, no launcher or its hand copy, no wrapper's copy, no window script. */
 function nothingWritten(dirs, input) {
   assert.deepEqual(
@@ -1058,20 +1077,78 @@ function nothingWritten(dirs, input) {
   )
 }
 
-describe('a Group Policy execution policy: read for the PowerShell the window would run in, refused before anything is written or claimed', { skip: !isWindows && 'Windows only', concurrency: 2 }, () => {
-  test("SW-L-5, the refusal as a run: Windows PowerShell's policy AllSigned (MachinePolicy) or Restricted (UserPolicy, EnableScripts 0) answers refused policy, takes no claim, opens no window, and writes no file", async () => {
+/** The launch shell order in a lab's state folder, as self-switch's launch_shell writes it (machine.shellOrderText). */
+function orderFile(dirs, order) {
+  mkdirSync(dirs.state, { recursive: true })
+  writeFileSync(machine.launchShellsPath(dirs.state), machine.shellOrderText(order, Date.now()))
+}
+
+/**
+ * A transcript of conversation `id` in the lab's project for `folder`, written as Claude Code writes one: its owner row, last
+ * written at `at`; with `from`, a copy on another account of conversation `from` (its derived-from row names it), which
+ * Resolve-AccountCopy takes as the newer copy. Made-up account ids only.
+ */
+function writeConversation(dirs, folder, id, { at, from } = {}) {
+  const project = join(dirs.config, 'projects', machine.projectName(folder))
+  mkdirSync(project, { recursive: true })
+  const when = new Date(at).toISOString()
+  const rows = [
+    from === undefined ? { type: 'custom-title', customTitle: 'x', sessionId: id } : { type: 'history-suppression', sessionId: id, cause: 'fork_inherit', ts: when },
+    { type: 'session-owner', accountUuid: from === undefined ? '00000000-0000-4000-a000-0000000000a1' : '00000000-0000-4000-a000-0000000000b2', organizationUuid: '00000000-0000-4000-a000-0000000000c3', sessionId: id },
+    { type: 'user', sessionId: id, timestamp: when, message: { content: 'x' } },
+    ...(from === undefined ? [] : [{ type: 'derived-from', v: 1, sessionId: id, sessions: [{ type: 'claude_code_session', id: from, via: 'fork' }, { type: 'claude_code_session', id: from, via: 'compact' }] }]),
+  ]
+  const path = join(project, `${id}.jsonl`)
+  writeFileSync(path, `${rows.map(row => JSON.stringify(row)).join('\n')}\n`)
+  utimesSync(path, new Date(at), new Date(at))
+}
+
+/** cmd.exe, as a launch starts it: from System32 under the Windows folder. */
+const CMD = join(SYSTEM_ROOT, 'System32', 'cmd.exe')
+
+/**
+ * A window the launch gave to cmd (the launch shell order's cmd host), recorded and never run: the answer says so, cmd.exe
+ * from System32 got the batch file by /d /v:off /s /k, and the batch file is there, as the launch wrote it (no byte
+ * order mark), resuming the conversation with the stub claude.exe the launch found; no window script was written.
+ */
+function assertCmdWindow(launched, dirs, name) {
+  assert.equal(launched.answer.launched?.transport, 'window', `${name}\n${launched.ran.stdout}${launched.ran.stderr}`)
+  assert.equal(launched.answer.host?.shell, 'cmd', name)
+  assert.equal(launched.window.file.toLowerCase(), CMD.toLowerCase(), name)
+  const uuid = launched.input.claim.slice('launch:'.length)
+  const batch = machine.windowCmdPath(dirs.state, uuid)
+  assert.deepEqual(launched.window.args, ['/d', '/v:off', '/s', '/k', `""${batch}""`], name)
+  const bytes = readFileSync(batch)
+  assert.notDeepEqual([...bytes.subarray(0, 3)], [0xef, 0xbb, 0xbf], `${name}: no byte order mark`)
+  const text = bytes.toString('utf8')
+  assert.ok(text.startsWith(`@echo off\r\n"${join(SYSTEM_ROOT, 'System32', 'chcp.com')}" 65001 >nul\r\ntype nul > "${machine.windowBeganPath(dirs.state, uuid)}"\r\n`), `${name}: its start marker first\n${text}`)
+  assert.ok(text.includes(`\r\n"${join(dirs.home, '.local', 'bin', 'claude.exe')}" --resume ${launched.input.id}\r\n`), `${name}: the stub claude.exe the launch found\n${text}`)
+  assert.ok(text.includes('\r\nset "CLAUDECODE="\r\n') && text.includes('\r\nset "CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1"\r\n'), `${name}: the launch environment`)
+  assert.ok(!existsSync(machine.windowScriptPath(dirs.state, uuid)), `${name}: no window script`)
+}
+
+describe('the launch shell order and Group Policy: read for the shell the window would run in, refused before anything is written or claimed when nothing in the order can host it', { skip: !isWindows && 'Windows only', concurrency: 2 }, () => {
+  test("SW-L-5, as a run: Windows PowerShell's policy AllSigned (MachinePolicy) or Restricted (UserPolicy, EnableScripts 0), no PowerShell 7: refused policy under an order without cmd (no claim, no window, no file); a cmd window for this restart under the default order, recorded, never run", async () => {
     for (const [hives, said] of [
-      [{ machine: { [WINDOWS_KEY]: { EnableScripts: 1, ExecutionPolicy: 'AllSigned' } } }, /\(Windows PowerShell AllSigned\)/],
-      [{ user: { [WINDOWS_KEY]: { EnableScripts: 0 } } }, /\(Windows PowerShell Restricted\)/],
+      [{ machine: { [WINDOWS_KEY]: { EnableScripts: 1, ExecutionPolicy: 'AllSigned' } } }, /powershell: its Group Policy execution policy is AllSigned, which runs no unsigned script file/],
+      [{ user: { [WINDOWS_KEY]: { EnableScripts: 0 } } }, /powershell: its Group Policy execution policy is Restricted, which runs no unsigned script file/],
     ]) {
       const dirs = lab()
+      orderFile(dirs, ['pwsh7', 'powershell'])
       const launched = await launchWindow(dirs, randomUUID(), {}, windowsOnly(hives))
       assert.equal(launched.answer.refused?.code, 'policy', launched.ran.stdout + launched.ran.stderr)
-      assert.match(launched.answer.refused.why, /^self-restart: a Group Policy execution policy runs no unsigned script file /)
+      assert.match(launched.answer.refused.why, /^self-restart: no shell in the launch order \(pwsh7, powershell; launch-shells\.json\) can host a new window here: pwsh7: PowerShell 7 is not at its standard path, of version 7 or later; /)
       assert.match(launched.answer.refused.why, said)
+      assert.match(launched.answer.refused.why, /; cmd: not in the order$/)
       assert.equal(launched.answer.claim, undefined, 'no claim taken')
       assert.equal(launched.window, undefined, 'no window')
       nothingWritten(dirs, launched.input)
+      // The default order: no PowerShell usable, so this restart's window is cmd's.
+      const plain = lab()
+      const cmd = await launchWindow(plain, randomUUID(), {}, windowsOnly(hives))
+      assertCmdWindow(cmd, plain, JSON.stringify(hives))
+      assert.match(cmd.answer.host.why, /^the launch order \(pwsh7, powershell, cmd; the default order, as there is no launch-shells\.json\) has no PowerShell usable here \(pwsh7: /)
+      assert.match(cmd.answer.host.why, said)
     }
   })
 
@@ -1090,7 +1167,7 @@ describe('a Group Policy execution policy: read for the PowerShell the window wo
     }
   })
 
-  test("PowerShell 7 at hand: its own policy, or Windows PowerShell's where it defers, decides; one that stops the file falls back to Windows PowerShell, and both stopping it refuses", async () => {
+  test("PowerShell 7 at hand: its own policy, or Windows PowerShell's where it defers, decides; one that stops the file falls back to Windows PowerShell; both stopping it, this restart goes to cmd under the default order, and is refused under one without cmd", async () => {
     // A pwsh.exe of the test's own where PowerShell 7 would be, its path's shape and its version set aside: never run.
     const pf = mkdtempSync(join(work, 'pf-'))
     mkdirSync(join(pf, 'PowerShell', '7'), { recursive: true })
@@ -1104,43 +1181,114 @@ describe('a Group Policy execution policy: read for the PowerShell the window wo
       ["PowerShell 7's own AllSigned", { machine: { [CORE_KEY]: AllSigned } }, WINDOWS_POWERSHELL],
       ["PowerShell 7's own Restricted (UserPolicy, EnableScripts 0), Windows PowerShell's RemoteSigned", { machine: { [WINDOWS_KEY]: { EnableScripts: 1, ExecutionPolicy: 'RemoteSigned' } }, user: { [CORE_KEY]: { EnableScripts: 0 } } }, WINDOWS_POWERSHELL],
       ['PowerShell 7 deferring to an Unrestricted Windows PowerShell, its own AllSigned passed over', { machine: { [CORE_KEY]: { ...AllSigned, UseWindowsPowerShellPolicySetting: 1 }, [WINDOWS_KEY]: { EnableScripts: 1, ExecutionPolicy: 'Unrestricted' } } }, pwsh],
-      ['PowerShell 7 deferring to an AllSigned Windows PowerShell', { machine: { [CORE_KEY]: { EnableScripts: 1, ExecutionPolicy: 'Unrestricted', UseWindowsPowerShellPolicySetting: 1 }, [WINDOWS_KEY]: AllSigned } }, 'refused'],
-      ['both AllSigned by their own keys', { machine: { [CORE_KEY]: AllSigned }, user: { [WINDOWS_KEY]: AllSigned } }, 'refused'],
+      ['PowerShell 7 deferring to an AllSigned Windows PowerShell', { machine: { [CORE_KEY]: { EnableScripts: 1, ExecutionPolicy: 'Unrestricted', UseWindowsPowerShellPolicySetting: 1 }, [WINDOWS_KEY]: AllSigned } }, 'none'],
+      ['both AllSigned by their own keys', { machine: { [CORE_KEY]: AllSigned }, user: { [WINDOWS_KEY]: AllSigned } }, 'none'],
     ]) {
       const dirs = lab()
       const launched = await launchWindow(dirs, randomUUID(), {}, script => withPolicy(withProgramFiles(script, pf, 'both'), hives))
-      if (expected === 'refused') {
-        assert.equal(launched.answer.refused?.code, 'policy', `${name}\n${launched.ran.stdout}${launched.ran.stderr}`)
-        assert.match(launched.answer.refused.why, /\(PowerShell 7 AllSigned, Windows PowerShell AllSigned\)/, name)
-        nothingWritten(dirs, launched.input)
+      if (expected === 'none') {
+        // Neither PowerShell can run the window's script: the default order's cmd hosts this restart's window.
+        assertCmdWindow(launched, dirs, name)
+        assert.match(launched.answer.host.why, /\(pwsh7: its Group Policy execution policy is AllSigned, which runs no unsigned script file; powershell: its Group Policy execution policy is AllSigned, which runs no unsigned script file\)/, name)
+        // An order without cmd: refused, naming each.
+        const held = lab()
+        orderFile(held, ['powershell', 'pwsh7'])
+        const refused = await launchWindow(held, randomUUID(), {}, script => withPolicy(withProgramFiles(script, pf, 'both'), hives))
+        assert.equal(refused.answer.refused?.code, 'policy', `${name}\n${refused.ran.stdout}${refused.ran.stderr}`)
+        assert.match(refused.answer.refused.why, /^self-restart: no shell in the launch order \(powershell, pwsh7; launch-shells\.json\) can host a new window here: powershell: its Group Policy execution policy is AllSigned, which runs no unsigned script file; pwsh7: its Group Policy execution policy is AllSigned, which runs no unsigned script file; cmd: not in the order$/, name)
+        nothingWritten(held, refused.input)
         continue
       }
       assert.equal(launched.answer.launched?.transport, 'window', `${name}\n${launched.ran.stdout}${launched.ran.stderr}`)
       assert.equal(launched.window.file.toLowerCase(), expected.toLowerCase(), name)
+      assert.equal(launched.answer.host, undefined, name)
     }
+    // The order decides between the two PowerShells: Windows PowerShell first, where both could run the window.
+    const first = lab()
+    orderFile(first, ['powershell', 'pwsh7', 'cmd'])
+    const launched = await launchWindow(first, randomUUID(), {}, script => withPolicy(withProgramFiles(script, pf, 'both'), {}))
+    assert.equal(launched.window?.file.toLowerCase(), WINDOWS_POWERSHELL.toLowerCase(), launched.ran.stdout + launched.ran.stderr)
   })
 
-  test("'auto': refused for the policy when it would open the window; never when it goes to this pane's slot, which opens none", async () => {
+  // M-2, as a run: a resume that is not a restart (no wait for an exit) takes cmd first under this order. A cmd window has no
+  // account-copy resolver, so a resume whose id has a newer copy goes to Windows PowerShell; with no copy, cmd hosts it.
+  // The floor and the input check are on, as every launch of another process requires. The floor's lines are stripped
+  // (withoutFloor) so the cases don't depend on this runner's memory or sessions; the input check is waived for the test.
+  // The cases test only which shell hosts the window.
+  test('M-2: under an order that puts cmd first, a resume whose id has a newer account copy is hosted by Windows PowerShell, not cmd', async () => {
+    const dirs = lab()
+    orderFile(dirs, ['cmd', 'powershell'])
+    const id = randomUUID()
+    const now = Date.now()
+    writeConversation(dirs, dirs.folder, id, { at: now - 120_000 })
+    writeConversation(dirs, dirs.folder, randomUUID(), { at: now - 60_000, from: id })
+    const launched = await launchWindow(dirs, id, {}, script => windowsOnly({})(withoutFloor(script)), { waitForExit: undefined, checks: { live: true, floor: true, input: { waivedBy: 'test' } }, heavySlotRoot: null, maxSessions: 12 })
+    assert.equal(launched.answer.launched?.transport, 'window', launched.ran.stdout + launched.ran.stderr)
+    assert.equal(launched.window.file.toLowerCase(), WINDOWS_POWERSHELL.toLowerCase())
+    assert.equal(launched.answer.host, undefined)
+  })
+
+  test('M-2: under the same order, a resume with no newer copy is hosted by cmd (host cmd)', async () => {
+    const dirs = lab()
+    orderFile(dirs, ['cmd', 'powershell'])
+    const id = randomUUID()
+    writeConversation(dirs, dirs.folder, id, { at: Date.now() - 120_000 })
+    const launched = await launchWindow(dirs, id, {}, script => windowsOnly({})(withoutFloor(script)), { waitForExit: undefined, checks: { live: true, floor: true, input: { waivedBy: 'test' } }, heavySlotRoot: null, maxSessions: 12 })
+    assertCmdWindow(launched, dirs, 'no newer copy')
+  })
+
+  test('a restart under an order that puts cmd first: Windows PowerShell all the same while it can run the window (cmd hosts a move that replaces its caller only when no PowerShell can); a first prompt cmd would host refused policy, its why naming cmd\'s reason, nothing written', async () => {
+    const dirs = lab()
+    orderFile(dirs, ['cmd', 'powershell'])
+    const launched = await launchWindow(dirs, randomUUID(), {}, windowsOnly({}))
+    assert.equal(launched.answer.launched?.transport, 'window', launched.ran.stdout + launched.ran.stderr)
+    assert.equal(launched.window.file.toLowerCase(), WINDOWS_POWERSHELL.toLowerCase())
+    assert.equal(launched.answer.host, undefined)
+    // No PowerShell usable, and a first prompt: cmd can't carry it (it would read % ^ & ! in the prompt), so nothing hosts
+    // the window and the refusal is `policy`, with cmd's reason among each shell's.
+    const prompted = lab()
+    orderFile(prompted, ['cmd', 'powershell'])
+    const promptFile = join(prompted.root, 'prompt.md')
+    writeFileSync(promptFile, 'Read notes, then begin.')
+    const refused = await launchWindow(prompted, randomUUID(), {}, windowsOnly({ machine: { [WINDOWS_KEY]: { EnableScripts: 1, ExecutionPolicy: 'AllSigned' } } }), { promptFile })
+    assert.equal(refused.answer.refused?.code, 'policy', refused.ran.stdout + refused.ran.stderr)
+    assert.match(refused.answer.refused.why, /cmd: a first prompt goes on claude's command line, and cmd would read % \^ & ! in it as its own/)
+    nothingWritten(prompted, refused.input)
+  })
+
+  test("'auto': refused for the policy when it would open the window and nothing in the order can host it; never when it goes to this pane's slot, which opens none; cmd's window under the default order", async () => {
     const hives = { machine: { [WINDOWS_KEY]: { EnableScripts: 1, ExecutionPolicy: 'AllSigned' } } }
     const decide = 'if ($slotOk) { $by = "slot:" + $slot["id"]; $transport = "slot" } else { $transport = "window" }'
-    for (const slot of [false, true]) {
+    for (const [name, slot, order] of [
+      ['the window, an order without cmd', false, ['pwsh7', 'powershell']],
+      ["this pane's slot", true, ['pwsh7', 'powershell']],
+      ['the window, the default order', false, undefined],
+    ]) {
       const dirs = lab()
+      if (order !== undefined) orderFile(dirs, order)
       let input
+      const record = join(dirs.root, 'window.json')
       const ran = await underStub({
         stub,
         work,
         env: envOf(dirs),
         script: self => {
           input = launchInput(dirs, { where: 'auto', waitForExit: { pid: self.pid, created: self.created }, now: Date.now(), deadline: Date.now() + 60_000 })
-          const script = noWindow(withPolicy(withProgramFiles(machine.launchScriptText(input), SYSTEM_ROOT), hives))
+          const policed = withPolicy(withProgramFiles(machine.launchScriptText(input), SYSTEM_ROOT), hives)
+          // The default order's window is recorded, never run; the others never reach a start.
+          const script = order === undefined ? recordWindow(policed, record) : noWindow(policed)
           assert.equal(script.split(decide).length, 2, "'auto' decides once")
           // This pane's slot taken as verified (the lab runs none): what the script does once it has decided on it.
           return slot ? script.split(decide).join(`$slot = @{ id = '1-2' }; $by = "slot:" + $slot["id"]; $transport = "slot"`) : script
         },
       })
       const answer = machine.parseLaunch(ran.stdout)
+      if (order === undefined) {
+        assertCmdWindow({ ran, input, answer, window: existsSync(record) ? JSON.parse(readFileSync(record, 'utf8')) : undefined }, dirs, name)
+        continue
+      }
       if (!slot) {
-        assert.equal(answer.refused?.code, 'policy', ran.stdout + ran.stderr)
+        assert.equal(answer.refused?.code, 'policy', `${name}\n${ran.stdout}${ran.stderr}`)
         nothingWritten(dirs, input)
         continue
       }

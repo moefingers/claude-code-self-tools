@@ -120,6 +120,20 @@ function beaconId(dirs, pid) {
 
 const beaconOf = (dirs, id) => JSON.parse(readFileSync(machine.slotBeaconPath(dirs.state, id), 'utf8'))
 
+/**
+ * The PowerShell a launch's tab or named window runs the runner in on this machine, by the shipped rule's own lines
+ * (READ_GROUP_POLICY, WINDOW_SHELL_RULE), with Group Policy from the test's own empty hives as each launch here reads
+ * it (withPolicy): PowerShell 7 at its standard path when it is there, of version 7 or later, else Windows PowerShell.
+ * Read once, in Windows PowerShell; never a fixed path.
+ */
+function ruleShell() {
+  const script = withPolicy([...machine.READ_GROUP_POLICY, `$windowShell = '${WINDOWS_POWERSHELL}'`, ...machine.WINDOW_SHELL_RULE, '[Console]::Out.WriteLine($windowShell)'].join('\r\n'))
+  const ran = spawnSync(WINDOWS_POWERSHELL, ['-NoProfile', '-NonInteractive', '-EncodedCommand', machine.encodeCommand(script)], { encoding: 'utf8', windowsHide: true, timeout: 60_000 })
+  assert.equal(ran.status, 0, ran.stderr)
+  return ran.stdout.trim().split(/\r?\n/).at(-1)
+}
+const TAB_SHELL = isWindows ? ruleShell() : undefined
+
 /** The machine's own input and memory stand aside: these tests are about the place, and must not depend on the person's keyboard. */
 const steady = script =>
   script
@@ -353,7 +367,7 @@ describe('the slot runner, run for real against the stub', { skip: !isWindows &&
     }
     const badName = startRunner(dirs, ['-Start', randomUUID(), '-Name', 'Not A Name', ...tab(`launch:${randomUUID()}`)])
     try {
-      await until(() => /-Start takes -Name/.test(badName.out()), `the refusal\n${badName.out()}`)
+      await until(() => /-Name \(which -Start takes\) is lowercase letters/.test(badName.out()), `the refusal\n${badName.out()}`)
     } finally {
       badName.stop()
     }
@@ -867,13 +881,16 @@ describe("the probe's slots mode, and the launch's own run, against a running ru
     })
   }
 
-  test('F6: a tab, its own run: the line wt is handed, split as Windows splits it, starts the real runner, which runs claude there; the folder and the state path hold spaces', async () => {
+  // The tab runs the runner in the PowerShell the rule chooses here (TAB_SHELL), by -File: skipped, saying why, where this
+  // machine's own Group Policy for that PowerShell would stop that file. Its launch reads Group Policy from the test's own
+  // empty hives, never this machine's.
+  test('F6: a tab, its own run: the line wt is handed, split as Windows splits it, starts the real runner in the PowerShell the rule chose, which runs claude there; the folder and the state path hold spaces', { skip: policySkip(TAB_SHELL) }, async () => {
     const dirs = lab({ local: 'local app' })
     const fresh = randomUUID()
     const by = `launch:${randomUUID()}`
     const lineFile = join(dirs.root, 'wt-line.txt')
     const input = { powershell: WINDOWS_POWERSHELL, kind: 'start', id: fresh, name: 'lane-x', folder: dirs.folder, claim: by, configDirs: [dirs.config], stateDir: dirs.state, where: { tab: { window: 'claude-4', title: 'lane-x', pos: [960, 540], size: [160, 42] } }, checks: { floor: true, input: true, fresh: true }, maxSessions: 40, heavySlotRoot: null, tool: 'coordinator' }
-    const ran = await underStub({ stub, work, env: envOf(dirs), script: () => noWindow(fakeWt(steady(machine.launchScriptText(input)), lineFile)) })
+    const ran = await underStub({ stub, work, env: envOf(dirs), script: () => noWindow(fakeWt(steady(withPolicy(machine.launchScriptText(input))), lineFile)) })
     const answer = machine.parseLaunch(ran.stdout)
     assert.deepEqual(answer.launched, { transport: 'tab', label: 'claude-4' }, ran.stdout + ran.stderr)
     assert.equal(answer.claim, by)
@@ -881,7 +898,7 @@ describe("the probe's slots mode, and the launch's own run, against a running ru
     assert.deepEqual(argv.slice(0, 2), ['-w', 'claude-4'])
     assert.equal(argv[argv.indexOf('-d') + 1], dirs.folder)
     const inner = argv.slice(argv.indexOf('--') + 1)
-    assert.equal(inner[0], WINDOWS_POWERSHELL)
+    assert.equal(inner[0], TAB_SHELL, 'the PowerShell the interpreter rule chose on this machine')
     assert.equal(inner[inner.indexOf('-File') + 1], dirs.script)
     assert.equal(inner[inner.indexOf('-Claim') + 1], by)
     assert.equal(inner[inner.indexOf('-Launcher') + 1], machine.LAUNCH_SCRIPT_SHA256)
@@ -903,10 +920,10 @@ describe("the probe's slots mode, and the launch's own run, against a running ru
     }
   })
 
-  // It runs the slot runner for real, by -File in Windows PowerShell: skipped, saying why, where this machine's own
-  // Group Policy for Windows PowerShell would stop that file. Its launches read Group Policy from the test's own
-  // empty hives, never this machine's.
-  test('F6: a named window, its own run: the same runner by the same path; with no Windows Terminal there, the plain window', { skip: policySkip(WINDOWS_POWERSHELL) }, async () => {
+  // It runs the slot runner for real, by -File in the PowerShell the rule chooses here (TAB_SHELL): skipped, saying why,
+  // where this machine's own Group Policy for that PowerShell would stop that file. Its launches read Group Policy from
+  // the test's own empty hives, never this machine's.
+  test('F6: a named window, its own run: the same runner by the same path; with no Windows Terminal there, the plain window', { skip: policySkip(TAB_SHELL) }, async () => {
     const dirs = lab({ local: 'local app' })
     const id = randomUUID()
     transcript(dirs, id)
@@ -918,6 +935,7 @@ describe("the probe's slots mode, and the launch's own run, against a running ru
     const argv = argvOf(dirs, readFileSync(lineFile, 'utf8'))
     assert.deepEqual(argv.slice(0, 6), ['-w', 'claude-overflow', '--pos', '1920,0', '--size', '140,60'])
     const inner = argv.slice(argv.indexOf('--') + 1)
+    assert.equal(inner[0], TAB_SHELL, 'the PowerShell the interpreter rule chose on this machine')
     const opened = spawn(inner[0], inner.slice(1), { env: envOf(dirs), cwd: argv[argv.indexOf('-d') + 1], windowsHide: true })
     let out = ''
     opened.stdout.on('data', chunk => (out += chunk))

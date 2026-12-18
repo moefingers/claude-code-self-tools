@@ -104,8 +104,16 @@
 //
 // #126: a `claude --cloud` start process creates a cloud session and exits without a turn here: a restart's welcome
 // (its toast, its claim's release, its first prompt) is never taken up there (cloud-start.ts).
+//
+// #130: after a login change, the restarted session resumes on the login .claude.json records, and Claude Code would
+// stop it at its account prompt ("This session belongs to another account"). The launch skips that prompt for the
+// resumed process alone (claude-launch.ps1 and the claude wrapper: ACCOUNT_CHECK, CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1).
+// The call's answer says so when the shared account code (account.ts: this session's own sign-in held against
+// .claude.json's account, as self-chrome's account match reads them) finds the two differ; when it can't tell, nothing
+// is said. No account, email or id is shown.
 import type { EngineInterface, Register } from 'claude-code'
 import type { Queued, Restart } from '../types'
+import { ACCOUNT_PROMPT_SAID, readClaudeAccount, resumeMeets, sessionSignIn } from './account'
 import { confirmation, followedBy, idleWords, notDoneLine, queuedLine, RELOADED_FIRST } from './at-idle'
 import { configureCloudStart, isCloudStart } from './cloud-start'
 import { go } from './go'
@@ -559,6 +567,19 @@ async function mark($: EngineInterface, kind: PendingKind | null): Promise<void>
   if (failed !== undefined) $.ui.log(`the pending marker wasn't written (${failed}); the coordinator ignores an old one after 15 minutes.`)
 }
 
+/**
+ * #130: what the restarted session meets at Claude Code's account prompt: 'prompt' when this session runs on another
+ * account than the login a new claude process starts on (.claude.json's), as the shared account code reads the two
+ * (Windows: a restart runs there alone); else 'unknown', the same account or no way to tell. Never throws.
+ */
+async function accountAtResume($: EngineInterface): Promise<'prompt' | 'unknown'> {
+  try {
+    return resumeMeets(await readClaudeAccount($, 'windows', await sessionSignIn($)))
+  } catch {
+    return 'unknown'
+  }
+}
+
 /** What the launch needs, each from the engine, never from the tool's input; or why it can't go ahead. */
 async function plan($: EngineInterface): Promise<{ powershell: string; id: string; cwd: string } | { refusal: string }> {
   const os = await env($, () => $.env.get('OS'))
@@ -858,8 +879,8 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
     let unclean = false
     // The places, in turn: this tab's wrapper; or this pane's slot ('auto' decides it in the script); or
     // placement.json's tab and window, then 'auto'. The next only when one is refused for want of Windows
-    // Terminal or the slot runner; past a Group Policy execution policy that stops a window's script, only
-    // this tab's ticket (placeAfter): every other place runs a script file the same policy stops.
+    // Terminal or the slot runner; past `policy` (no shell of the launch order can host that place), this tab's
+    // ticket, or a later plain window or 'auto', which may still go to cmd.exe (placeAfter).
     const legs = await restartLegs($, site.state, judged.probe, launch, pane, rcName !== undefined)
     /** The place tried next (placeAfter): the ones before it are passed over. */
     let from = 0
@@ -1375,7 +1396,9 @@ export const register: Register = (on, options) => {
     await $.state.set(queued, entry(reason, resume))
     await mark($, 'restart')
     $.ui.status('restart queued for when this turn ends')
-    return { result: queuedLine('restart after this turn', CONFIRMED) }
+    // #130: the account prompt the launch skips for the restarted session, when this session's account and the login differ.
+    const queuedSaid = queuedLine('restart after this turn', CONFIRMED)
+    return { result: (await accountAtResume($)) === 'prompt' ? `${queuedSaid} Note: ${ACCOUNT_PROMPT_SAID}.` : queuedSaid }
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'self-restart: queuing the restart failed; nothing is queued.' }))
 
   on('turn.complete', async ($, e, next) => {

@@ -24,6 +24,7 @@
 // What it never does: quit, kill or restart Chrome (that closes every session's tabs and tab groups), open a profile in
 // a Chrome it didn't just start (the alsoOpen windows go only to the browser process the start's own launch made, as
 // Windows named it, by its id and its start time, once it shows a window), sign in, or type anything into Chrome.
+import { CLAIM_MAX_BYTES, type FileFault } from './account'
 import { confirmation, notDoneLine, queuedLine } from './at-idle'
 import { isSafeFolder, PSMODULEPATH_RESET, psQuote } from './machine'
 
@@ -182,102 +183,9 @@ function foldersSaid(folders: readonly string[] | undefined): string {
 /** A mebibyte, in bytes. */
 const MIB = 1024 * 1024
 
-/**
- * Claude Code's config file, which "Holds account details" (Claude Code's own layout,
- * code.claude.com/docs/en/claude-directory.md). Its place, from the same page: "If you set CLAUDE_CONFIG_DIR, every
- * ~/.claude path on this page lives under that directory instead. The same applies to .claude.json, which otherwise sits
- * at ~/.claude.json": beside the .claude folder, not in it. The page names no field of it: `oauthAccount`, its
- * `accountUuid` and its `emailAddress` are from memory, and from another reader of the same file.
- */
-export const CLAIM_NAME = '.claude.json'
-
-/**
- * The most of .claude.json read: 4 MiB, $.fs.read's own limit (its answer is refused past it). The file holds Claude
- * Code's whole state, and grows; one past this is not read at all.
- */
-export const CLAIM_MAX_BYTES = 4 * MIB
-
-/** The variables .claude.json's place is taken from, as the environment holds them (unset: undefined). */
-export type ClaimEnv = { readonly configDir?: string | undefined; readonly userProfile?: string | undefined; readonly home?: string | undefined }
-
-/** A variable's value when it is set and not blank; undefined otherwise. */
-const setValue = (value: string | undefined): string | undefined => (value === undefined || value.trim() === '' ? undefined : value)
-
-/**
- * Where Claude Code's .claude.json is: in CLAUDE_CONFIG_DIR when it is set and not blank, else in the home folder
- * (USERPROFILE on Windows, else HOME; HOME on macOS). Undefined when that folder can't be placed for sure: not an
- * absolute local path (on Windows one with a drive, C:\), spaces around it, a network or device path (\\host, //host,
- * \\?\, \\.\, \??\), or a control character. A relative one is Claude Code's to resolve, against a folder this process
- * can't know. The folder's trailing separators are dropped.
- */
-export function claimPathOf(platform: Platform, env: ClaimEnv): string | undefined {
-  const home = platform === 'windows' ? (setValue(env.userProfile) ?? setValue(env.home)) : setValue(env.home)
-  const folder = setValue(env.configDir) ?? home
-  if (folder === undefined || folder !== folder.trim() || /[\x00-\x1f\x7f]/.test(folder)) return undefined
-  if (/^[\\/]{2}/.test(folder) || /^[\\/]\?\?[\\/]/.test(folder)) return undefined
-  if (platform === 'windows') return /^[A-Za-z]:[\\/]/.test(folder) ? `${folder.replace(/[\\/]+$/, '')}\\${CLAIM_NAME}` : undefined
-  return folder.startsWith('/') ? `${folder.replace(/\/+$/, '')}/${CLAIM_NAME}` : undefined
-}
-
-/** An account id as Claude Code writes one: letters, digits and -, 8 to 64 (from memory, and another reader of the file). */
-const ACCOUNT_ID = /^[A-Za-z0-9-]{8,64}$/
-
-/**
- * This session's own sign-in, as $.session.identity() answered it: its kind, and its account's id when it has one; or
- * not asked, when the call was refused (privacy and sec-default refuse a plugin in the `user` tier) or failed.
- */
-export type SessionSignIn = { readonly asked: true; readonly kind: string; readonly accountId: string | undefined } | { readonly asked: false }
-
-/**
- * The sign-in kinds that run on a Claude account: a login stored on this machine (`claude.ai`), or a token the host
- * handed over (`oauth-token`), as the engine's types name them. Every other kind runs on none: `console` (a Console
- * login, which from memory runs on an API key it made), `api-key`, `none`, a cloud provider's name (`bedrock`,
- * `vertex`), and any kind a later build adds, which the types say to read as a session with no identity.
- */
-const CLAUDE_KINDS: ReadonlySet<string> = new Set(['claude.ai', 'oauth-token'])
-
-/** Whether the session's sign-in may run on a Claude account: a kind of CLAUDE_KINDS, or not asked. */
-export const mayHoldClaudeAccount = (session: SessionSignIn): boolean => !session.asked || CLAUDE_KINDS.has(session.kind)
-
-/**
- * What a .claude.json says of Claude Code's account, held against the session's own sign-in: the email of its Claude
- * account (`sessionAsked`: whether the session's account was asked and is the file's); none in the file (no login
- * with an email recorded there); unknown, when the text isn't a JSON object (caught mid-write, say); or, from the
- * session: a sign-in on no Claude account (`session-none`), on another account than the file's (`session-other`), or
- * one that names no account id (`session-unconfirmed`: a host's token before the server answered, say).
- */
-export type ClaudeAccount =
-  | { readonly kind: 'email'; readonly email: string; readonly sessionAsked: boolean }
-  | { readonly kind: 'none' }
-  | { readonly kind: 'unknown' }
-  | { readonly kind: 'session-none' }
-  | { readonly kind: 'session-other' }
-  | { readonly kind: 'session-unconfirmed' }
-
-/**
- * Claude Code's account in a .claude.json's text, held against `session`: `oauthAccount`'s `emailAddress`, when
- * `oauthAccount` is an object whose `accountUuid` is a plain id (ACCOUNT_ID) and the email is a string holding @; and,
- * when the session was asked, only when its kind runs on a Claude account and its account id is that `accountUuid`,
- * compared whole. The two ids are compared, and nothing else is done with them. The text may start with a BOM. Nothing
- * else of the file leaves this function: the parsed object goes when it returns.
- */
-export function claudeAccountOf(text: string, session: SessionSignIn): ClaudeAccount {
-  if (!mayHoldClaudeAccount(session)) return { kind: 'session-none' }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(text.startsWith(BOM) ? text.slice(1) : text)
-  } catch {
-    return { kind: 'unknown' }
-  }
-  if (!isRecord(parsed)) return { kind: 'unknown' }
-  const account = parsed.oauthAccount
-  if (!isRecord(account) || typeof account.accountUuid !== 'string' || !ACCOUNT_ID.test(account.accountUuid)) return { kind: 'none' }
-  const email = account.emailAddress
-  if (typeof email !== 'string' || !email.includes('@')) return { kind: 'none' }
-  if (!session.asked) return { kind: 'email', email, sessionAsked: false }
-  if (session.accountId === undefined) return { kind: 'session-unconfirmed' }
-  return session.accountId === account.accountUuid ? { kind: 'email', email, sessionAsked: true } : { kind: 'session-other' }
-}
+// .claude.json's place and its account, this session's own sign-in, and the file reads: the shared account code
+// (shared/hooks/account.ts), which self-restart reads too. Named here as well, as this plugin's own.
+export { CLAIM_MAX_BYTES, CLAIM_NAME, type ClaimEnv, type ClaudeAccount, claimPathOf, claudeAccountOf, type FileFault, fileFault, mayHoldClaudeAccount, type SessionSignIn } from './account'
 
 // Each profile folder's Google account. Chromium keeps its profiles' attributes under `profile.info_cache`, "A map of
 // profile data directory to profile attributes" (chrome/common/pref_names.h, kProfileAttributes), and a profile's
@@ -330,16 +238,6 @@ export function accountFolders(pairs: readonly ProfileAccount[], email: string):
   const want = foldEmail(email)
   const folders = new Set(pairs.filter(pair => foldEmail(pair.email) === want).map(pair => pair.folder))
   return [...folders].sort((a, b) => a.localeCompare(b, 'en'))
-}
-
-/** Why a file wasn't read: not there (or not to be looked at), a link, not a plain file, over its cap, or its read failed. */
-export type FileFault = 'missing' | 'link' | 'not-file' | 'too-big' | 'unreadable'
-
-/** Why a file of this stat isn't read: a link, not a plain file, or over `max` bytes; undefined when it is read. */
-export function fileFault(stat: { readonly kind: string; readonly isLink: boolean; readonly size: number }, max: number): FileFault | undefined {
-  if (stat.isLink) return 'link'
-  if (stat.kind !== 'file') return 'not-file'
-  return stat.size >= 0 && stat.size <= max ? undefined : 'too-big'
 }
 
 /** What the account match came to: the one folder, or why there is none. */
