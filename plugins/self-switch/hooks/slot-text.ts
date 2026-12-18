@@ -3,10 +3,12 @@
 
 /** claude-slot.ps1 as this release ships it, byte for byte (ASCII, LF line ends): the copy placeShippedScripts places in the state folder at each start, checked against SLOT_SCRIPT_SHA256 (machine.ts). scripts/slot-runner.test.mjs holds it equal to plugins/self-switch/slot/claude-slot.ps1. */
 export const SLOT_SCRIPT_TEXT = [
+  "# claude-slot version 1",
   "# claude-slot.ps1: a Windows Terminal pane that runs Claude Code, and runs it again here when told to.",
   "#",
   "# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-slot.ps1). Slot runner",
-  "# version 4. Copy it, unchanged, to %LOCALAPPDATA%\\claude-self-tools\\claude-slot.ps1, and give a Windows",
+  "# version 4. self-switch places it at %LOCALAPPDATA%\\claude-self-tools\\claude-slot.ps1 at each start, from",
+  "# the copy it ships, when that copy is missing or has a lower version line. Give a Windows",
   "# Terminal profile this command line (the layout script, claude-layout.ps1, makes such tabs too):",
   "#",
   "#   powershell.exe -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File \"%LOCALAPPDATA%\\claude-self-tools\\claude-slot.ps1\" -Idle",
@@ -23,7 +25,7 @@ export const SLOT_SCRIPT_TEXT = [
   "#",
   "# self-switch, self-restart and the coordinator use a pane as a slot only when the script it runs has the",
   "# SHA-256 they ship, so a copy that was edited is never used as one: that pane then works as a plain pane",
-  "# does. After copying a new version, restart the slot panes: a pane keeps running the script it started with.",
+  "# does. After a new version is placed, restart the slot panes: a pane keeps running the script it started with.",
   "#",
   "# Every claude it starts goes through claude-launch.ps1, and only the copy a launch put at its hash's own",
   "# name in the same folder, claude-launch-<the first 8 hex digits of its SHA-256>.ps1. A record's `launcher`",
@@ -769,11 +771,13 @@ export const SLOT_SCRIPT_TEXT = [
 
 /** claude-layout.ps1 as this release ships it, byte for byte (ASCII, LF line ends): the copy placeShippedScripts places in the state folder at each start, checked against LAYOUT_SCRIPT_SHA256 (machine.ts). scripts/slot-runner.test.mjs holds it equal to plugins/self-switch/slot/claude-layout.ps1. */
 export const LAYOUT_SCRIPT_TEXT = [
+  "# claude-layout version 1",
   "# claude-layout.ps1: opens the Windows Terminal windows and tabs placement.json names, each tab an idle",
   "# slot. Nothing runs it but you, by hand, once (or again after Windows Terminal lost its windows).",
   "#",
-  "# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-layout.ps1). Copy it,",
-  "# unchanged, beside the slot runner, to %LOCALAPPDATA%\\claude-self-tools\\claude-layout.ps1. Then:",
+  "# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-layout.ps1). self-switch",
+  "# places it beside the slot runner, at %LOCALAPPDATA%\\claude-self-tools\\claude-layout.ps1, at each start.",
+  "# Then:",
   "#",
   "#   powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File \"%LOCALAPPDATA%\\claude-self-tools\\claude-layout.ps1\"          prints every command, runs none",
   "#   powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File \"%LOCALAPPDATA%\\claude-self-tools\\claude-layout.ps1\" -Apply   runs them",
@@ -824,7 +828,7 @@ export const LAYOUT_SCRIPT_TEXT = [
   "if ($PSVersionTable.PSEdition -ne 'Core') { $env:PSModulePath = @(([Environment]::GetFolderPath(\"MyDocuments\") + \"\\WindowsPowerShell\\Modules\"), ([Environment]::GetFolderPath(\"ProgramFiles\") + \"\\WindowsPowerShell\\Modules\"), ([Environment]::GetFolderPath(\"System\") + \"\\WindowsPowerShell\\v1.0\\Modules\")) -join \";\" }",
   "",
   "# The slot runner this release ships.",
-  "$SlotSha = 'd60394aa191a6d10014b23cc93a447ef89f811009396db856b20da7adc625087'",
+  "$SlotSha = '5e9f0bfae5fee8ac49db2d58b7d0532a553a6fbb946a2a52c6cb21ec32c6adce'",
   "# Set by Claude Code in the processes it starts, and NO_COLOR: LAUNCH_ENV_CLEAR in the plugins' machine code.",
   "$Clear = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS', 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', 'NO_COLOR'",
   "foreach ($n in $Clear) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value, [EnvironmentVariableTarget]::Process) }",
@@ -1154,7 +1158,7 @@ export const LAYOUT_SCRIPT_TEXT = [
   "}",
   "",
   "# The slot runner, by its pinned place and hash, before anything opens.",
-  "if ((Get-Sha256 $slotScript) -cne $SlotSha) { Stop-Layout ('the slot runner is not at ' + $slotScript + ' with the SHA-256 this release ships: copy it there, unchanged.') }",
+  "if ((Get-Sha256 $slotScript) -cne $SlotSha) { Stop-Layout ('the slot runner is not at ' + $slotScript + ' with the SHA-256 this release ships: self-switch places it there at each start, so start a session with this release of self-switch, then run this again.') }",
   "$terminal = $null",
   "try {",
   "  $found = @(Get-AppxPackage -Name 'Microsoft.WindowsTerminal*' | ForEach-Object { [version]$_.Version } | Sort-Object -Descending)",

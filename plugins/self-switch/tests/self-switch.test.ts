@@ -190,6 +190,23 @@ const listed = (a: { description: string; status: AgentStatus }, i: number): Age
   hasRow: false,
 })
 
+/** A base64 text's bytes, read as UTF-8 (the placement script carries its bytes so; the fake applies them). */
+function decodeBase64(text: string): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+  const bytes: number[] = []
+  let bits = 0
+  let value = 0
+  for (const char of text.replace(/=+$/, '')) {
+    value = (value << 6) | alphabet.indexOf(char)
+    bits += 6
+    if (bits >= 8) {
+      bits -= 8
+      bytes.push((value >> bits) & 0xff)
+    }
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes))
+}
+
 /** The engine beneath the plugin; and what it was asked to run, write and say. */
 function engine(
   on: On,
@@ -444,14 +461,19 @@ function engine(
       checks.push(cloud)
       return cloud === 'fails' ? { deny: 'the command was refused' } : { value: { exitCode: 0, stdout: `${cloud}\r\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
-    // A placed script's rename (placeScript in register.ts): the file moves over its target, unless the test fails it.
-    const renamed = /\[IO\.File\]::(?:Replace|Move)\('([^']*)', '([^']*)'/.exec(typeof e.init?.stdin === 'string' ? e.init.stdin : '')
-    if (renamed !== null) {
-      renames.push(asked(renamed[2] ?? ''))
-      if (renameFails) return ok('', 1)
-      files.set(asked(renamed[2] ?? ''), files.get(asked(renamed[1] ?? '')) ?? '')
-      files.delete(asked(renamed[1] ?? ''))
-      return ok('')
+    // A placement (placeScript in register.ts; its PowerShell is placementScript's, place.ts): the fake applies what the script
+    // would do to the state folder, never runs PowerShell. The real script is run by scripts/placement-script.test.mjs.
+    const placement = typeof e.init?.stdin === 'string' ? e.init.stdin : ''
+    if (placement.includes('function Invoke-Placement')) {
+      const field = (name: string): string => new RegExp(`\\$${name} = '((?:[^']|'')*)'`).exec(placement)?.[1]?.replace(/''/g, "'") ?? ''
+      const state = field('state')
+      const target = `${state}\\${field('name')}`
+      renames.push(asked(target))
+      if (links.some(link => asked(link) === asked(state))) return ok(`failed: ${state} is a symbolic link or junction`)
+      if (links.some(link => asked(link) === asked(target))) return ok(`failed: ${target} is a symbolic link or junction`)
+      if (renameFails) return ok('failed: the rename over it failed')
+      files.set(asked(target), decodeBase64(field('b64')))
+      return ok(`placed none ${field('pin')}\n`)
     }
     hashOut = false
     const argv = [...e.argv]
@@ -4117,105 +4139,94 @@ describe('skipAccountPromptOwners: the person\'s own list, kept for the launch s
 describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the state folder at each start', () => {
   const SLOT = `${STATE}\\claude-slot.ps1`
   const LAYOUT = `${STATE}\\claude-layout.ps1`
-  const LOG = `${STATE}\\placed.log`
   const hex = async (text: string): Promise<string> => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))].map(b => b.toString(16).padStart(2, '0')).join('')
-  const lines = (files: Map<string, string>): string[] => (files.get(LOG) ?? '').split('\n').filter(line => line !== '')
+  const SLOT_V1 = PLACED_SCRIPTS[0]?.text ?? ''
+  const LAYOUT_V1 = PLACED_SCRIPTS[1]?.text ?? ''
 
-  test('the shipped copies are at their pins (the embedded text is the file the pin names)', async () => {
+  test('the shipped copies are at their pins, and each says its version line', async () => {
     for (const script of PLACED_SCRIPTS) expect(await hex(script.text)).toBe(script.pin)
+    expect(PLACED_SCRIPTS.map(script => script.version)).toEqual([1, 1])
   })
 
-  test('a missing copy is placed: the shipped text is written beside it and renamed over it, a line goes to placed.log, and the model is told once', async ($, on) => {
-    const { files, writes, session } = engine(on)
+  test('a missing copy: one placement per file (the PowerShell does the write), and the model is told once for each', async ($, on) => {
+    const { files, session, renames } = engine(on)
     await $.session.start(start)
-    expect(files.get(SLOT)).toBe(PLACED_SCRIPTS[0]?.text)
-    expect(files.get(LAYOUT)).toBe(PLACED_SCRIPTS[1]?.text)
-    expect(writes.filter(w => /claude-slot\.ps1\.[0-9a-f]{32}\.tmp$/.test(w.path))).toHaveLength(1)
-    expect(lines(files)).toHaveLength(2)
-    expect(lines(files)[0]).toMatch(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\tclaude-slot\.ps1\tnone\t[0-9a-f]{64}$/)
+    expect(renames).toEqual([SLOT, LAYOUT])
+    expect(files.get(SLOT)).toBe(SLOT_V1)
+    expect(files.get(LAYOUT)).toBe(LAYOUT_V1)
     expect(texts(session).filter(text => text.includes(`self-switch placed claude-slot.ps1 (${PLACED_SCRIPTS[0]?.pin.slice(0, 12)}) in the state folder.`))).toHaveLength(1)
+    expect(texts(session).filter(text => text.includes('self-switch placed claude-layout.ps1'))).toHaveLength(1)
   })
 
-  test('a copy with another hash is replaced, and the copy it had is kept as <name>.bak-<first 8 hex of its hash>', async ($, on) => {
-    const { files } = engine(on)
+  test('a copy with another hash and no version line is replaced by one placement', async ($, on) => {
+    const { files, renames } = engine(on)
     files.set(SLOT, 'an older slot runner\n')
     await $.session.start(start)
-    expect(files.get(SLOT)).toBe(PLACED_SCRIPTS[0]?.text)
-    expect(files.get(`${SLOT}.bak-${(await hex('an older slot runner\n')).slice(0, 8)}`)).toBe('an older slot runner\n')
-    expect(lines(files).filter(line => line.includes('\tclaude-slot.ps1\t'))).toHaveLength(1)
+    expect(renames).toContain(SLOT)
+    expect(files.get(SLOT)).toBe(SLOT_V1)
   })
 
-  test('a copy that already has the pin is left alone: nothing written for it, and no line for it in placed.log', async ($, on) => {
-    const { files, writes } = engine(on)
-    files.set(SLOT, PLACED_SCRIPTS[0]?.text ?? '')
+  test('a copy at a version at or above this one stays, whatever its hash, with no placement run', async ($, on) => {
+    const newer = SLOT_V1.replace('# claude-slot version 1', '# claude-slot version 2')
+    const { files, renames } = engine(on)
+    files.set(SLOT, newer)
     await $.session.start(start)
-    expect(writes.filter(w => w.path.startsWith(SLOT))).toEqual([])
-    expect(lines(files).filter(line => line.includes('claude-slot.ps1'))).toEqual([])
-    expect(lines(files)).toHaveLength(1)
+    expect(renames).not.toContain(SLOT)
+    expect(files.get(SLOT)).toBe(newer)
   })
 
-  test('both copies match their pins: no PowerShell is run for placement, nothing is written, and placed.log is untouched', async ($, on) => {
+  test('both copies match their pins: no placement process at all, and nothing is written there', async ($, on) => {
     const { files, writes, renames } = engine(on)
-    files.set(SLOT, PLACED_SCRIPTS[0]?.text ?? '')
-    files.set(LAYOUT, PLACED_SCRIPTS[1]?.text ?? '')
+    files.set(SLOT, SLOT_V1)
+    files.set(LAYOUT, LAYOUT_V1)
     await $.session.start(start)
     expect(renames).toEqual([])
     expect(writes.filter(w => w.path.startsWith(STATE))).toEqual([])
-    expect(files.has(LOG)).toBe(false)
+    expect(files.get(SLOT)).toBe(SLOT_V1)
   })
 
-  test('a copy that is missing or differs is the only case that runs the rename: one process per placed file', async ($, on) => {
-    const { renames } = engine(on)
+  test('a placement that fails is said to the model once per script, and changes no copy', async ($, on) => {
+    const { files, session } = engine(on, { renameFails: true })
+    files.set(SLOT, 'an older slot runner\n')
+    await $.session.start(start)
+    expect(files.get(SLOT)).toBe('an older slot runner\n')
+    expect(texts(session).filter(text => text.includes('the rename over it failed'))).toHaveLength(2)
+  })
+
+  test('a copy that is a symbolic link or junction is refused by the placement: told once, the other script still placed', async ($, on) => {
+    const { files, session, renames } = engine(on, { links: [SLOT] })
+    files.set(SLOT, 'an older slot runner\n')
     await $.session.start(start)
     expect(renames).toEqual([SLOT, LAYOUT])
+    expect(files.get(SLOT)).toBe('an older slot runner\n')
+    expect(files.get(LAYOUT)).toBe(LAYOUT_V1)
+    expect(texts(session).filter(text => text.includes(`${SLOT} is a symbolic link or junction`))).toHaveLength(1)
   })
 
-  test('a shipped copy not at its pin: nothing is written, and the model is told the file and both hashes', async ($, on) => {
-    const { files, writes, session } = engine(on)
-    const shipped = PLACED_SCRIPTS[0]?.text ?? ''
-    await placeShippedScripts($ as unknown as EngineInterface, [{ name: 'claude-slot.ps1', pin: '0'.repeat(64), text: shipped }])
-    expect(writes).toEqual([])
+  test('a state folder that is a link refuses every placement, each told once', async ($, on) => {
+    const { files, session, renames } = engine(on, { links: [STATE] })
+    files.set(STATE, '')
+    await $.session.start(start)
+    expect(renames).toEqual([SLOT, LAYOUT])
+    expect(files.has(SLOT)).toBe(false)
+    expect(texts(session).filter(text => text.includes(`${STATE} is a symbolic link or junction`))).toHaveLength(2)
+  })
+
+  test('a shipped copy not at its pin: nothing runs, and the model is told the file and both hashes', async ($, on) => {
+    const { files, renames, session } = engine(on)
+    await placeShippedScripts($ as unknown as EngineInterface, [{ name: 'claude-slot.ps1', prefix: '# claude-slot version ', version: 1, pin: '0'.repeat(64), text: SLOT_V1 }])
+    expect(renames).toEqual([])
     expect(files.has(SLOT)).toBe(false)
     const said = texts(session).filter(text => text.includes('claude-slot.ps1 was not placed'))
     expect(said).toHaveLength(1)
     expect(said[0]).toContain(`not the pin ${'0'.repeat(64)}`)
-    expect(said[0]).toContain(await hex(shipped))
-  })
-
-  test('a copy that is a symbolic link or junction is refused: nothing written over it', async ($, on) => {
-    const { files, writes, session, renames } = engine(on, { links: [SLOT] })
-    files.set(SLOT, 'an older slot runner\n')
-    await $.session.start(start)
-    expect(writes.filter(w => w.path.startsWith(SLOT))).toEqual([])
-    expect(files.get(SLOT)).toBe('an older slot runner\n')
-    expect(renames).toEqual([LAYOUT])
-    expect(lines(files).filter(line => line.includes('claude-slot.ps1'))).toEqual([])
-    expect(lines(files)).toHaveLength(1)
-    expect(texts(session).filter(text => text.includes(`${SLOT} is a symbolic link or junction`))).toHaveLength(1)
-  })
-
-  test('a state folder that is a link refuses every placement', async ($, on) => {
-    const { files, writes, session, renames } = engine(on, { links: [STATE] })
-    files.set(STATE, '')
-    await $.session.start(start)
-    expect(writes.filter(w => w.path.startsWith(`${STATE}\\claude-`))).toEqual([])
-    expect(renames).toEqual([])
-    expect(files.has(LOG)).toBe(false)
-    expect(texts(session).filter(text => text.includes(`${STATE} is a symbolic link or junction`))).toHaveLength(2)
-  })
-
-  test('a rename that fails places nothing, logs nothing, and says where the new copy is', async ($, on) => {
-    const { files, session } = engine(on, { renameFails: true })
-    await $.session.start(start)
-    expect(files.has(SLOT)).toBe(false)
-    expect(lines(files)).toEqual([])
-    expect(texts(session).filter(text => text.includes('the rename over it failed'))).toHaveLength(2)
+    expect(said[0]).toContain(await hex(SLOT_V1))
   })
 
   test('not on Windows, nothing is placed', async ($, on) => {
-    const { files, writes } = engine(on, { env: { ...WINDOWS, OS: 'Linux' } })
+    const { files, renames } = engine(on, { env: { ...WINDOWS, OS: 'Linux' } })
     await $.session.start(start)
-    expect(writes.filter(w => w.path.startsWith(STATE))).toEqual([])
+    expect(renames).toEqual([])
     expect(files.has(SLOT)).toBe(false)
   })
 })

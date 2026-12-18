@@ -1,7 +1,9 @@
+# claude-slot version 1
 # claude-slot.ps1: a Windows Terminal pane that runs Claude Code, and runs it again here when told to.
 #
 # Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-slot.ps1). Slot runner
-# version 4. Copy it, unchanged, to %LOCALAPPDATA%\claude-self-tools\claude-slot.ps1, and give a Windows
+# version 4. self-switch places it at %LOCALAPPDATA%\claude-self-tools\claude-slot.ps1 at each start, from
+# the copy it ships, when that copy is missing or has a lower version line. Give a Windows
 # Terminal profile this command line (the layout script, claude-layout.ps1, makes such tabs too):
 #
 #   powershell.exe -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File "%LOCALAPPDATA%\claude-self-tools\claude-slot.ps1" -Idle
@@ -18,7 +20,7 @@
 #
 # self-switch, self-restart and the coordinator use a pane as a slot only when the script it runs has the
 # SHA-256 they ship, so a copy that was edited is never used as one: that pane then works as a plain pane
-# does. After copying a new version, restart the slot panes: a pane keeps running the script it started with.
+# does. After a new version is placed, restart the slot panes: a pane keeps running the script it started with.
 #
 # Every claude it starts goes through claude-launch.ps1, and only the copy a launch put at its hash's own
 # name in the same folder, claude-launch-<the first 8 hex digits of its SHA-256>.ps1. A record's `launcher`

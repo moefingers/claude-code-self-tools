@@ -135,6 +135,7 @@ import { type ClassicIo, classicRuns, classicSeen, configureClassic, keepClassic
 import { configureCloudStart, isCloudStart, startCloudStart, unlessCloudStart } from './cloud-start'
 import { go } from './go'
 import { LAYOUT_SCRIPT_TEXT, SLOT_SCRIPT_TEXT } from './slot-text'
+import { placedVersion, placementOutcome, placementScript } from './place'
 import { runGridSteps, type RunStep, type StepOutcome } from './grid-run'
 import { GO_CODE, GO_ORIGINS, givenBy, goCode, goGivenLine, goRefusalLine, goUsedWords, goVerdict, type InputGo, issueGo, usedFor, waiverLabel } from './input-go'
 import type { AgentLike, GridSession, LaunchChecks, LaunchInput, LaunchWhere, LeftStat, Pane, PlaceSaid, Placement, Probe, ProcessRef, ShellName, ShellOrder, Transport } from './machine'
@@ -150,6 +151,7 @@ import {
   skipOwnersText,
   LAYOUT_SCRIPT_SHA256,
   SLOT_SCRIPT_SHA256,
+  asciiBase64,
   AREA_NAME,
   COLORS,
   type LaunchColor,
@@ -2414,16 +2416,23 @@ async function writeSkipOwners($: EngineInterface): Promise<void> {
   }
 }
 
-/** A script placed in the state folder at each start: its file name, the SHA-256 its shipped text must have, and that text. */
-export type PlacedScript = { readonly name: string; readonly pin: string; readonly text: string }
+/** A script placed in the state folder at each start: its file name, its version line's prefix and version, the SHA-256 its shipped text must have, and that text. */
+export type PlacedScript = { readonly name: string; readonly prefix: string; readonly version: number; readonly pin: string; readonly text: string }
+
+/** A placed script from its shipped text, whose `<prefix><n>` version line says the version (placedVersion). */
+function placedScript(name: string, prefix: string, pin: string, text: string): PlacedScript {
+  const version = placedVersion(text, prefix)
+  if (version === undefined) throw new Error(`${name} has no "${prefix}<n>" line`)
+  return { name, prefix, version, pin, text }
+}
 
 /** The scripts placed (SLOT_SCRIPT_SHA256, LAYOUT_SCRIPT_SHA256): the slot runner a pane runs, and the layout script read by hand. */
 export const PLACED_SCRIPTS: readonly PlacedScript[] = [
-  { name: 'claude-slot.ps1', pin: SLOT_SCRIPT_SHA256, text: SLOT_SCRIPT_TEXT },
-  { name: 'claude-layout.ps1', pin: LAYOUT_SCRIPT_SHA256, text: LAYOUT_SCRIPT_TEXT },
+  placedScript('claude-slot.ps1', '# claude-slot version ', SLOT_SCRIPT_SHA256, SLOT_SCRIPT_TEXT),
+  placedScript('claude-layout.ps1', '# claude-layout version ', LAYOUT_SCRIPT_SHA256, LAYOUT_SCRIPT_TEXT),
 ]
 
-/** How long the rename of a placed script may take (PowerShell starts in well under this). */
+/** How long one placement's PowerShell may take (it starts in well under this). */
 const PLACE_MS = 15_000
 
 /** SHA-256 of a text's UTF-8 bytes, lowercase hex: the hash the pins are written in (crypto.subtle is the plugin's own). */
@@ -2431,63 +2440,61 @@ async function sha256Hex(text: string): Promise<string> {
   return [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))].map(b => b.toString(16).padStart(2, '0')).join('')
 }
 
-/** PowerShell's single-quoted literal for a text: a quote doubled, nothing else read. */
-const psText = (text: string): string => `'${text.replace(/'/g, "''")}'`
-
-/** The rename of the temporary file over the target: Replace where a target is, Move where none is (never over one). */
-const renameScript = (temp: string, target: string): string =>
-  `if (Test-Path -LiteralPath ${psText(target)} -PathType Leaf) { [IO.File]::Replace(${psText(temp)}, ${psText(target)}, $null) } else { [IO.File]::Move(${psText(temp)}, ${psText(target)}) }`
-
 /**
- * Places one script in the state folder (placeShippedScripts). The shipped text must be the pin, else nothing is written and
- * the model is told. A copy there that already has the pin's hash is left alone. Otherwise the copy there is kept first as
- * `<name>.bak-<first 8 hex of its hash>` when no file of that name is there, the shipped bytes are written to a temporary file
- * beside it, and that is renamed over the name. A link (the folder or the target) refuses. One line is appended to placed.log
- * per placement, and the model is told once.
+ * Places one script in the state folder (placeShippedScripts; the work is placementScript's, in PowerShell). The shipped text
+ * must be the pin, else nothing runs and the model is told. In-process, a copy there that is at the pin, or that says a version
+ * at or above this one, is left alone with no process run. Only a missing copy, one with another hash and a lower or no version
+ * line, runs the placement. Its first output line is the outcome: `placed`, `same` or `kept` are quiet, `failed: <why>` is told.
  */
 async function placeScript($: EngineInterface, state: string, script: PlacedScript, powershell: string): Promise<void> {
-  const refuse = async (reason: string): Promise<void> => {
-    $.ui.log(`self-switch: ${script.name} not placed: ${reason}`)
-    await tellModel($, `self-switch: ${script.name} was not placed in the state folder: ${reason}.`)
-  }
   const shippedHash = await sha256Hex(script.text)
   if (shippedHash !== script.pin) {
-    await refuse(`the shipped copy has SHA-256 ${shippedHash}, not the pin ${script.pin}`)
+    await tellModel($, `self-switch: ${script.name} was not placed in the state folder: the shipped copy has SHA-256 ${shippedHash}, not the pin ${script.pin}.`)
     return
   }
-  if ((await $.fs.exists(state)) && (await $.fs.stat(state)).isLink === true) return refuse(`${state} is a symbolic link or junction`)
   const target = `${state}\\${script.name}`
-  let previousHash: string | undefined
   if (await $.fs.exists(target)) {
-    if ((await $.fs.stat(target)).isLink === true) return refuse(`${target} is a symbolic link or junction`)
-    const previous = await sha256Hex(await $.fs.read(target))
-    if (previous === script.pin) return
-    previousHash = previous
-    const kept = `${target}.bak-${previous.slice(0, 8)}`
-    if (!(await $.fs.exists(kept))) await $.fs.write(kept, await $.fs.read(target))
+    const there = await $.fs.read(target)
+    if ((await sha256Hex(there)) === script.pin) return
+    const version = placedVersion(there, script.prefix)
+    if (version !== undefined && version >= script.version) {
+      $.ui.log(`self-switch: ${script.name} in the state folder is version ${version}, not below this plugin's ${script.version}: left as it is`)
+      return
+    }
   }
-  const temp = `${target}.${crypto.randomUUID().replace(/-/g, '')}.tmp`
-  await $.fs.write(temp, script.text)
-  const call = powershellCall(powershell, renameScript(temp, target))
+  const call = powershellCall(powershell, placementScript({ state, name: script.name, prefix: script.prefix, version: script.version, pin: script.pin, base64: asciiBase64(script.text) }))
   const run = await $.process.run(call.argv, { stdin: call.stdin, timeoutMs: PLACE_MS })
-  if (run.exitCode !== 0) return refuse(`the rename over it failed (${oneLine(run.stderr, 200)}); the new copy is at ${temp}`)
-  const log = `${state}\\placed.log`
-  const prior = (await $.fs.exists(log)) ? await $.fs.read(log) : ''
-  await $.fs.write(log, `${prior}${new Date(await $.clock.now()).toISOString()}\t${script.name}\t${previousHash ?? 'none'}\t${shippedHash}\n`)
-  await tellModel($, `self-switch placed ${script.name} (${script.pin.slice(0, 12)}) in the state folder.`)
+  const outcome = placementOutcome(run.stdout)
+  if (outcome.startsWith('placed ')) {
+    await tellModel($, `self-switch placed ${script.name} (${script.pin.slice(0, 12)}) in the state folder.`)
+    return
+  }
+  if (outcome === 'same' || outcome === 'kept') return
+  const reason = outcome.startsWith('failed: ') ? outcome.slice('failed: '.length) : `the placement did not answer (${oneLine(run.stderr, 200)})`
+  $.ui.log(`self-switch: ${script.name} not placed: ${reason}`)
+  await tellModel($, `self-switch: ${script.name} was not placed in the state folder: ${reason}.`)
 }
 
 /**
- * claude-slot.ps1 and claude-layout.ps1 in the state folder, from this plugin's own copies (PLACED_SCRIPTS), at each start,
- * on Windows only. Each is placed as placeScript says; a failure is logged, never thrown into the start.
+ * claude-slot.ps1 and claude-layout.ps1 in the state folder, from this plugin's own copies (PLACED_SCRIPTS), at each start, on
+ * Windows only. Each script is handled on its own: a throw for one is said to the model and does not stop the other.
  */
 export async function placeShippedScripts($: EngineInterface, scripts: readonly PlacedScript[] = PLACED_SCRIPTS): Promise<void> {
+  let at: Awaited<ReturnType<typeof machine>>
   try {
-    const at = await machine($)
-    if ('refusal' in at) return
-    for (const script of scripts) await placeScript($, at.state, script, at.powershell)
+    at = await machine($)
   } catch (err) {
     $.ui.log(`self-switch: the state-folder scripts could not be placed (${oneLine(why(err), 200)})`)
+    return
+  }
+  if ('refusal' in at) return
+  for (const script of scripts) {
+    try {
+      await placeScript($, at.state, script, at.powershell)
+    } catch (err) {
+      $.ui.log(`self-switch: ${script.name} not placed: ${oneLine(why(err), 200)}`)
+      await tellModel($, `self-switch: ${script.name} was not placed in the state folder: ${oneLine(why(err), 200)}.`)
+    }
   }
 }
 

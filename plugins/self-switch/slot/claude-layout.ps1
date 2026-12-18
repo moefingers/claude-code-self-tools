@@ -1,8 +1,10 @@
+# claude-layout version 1
 # claude-layout.ps1: opens the Windows Terminal windows and tabs placement.json names, each tab an idle
 # slot. Nothing runs it but you, by hand, once (or again after Windows Terminal lost its windows).
 #
-# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-layout.ps1). Copy it,
-# unchanged, beside the slot runner, to %LOCALAPPDATA%\claude-self-tools\claude-layout.ps1. Then:
+# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-layout.ps1). self-switch
+# places it beside the slot runner, at %LOCALAPPDATA%\claude-self-tools\claude-layout.ps1, at each start.
+# Then:
 #
 #   powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "%LOCALAPPDATA%\claude-self-tools\claude-layout.ps1"          prints every command, runs none
 #   powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "%LOCALAPPDATA%\claude-self-tools\claude-layout.ps1" -Apply   runs them
@@ -53,7 +55,7 @@ $ProgressPreference = 'SilentlyContinue'
 if ($PSVersionTable.PSEdition -ne 'Core') { $env:PSModulePath = @(([Environment]::GetFolderPath("MyDocuments") + "\WindowsPowerShell\Modules"), ([Environment]::GetFolderPath("ProgramFiles") + "\WindowsPowerShell\Modules"), ([Environment]::GetFolderPath("System") + "\WindowsPowerShell\v1.0\Modules")) -join ";" }
 
 # The slot runner this release ships.
-$SlotSha = 'd60394aa191a6d10014b23cc93a447ef89f811009396db856b20da7adc625087'
+$SlotSha = '5e9f0bfae5fee8ac49db2d58b7d0532a553a6fbb946a2a52c6cb21ec32c6adce'
 # Set by Claude Code in the processes it starts, and NO_COLOR: LAUNCH_ENV_CLEAR in the plugins' machine code.
 $Clear = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS', 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', 'NO_COLOR'
 foreach ($n in $Clear) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value, [EnvironmentVariableTarget]::Process) }
@@ -383,7 +385,7 @@ if (-not $Apply) {
 }
 
 # The slot runner, by its pinned place and hash, before anything opens.
-if ((Get-Sha256 $slotScript) -cne $SlotSha) { Stop-Layout ('the slot runner is not at ' + $slotScript + ' with the SHA-256 this release ships: copy it there, unchanged.') }
+if ((Get-Sha256 $slotScript) -cne $SlotSha) { Stop-Layout ('the slot runner is not at ' + $slotScript + ' with the SHA-256 this release ships: self-switch places it there at each start, so start a session with this release of self-switch, then run this again.') }
 $terminal = $null
 try {
   $found = @(Get-AppxPackage -Name 'Microsoft.WindowsTerminal*' | ForEach-Object { [version]$_.Version } | Sort-Object -Descending)
