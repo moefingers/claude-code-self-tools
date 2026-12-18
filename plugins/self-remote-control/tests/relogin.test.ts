@@ -576,7 +576,8 @@ test('errors a new login does not clear are not resumed: an invalid request, an 
   expect(w.toasts.every(t => t.endsWith('no turn was cut off.'))).toBe(true)
 })
 
-test('a turn cut off more than six hours ago is not resumed', async ($, on) => {
+// Seven hours of the plugin's 2 s and 5 s timers are about 17,600 fires, which takes 4-5 s on CI's Windows runner.
+test('a turn cut off more than six hours ago is not resumed', { timeoutMs: 30_000 }, async ($, on) => {
   const w = machine(on)
   await begin($, w)
   await cutOff($, w)
