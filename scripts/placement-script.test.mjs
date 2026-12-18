@@ -78,7 +78,7 @@ test('an existing .bak of that name is not overwritten by a placement', { skip: 
   }
 })
 
-test('a copy at the pin is left alone (same), and a copy at a version at or above this one is left alone (kept): no write, no log line', { skip: !isWindows && 'Windows only' }, () => {
+test('a copy at the pin is left alone (same), and a copy at a higher version is left alone (kept): no write, no log line', { skip: !isWindows && 'Windows only' }, () => {
   const { state, names } = scratch()
   try {
     writeFileSync(join(state, SLOT), TEXT)
@@ -88,6 +88,22 @@ test('a copy at the pin is left alone (same), and a copy at a version at or abov
     assert.equal(place1(state), 'kept')
     assert.equal(readFileSync(join(state, SLOT), 'utf8'), newer)
     assert.deepEqual(names(), [SLOT])
+  } finally {
+    rmSync(state, { recursive: true, force: true })
+  }
+})
+
+test('a copy at the same version with other bytes is edited or broken: replaced, and the bytes it had are kept as .bak', { skip: !isWindows && 'Windows only' }, () => {
+  const { state, names } = scratch()
+  try {
+    const edited = TEXT.replace('# Part of self-switch', '# edited by hand\n# Part of self-switch')
+    assert.notEqual(sha256(Buffer.from(edited)), PIN)
+    writeFileSync(join(state, SLOT), edited)
+    assert.equal(place1(state), `placed ${sha256(Buffer.from(edited))} ${PIN}`)
+    assert.equal(readFileSync(join(state, SLOT), 'utf8'), TEXT)
+    const bak = `${SLOT}.bak-${sha256(Buffer.from(edited)).slice(0, 8)}`
+    assert.equal(readFileSync(join(state, bak), 'utf8'), edited)
+    assert.deepEqual(names(), [SLOT, bak, 'placed.log'])
   } finally {
     rmSync(state, { recursive: true, force: true })
   }

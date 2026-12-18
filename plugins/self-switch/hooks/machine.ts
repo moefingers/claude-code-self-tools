@@ -661,13 +661,13 @@ export const REGISTRY_VERSION_MARKERS = ['v', 'schema', 'schemaVersion', 'format
 export const LAUNCH_LINE_TRUSTED_AFTER_MS = 60_000
 
 /** The SHA-256 of plugins/self-switch/slot/claude-slot.ps1, as it is committed. */
-export const SLOT_SCRIPT_SHA256 = '5e9f0bfae5fee8ac49db2d58b7d0532a553a6fbb946a2a52c6cb21ec32c6adce'
+export const SLOT_SCRIPT_SHA256 = 'd41e16672001abf72dac6e85641a77e9a51487c74e0d12590c73d1a91e6408f3'
 
 /**
  * The SHA-256 of plugins/self-switch/slot/claude-layout.ps1, as it is committed: a release pin, tested and
  * printed in the README for the person to compare. Nothing runs that script but the person, by hand.
  */
-export const LAYOUT_SCRIPT_SHA256 = '920c62a190e58292e2b3dbca53f448f73703a3ed7cb9a33b27bf26c58d1bfe4f'
+export const LAYOUT_SCRIPT_SHA256 = '23fc5a4add1603b7e7ca691b91fd311ce4a10c435ec20e300542ea592c7f9162'
 
 /**
  * The input check of a launch of another process (PM2), so its new window never opens under someone typing: the whole

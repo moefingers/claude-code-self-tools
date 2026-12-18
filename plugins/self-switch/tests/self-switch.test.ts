@@ -4166,13 +4166,22 @@ describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the st
     expect(files.get(SLOT)).toBe(SLOT_V1)
   })
 
-  test('a copy at a version at or above this one stays, whatever its hash, with no placement run', async ($, on) => {
+  test('a copy at a higher version stays, whatever its hash, with no placement run', async ($, on) => {
     const newer = SLOT_V1.replace('# claude-slot version 1', '# claude-slot version 2')
     const { files, renames } = engine(on)
     files.set(SLOT, newer)
     await $.session.start(start)
     expect(renames).not.toContain(SLOT)
     expect(files.get(SLOT)).toBe(newer)
+  })
+
+  test('a copy at the same version with other bytes is edited or broken: one placement replaces it', async ($, on) => {
+    const edited = SLOT_V1.replace('# Part of self-switch', '# edited by hand\n# Part of self-switch')
+    const { files, renames } = engine(on)
+    files.set(SLOT, edited)
+    await $.session.start(start)
+    expect(renames).toContain(SLOT)
+    expect(files.get(SLOT)).toBe(SLOT_V1)
   })
 
   test('both copies match their pins: no placement process at all, and nothing is written there', async ($, on) => {

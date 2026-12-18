@@ -2443,7 +2443,7 @@ async function sha256Hex(text: string): Promise<string> {
 /**
  * Places one script in the state folder (placeShippedScripts; the work is placementScript's, in PowerShell). The shipped text
  * must be the pin, else nothing runs and the model is told. In-process, a copy there that is at the pin, or that says a version
- * at or above this one, is left alone with no process run. Only a missing copy, one with another hash and a lower or no version
+ * above this one, is left alone with no process run. Only a missing copy, one with another hash and a same, lower or no version
  * line, runs the placement. Its first output line is the outcome: `placed`, `same` or `kept` are quiet, `failed: <why>` is told.
  */
 async function placeScript($: EngineInterface, state: string, script: PlacedScript, powershell: string): Promise<void> {
@@ -2457,8 +2457,8 @@ async function placeScript($: EngineInterface, state: string, script: PlacedScri
     const there = await $.fs.read(target)
     if ((await sha256Hex(there)) === script.pin) return
     const version = placedVersion(there, script.prefix)
-    if (version !== undefined && version >= script.version) {
-      $.ui.log(`self-switch: ${script.name} in the state folder is version ${version}, not below this plugin's ${script.version}: left as it is`)
+    if (version !== undefined && version > script.version) {
+      $.ui.log(`self-switch: ${script.name} in the state folder is version ${version}, above this plugin's ${script.version}: left as it is`)
       return
     }
   }

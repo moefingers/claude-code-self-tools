@@ -5,8 +5,8 @@
 // `<name>.bak-<first 8 hex>` (made once, from the bytes it replaces), the rename is Replace with [NullString]::Value (or Move
 // when there is no copy), the temporary file is deleted in `finally`, the target is read back and hashed, and one line is
 // appended to placed.log. A link (the state folder, the target, the temporary file, the .bak or placed.log) refuses.
-// Its first output line says what happened: `placed <previous hash or none> <pin>`, `same`, `kept` (a copy at a version at
-// or above this one stays), or `failed: <why>`, which places nothing.
+// Its first output line says what happened: `placed <previous hash or none> <pin>`, `same`, `kept` (a copy at a higher version
+// than this one stays; the same version with other bytes is edited or broken, so it is replaced), or `failed: <why>`.
 import { psQuote } from './machine'
 
 /** What a placement needs: the state folder, the file name, the copy's version line prefix and version, the pin, and the bytes. */
@@ -74,7 +74,7 @@ function Invoke-Placement {
       $oldBytes = [IO.File]::ReadAllBytes($path)
       $oldHash = Get-Hash $oldBytes
       if ($oldHash -ceq $pin) { return 'same' }
-      if ((Get-Version $oldBytes) -ge $version) { return 'kept' }
+      if ((Get-Version $oldBytes) -gt $version) { return 'kept' }
     }
     [void][IO.Directory]::CreateDirectory($state)
     if ($null -ne $oldBytes) {
