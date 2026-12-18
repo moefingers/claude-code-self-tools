@@ -19,7 +19,15 @@ import { basename, dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { exchange, holdFile, holdsDir, system32, writeHold } from "./hold.mjs";
+import {
+  creationOf,
+  exchange,
+  holdFile,
+  holdsDir,
+  sameCreation,
+  system32,
+  writeHold,
+} from "./hold.mjs";
 import {
   FAKE,
   LEAKER,
@@ -174,12 +182,17 @@ test("a hold takes one paste, and its first command runs through the broker, scr
   assert.match(result.stderr, /hold stand-in, use 1, \d\d:\d\d:\d\d, node/);
 });
 
+test("creationOf starts nothing and answers null when the run's variables are not known", () => {
+  assert.equal(creationOf(process.pid, { valueVars: null }), null);
+});
+
 test("the hold's file holds a token and no value, readable by this user alone", () => {
   const path = holdFile(home, "stand-in");
   const text = readFileSync(path, "utf8");
   assertNoLeak(text, FAKE, "the hold file");
   const rec = JSON.parse(text);
   assert.deepEqual(Object.keys(rec).sort(), [
+    "created",
     "envVar",
     "expiresAt",
     "fingerprint",
@@ -189,6 +202,11 @@ test("the hold's file holds a token and no value, readable by this user alone", 
     "startedAt",
     "token",
   ]);
+  assert.equal(typeof rec.created, "string", "the broker's start time");
+  assert.ok(
+    sameCreation(rec.created, creationOf(rec.pid)),
+    "the record's start time is its broker's",
+  );
   assert.ok(rec.token.length >= 40, "a long random token");
   if (process.platform === "win32") {
     const me = userInfo().username.toLowerCase();
