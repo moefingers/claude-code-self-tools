@@ -41,11 +41,11 @@
 // named window, or its named window, each running the slot runner, which waits for this process to exit;
 // else, or where Windows Terminal or the slot runner isn't up to it, the plain window. A bad file means
 // no placement, said in the log.
-// Remote Control goes with the session: when it reads connected, or the setting for all sessions is on, the
-// slot's record, the tab's ticket and the window turn it on in the process they place, under the session's kept
-// custom title (self-remote-control's `title`, read here, never written) when that title is a session name; a tab
-// whose wrapper passes no name on its resume (pane file version 3) is passed over for it (remoteOf). In place, the
-// process and its Remote Control carry on. Never --name beside --resume.
+// The conversation switched to goes by its own name, the one lanes.json gives it (laneNameOf): its --name beside
+// --resume, its tab's title, and, when Remote Control reads connected here or the setting for all sessions is on, the
+// name it connects under in the process the slot's record, the tab's ticket or the window places; a tab whose wrapper
+// passes no name on its resume (pane file version 3) is passed over for it (remoteOf). With no name in lanes.json, the
+// conversation keeps its own title and Remote Control gets none. In place, the process and its Remote Control carry on.
 // The final command (/resume or /exit) goes through the trampoline when GO_VIA says so (it ships as
 // 'direct'): a command of this plugin's own, self-switch-go, whose hook never reads `next` and checks
 // again when the engine dequeues it; a turn that came first stands the switch down.
@@ -135,6 +135,8 @@ import { GO_CODE, GO_ORIGINS, givenBy, goCode, goGivenLine, goRefusalLine, goUse
 import type { AgentLike, GridSession, LaunchChecks, LaunchInput, LaunchWhere, LeftStat, Pane, PlaceSaid, Placement, Probe, ProcessRef, Transport } from './machine'
 import {
   AREA_NAME,
+  COLORS,
+  type LaunchColor,
   inputCheckMs,
   GRID_SESSIONS_MAX,
   gridPlanLine,
@@ -169,7 +171,8 @@ import {
   readPane,
   readRemoteControl,
   remoteAtMove,
-  remoteTitle,
+  lanesPath,
+  readLanes,
   type Baseline,
   checkTrees,
   CLAIM_CHECK_LIVE,
@@ -226,8 +229,6 @@ const cancelsKey = { plugin: 'self-switch', key: 'cancels' } as const
 const owedLineKey = { plugin: 'self-switch', key: 'owedLine' } as const
 /** launch_sessions' go, while one waits for the person or lasts (input-go.ts). */
 const inputGoKey = { plugin: 'self-switch', key: 'inputGo' } as const
-/** The session's kept custom title: self-remote-control's own value, read here and never written (any plugin reads any value). */
-const keptTitle = { plugin: 'self-remote-control', key: 'title' } as const
 
 /** After this many cancels in a row by a new turn, the row says the session is busy. */
 const BUSY_AFTER = 3
@@ -1224,24 +1225,36 @@ async function probe($: EngineInterface, ctx: Context, to: string): Promise<Prob
 }
 
 /**
- * Remote Control at this switch: the name it comes up under in the process a slot, a tab or a window places for
- * the conversation switched to, from its first connect, or why none. The session's kept custom title
- * (self-remote-control's `title`, read here, never written): the name stays with the session as it moves, when it
- * is a session name and the session reads connected now or the setting for all sessions is on (remoteTitle,
- * remoteAtMove). Read the title first: with no name to give, Remote Control isn't read at all.
+ * The name lanes.json (in this session's own config folder) gives conversation `to`: the one entry whose `session` is
+ * it, when its name is a session name; undefined when none or more than one names it, or the file can't be read. Never
+ * throws.
  */
-async function remoteOf($: EngineInterface): Promise<{ readonly name: string } | { readonly none: string }> {
-  let title: unknown
+async function laneNameOf($: EngineInterface, configDir: string, to: string): Promise<string | undefined> {
   try {
-    title = (await $.state.get(keptTitle)).value
-  } catch (err) {
-    // Said as the other reads that fail here are (placement.json's, the wrapper's pane file): in the log, in its own words.
-    const unread = `self-remote-control's kept title for this session couldn't be read (${why(err)})`
-    $.ui.log(`${unread}, so the switch passes Remote Control no name: a process it places connects only if the setting for all sessions connects it, under a title Claude Code gives.`)
-    return { none: unread }
+    const text = await $.fs.read(lanesPath(configDir))
+    if (typeof text !== 'string') return undefined
+    const read = readLanes(text)
+    if ('error' in read) return undefined
+    const names = Object.entries(read.lanes)
+      .filter(([, entry]) => entry.session === to)
+      .map(([name]) => name)
+    const only = names.length === 1 ? names[0] : undefined
+    return only !== undefined && AREA_NAME.test(only) ? only : undefined
+  } catch {
+    return undefined
   }
-  const named = remoteTitle(title)
-  return 'none' in named ? named : remoteAtMove(named.name, await readRemoteControl($))
+}
+
+/**
+ * Remote Control at this switch: the name it comes up under in the process a slot, a tab or a window places for
+ * the conversation switched to, from its first connect, or why none. The conversation's own name (`target`,
+ * lanes.json's), never this session's: the switch moves this terminal to another conversation. Given when this
+ * session reads connected now or the setting for all sessions is on (remoteAtMove); with no name to give, Remote
+ * Control isn't read at all.
+ */
+async function remoteOf($: EngineInterface, target: string | undefined): Promise<{ readonly name: string } | { readonly none: string }> {
+  if (target === undefined) return { none: 'lanes.json names no session for the conversation switched to, so the switch gives it no name' }
+  return remoteAtMove(target, await readRemoteControl($))
 }
 
 /**
@@ -1555,10 +1568,12 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
   // PowerShell is this claude.exe's own parent, on the probe that judged, and its last look reads every
   // config folder this switch reads (a wrapper of pane file version 2 reads its own alone).
   const tab = await tabOf($, ctx.state)
-  // Remote Control under the session's own name in the process a slot, a tab or a window places, from its first
-  // connect, when it is on: a tab whose claude wrapper passes no name on its resume is passed over for it. An
-  // in-place move keeps this process, and its Remote Control with it.
-  const remote = await remoteOf($)
+  // The conversation switched to by its own name, lanes.json's (never this session's: the switch moves this terminal to
+  // another conversation): its --name, its tab's title, and its Remote Control name in the process a slot, a tab or a
+  // window places, from its first connect, when Remote Control is on here: a tab whose claude wrapper passes no name on
+  // its resume is passed over for it. An in-place move keeps this process, and its Remote Control with it.
+  const targetName = await laneNameOf($, ctx.configDirs[0] as string, to)
+  const remote = await remoteOf($, targetName)
   const rcName = 'name' in remote ? remote.name : undefined
   const picked = pickTransport(found, ctx.own, to, beat?.folder === '' ? undefined : beat?.folder, tab !== undefined && 'pane' in tab ? tab : undefined, ctx.configDirs.length, rcName !== undefined)
   if ('refusal' in picked) return held(picked.refusal)
@@ -1573,7 +1588,7 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
   // because its tab or named window was refused goes back to one. A tab you typed `claude` in keeps it.
   const hostedLegs: readonly LaunchWhere[] | undefined = (() => {
     if (picked.transport !== 'pane' || tabNoLeft !== undefined || tab === undefined || !('pane' in tab) || tab.pane.hosted !== true || ctx.placement === null) return undefined
-    const placed = pickLaunchTransport(found, ctx.placement, { replacing: true, using: 'launch', configCount: ctx.configDirs.length, needsLeft: restsOnLeft, remoteControl: rcName !== undefined, title: resumeTitle(to), folder: picked.folder, pane: tab })
+    const placed = pickLaunchTransport(found, ctx.placement, { replacing: true, using: 'launch', configCount: ctx.configDirs.length, needsLeft: restsOnLeft, remoteControl: rcName !== undefined, title: targetName ?? resumeTitle(to), folder: picked.folder, pane: tab })
     if (!('where' in placed) || (typeof placed.where === 'object' && 'pane' in placed.where)) return undefined
     return [placed.where, ...(placed.then ?? [])]
   })()
@@ -1584,7 +1599,7 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
   const legs: readonly LaunchWhere[] = (() => {
     if (hostedLegs !== undefined) return hostedLegs
     if (pick.transport !== 'window' || ctx.placement === null) return [{ window: true } as const]
-    const placed = pickLaunchTransport(found, ctx.placement, { replacing: true, using: 'launch', configCount: ctx.configDirs.length, needsLeft: false, title: resumeTitle(to), folder: pick.folder })
+    const placed = pickLaunchTransport(found, ctx.placement, { replacing: true, using: 'launch', configCount: ctx.configDirs.length, needsLeft: false, title: targetName ?? resumeTitle(to), folder: pick.folder })
     return 'where' in placed ? [placed.where, ...(placed.then ?? [])] : [{ window: true } as const]
   })()
   /** The claim the ticket, the record or the window names. */
@@ -1750,7 +1765,9 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
     waitForExit: own,
     tool: 'self-switch',
     deadline: (await $.clock.now()) + LAUNCH_DEADLINE_MS,
-    // Remote Control under the session's own name from its first connect, at whichever place it goes.
+    // The conversation's own name (--name beside --resume), and Remote Control under it from its first connect, at
+    // whichever place it goes.
+    ...(targetName === undefined ? {} : { name: targetName }),
     ...(rcName === undefined ? {} : { remoteControl: rcName }),
   } as const
   let record: string | undefined
@@ -1971,7 +1988,7 @@ const LAUNCH_PAUSE_MS = 2000
 
 const LAUNCH_DESCRIPTION = [
   "Opens Windows Terminal windows and tabs on the person's screen, each session of `sessions` where placement.json's grid puts it: a window whose `tabs` name the session (its fixed slot); else a free cell, one window each, in the list's order; past the free cells, as further tabs in them, in turn.",
-  "Each session is `{ name, id?, folder, prompt? }`: with `id` it resumes that conversation; without one it starts a new session under `name`, which is its tab's title either way; `folder` is the conversation's own; `prompt` is a first prompt the session gets once.",
+  "Each session is `{ name, id?, folder, prompt?, remoteControl?, color? }`: with `id` it resumes that conversation; without one it starts a new session; `name` is the session's name either way (claude --name: its prompt box, its terminal title and its tab's title) and its Remote Control name, Remote Control coming on under it from the first connect unless `remoteControl` is false; `folder` is the conversation's own; `prompt` is a first prompt the session gets once; `color` is its prompt bar color, which self-color sets at its start. A resume of a conversation another account started skips Claude Code's account prompt.",
   "A window that isn't open yet opens at the grid's rectangle (its first tab places it) or maximized; one open already gains a tab.",
   '`plan: true` opens nothing: it answers what it would open, one line per session.',
   'Every launch takes its own look first, and one refused never stops the rest: a conversation open elsewhere, too little free memory, the cap of sessions, or the person typing refuses it (with no input for 5 seconds it goes ahead; else it listens to the keyboard for 3 seconds, and a key pressed refuses it; the mouse never does). It answers once every launch has run, one line per session.',
@@ -1983,13 +2000,15 @@ const SUBAGENT_LAUNCH = "A subagent can't open sessions on the person's screen. 
 
 /** The sessions asked for, each checked as the shared launcher checks its own (a name, an id, a folder, a prompt); or why not. */
 function sessionsOf(raw: unknown): { readonly sessions: GridSession[] } | { readonly why: string } {
-  if (!Array.isArray(raw) || raw.length < 1 || raw.length > GRID_SESSIONS_MAX) return { why: `\`sessions\` is a list of 1 to ${GRID_SESSIONS_MAX} sessions, each { name, id?, folder, prompt? }` }
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > GRID_SESSIONS_MAX) return { why: `\`sessions\` is a list of 1 to ${GRID_SESSIONS_MAX} sessions, each { name, id?, folder, prompt?, remoteControl?, color? }` }
   const out: GridSession[] = []
   for (const [at, value] of raw.entries()) {
     const here = `sessions[${at}]`
     if (!isRecord(value)) return { why: `${here} is not an object` }
-    for (const key of Object.keys(value)) if (!['name', 'id', 'folder', 'prompt'].includes(key)) return { why: `${here} has an unknown key ${key}: a session is { name, id?, folder, prompt? }` }
-    const { name, id, folder, prompt } = value
+    for (const key of Object.keys(value)) if (!['name', 'id', 'folder', 'prompt', 'remoteControl', 'color'].includes(key)) return { why: `${here} has an unknown key ${key}: a session is { name, id?, folder, prompt?, remoteControl?, color? }` }
+    const { name, id, folder, prompt, remoteControl, color } = value
+    if (remoteControl !== undefined && typeof remoteControl !== 'boolean') return { why: `${here}.remoteControl is true or false` }
+    if (color !== undefined && !(COLORS as readonly unknown[]).includes(color)) return { why: `${here}.color is one /color takes: ${COLORS.join(', ')}` }
     if (typeof name !== 'string' || !AREA_NAME.test(name)) return { why: `${here}.name is not a session's name: lowercase letters, digits and hyphens, at most 40, as --name takes` }
     if (id !== undefined && (typeof id !== 'string' || !SESSION_ID.test(id))) return { why: `${here}.id is not a session id: the lowercase UUID claude --resume takes` }
     const fault = wtFolderFault(folder)
@@ -1998,7 +2017,7 @@ function sessionsOf(raw: unknown): { readonly sessions: GridSession[] } | { read
     if (promptFault !== undefined) return { why: `${here}.prompt ${promptFault}` }
     if (out.some(s => s.name === name)) return { why: `${here}.name ${name} is in the list twice` }
     if (id !== undefined && out.some(s => s.id === id)) return { why: `${here}.id ${String(id)} is in the list twice` }
-    out.push({ name, folder: folder as string, ...(id === undefined ? {} : { id: id as string }), ...(prompt === undefined ? {} : { prompt: prompt as string }) })
+    out.push({ name, folder: folder as string, ...(id === undefined ? {} : { id: id as string }), ...(prompt === undefined ? {} : { prompt: prompt as string }), ...(remoteControl === undefined ? {} : { remoteControl: remoteControl as boolean }), ...(color === undefined ? {} : { color: color as LaunchColor }) })
   }
   return { sessions: out }
 }
@@ -2024,10 +2043,12 @@ function whereWords(run: RunStep, place: PlaceSaid | undefined): string {
  * a claim of its own, with the checks a launch of another process makes (the floor, the input check, and NOT LIVE for a
  * resume or a new id for a start), and the window's place on its first tab alone. With the person's go (input-go.ts),
  * the input check is waived, named by the go (InputWaiver), and every other check stays. With Remote Control for all
- * sessions on (`rcForAll`, read once by the call), the tab turns it on under the session's name. Its outcome, as one
- * line, whether it answered `launched`, and the launcher's refusal code when it refused.
+ * the session's name is its --name, a start's and a resume's alike, and Remote Control comes on under it unless the
+ * session says `remoteControl: false`, whatever the setting for all sessions; its `color`, when given, is left for
+ * self-color. Its outcome, as one line (its tab stays as an idle slot when the session ends), whether it answered
+ * `launched`, and the launcher's refusal code when it refused.
  */
-async function launchStep($: EngineInterface, at: { readonly powershell: string; readonly state: string }, configDirs: readonly string[], heavySlotRoot: string | null, maxSessions: number, run: RunStep, go: InputGo | undefined, rcForAll: boolean): Promise<StepOutcome & { readonly refused?: string }> {
+async function launchStep($: EngineInterface, at: { readonly powershell: string; readonly state: string }, configDirs: readonly string[], heavySlotRoot: string | null, maxSessions: number, run: RunStep, go: InputGo | undefined): Promise<StepOutcome & { readonly refused?: string }> {
   const s = run.step.session
   const claim = `launch:${crypto.randomUUID()}`
   const id = s.id ?? crypto.randomUUID()
@@ -2037,7 +2058,7 @@ async function launchStep($: EngineInterface, at: { readonly powershell: string;
     powershell: at.powershell,
     kind: s.id === undefined ? 'start' : 'resume',
     id,
-    ...(s.id === undefined ? { name: s.name } : {}),
+    name: s.name,
     folder: s.folder,
     claim,
     configDirs,
@@ -2050,14 +2071,14 @@ async function launchStep($: EngineInterface, at: { readonly powershell: string;
     // The input check's listen and compile get time of their own (INPUT_CHECK_MS), past the deadline every launch has.
     deadline: (await $.clock.now()) + LAUNCH_DEADLINE_MS + inputCheckMs(checks),
     ...(s.prompt === undefined ? {} : { prompt: s.prompt }),
-    // With Remote Control for all sessions on, Claude Code connects each session it opens: under the session's own name
-    // from its first connect, a resume's passed (a resume gets no --name), a start's its own (`true`).
-    ...(rcForAll ? { remoteControl: s.id === undefined ? (true as const) : s.name } : {}),
+    // Remote Control under the session's own name from its first connect, on unless the session turns it off.
+    ...(s.remoteControl === false ? {} : { remoteControl: true as const }),
+    ...(s.color === undefined ? {} : { color: s.color }),
   }
   const tried = await placeLaunch($, input, s.folder)
   if ('placed' in tried) {
     const waived = go === undefined ? '' : ` (${goUsedWords(go)})`
-    return { line: `${s.name}: ${whereWords(run, tried.place)}; its tab ${s.name} ${s.id === undefined ? `starts new session ${id}` : `resumes ${id}`}, after its own last look${waived}.`, launched: true }
+    return { line: `${s.name}: ${whereWords(run, tried.place)}; its tab ${s.name} ${s.id === undefined ? `starts new session ${id}` : `resumes ${id}`}, after its own last look${waived}; the tab stays as an idle slot when the session ends.`, launched: true }
   }
   // A run that ended without a clean answer may have taken its claim: given back now, and once more a moment later.
   if (tried.unclean) {
@@ -2150,9 +2171,6 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
   // when a call may start with it (goVerdict, read above), not how long the call runs.
   const go = held === undefined || plan.steps.length === 0 ? undefined : await spendGo($, held, plan.steps.map(s => s.session))
   if (go === null) return { deny: 'Nothing opened: the go changed while this call read it: another call used it, or a newer refusal replaced it.' }
-  // Remote Control for all sessions, read once for the call: when it is on, each session opened connects under its own
-  // name from its first connect. Off, or unread, none is turned on here.
-  const rcForAll = (await readRemoteControl($)).forAll
   const refusedForInput: GridSession[] = []
   const outcomes = await runGridSteps({
     steps: plan.steps,
@@ -2161,7 +2179,7 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
     ...(signal === undefined ? {} : { signal }),
     pause: stop => $.clock.sleep(LAUNCH_PAUSE_MS, stop === undefined ? undefined : { signal: stop }),
     launch: async run => {
-      const outcome = await launchStep($, at, dirs.configDirs, heavySlotRoot, maxSessions, run, go, rcForAll)
+      const outcome = await launchStep($, at, dirs.configDirs, heavySlotRoot, maxSessions, run, go)
       if (outcome.refused === 'input') refusedForInput.push(run.step.session)
       return outcome
     },
@@ -2305,6 +2323,8 @@ export const register: Register = (on, options) => {
                 id: { type: 'string', description: 'The conversation to resume: a session id, as claude --resume takes it. Left out: a new session starts under the name.' },
                 folder: { type: 'string', description: "The conversation's own folder: an absolute path." },
                 prompt: { type: 'string', description: 'A first prompt the session gets once, as its first message. Optional.' },
+                remoteControl: { type: 'boolean', description: 'Remote Control on under the session\'s name from its first connect (default true); false leaves it to the setting for all sessions.' },
+                color: { type: 'string', enum: [...COLORS], description: 'The prompt bar color self-color sets at the session\'s start, as /color does. Optional; a resumed conversation keeps its own without it.' },
               },
               required: ['name', 'folder'],
               additionalProperties: false,

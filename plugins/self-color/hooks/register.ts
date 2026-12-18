@@ -24,6 +24,14 @@
 //
 // What is queued lives in $.state for one turn: the turn's end takes it and clears it, and from then
 // the module holds it until it runs or is dropped, so nothing here needs to outlive a /clear or a /resume.
+//
+// A launched session's color: a sibling launch (self-switch's launch_sessions, the shared launcher's `color`, or
+// claude-launch.ps1 -Color by hand) leaves `{ "v": 1, "color": "<color>", "at": <ms> }` at
+// %LOCALAPPDATA%\claude-self-tools\colors\<session id>.json (colorPath in the shared machine code). At this session's
+// start, the main conversation reads the file for its own id; a color written within LAUNCH_COLOR_MS goes to /color at
+// the first idle moment, as a queued change does (after the first turn when the session starts with a prompt), and the
+// file is written over as used, so it goes once; only while the session is still that conversation. Nothing else of the
+// folder is read.
 import type { EngineInterface, Register, Timer } from 'claude-code'
 import type { Color, Queued } from '../types'
 import { NO_WAIT, WHY_IDLE } from './at-idle'
@@ -89,6 +97,56 @@ let look: Timer | undefined
 
 const isColor = (raw: unknown): raw is Color => typeof raw === 'string' && (COLORS as readonly string[]).includes(raw)
 
+/** How old a launch's color may be when its session starts: a launch's window may wait for the process it replaces. */
+export const LAUNCH_COLOR_MS = 15 * 60 * 1000
+
+/** A session id as Claude Code writes one; and %LOCALAPPDATA% as a drive-absolute folder with no quote or control character. */
+const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const LOCAL_FOLDER = /^[A-Za-z]:\\[^"'\u0000-\u001f\u2018-\u201e]{0,200}$/
+
+/** Where a launch leaves session `id`'s color (colorPath in the shared machine code), or undefined for a folder or an id of another shape. */
+export const launchColorPath = (local: string, id: string): string | undefined =>
+  LOCAL_FOLDER.test(local) && SESSION_ID.test(id) ? `${local.replace(/\\+$/, '')}\\claude-self-tools\\colors\\${id}.json` : undefined
+
+/** A launch's color file, read: its color when it is version 1, a color /color takes, and written within LAUNCH_COLOR_MS of `now`; else undefined. */
+export function launchColorOf(text: unknown, now: number): Color | undefined {
+  if (typeof text !== 'string') return undefined
+  let raw: unknown
+  try {
+    raw = JSON.parse(text.replace(/^\uFEFF/, ''))
+  } catch {
+    return undefined
+  }
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const { v, color, at } = raw as Record<string, unknown>
+  if (v !== 1 || !isColor(color) || typeof at !== 'number' || !Number.isFinite(at) || now - at > LAUNCH_COLOR_MS || at - now > 60_000) return undefined
+  return color
+}
+
+/** A launch's color waiting for this session's first idle moment, and the conversation it was left for. */
+let launched: { readonly color: Color; readonly id: string } | undefined
+
+/**
+ * The color a launch left for this session, taken at its start (main conversation): read for its own id, written over as
+ * used, and handed to /color at the first idle moment. Never throws; anything unread leaves the color as it is.
+ */
+async function takeLaunchColor($: EngineInterface): Promise<void> {
+  try {
+    const id = await $.session.id()
+    const local = await $.env.get('LOCALAPPDATA')
+    const path = typeof id === 'string' && typeof local === 'string' ? launchColorPath(local, id) : undefined
+    if (path === undefined || !(await $.fs.exists(path))) return
+    const now = await $.clock.now()
+    const color = launchColorOf(await $.fs.read(path), now)
+    if (color === undefined) return
+    await $.fs.write(path, JSON.stringify({ v: 1, used: true, at: now }))
+    launched = { color, id: id as string }
+    settle($)
+  } catch {
+    // The session starts in the color it has.
+  }
+}
+
 /** /color's own line when it set the color, or reset it (2.1.319): only this, exactly, counts as set. */
 const setLine = (color: Color) => (color === 'default' ? 'Session color reset to default' : `Session color set to: ${color}`)
 
@@ -129,10 +187,19 @@ async function colorNow($: EngineInterface, value: Queued): Promise<void> {
   await tellModel($, `The prompt bar color change to ${value.color} you queued ran, and /color said: ${oneLine(said)}`)
 }
 
-/** Hands the waiting change to Claude Code, unless a turn or a move runs: then it goes when that has ended. */
+/** Hands the waiting change (a launch's color first) to Claude Code, unless a turn or a move runs: then it goes when that has ended. */
 function handOff($: EngineInterface): void {
+  if (isTurnRunning || moving > 0) return
+  if (launched !== undefined) {
+    const { color, id } = launched
+    launched = undefined
+    // Only in the conversation it was left for: a /resume or /clear that ran first moved the session elsewhere.
+    void (async () => {
+      if ((await $.session.id()) === id) await colorNow($, { color })
+    })().catch(() => undefined)
+  }
   const value = waiting
-  if (value === undefined || isTurnRunning || moving > 0) return
+  if (value === undefined) return
   waiting = undefined
   void colorNow($, value).catch(() => undefined)
 }
@@ -214,6 +281,8 @@ export const register: Register = (on, options) => {
       isDeferred: false,
     })
     loadUpdateCheck($)
+    // A launch's color for this session, main conversation alone.
+    if ((e as { agentId?: string }).agentId === undefined) void takeLaunchColor($)
     return started
   })
 

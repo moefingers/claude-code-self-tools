@@ -32,9 +32,9 @@
 //
 // When Claude Code ends with an error, or within seconds (the resume didn't take), the window shows
 // the command to resume by hand and waits for Enter, rather than closing on the message; a resume
-// that ran and ended closes as a terminal does. Not -NoExit: that would leave every window at a
-// PowerShell prompt after a normal exit. self-restart writes no left record: it resumes its own
-// conversation, so there is no return trip to speed up.
+// that ran and ended hands the window to the slot runner (-Idle), so it stays as an idle slot a later
+// launch may use. self-restart writes no left record: it resumes its own conversation, so there is
+// no return trip to speed up.
 export {
   CLAIMED,
   encodeCommand,

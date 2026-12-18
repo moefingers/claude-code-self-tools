@@ -3,7 +3,7 @@ import type { AgentInfo, AgentStatus, On } from 'claude-code'
 import { GO_IDLE, idleWords } from '../hooks/at-idle'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { encodeCommand, launchScriptText, SESSION_MARKERS } from '../hooks/launcher'
-import { LAUNCH_ENV_CLEAR, LAUNCH_SCRIPT_SHA256, type LaunchInput, STDIN_BOOTSTRAP } from '../hooks/machine'
+import { LAUNCH_ENV_CLEAR, LAUNCH_SCRIPT_SHA256, type LaunchInput, SLOT_SCRIPT_SHA256, STDIN_BOOTSTRAP } from '../hooks/machine'
 
 const TOOL = 'mcp__self-restart__restart_after_turn'
 /** The confirmation the session waits for after the call, word for word. */
@@ -410,7 +410,12 @@ test('the launch script: quiet progress, parents older than their children, valu
   // Four pauses: a refusal, a run of claude-launch.ps1 that stops on an error (caught), a ticket the window's
   // claude wrapper didn't use (recorded), and an end within seconds.
   expect(script.split('Read-Host "Press Enter to close this window"').length - 1).toBe(4)
-  expect(script).not.toContain('-NoExit')
+  // A clean end: the window stays as an idle slot, the slot runner run as a child from its pinned place and hash; the
+  // window's own PowerShell never sits at a prompt (-NoExit is the slot runner's alone).
+  expect(script).toContain("} else {\r\n  $slotScript = ")
+  expect(script).toContain(`if ((Get-Sha256 $slotScript) -ceq ''${SLOT_SCRIPT_SHA256}'') {`)
+  expect(script).toContain('& $ownShell -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File $slotScript -Idle')
+  expect(script.split('-NoExit').length - 1).toBe(1)
 })
 
 test("the window leaves the launch environment to claude-launch.ps1: it clears and sets nothing itself", () => {
@@ -432,6 +437,9 @@ test("the window leaves the launch environment to claude-launch.ps1: it clears a
     'CLAUDE_CODE_EXECPATH',
     'CLAUDE_CODE_SESSION_ATTENDED',
     'CLAUDE_CODE_SSE_PORT',
+    'CLAUDE_CODE_CHILD_NOTES_DIR',
+    'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS',
+    'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG',
     'NO_COLOR',
   ])
   // The list claude-launch.ps1 clears is that one (scripts/claude-launch.test.mjs reads the script).

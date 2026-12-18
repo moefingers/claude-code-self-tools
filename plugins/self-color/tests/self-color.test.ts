@@ -599,3 +599,21 @@ test('#53, guarded: a session end that is no move (an exit) drops nothing', asyn
   expect(w.commands).toEqual(['color cyan'])
   expect(w.toasts).not.toContain(DROPPED('cyan'))
 })
+
+// A launched session's color (a sibling launch's `color`, left at colorPath in the shared machine code): read for this
+// session's own id, applied once, only while fresh.
+test("a launch's color file: version 1, a color /color takes, written within LAUNCH_COLOR_MS; anything else is no color", async () => {
+  const { launchColorOf, launchColorPath, LAUNCH_COLOR_MS } = await import('../hooks/register')
+  const NOW = 1_800_000_000_000
+  const file = (change: Record<string, unknown> = {}) => JSON.stringify({ v: 1, color: 'cyan', at: NOW - 1000, ...change })
+  expect(launchColorOf(file(), NOW)).toBe('cyan')
+  expect(launchColorOf(`\uFEFF${file({ color: 'default' })}`, NOW)).toBe('default')
+  for (const bad of [file({ v: 2 }), file({ color: 'teal' }), file({ at: NOW - LAUNCH_COLOR_MS - 1 }), file({ at: NOW + 120_000 }), file({ at: '1' }), JSON.stringify({ v: 1, used: true, at: NOW }), 'not json', undefined]) {
+    expect(launchColorOf(bad, NOW)).toBeUndefined()
+  }
+  const ID = '00000000-0000-4000-a000-000000000001'
+  expect(launchColorPath('C:\\Users\\u\\AppData\\Local', ID)).toBe(`C:\\Users\\u\\AppData\\Local\\claude-self-tools\\colors\\${ID}.json`)
+  for (const [local, id] of [['relative', ID], ["C:\\o'brien", ID], ['C:\\Users\\u\\AppData\\Local', 'not-an-id'], ['C:\\Users\\u\\AppData\\Local', `${ID}\\..`]]) {
+    expect(launchColorPath(local as string, id as string)).toBeUndefined()
+  }
+})

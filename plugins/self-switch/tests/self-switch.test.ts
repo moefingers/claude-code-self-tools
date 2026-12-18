@@ -5,7 +5,7 @@ import { confirmation, GO_IDLE, idleWords, MAY_CONTINUE, WHY_IDLE } from '../hoo
 import { go } from '../hooks/go'
 import type { AgentInfo, AgentStatus, On, PromptOrigin } from 'claude-code'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
-import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, launchScriptText, placementPath, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
+import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, lanesPath, launchScriptText, placementPath, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
 import { decode, ELSEWHERE, elsewhere, entry, ft, inSlot, LAUNCH, leftExit, machine, NOW, OTHER, PERMISSION_FLAGS, PROJECT, type RawProbe, REPO, T, under, W, X } from './fixtures'
 
 const TOOL = 'mcp__self-switch__switch_after_turn'
@@ -908,97 +908,103 @@ describe('transports', () => {
   })
 })
 
-describe("Remote Control through a switch: the session's kept title carried to the conversation switched to", () => {
+describe("a switch names the conversation switched to by lanes.json's name: its --name, its tab's title, and its Remote Control name; never this session's own title", () => {
   const WRAPPED = { ...WINDOWS, CLAUDE_PANE_TOKEN: TOKEN }
   const THERE = { [`alive:${T}`]: { at: NOW - HOUR, folder: ELSEWHERE, project: 'C--work-other' } }
-  const ON = { title: 'lane-x', rc: { state: 'connected' } } as const
+  const ON = { rc: { state: 'connected' } } as const
   const PANE_4 = JSON.stringify({ v: 4, pid: 20, started: ft(1) })
   const PANE_3 = JSON.stringify({ v: 3, pid: 20, started: ft(1) })
+  const entry = (session: string) => ({ session, folder: ELSEWHERE, ws: 'default', at: NOW - HOUR })
+  /** lanes.json in this session's own config folder, naming T `lane-x` (and this session `lane-me`). */
+  const LANES = JSON.stringify({ v: 1, at: NOW - HOUR, lanes: { 'lane-x': entry(T), 'lane-me': entry(W) } })
+  const named = (files: Map<string, string>, text: string = LANES) => files.set(lanesPath(CONFIG), text)
 
-  test("a new window: claude-launch.ps1 -RemoteControl with the session's own name, never --name beside --resume", async ($, on) => {
-    const { runs, commands, clock, foreignReads } = engine(on, { probe: machine(elsewhere), store: THERE, ...ON })
+  test('a new window: claude-launch.ps1 -Name and -RemoteControl with the name lanes.json gives the conversation switched to', async ($, on) => {
+    const { runs, commands, clock, files, foreignReads } = engine(on, { probe: machine(elsewhere), store: THERE, title: 'lane-me', ...ON })
+    named(files)
     await $.session.start(start)
     await switchNow($, clock)
     const launch = runs.find(r => r.kind === 'launcher')
-    expect(launch?.script).toBe(launchScriptText(launchOf({ window: true }, ELSEWHERE, LAUNCH, { remoteControl: 'lane-x' })))
+    expect(launch?.script).toBe(launchScriptText(launchOf({ window: true }, ELSEWHERE, LAUNCH, { name: 'lane-x', remoteControl: 'lane-x' })))
     expect(launch?.script).toContain("$rcName = ''lane-x''")
     expect(commands).toEqual([{ command: 'exit' }])
-    // The one read of another plugin's value, as the engine gets it: exactly self-remote-control's title, once, no family id.
-    expect(foreignReads).toEqual([{ plugin: 'self-remote-control', key: 'title' }])
+    // This session's own kept title is never read for the conversation switched to.
+    expect(foreignReads).toEqual([])
   })
 
-  test("a read of self-remote-control's kept title the engine refuses: said in the log, in its own words; the switch goes on with no name", async ($, on) => {
-    const { runs, logs, clock, foreignReads } = engine(on, { probe: machine(elsewhere), store: THERE, titleFails: "another plugin's value is not served here", rc: { state: 'connected' } })
-    await $.session.start(start)
-    await switchNow($, clock)
-    expect(foreignReads).toEqual([{ plugin: 'self-remote-control', key: 'title' }])
-    const said = logs.filter(l => l.startsWith("self-remote-control's kept title for this session couldn't be read ("))
-    expect(said).toHaveLength(1)
-    expect(said[0]).toMatch(/another plugin's value is not served here[\s\S]*\), so the switch passes Remote Control no name: a process it places connects only if the setting for all sessions connects it, under a title Claude Code gives\.$/)
-    expect(runs.find(r => r.kind === 'launcher')?.script).toBe(launchScriptText(launchOf({ window: true }, ELSEWHERE)))
+  test("no name in lanes.json for it (none, two, or no file): no --name and no Remote Control name; the conversation keeps its own title", async ($, on) => {
+    for (const text of [JSON.stringify({ v: 1, at: NOW, lanes: { 'lane-me': entry(W) } }), JSON.stringify({ v: 1, at: NOW, lanes: { 'lane-x': entry(T), 'lane-y': entry(T) } }), undefined]) {
+      const { runs, clock, files } = engine(on, { probe: machine(elsewhere), store: THERE, ...ON })
+      if (text !== undefined) named(files, text)
+      await $.session.start(start)
+      await switchNow($, clock)
+      expect(runs.find(r => r.kind === 'launcher')?.script).toBe(launchScriptText(launchOf({ window: true }, ELSEWHERE)))
+    }
   })
 
-  test("this pane's slot: its record carries rc, which the slot runner hands claude-launch.ps1", async ($, on) => {
-    const { runs, clock } = engine(on, { probe: machine(p => (elsewhere(p), inSlot(p))), store: THERE, ...ON })
+  test("this pane's slot: its record carries the name and rc, which the slot runner hands claude-launch.ps1", async ($, on) => {
+    const { runs, clock, files } = engine(on, { probe: machine(p => (elsewhere(p), inSlot(p))), store: THERE, ...ON })
+    named(files)
     await $.session.start(start)
     await switchNow($, clock)
     const slot = `20-${ft(1)}`
     const written = runs.find(r => r.kind === 'slot')?.script
-    expect(written).toBe(launchScriptText(launchOf({ slot }, ELSEWHERE, `slot:${slot}`, { remoteControl: 'lane-x' })))
+    expect(written).toBe(launchScriptText(launchOf({ slot }, ELSEWHERE, `slot:${slot}`, { name: 'lane-x', remoteControl: 'lane-x' })))
+    expect(written).toContain("resume = $id; name = 'lane-x'; folder = $folder;")
     expect(written).toContain("rc = 'lane-x'; configDirs = [object[]]$configDirs;")
   })
 
-  test('this tab, a wrapper of pane file version 4: its ticket carries rc', async ($, on) => {
-    const { runs, kinds, clock } = engine(on, { env: WRAPPED, pane: PANE_4, probe: machine(elsewhere), store: THERE, ...ON })
+  test('this tab, a wrapper of pane file version 4: its ticket carries the name and rc', async ($, on) => {
+    const { runs, kinds, clock, files } = engine(on, { env: WRAPPED, pane: PANE_4, probe: machine(elsewhere), store: THERE, ...ON })
+    named(files)
     await $.session.start(start)
     await switchNow($, clock)
     expect(kinds()).toEqual(['probe', 'pane'])
     const written = runs.find(r => r.kind === 'pane')?.script
-    expect(written).toBe(launchScriptText(launchOf({ pane: { token: TOKEN } }, ELSEWHERE, LAUNCH, { now: NOW + 500, remoteControl: 'lane-x' })))
+    expect(written).toBe(launchScriptText(launchOf({ pane: { token: TOKEN } }, ELSEWHERE, LAUNCH, { now: NOW + 500, name: 'lane-x', remoteControl: 'lane-x' })))
     expect(written).toContain('"rc":"lane-x"')
+    expect(written).toContain('"name":"lane-x"')
   })
 
   test('this tab, a wrapper of pane file version 3, which passes no name: a new window carries it, and the log says why the tab was passed over', async ($, on) => {
-    const { runs, kinds, logs, clock } = engine(on, { env: WRAPPED, pane: PANE_3, probe: machine(elsewhere), store: THERE, ...ON })
+    const { runs, kinds, logs, clock, files } = engine(on, { env: WRAPPED, pane: PANE_3, probe: machine(elsewhere), store: THERE, ...ON })
+    named(files)
     await $.session.start(start)
     await switchNow($, clock)
     expect(kinds()).toEqual(['probe', 'launcher'])
-    expect(runs.find(r => r.kind === 'launcher')?.script).toBe(launchScriptText(launchOf({ window: true }, ELSEWHERE, LAUNCH, { remoteControl: 'lane-x' })))
+    expect(runs.find(r => r.kind === 'launcher')?.script).toBe(launchScriptText(launchOf({ window: true }, ELSEWHERE, LAUNCH, { name: 'lane-x', remoteControl: 'lane-x' })))
     expect(logs).toContain(
       `this tab's claude wrapper isn't used: this tab's claude wrapper is an older one (its pane file is version 3), which passes no Remote Control name on its resume, and this move turns Remote Control on under the session's name: copy the current claude-wrapper.ps1 into place. A new window resumes ${T}.`,
     )
   })
 
   test('on for all sessions, not connected now: the name goes all the same', async ($, on) => {
-    const { runs, clock } = engine(on, { probe: machine(elsewhere), store: THERE, title: 'lane-x', rc: { state: 'not connected', forAll: true } })
+    const { runs, clock, files } = engine(on, { probe: machine(elsewhere), store: THERE, rc: { state: 'not connected', forAll: true } })
+    named(files)
     await $.session.start(start)
     await switchNow($, clock)
-    expect(runs.find(r => r.kind === 'launcher')?.script).toBe(launchScriptText(launchOf({ window: true }, ELSEWHERE, LAUNCH, { remoteControl: 'lane-x' })))
+    expect(runs.find(r => r.kind === 'launcher')?.script).toBe(launchScriptText(launchOf({ window: true }, ELSEWHERE, LAUNCH, { name: 'lane-x', remoteControl: 'lane-x' })))
   })
 
   test('in place: this process, and its Remote Control, carry on; nothing is launched', async ($, on) => {
-    const { commands, kinds, clock } = engine(on, ON)
+    const { commands, kinds, clock, files } = engine(on, ON)
+    named(files)
     await $.session.start(start)
     await switchNow($, clock)
     expect(commands).toEqual([{ command: 'resume', args: T }])
     expect(kinds()).toEqual(['probe', 'check'])
   })
 
-  for (const [name, options] of [
-    ['Remote Control off', { title: 'lane-x', rc: { state: 'not connected', forAll: false } }],
-    ['a title that is no session name', { title: 'Auth refactor', rc: { state: 'connected' } }],
-    ['no kept title', { title: null, rc: { state: 'connected' } }],
-  ] as const) {
-    test(`${name}: no Remote Control name, and a wrapper of pane file version 3 keeps its tab, as before`, async ($, on) => {
-      const { runs, kinds, clock } = engine(on, { env: WRAPPED, pane: PANE_3, probe: machine(elsewhere), store: THERE, ...options })
-      await $.session.start(start)
-      await switchNow($, clock)
-      expect(kinds()).toEqual(['probe', 'pane'])
-      const written = runs.find(r => r.kind === 'pane')?.script
-      expect(written).toBe(launchScriptText(launchOf({ pane: { token: TOKEN } }, ELSEWHERE, LAUNCH, { now: NOW + 500 })))
-      expect(written).not.toMatch(/RemoteControl|"rc"/)
-    })
-  }
+  test('Remote Control off here: the name alone (no Remote Control), and a wrapper of pane file version 3 keeps its tab', async ($, on) => {
+    const { runs, kinds, clock, files } = engine(on, { env: WRAPPED, pane: PANE_3, probe: machine(elsewhere), store: THERE, rc: { state: 'not connected', forAll: false } })
+    named(files)
+    await $.session.start(start)
+    await switchNow($, clock)
+    expect(kinds()).toEqual(['probe', 'pane'])
+    const written = runs.find(r => r.kind === 'pane')?.script
+    expect(written).toBe(launchScriptText(launchOf({ pane: { token: TOKEN } }, ELSEWHERE, LAUNCH, { now: NOW + 500, name: 'lane-x' })))
+    expect(written).not.toMatch(/RemoteControl|"rc"/)
+  })
 })
 
 describe("the claude wrapper's tab", () => {
@@ -3484,12 +3490,12 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     expect(answer.deny).toBeUndefined()
     const said = String(answer.result).split('\n')
     expect(said[0]).toBe('Ran 3 launches of the 3 sessions asked for, one at a time, in this order:')
-    expect(said[1]).toBe(`alpha: opened window grid-1, placed at its rectangle; its tab alpha resumes ${T}, after its own last look.`)
-    expect(said[2]).toMatch(/^beta: joined window grid-1; its tab beta starts new session [0-9a-f-]{36}, after its own last look\.$/)
-    expect(said[3]).toMatch(/^delta: sent the first tab for window grid-3, maximized if Windows Terminal opened the window now; its tab delta starts new session [0-9a-f-]{36}, after its own last look\.$/)
+    expect(said[1]).toBe(`alpha: opened window grid-1, placed at its rectangle; its tab alpha resumes ${T}, after its own last look; the tab stays as an idle slot when the session ends.`)
+    expect(said[2]).toMatch(/^beta: joined window grid-1; its tab beta starts new session [0-9a-f-]{36}, after its own last look; the tab stays as an idle slot when the session ends\.$/)
+    expect(said[3]).toMatch(/^delta: sent the first tab for window grid-3, maximized if Windows Terminal opened the window now; its tab delta starts new session [0-9a-f-]{36}, after its own last look; the tab stays as an idle slot when the session ends\.$/)
     const [first, second, third] = lines(runs)
-    expect(first).toMatch(new RegExp(`^-w grid-1 nt --title alpha .* -Resume ${T} .* -Place r-7,0,974,527$`))
-    expect(second).toMatch(/^-w grid-1 nt --title beta .* -Start [0-9a-f-]{36} -Name beta .* -Prompt$/)
+    expect(first).toMatch(new RegExp(`^-w grid-1 nt --title alpha .* -Resume ${T} -Name alpha .* -Place r-7,0,974,527 -RemoteControl alpha$`))
+    expect(second).toMatch(/^-w grid-1 nt --title beta .* -Start [0-9a-f-]{36} -Name beta .* -Prompt -RemoteControl beta$/)
     expect(second).not.toContain('-Place')
     expect(second).not.toContain('notes/next.md')
     expect(third).toMatch(/^-w grid-3 -M nt --title delta .* -Start [0-9a-f-]{36} -Name delta /)
@@ -3504,32 +3510,37 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     for (const s of scripts) for (const flag of PERMISSION_FLAGS) expect(s).not.toContain(flag)
   })
 
-  test("Remote Control for all sessions on: each tab carries -RemoteControl under its session's own name, a resume's passed and a start's its own; the setting read once for the call", async ($, on) => {
-    const { files, runs, clock, settingReads } = engine(on, { probe: stamped, rc: { state: 'not connected', forAll: true } })
+  test("Remote Control on by default, whatever the setting for all sessions: each tab carries -Name and -RemoteControl under its session's name, a resume's and a start's alike; the setting is not read", async ($, on) => {
+    const { files, runs, clock, settingReads } = engine(on, { probe: stamped, rc: { state: 'not connected', forAll: false } })
     files.set(placementPath(STATE), PLACED)
     await $.session.start(start)
     const answer = await launchNow($, clock, { sessions: SESSIONS })
     expect(answer.deny).toBeUndefined()
     const [first, second, third] = lines(runs)
-    expect(first).toMatch(new RegExp(`^-w grid-1 nt --title alpha .* -Resume ${T} .* -Place r-7,0,974,527 -RemoteControl alpha$`))
+    expect(first).toMatch(new RegExp(`^-w grid-1 nt --title alpha .* -Resume ${T} -Name alpha .* -Place r-7,0,974,527 -RemoteControl alpha$`))
     expect(second).toMatch(/^-w grid-1 nt --title beta .* -Start [0-9a-f-]{36} -Name beta .* -Prompt -RemoteControl beta$/)
     expect(third).toMatch(/^-w grid-3 -M nt --title delta .* -Start [0-9a-f-]{36} -Name delta .* -RemoteControl delta$/)
-    // Never --name beside --resume: the resume's name goes to Remote Control alone.
-    expect(first).not.toContain(' -Name ')
-    expect(settingReads).toHaveLength(1)
+    expect(settingReads).toHaveLength(0)
   })
 
-  test('Remote Control for all sessions off: no tab carries -RemoteControl, the setting read once all the same; plan: true reads none', async ($, on) => {
-    const { files, runs, clock, settingReads } = engine(on, { probe: stamped })
+  test('remoteControl: false leaves a session without -RemoteControl; a color is left for self-color; a bad value for either opens nothing', async ($, on) => {
+    const { files, runs, clock } = engine(on, { probe: stamped })
     files.set(placementPath(STATE), PLACED)
     await $.session.start(start)
-    await launchNow($, clock, { sessions: SESSIONS, plan: true })
-    expect(settingReads).toHaveLength(0)
-    await launchNow($, clock, { sessions: SESSIONS })
-    const launched = lines(runs)
-    expect(launched).toHaveLength(3)
-    for (const line of launched) expect(line).not.toContain('-RemoteControl')
-    expect(settingReads).toHaveLength(1)
+    const sessions = SESSIONS.map((s, n) => (n === 0 ? { ...s, remoteControl: false, color: 'cyan' } : s))
+    const answer = await launchNow($, clock, { sessions })
+    expect(answer.deny).toBeUndefined()
+    const [first, second] = lines(runs)
+    expect(first).not.toContain('-RemoteControl')
+    expect(first).toContain(' -Name alpha ')
+    expect(second).toContain('-RemoteControl beta')
+    const scripts = runs.filter(r => r.kind === 'launcher').map(r => r.script ?? '')
+    expect(scripts[0]).toContain('"color":"cyan"')
+    expect(scripts[1]).not.toContain('$colorPath')
+    for (const bad of [{ remoteControl: 'yes' }, { color: 'teal' }]) {
+      const refused = await launchNow($, clock, { sessions: [{ ...SESSIONS[0], ...bad }] })
+      expect(String(refused.deny)).toMatch(/^Nothing opened: sessions\[0\]\.(remoteControl is true or false|color is one \/color takes)/)
+    }
   })
 
   test('a launch refused never stops the rest: each says why', async ($, on) => {
@@ -3547,10 +3558,10 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     await $.session.start(start)
     const said = String((await launchNow($, clock, { sessions: SESSIONS })).result).split('\n')
     const [first, second] = lines(runs)
-    expect(first).toMatch(/^-w grid-1 nt --title alpha .* -Place r-7,0,974,527$/)
-    expect(second).toMatch(/^-w grid-1 nt --title beta .* -Place r-7,0,974,527 -Prompt$/)
+    expect(first).toMatch(/^-w grid-1 nt --title alpha .* -Place r-7,0,974,527 -RemoteControl alpha$/)
+    expect(second).toMatch(/^-w grid-1 nt --title beta .* -Place r-7,0,974,527 -Prompt -RemoteControl beta$/)
     expect(said[1]).toBe('alpha: not opened (live): the launcher refused: it is open elsewhere: Claude Code 900 holds it (L1).')
-    expect(said[2]).toMatch(/^beta: opened window grid-1, placed at its rectangle; its tab beta starts new session [0-9a-f-]{36}, after its own last look\.$/)
+    expect(said[2]).toMatch(/^beta: opened window grid-1, placed at its rectangle; its tab beta starts new session [0-9a-f-]{36}, after its own last look; the tab stays as an idle slot when the session ends\.$/)
   })
 
   test("a maximized window's first tab refused: the next tab for it carries -M (Medium 1)", async ($, on) => {
@@ -3632,7 +3643,7 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     const second = String((await launchNow($, clock, { sessions: SESSIONS, go: code })).result).split('\n')
     expect(second).toHaveLength(4)
     expect(second[0]).toBe('Ran 3 launches of the 3 sessions asked for, one at a time, in this order:')
-    const waived = new RegExp(`, after its own last look \\(the input check waived by the person's go ${code}, given in a prompt typed at this terminal at \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2} UTC\\)\\.$`)
+    const waived = new RegExp(`, after its own last look \\(the input check waived by the person's go ${code}, given in a prompt typed at this terminal at \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2} UTC\\); the tab stays as an idle slot when the session ends\\.$`)
     for (const line of second.slice(1)) expect(line).toMatch(waived)
     expect(logs.filter(line => line.startsWith(`self-switch: launch_sessions opens alpha, beta, delta with the input check waived by the person's go ${code}`))).toHaveLength(1)
     // Each script of that call makes no input check (no idle read, no keyboard listen), and makes every other check.

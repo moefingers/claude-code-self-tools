@@ -4012,7 +4012,7 @@ export function pickTransport(
 export const RC_CONNECTED = 'Disconnect Remote Control'
 export const RC_NOT_CONNECTED = 'Control this session from your phone or claude.ai/code'
 
-/** This session's Remote Control as a move reads it: connected or not, by the remote-control command's description (`unread` for anything else), and whether the setting for all sessions (`/config remoteControl`) turns it on. */
+/** This session's Remote Control as a move reads it: connected or not, by the remote-control command's description (`unread` for anything else), and whether the setting for all sessions (`/config remoteControl`, or `remoteControlAtStartup`) turns it on. */
 export type RemoteReading = { readonly state: 'connected' | 'not connected' | 'unread'; readonly forAll: boolean }
 
 /** This session's Remote Control, read; never throws: a list that can't be read is `unread`, or the setting off. */
@@ -4026,7 +4026,9 @@ export async function readRemoteControl($: EngineInterface): Promise<RemoteReadi
   }
   let forAll = false
   try {
-    const row = (await $.config.list()).find(r => r.key === 'remoteControl')
+    // `/config remoteControl` (read so on 2.1.352); the docs name the setting `remoteControlAtStartup`, read when that row is the one there.
+    const rows = await $.config.list()
+    const row = rows.find(r => r.key === 'remoteControl') ?? rows.find(r => r.key === 'remoteControlAtStartup')
     forAll = row !== undefined && String(row.value) === 'true'
   } catch {
     forAll = false
@@ -5401,7 +5403,9 @@ export function windowPlaceLines(place: PlainPlace): string[] {
  * given back, said, and the window waits; once it resumed anything, the closing lines name the last
  * conversation. A run that
  * throws (a claude.exe an update holds, say) is caught and said, with the
- * way to resume by hand, never a window that closes on it. Values only as single-quoted literals or
+ * way to resume by hand, never a window that closes on it. A clean end hands the window to the slot runner
+ * (-Idle, from its pinned place and hash, as a child of this window's PowerShell), so it stays as an idle slot a
+ * later launch may use. Values only as single-quoted literals or
  * checked numbers. With a `place`, the window places itself (windowPlaceLines) right after its module path, before
  * anything waits; without one, not a line of it is there.
  */
@@ -5595,6 +5599,17 @@ function windowScript(v: { id: string; kind: 'resume' | 'start'; name?: string; 
     // The launcher refused (its exit 2: nothing ran), or what ran has ended: this launch's own claim, so no one else's.
     '  if ($code -ne 0) { Release-Claim }',
     '  Read-Host "Press Enter to close this window" | Out-Null',
+    '} else {',
+    // A clean end: the window stays, as an idle slot. The slot runner from its one place, with the SHA-256 this release
+    // ships (read right before), in this window's own PowerShell, as a child, so the plugins know it as a slot runner by
+    // its command line, as they know a tab's; Enter there starts a session, and a later launch may use it. Otherwise the
+    // window closes, saying why.
+    `  $slotScript = ${literal(slotScriptPath(v.state))}`,
+    `  if ((Get-Sha256 $slotScript) -ceq '${SLOT_SCRIPT_SHA256}') {`,
+    '    Write-Host "This window stays as an idle slot: Enter starts a new session here, and a later launch may use it; Ctrl+C leaves it."',
+    '    $ownShell = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName',
+    '    & $ownShell -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File $slotScript -Idle',
+    '  } else { Write-Host ("This window closes: the slot runner is not at " + $slotScript + " with the SHA-256 this release ships, so it does not stay as a slot.") }',
     '}',
     'exit $code',
   ].join('\r\n')
@@ -6713,8 +6728,12 @@ export const resumeTitle = (id: string): string => `resume-${id.slice(0, 8)}`
 // ---------------------------------------------------------------------------------------------
 // The grid (#91): where launch_sessions opens each session of a list, a pure function of the list, the grid and the probe.
 
-/** A session launch_sessions is asked to open: its name (AREA_NAME), the conversation to resume (`id`) or none (a new one under that name), its folder, and a first prompt. */
-export type GridSession = { readonly name: string; readonly id?: string; readonly folder: string; readonly prompt?: string }
+/**
+ * A session launch_sessions is asked to open: its name (AREA_NAME), the conversation to resume (`id`) or none (a new one
+ * under that name), its folder, a first prompt, whether Remote Control stays off (`remoteControl: false`; on by
+ * default), and its prompt bar color.
+ */
+export type GridSession = { readonly name: string; readonly id?: string; readonly folder: string; readonly prompt?: string; readonly remoteControl?: boolean; readonly color?: LaunchColor }
 
 /**
  * Where planGrid puts one session: its grid window; `new`, the first tab of a window that isn't open, which opens it at
