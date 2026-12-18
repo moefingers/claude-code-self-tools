@@ -337,7 +337,10 @@ export function sameCreation(created, now, platform = process.platform) {
 export function brokerAlive(record, valueVars) {
   if (!pidAlive(record.pid)) return false;
   if (typeof record.created !== "string") return true;
-  const now = creationOf(record.pid, { valueVars });
+  // valueVars may be a function giving them: it is called only here, when a start time is needed.
+  const now = creationOf(record.pid, {
+    valueVars: typeof valueVars === "function" ? valueVars() : valueVars,
+  });
   return now === null || sameCreation(record.created, now);
 }
 

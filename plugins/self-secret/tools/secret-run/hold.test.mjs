@@ -182,6 +182,10 @@ test("a hold takes one paste, and its first command runs through the broker, scr
   assert.match(result.stderr, /hold stand-in, use 1, \d\d:\d\d:\d\d, node/);
 });
 
+test("creationOf starts nothing and answers null when the run's variables are not known", () => {
+  assert.equal(creationOf(process.pid, { valueVars: null }), null);
+});
+
 test("the hold's file holds a token and no value, readable by this user alone", () => {
   const path = holdFile(home, "stand-in");
   const text = readFileSync(path, "utf8");

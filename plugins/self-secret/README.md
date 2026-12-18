@@ -96,6 +96,7 @@ There is no fallback that prints the address, writes it to a file or puts it on 
 - It ends at its time, by the clock (a machine that slept past it wakes with it over); on `--end-hold <profile>`; when its record is removed; when masking fails for one of its commands, or can't be set up for one (its value is let go, and a new paste is needed); when its broker ends (signing out ends it). The broker holds for at most 120 minutes whatever it is asked.
 - A command still running when it ends finishes, with the value: one started a minute before the end keeps it for as long as it runs (a shell fed from its stdin, say). The 120 minutes are how long the broker keeps it, not how long a command it started may.
 - `--hold-status` lists each hold, its time left, and its uses by time and command name, never their arguments.
+- A record names its broker's pid and that pid's start time (`created`). A broker that proves its token is the record's, whatever its pid now belongs to; only when the exchange fails to prove it (a hang-up or a timeout) is the start time read, and a record whose pid now started later is cleared. A record past its expiry is cleared before anything connects to its port.
 
 ## The value variables
 

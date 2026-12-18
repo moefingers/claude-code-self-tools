@@ -346,6 +346,19 @@ const knownValueVars = (profilesFile) => {
   }
 };
 
+/** knownValueVars as a function, read at most once and only when first called: a hold's start-time check asks, and only then (hold.mjs, brokerAlive). */
+const lazyValueVars = (profilesFile) => {
+  let asked = false;
+  let known = null;
+  return () => {
+    if (!asked) {
+      asked = true;
+      known = knownValueVars(profilesFile);
+    }
+    return known;
+  };
+};
+
 /** --hold-status: a live hold's line, then one for each of its latest uses. */
 function statusLines(record, { expiresAt, uses, running, recent }) {
   const lines = [
@@ -392,7 +405,7 @@ async function main(argv) {
     return 0;
   }
   if (flags["hold-status"]) {
-    const holds = await liveHolds(holdHome(), knownValueVars(undefined));
+    const holds = await liveHolds(holdHome(), lazyValueVars(undefined));
     if (!holds.length) process.stdout.write("No active holds.\n");
     for (const { record, status } of holds)
       process.stdout.write(
@@ -415,7 +428,7 @@ async function main(argv) {
       home,
       name,
       {},
-      knownValueVars(flags.profiles ? nativePath(flags.profiles) : undefined),
+      lazyValueVars(flags.profiles ? nativePath(flags.profiles) : undefined),
     );
     if (!live) {
       process.stdout.write(`No active hold for ${name}.\n`);
@@ -493,7 +506,7 @@ async function main(argv) {
     return runThroughHold(home, name, command, {
       redact: flags.redact,
       fingerprint,
-      valueVars: runValueVars(profilesFile),
+      valueVars: lazyValueVars(profilesFile),
     });
   }
 
