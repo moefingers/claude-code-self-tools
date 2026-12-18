@@ -4238,11 +4238,12 @@ describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the st
   })
 
   test('a shipped copy not at its pin: nothing runs, and the model is told the file and both hashes', async ($, on) => {
-    const { files, renames, session } = engine(on, { placed: false })
-    await placeShippedScripts($ as unknown as EngineInterface, [{ name: 'claude-slot.ps1', prefix: '# claude-slot version ', version: 1, pin: '0'.repeat(64), text: SLOT_V1 }])
+    const { files, renames } = engine(on, { placed: false })
+    // The notes come back from the call itself: a call made outside session.start is not among the appends the kit records.
+    const notes = await placeShippedScripts($ as unknown as EngineInterface, [{ name: 'claude-slot.ps1', prefix: '# claude-slot version ', version: 1, pin: '0'.repeat(64), text: SLOT_V1 }])
     expect(renames).toEqual([])
     expect(files.has(SLOT)).toBe(false)
-    const said = texts(session).filter(text => text.includes('claude-slot.ps1 was not placed'))
+    const said = notes.filter(note => note.includes('claude-slot.ps1 was not placed'))
     expect(said).toHaveLength(1)
     expect(said[0]).toContain(`not the pin ${'0'.repeat(64)}`)
     expect(said[0]).toContain(await hex(SLOT_V1))

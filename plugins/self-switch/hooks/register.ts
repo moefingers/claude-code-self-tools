@@ -2447,10 +2447,10 @@ async function sha256Hex(text: string): Promise<string> {
  * above this one, is left alone with no process run. Only a missing copy, one with another hash and a same, lower or no version
  * line, runs the placement. Its first output line is the outcome: `placed`, `same` or `kept` are quiet, `failed: <why>` is told.
  */
-async function placeScript($: EngineInterface, state: string, script: PlacedScript, powershell: string): Promise<void> {
+async function placeScript($: EngineInterface, state: string, script: PlacedScript, powershell: string, notes: string[]): Promise<void> {
   const shippedHash = await sha256Hex(script.text)
   if (shippedHash !== script.pin) {
-    await tellModel($, `self-switch: ${script.name} was not placed in the state folder: the shipped copy has SHA-256 ${shippedHash}, not the pin ${script.pin}.`)
+    notes.push(`self-switch: ${script.name} was not placed in the state folder: the shipped copy has SHA-256 ${shippedHash}, not the pin ${script.pin}.`)
     return
   }
   const target = `${state}\\${script.name}`
@@ -2469,36 +2469,39 @@ async function placeScript($: EngineInterface, state: string, script: PlacedScri
   if (outcome.startsWith('placed ')) {
     const warning = run.stdout.split(/\r?\n/).find(line => line.startsWith('warning: '))
     if (warning !== undefined) $.ui.log(`self-switch: ${script.name} ${warning}`)
-    await tellModel($, `self-switch placed ${script.name} (${script.pin.slice(0, 12)}) in the state folder.`)
+    notes.push(`self-switch placed ${script.name} (${script.pin.slice(0, 12)}) in the state folder.`)
     return
   }
   if (outcome === 'same' || outcome === 'kept') return
   const reason = outcome.startsWith('failed: ') ? outcome.slice('failed: '.length) : `the placement did not answer (${oneLine(run.stderr, 200)})`
   $.ui.log(`self-switch: ${script.name} not placed: ${reason}`)
-  await tellModel($, `self-switch: ${script.name} was not placed in the state folder: ${reason}.`)
+  notes.push(`self-switch: ${script.name} was not placed in the state folder: ${reason}.`)
 }
 
 /**
  * claude-slot.ps1 and claude-layout.ps1 in the state folder, from this plugin's own copies (PLACED_SCRIPTS), at each start, on
  * Windows only. Each script is handled on its own: a throw for one is said to the model and does not stop the other.
  */
-export async function placeShippedScripts($: EngineInterface, scripts: readonly PlacedScript[] = PLACED_SCRIPTS): Promise<void> {
+export async function placeShippedScripts($: EngineInterface, scripts: readonly PlacedScript[] = PLACED_SCRIPTS): Promise<string[]> {
   let at: Awaited<ReturnType<typeof machine>>
   try {
     at = await machine($)
   } catch (err) {
     $.ui.log(`self-switch: the state-folder scripts could not be placed (${oneLine(why(err), 200)})`)
-    return
+    return []
   }
-  if ('refusal' in at) return
+  if ('refusal' in at) return []
+  const notes: string[] = []
   for (const script of scripts) {
     try {
-      await placeScript($, at.state, script, at.powershell)
+      await placeScript($, at.state, script, at.powershell, notes)
     } catch (err) {
       $.ui.log(`self-switch: ${script.name} not placed: ${oneLine(why(err), 200)}`)
-      await tellModel($, `self-switch: ${script.name} was not placed in the state folder: ${oneLine(why(err), 200)}.`)
+      notes.push(`self-switch: ${script.name} was not placed in the state folder: ${oneLine(why(err), 200)}.`)
     }
   }
+  for (const note of notes) await tellModel($, note)
+  return notes
 }
 
 /** A call of launch_shell as its hooks read it: the loop it runs in, and its arguments, checked by launchShell. */
