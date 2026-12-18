@@ -139,9 +139,13 @@ test('-Lane: the conversation and the folder from the entry, never from the name
   assert.ok(script.includes('$Dir = $entry.folder'))
   assert.ok(script.includes('  if (-not $Name) { $Name = $Lane }'))
   assert.ok(script.includes('foreach ($p in $doc.lanes.PSObject.Properties) { if ($p.Name -ceq $Lane) { $entry = $p.Value } }'))
-  // The lines that name a transcript: the left look's, which takes its size and time, and the account look's, which
-  // reads its first lines for the session-owner row alone (ACCOUNT_CHECK).
-  assert.deepEqual(script.split('\n').filter(line => line.includes('.jsonl')), [`    ${machine.LEFT_RECHECK[1]}`, machine.ACCOUNT_CHECK[3]])
+  // The code lines that name a transcript: the left look's, which takes its size and time; the account look's, which reads
+  // its first lines for the session-owner row alone (ACCOUNT_CHECK); and the account-copy resolver's and renamer's
+  // (ACCOUNT_COPY_RESOLVE, ACCOUNT_COPY_RENAME). Comments and what the script says aside.
+  const named = script.split('\n').filter(line => line.includes('.jsonl') && !line.trimStart().startsWith('#') && !line.includes('Write-Host'))
+  const allowed = new Set([`    ${machine.LEFT_RECHECK[1]}`, ...machine.ACCOUNT_CHECK, ...machine.ACCOUNT_COPY_RESOLVE, ...machine.ACCOUNT_COPY_RENAME])
+  assert.deepEqual(named.filter(line => !allowed.has(line)), [])
+  assert.ok(named.includes(machine.ACCOUNT_CHECK[3]) && named.includes(`    ${machine.LEFT_RECHECK[1]}`))
   assert.ok(!/Get-Content[^\n]*\$tx|ReadAll\w*\(\$tx/.test(script))
   assert.ok(script.includes("if ($Dir) { Stop-Launch '-Lane takes its folder from lanes.json: give no -Dir.' }"))
   // It says which conversation the name resolved to.
@@ -152,6 +156,14 @@ test('its account look is ACCOUNT_CHECK, line for line, as the claude wrapper ta
   assert.ok(script.includes(`${machine.ACCOUNT_CHECK.join('\n')}\n`), "run the machine code's ACCOUNT_CHECK into the script, line for line")
   const wrapper = readFileSync(join(ROOT, 'tools', 'claude-wrapper', 'claude-wrapper.ps1'), 'utf8')
   for (const line of machine.ACCOUNT_CHECK) assert.ok(wrapper.includes(`  ${line}\n`), `missing from the wrapper's account look: ${line}`)
+  // F15: the account-copy resolver and renamer, line for line in both.
+  for (const block of [machine.ACCOUNT_COPY_RESOLVE, machine.ACCOUNT_COPY_RENAME]) {
+    assert.ok(script.includes(`${block.join('\n')}\n`), "run the machine code's ACCOUNT_COPY_RESOLVE and ACCOUNT_COPY_RENAME into the script, line for line")
+    assert.ok(wrapper.includes(`${block.map(line => `  ${line}`).join('\n')}\n`), "and into the wrapper's function, indented")
+  }
+  // The resolver runs before the last look, the renames after it.
+  assert.ok(script.indexOf('$copy = Resolve-AccountCopy $Resume (Get-Location).ProviderPath $config') < script.indexOf('  $why = Get-Live $lookId $lookIn'))
+  assert.ok(script.indexOf('  $notRenamed = Rename-Superseded $old') > script.indexOf('  $why = Get-Live $lookId $lookIn'))
   assert.ok(machine.LAUNCH_ENV_CLEAR.includes(machine.ACCOUNT_SKIP_VAR))
   assert.ok(script.includes(`$AccountSkip = '${machine.ACCOUNT_SKIP_VAR}'`))
   assert.ok(script.includes(`$Colors = ${machine.COLORS.map(c => `'${c}'`).join(', ')}\n`))
@@ -713,6 +725,97 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           assert.deepEqual(result.runs[0].args, ['--resume', id], c.what)
           assert.equal(result.runs[0].env.includes('CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'), c.skip, `${c.what}: the variable ${c.skip ? 'set' : 'not set'}`)
           assert.equal(/its account prompt is skipped/.test(result.stdout), c.skip, `${c.what}: said only when skipped`)
+        }
+      })
+
+      test("F15, account copies: a resume goes to the conversation's newest copy on another account, through copies of copies, never a same-owner branch; the ones it supersedes renamed -old, never over a file, never while held", async () => {
+        const ORG = '99999999-9999-4999-8999-999999999999'
+        const OA = '11111111-1111-4111-8111-111111111111'
+        const OB = '22222222-2222-4222-8222-222222222222'
+        const T0 = Date.now() - 3_600_000
+        const projectOf = dirs => join(dirs.config, 'projects', dirs.work.replace(/[^A-Za-z0-9]/g, '-'))
+        /** A transcript in the lab's project: its first row (a history-suppression for a fork), its owner, and a derived-from row naming `from` (via fork); last written at `at`. */
+        const transcript = (dirs, id, { owner, from, at }) => {
+          mkdirSync(projectOf(dirs), { recursive: true })
+          const rows = [
+            from === undefined ? { type: 'custom-title', customTitle: 'x', sessionId: id } : { type: 'history-suppression', sessionId: id, cause: 'fork_inherit', ts: new Date(at).toISOString() },
+            { type: 'session-owner', accountUuid: owner, organizationUuid: ORG, sessionId: id },
+            { type: 'user', sessionId: id, timestamp: new Date(at).toISOString(), message: { content: 'x' } },
+            ...(from === undefined ? [] : [{ type: 'derived-from', v: 1, sessionId: id, sessions: [{ type: 'claude_code_session', id: from, via: 'fork' }, { type: 'claude_code_session', id: from, via: 'compact' }] }]),
+          ]
+          const path = join(projectOf(dirs), `${id}.jsonl`)
+          writeFileSync(path, `${rows.map(r => JSON.stringify(r)).join('\n')}\n`)
+          utimesSync(path, new Date(at), new Date(at))
+          return path
+        }
+        const there = (dirs, name) => existsSync(join(projectOf(dirs), name))
+        const renamed = dirs => {
+          const log = join(dirs.local, 'claude-self-tools', 'renamed.jsonl')
+          return existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
+        }
+
+        // A -> B, a copy on another account: B is resumed; A, and its folder, renamed -old, its bytes whole.
+        {
+          const dirs = lab()
+          const [a, b] = [randomUUID(), randomUUID()]
+          const size = statSync(transcript(dirs, a, { owner: OA, at: T0 })).size
+          mkdirSync(join(projectOf(dirs), a))
+          transcript(dirs, b, { owner: OB, from: a, at: T0 + 60_000 })
+          const result = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          assert.deepEqual(result.runs.map(r => r.args), [['--resume', b]], result.stdout)
+          assert.match(result.stdout, new RegExp(`conversation ${a} was copied to another account; its newest copy, ${b}, is resumed`))
+          assert.ok(!there(dirs, `${a}.jsonl`) && there(dirs, `${a}-old.jsonl`) && there(dirs, `${a}-old`) && !there(dirs, a), result.stdout)
+          assert.equal(statSync(join(projectOf(dirs), `${a}-old.jsonl`)).size, size)
+          assert.deepEqual(renamed(dirs).map(r => [r.from, r.to, r.resumed]), [[`${a}.jsonl`, `${a}-old.jsonl`, b]])
+        }
+        // A -> B -> A again (the accounts come full circle): the newest copy is resumed; A and B renamed.
+        {
+          const dirs = lab()
+          const [a, b, a2] = [randomUUID(), randomUUID(), randomUUID()]
+          transcript(dirs, a, { owner: OA, at: T0 })
+          transcript(dirs, b, { owner: OB, from: a, at: T0 + 60_000 })
+          transcript(dirs, a2, { owner: OA, from: b, at: T0 + 120_000 })
+          const result = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          assert.deepEqual(result.runs.map(r => r.args), [['--resume', a2]], result.stdout)
+          assert.ok(there(dirs, `${a}-old.jsonl`) && there(dirs, `${b}-old.jsonl`) && there(dirs, `${a2}.jsonl`), result.stdout)
+        }
+        // A same-owner branch (a /branch, a --fork-session) is never followed, and nothing is renamed.
+        {
+          const dirs = lab()
+          const [a, c] = [randomUUID(), randomUUID()]
+          transcript(dirs, a, { owner: OA, at: T0 })
+          transcript(dirs, c, { owner: OA, from: a, at: T0 + 60_000 })
+          const result = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          assert.deepEqual(result.runs.map(r => r.args), [['--resume', a]], result.stdout)
+          assert.ok(there(dirs, `${a}.jsonl`) && there(dirs, `${c}.jsonl`) && renamed(dirs).length === 0)
+        }
+        // The old conversation held (a process names it): the copy is resumed, the old transcript left as it is, said.
+        {
+          const dirs = lab()
+          const [a, b] = [randomUUID(), randomUUID()]
+          transcript(dirs, a, { owner: OA, at: T0 })
+          transcript(dirs, b, { owner: OB, from: a, at: T0 + 60_000 })
+          const held = await holder({ stub, work, env: envOf(dirs), args: ['--resume', a] })
+          try {
+            const result = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+            assert.deepEqual(result.runs.map(r => r.args), [['--resume', b]], result.stdout)
+            assert.ok(there(dirs, `${a}.jsonl`) && !there(dirs, `${a}-old.jsonl`), result.stdout)
+            assert.match(result.stdout, new RegExp(`${a}\\.jsonl is not renamed: it is open elsewhere: process ${held.pid} names it on its command line`))
+          } finally {
+            held.stop()
+          }
+        }
+        // -old taken already: -old-2, and the file there is untouched.
+        {
+          const dirs = lab()
+          const [a, b] = [randomUUID(), randomUUID()]
+          transcript(dirs, a, { owner: OA, at: T0 })
+          transcript(dirs, b, { owner: OB, from: a, at: T0 + 60_000 })
+          writeFileSync(join(projectOf(dirs), `${a}-old.jsonl`), 'kept\n')
+          const result = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          assert.deepEqual(result.runs.map(r => r.args), [['--resume', b]], result.stdout)
+          assert.equal(readFileSync(join(projectOf(dirs), `${a}-old.jsonl`), 'utf8'), 'kept\n')
+          assert.ok(there(dirs, `${a}-old-2.jsonl`) && !there(dirs, `${a}.jsonl`), result.stdout)
         }
       })
 

@@ -47,7 +47,7 @@ const PLACEHOLDER = '00000000-0000-4000-8000-000000000000'
 /** The line that reads the ticket's config folders into the last look, once each. */
 const LOOK_IN = String.raw`        if ($null -ne $t.configDirs) { foreach ($dir in @($t.configDirs)) { if (@($lookIn | Where-Object { $_.TrimEnd('\') -eq $dir.TrimEnd('\') }).Count -eq 0) { $lookIn += $dir } } }` + '\n'
 /** The line that takes the left record's last look, after RECHECK found nothing. */
-const LEFT_LOOK = '        if ($null -eq $why -and $null -ne $t.left) { $why = Test-Left $t.resume $lookIn $t.left.size $t.left.mtime $t.left.exitAt }\n'
+const LEFT_LOOK = '        if ($null -eq $why -and $null -ne $t.left -and $resumeId -ceq $t.resume) { $why = Test-Left $t.resume $lookIn $t.left.size $t.left.mtime $t.left.exitAt }\n'
 
 /** The line the wrapper prints for a ticket it doesn't use. */
 const NOT_USED = 'claude: the ticket to resume a session in this tab was not used: '
@@ -683,17 +683,19 @@ describe('the claude wrapper, in each PowerShell', { skip: !isWindows && 'Window
     const unread = "'whether it is open elsewhere is unknown: the registry or the process table could not be read (' + $_.Exception.Message + ')'"
     assert.ok(slot.includes(unread) && text.includes(`} catch { $live = ${unread} }`))
     // Run right before claude, after every other check, in this tab's own config folder and every one the ticket names.
-    const look = text.indexOf('        $why = Get-Live $t.resume $lookIn')
+    const look = text.indexOf('        $why = Get-Live $resumeId $lookIn')
     assert.ok(look > text.indexOf('{ "this $place resumed 3 times within $guardSecs seconds" }'))
+    // F15: the conversation's newest account copy is what the last look and claude take.
+    assert.ok(text.indexOf('        $copy = Resolve-AccountCopy $t.resume $t.dir $config') < look)
     // Review round 1, L5: every age on the monotonic clock, never the wall clock.
     assert.ok(!text.includes('[datetime]::UtcNow - $_') && text.includes('$resumes += [Diagnostics.Stopwatch]::GetTimestamp()'), 'Stopwatch ticks, never UtcNow')
-    assert.ok(look < text.indexOf('& $exe --resume $t.resume'))
+    assert.ok(look < text.indexOf('& $exe --resume $resumeId'))
     assert.ok(text.indexOf('        $lookIn = @($config)') < look)
     assert.ok(text.indexOf(LOOK_IN) < look)
     // Then the left record's last look, LEFT_RECHECK line for line, right after it and before claude.
     for (const line of machine.LEFT_RECHECK) assert.ok(text.includes(`      ${line}\n`), `missing from the wrapper's left record check: ${line}`)
     const left = text.indexOf(LEFT_LOOK)
-    assert.ok(left > look && left < text.indexOf('& $exe --resume $t.resume'))
+    assert.ok(left > look && left < text.indexOf('& $exe --resume $resumeId'))
     // The launch environment's set is the machine code's LAUNCH_ENV_SET, applied to a resume.
     const set = Object.entries(machine.LAUNCH_ENV_SET).map(([name, value]) => `${name} = '${value}'`).join('; ')
     assert.ok(text.includes(`  $launchSet = [ordered]@{ ${set} }\n`))
@@ -816,7 +818,7 @@ function planted(from, to) {
 describe('planted faults, each caught', { skip: !isWindows && 'Windows only', concurrency: 2 }, () => {
   const shell = SHELLS.at(-1)?.[1] ?? WINDOWS_POWERSHELL
   const DELETE = '      try { [IO.File]::Delete($ticketFile) } catch { $deleted = $false }\n'
-  const RESUME = '      & $exe --resume $t.resume @remote\n'
+  const RESUME = '      & $exe --resume $resumeId @named @remote\n'
   const CLEAR = '      foreach ($name in $markers) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }\n'
   const CAP_HOUR = '        elseif (@($resumes | Where-Object { ($now - $_) / $ticks -lt $hourSecs }).Count -ge $hourCap) { "this $place resumed $hourCap times within the last hour" }\n'
   const CAP_30S = '        elseif (@($resumes | Where-Object { ($now - $_) / $ticks -lt $guardSecs }).Count -ge 3) { "this $place resumed 3 times within $guardSecs seconds" }\n'
@@ -879,7 +881,7 @@ describe('planted faults, each caught', { skip: !isWindows && 'Windows only', co
   })
 
   test('the last look removed: a conversation open elsewhere is resumed a second time', async () => {
-    const path = planted('        $why = Get-Live $t.resume $lookIn\n', '')
+    const path = planted('        $why = Get-Live $resumeId $lookIn\n', '')
     assert.notDeepEqual(await liveElsewhere(shell, 'L2', path), [])
   })
 
