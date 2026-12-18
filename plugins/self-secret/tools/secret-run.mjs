@@ -55,6 +55,7 @@ import {
 import { json } from "./secret-run/frames.mjs";
 import {
   MAX_HOLD_MINUTES,
+  brokerAlive,
   clearHold,
   exchange,
   holdFile,
@@ -223,7 +224,12 @@ const unanswered = (home, name, record) =>
  * holds the hold's token (hold.mjs). fingerprint, when the caller's profile
  * is known, must be the hold's.
  */
-async function runThroughHold(home, name, command, { redact = [], fingerprint } = {}) {
+async function runThroughHold(
+  home,
+  name,
+  command,
+  { redact = [], fingerprint, valueVars } = {},
+) {
   const record = readHold(home, name);
   const none = () => {
     say(
@@ -232,6 +238,11 @@ async function runThroughHold(home, name, command, { redact = [], fingerprint } 
     return 1;
   };
   if (!record) return none();
+  // Past its time, a hold is over: its record goes, as liveHold does.
+  if (Date.now() >= Date.parse(record.expiresAt)) {
+    clearHold(home, record);
+    return none();
+  }
   if (!pidAlive(record.pid)) {
     clearHold(home, record);
     return none();
@@ -273,6 +284,11 @@ async function runThroughHold(home, name, command, { redact = [], fingerprint } 
     return 128;
   }
   if (result.hungUp || (result.timedOut && !result.proven)) {
+    // Not proven, so the pid may be another process's now: its start time decides whether the record goes.
+    if (!brokerAlive(record, valueVars)) {
+      clearHold(home, record);
+      return none();
+    }
     say(
       `the hold for ${name} did not answer, and nothing was sent; its record names pid ${record.pid}.`,
     );
@@ -321,6 +337,28 @@ const runValueVars = (profilesFile) =>
     Object.values(loadProfiles(profilesFile)).map((p) => p?.envVar),
   );
 
+/** runValueVars, or null when the profiles file can't be read here: then no program is started to read a hold's start time (hold.mjs, creationOf). */
+const knownValueVars = (profilesFile) => {
+  try {
+    return runValueVars(profilesFile);
+  } catch {
+    return null;
+  }
+};
+
+/** knownValueVars as a function, read at most once and only when first called: a hold's start-time check asks, and only then (hold.mjs, brokerAlive). */
+const lazyValueVars = (profilesFile) => {
+  let asked = false;
+  let known = null;
+  return () => {
+    if (!asked) {
+      asked = true;
+      known = knownValueVars(profilesFile);
+    }
+    return known;
+  };
+};
+
 /** --hold-status: a live hold's line, then one for each of its latest uses. */
 function statusLines(record, { expiresAt, uses, running, recent }) {
   const lines = [
@@ -367,7 +405,7 @@ async function main(argv) {
     return 0;
   }
   if (flags["hold-status"]) {
-    const holds = await liveHolds(holdHome());
+    const holds = await liveHolds(holdHome(), lazyValueVars(undefined));
     if (!holds.length) process.stdout.write("No active holds.\n");
     for (const { record, status } of holds)
       process.stdout.write(
@@ -386,7 +424,12 @@ async function main(argv) {
     if (!PROFILE_NAME.test(name))
       throw new UsageError(`${name} is not a profile's name`);
     const home = holdHome();
-    const live = await liveHold(home, name);
+    const live = await liveHold(
+      home,
+      name,
+      {},
+      lazyValueVars(flags.profiles ? nativePath(flags.profiles) : undefined),
+    );
     if (!live) {
       process.stdout.write(`No active hold for ${name}.\n`);
       return 0;
@@ -463,6 +506,7 @@ async function main(argv) {
     return runThroughHold(home, name, command, {
       redact: flags.redact,
       fingerprint,
+      valueVars: lazyValueVars(profilesFile),
     });
   }
 
@@ -497,7 +541,7 @@ async function main(argv) {
         `a hold is for a named profile; ${name} runs once. Add a profile to ${profilesPath(profilesFile)} (the self-secret README, Profiles) to hold it.`,
       );
     const home = holdHome({ valueVars });
-    const live = await liveHold(home, name);
+    const live = await liveHold(home, name, {}, valueVars);
     // What only hangs up doesn't stop a new hold: its record takes the other's place, and that one ends once it looks.
     if (live && !live.status && !live.hungUp) {
       say(
@@ -513,6 +557,7 @@ async function main(argv) {
       return runThroughHold(home, name, command, {
         redact: flags.redact,
         fingerprint: profile.fingerprint,
+        valueVars,
       });
     }
     if (live?.hungUp)
@@ -544,6 +589,7 @@ async function main(argv) {
     );
     return runThroughHold(home, name, command, {
       fingerprint: profile.fingerprint,
+      valueVars,
     });
   }
 
