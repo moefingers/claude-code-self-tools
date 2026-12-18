@@ -139,6 +139,7 @@ function plantRecord(
 async function exitedChild() {
   const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"]);
   const created = creationOf(child.pid);
+  assert.ok(created, "this platform reads a process's start time");
   const exited = new Promise((r) => child.on("exit", r));
   child.kill();
   await exited;
@@ -215,7 +216,7 @@ test("a record whose broker's pid is gone is cleared without connecting", async 
       "",
     ]).done;
     assert.equal(used.code, 1);
-    assert.equal(peer.connections(), 0, "nothing connected to that port");
+    assertOnlyChallenges(peer.bytes(), peer.connections());
     assert.equal(existsSync(holdFile(home, "stand-in")), false);
   } finally {
     await peer.close();
@@ -239,7 +240,7 @@ test("a record whose pid is alive but started a second later is cleared without 
     ]).done;
     assert.equal(used.code, 1);
     assert.match(used.stderr, /no active hold for stand-in/);
-    assert.equal(peer.connections(), 0, "nothing connected to that port");
+    assertOnlyChallenges(peer.bytes(), peer.connections());
     assert.equal(existsSync(holdFile(home, "stand-in")), false);
   } finally {
     await peer.close();
@@ -254,7 +255,7 @@ test("a record past its expiry is cleared without connecting, and says no hold",
     });
     const status = await run(["--hold-status"]).done;
     assert.match(status.stdout, /No active holds/);
-    assert.equal(peer.connections(), 0, "nothing connected to that port");
+    assertOnlyChallenges(peer.bytes(), peer.connections());
     assert.equal(existsSync(holdFile(home, "stand-in")), false);
   } finally {
     await peer.close();
@@ -268,6 +269,7 @@ test("a record with no start time is judged by its live pid alone, as before", a
     const status = await run(["--hold-status"]).done;
     assert.match(status.stdout, /stand-in\s+not answering/);
     assert.equal(peer.connections(), 1, "its live pid is enough to dial the port");
+    assertOnlyChallenges(peer.bytes(), 1);
     assert.equal(existsSync(holdFile(home, "stand-in")), true);
   } finally {
     rmSync(holdFile(home, "stand-in"), { force: true });

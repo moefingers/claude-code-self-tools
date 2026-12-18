@@ -263,13 +263,15 @@ const PROC_START_TOLERANCE = 10_000n;
 
 /**
  * When the process with this pid started, as a string that compares with another such string: Windows'
- * creation time in FILETIME ticks (UTC, Win32_Process.CreationDate); Linux's start time in clock ticks
- * since boot (field 22 of /proc/<pid>/stat); macOS's start as ps prints it. Null when it can't be read.
- * Windows PowerShell gets the caller's environment less its value variables (valueVarsOf), as the
- * ACL check does (where.mjs, windowsAcl).
+ * creation time in FILETIME ticks (UTC, by .NET alone, no module); Linux's start time in clock ticks
+ * since boot (field 22 of /proc/<pid>/stat); macOS's start as ps prints it in C locale and UTC. Null
+ * when it can't be read. Windows PowerShell gets the caller's environment less the run's value
+ * variables (valueVars, the run's valueVarsOf; else those of the environment alone), as the ACL check
+ * does (where.mjs, windowsAcl).
  */
-export function creationOf(pid, platform = process.platform) {
-  if (!Number.isInteger(pid) || pid <= 0) return null;
+export function creationOf(pid, { platform = process.platform, valueVars } = {}) {
+  // null: the run's variables are not known here, so no program is started to read the time (pid alone).
+  if (valueVars === null || !Number.isInteger(pid) || pid <= 0) return null;
   try {
     if (platform === "win32") {
       const r = spawnSync(
@@ -278,13 +280,17 @@ export function creationOf(pid, platform = process.platform) {
           "-NoProfile",
           "-NonInteractive",
           "-Command",
-          `(Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=${pid}").CreationDate.ToUniversalTime().ToFileTimeUtc()`,
+          `[Diagnostics.Process]::GetProcessById(${pid}).StartTime.ToFileTimeUtc()`,
         ],
         {
           encoding: "utf8",
           windowsHide: true,
           timeout: 10_000,
-          env: withoutValues(process.env, valueVarsOf(process.env, [], platform), platform),
+          env: withoutValues(
+            process.env,
+            valueVars ?? valueVarsOf(process.env, [], platform),
+            platform,
+          ),
         },
       );
       const ticks = (r.stdout ?? "").trim();
@@ -297,10 +303,12 @@ export function creationOf(pid, platform = process.platform) {
       return /^\d+$/.test(start) ? start : null;
     }
     if (platform === "darwin") {
-      const r = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+      // lstart is printed by the C library's %c: its words and zone follow the locale and TZ, so both are fixed.
+      const r = spawnSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
         encoding: "utf8",
         windowsHide: true,
         timeout: 10_000,
+        env: { PATH: "/usr/bin:/bin", LC_ALL: "C", TZ: "UTC0" },
       });
       const start = (r.stdout ?? "").trim();
       return r.status === 0 && start !== "" ? start : null;
@@ -326,10 +334,10 @@ export function sameCreation(created, now, platform = process.platform) {
  * started when the record says it did (created, written when the hold began). A record with no creation
  * time, or a platform that can't read one, is judged by its pid alone.
  */
-export function brokerAlive(record) {
+export function brokerAlive(record, valueVars) {
   if (!pidAlive(record.pid)) return false;
   if (typeof record.created !== "string") return true;
-  const now = creationOf(record.pid);
+  const now = creationOf(record.pid, { valueVars });
   return now === null || sameCreation(record.created, now);
 }
 
@@ -480,19 +488,24 @@ const isStatus = ({ expiresAt, uses, running, recent }) =>
  * past its expiry is cleared, and answers null. What only hangs up leaves the
  * record while its pid lives. io is exchange's, for a test.
  */
-export async function liveHold(home, profile, io = {}) {
+export async function liveHold(home, profile, io = {}, valueVars) {
   const record = readHold(home, profile);
   if (!record) return null;
   if (Date.now() >= Date.parse(record.expiresAt)) {
     clearHold(home, record);
     return null;
   }
-  if (!brokerAlive(record)) {
+  if (!pidAlive(record.pid)) {
     clearHold(home, record);
     return null;
   }
   const said = await exchange(record, { op: "status" }, io);
   if (said.reply && isStatus(said.reply)) return { record, status: said.reply };
+  // Only a failure to prove reads the pid's start time: a broker that proved its token is the record's.
+  if (!said.proven && !brokerAlive(record, valueVars)) {
+    clearHold(home, record);
+    return null;
+  }
   if (said.hungUp) return { record, status: null, hungUp: true };
   if (said.timedOut || (said.proven && said.error !== "ended"))
     return { record, status: null };
@@ -501,14 +514,14 @@ export async function liveHold(home, profile, io = {}) {
 }
 
 /** Every live hold, by profile. */
-export async function liveHolds(home) {
+export async function liveHolds(home, valueVars) {
   const dir = holdsDir(home);
   if (!existsSync(dir)) return [];
   const names = readdirSync(dir)
     .filter((f) => f.endsWith(".json"))
     .map((f) => f.slice(0, -5))
     .filter((n) => PROFILE_NAME.test(n));
-  const found = await Promise.all(names.map((n) => liveHold(home, n)));
+  const found = await Promise.all(names.map((n) => liveHold(home, n, {}, valueVars)));
   return found.filter(Boolean);
 }
 
