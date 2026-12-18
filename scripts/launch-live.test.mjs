@@ -1050,6 +1050,24 @@ describe("the window's own script file: left ones swept by a later launch", { sk
 /** No PowerShell 7 (the Windows folder, of the standard shape and with none in it), and the hives given. */
 const windowsOnly = hives => script => withPolicy(withProgramFiles(script, SYSTEM_ROOT), hives)
 
+/**
+ * A launch script with the floor's lines taken out: from `$freeKb = $null` through the cap's refusal (machine.ts
+ * floorLines and COUNT_SESSIONS), so a case doesn't depend on this runner's memory or session count. The
+ * `Test-Exited` definition among them stays, as RECHECK and other lines read it. Throws unless the whole floor is
+ * there once, so a changed floor fails the case rather than passing a half-stripped script.
+ */
+const withoutFloor = script => {
+  const lines = script.split('\n')
+  const bare = line => line.replace(/\r$/, '')
+  const start = lines.findIndex(line => bare(line) === '$freeKb = $null')
+  const end = lines.findIndex(line => bare(line).startsWith("if ($room -ge 12) { Refuse 'cap'"))
+  assert.ok(start >= 0 && end > start, 'the floor is in the launch script, from its memory line to its cap line')
+  assert.equal(lines.filter(line => bare(line) === '$freeKb = $null').length, 1, 'the floor is there once')
+  const floor = lines.slice(start, end + 1)
+  assert.ok(floor.some(line => bare(line) === '$room = 0') && floor.some(line => bare(line).startsWith('$needBytes = ')), 'the floor holds its memory and session lines')
+  return [...lines.slice(0, start), ...floor.filter(line => bare(line).startsWith('function Test-Exited(')), ...lines.slice(end + 1)].join('\n')
+}
+
 /** Nothing of the launch's in the state folder: no claim, no launcher or its hand copy, no wrapper's copy, no window script. */
 function nothingWritten(dirs, input) {
   assert.deepEqual(
@@ -1194,7 +1212,9 @@ describe('the launch shell order and Group Policy: read for the shell the window
 
   // M-2, as a run: a resume that is not a restart (no wait for an exit) takes cmd first under this order. A cmd window has no
   // account-copy resolver, so a resume whose id has a newer copy goes to Windows PowerShell; with no copy, cmd hosts it.
-  // Their floor is off and their input waived, so the runner's memory and idle input don't decide; only the host is tested.
+  // The floor and the input check are on, as every launch of another process requires. The floor's lines are stripped
+  // (withoutFloor) so the cases don't depend on this runner's memory or sessions; the input check is waived for the test.
+  // The cases test only which shell hosts the window.
   test('M-2: under an order that puts cmd first, a resume whose id has a newer account copy is hosted by Windows PowerShell, not cmd', async () => {
     const dirs = lab()
     orderFile(dirs, ['cmd', 'powershell'])
@@ -1202,7 +1222,7 @@ describe('the launch shell order and Group Policy: read for the shell the window
     const now = Date.now()
     writeConversation(dirs, dirs.folder, id, { at: now - 120_000 })
     writeConversation(dirs, dirs.folder, randomUUID(), { at: now - 60_000, from: id })
-    const launched = await launchWindow(dirs, id, {}, windowsOnly({}), { waitForExit: undefined, checks: { live: true, floor: false, input: { waivedBy: 'test' } }, heavySlotRoot: null, maxSessions: 12 })
+    const launched = await launchWindow(dirs, id, {}, script => windowsOnly({})(withoutFloor(script)), { waitForExit: undefined, checks: { live: true, floor: true, input: { waivedBy: 'test' } }, heavySlotRoot: null, maxSessions: 12 })
     assert.equal(launched.answer.launched?.transport, 'window', launched.ran.stdout + launched.ran.stderr)
     assert.equal(launched.window.file.toLowerCase(), WINDOWS_POWERSHELL.toLowerCase())
     assert.equal(launched.answer.host, undefined)
@@ -1213,7 +1233,7 @@ describe('the launch shell order and Group Policy: read for the shell the window
     orderFile(dirs, ['cmd', 'powershell'])
     const id = randomUUID()
     writeConversation(dirs, dirs.folder, id, { at: Date.now() - 120_000 })
-    const launched = await launchWindow(dirs, id, {}, windowsOnly({}), { waitForExit: undefined, checks: { live: true, floor: false, input: { waivedBy: 'test' } }, heavySlotRoot: null, maxSessions: 12 })
+    const launched = await launchWindow(dirs, id, {}, script => windowsOnly({})(withoutFloor(script)), { waitForExit: undefined, checks: { live: true, floor: true, input: { waivedBy: 'test' } }, heavySlotRoot: null, maxSessions: 12 })
     assertCmdWindow(launched, dirs, 'no newer copy')
   })
 
