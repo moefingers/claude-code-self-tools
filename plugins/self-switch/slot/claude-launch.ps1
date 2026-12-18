@@ -1,7 +1,7 @@
 # claude-launch.ps1: starts Claude Code as a top-level session. The one script in
 # claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the
 # coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.
-# claude-launch version 17
+# claude-launch version 18
 #
 # Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody
 # copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\claude-self-tools,
@@ -163,7 +163,7 @@ $Set = [ordered]@{ CLAUDE_CODE_FORCE_SESSION_PERSISTENCE = '1'; CLAUDE_CODE_DISA
 $Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'
 $AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'
 # The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.
-$WrapperSha256 = 'b5ccd16a0d208749cdb623babedc5693ec9cd9afdb8eefb2b3d3ac22d86c616c'
+$WrapperSha256 = '8e89e152578eb92ba0e9522d57a4ce4834e5154aa2d844f523d2f74ba482129c'
 
 function Stop-Launch($why) {
   Write-Host ('claude-launch: ' + $why + ' Nothing was started.')
@@ -288,7 +288,7 @@ function Test-AccountPrompt($id, $folder, $config) {
     if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^([0-9a-f]{10}|\*)\z' }).Count -gt 0) { return $false }
     $hasher = [Security.Cryptography.SHA256]::Create()
     try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }
-    return ($listed -ccontains '*' -or ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1]))
+    $global:AccountSkipBy = if ($listed -ccontains '*') { 'the skip-owners list says every account (*)' } else { 'both accounts are in your skip-owners list' }; return ($listed -ccontains '*' -or ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1]))
   } catch { return $false }
 }
 
@@ -724,7 +724,7 @@ foreach ($n in $Set.Keys) { [Environment]::SetEnvironmentVariable($n, $Set[$n], 
 # A resume Claude Code's account prompt would stop, for two accounts of the person's own list: the variable that skips it, for this claude and what it starts, and said.
 if ($Resume -and $null -ne $config -and (Test-AccountPrompt $Resume (Get-Location).ProviderPath $config)) {
   [Environment]::SetEnvironmentVariable($AccountSkip, '1', [EnvironmentVariableTarget]::Process)
-  Write-Host ('claude-launch: conversation ' + $Resume + ' was started on another account or organization than this login, both are in your skip-owners list, and that pair is not one Claude Code was told not to ask about again; its account prompt is skipped for this run (' + $AccountSkip + '=1).')
+  Write-Host ('claude-launch: conversation ' + $Resume + ' was started on another account or organization than this login, ' + $global:AccountSkipBy + ', and that pair is not one Claude Code was told not to ask about again; its account prompt is skipped for this run (' + $AccountSkip + '=1).')
 }
 # The color, for self-color to set at the session's start: written whole, by its id; one that can't be is said, and the session starts all the same.
 if ($Color) {

@@ -745,8 +745,9 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           { what: 'more than 20 entries make the list empty', claude: another, list: { v: 1, owners: [ownerHash, loginHash, ...Array.from({ length: 19 }, (_, i) => `${i}`.padStart(10, '0'))] }, skip: false },
           { what: 'another version of the file', claude: another, list: { v: 2, owners: [ownerHash, loginHash] }, skip: false },
           { what: 'a list that is not a list', claude: another, list: { v: 1, owners: `${ownerHash},${loginHash}` }, skip: false },
-          { what: 'the wildcard alone: every account skips', claude: another, list: { v: 1, owners: ['*'] }, skip: true },
-          { what: 'the wildcard with one hash of the pair: still every account', claude: another, list: { v: 1, owners: ['*', loginHash] }, skip: true },
+          { what: 'the wildcard alone: every account skips', claude: another, list: { v: 1, owners: ['*'] }, skip: true, said: 'every account (*)' },
+          { what: 'the wildcard with one hash of the pair: still every account', claude: another, list: { v: 1, owners: ['*', loginHash] }, skip: true, said: 'every account (*)' },
+          { what: 'a pair in the list says the list, not the wildcard', claude: another, list: both, skip: true, said: 'both accounts are in your skip-owners list' },
           { what: 'the wildcard beside a bad entry: the list is empty', claude: another, list: { v: 1, owners: ['*', ownerHash.toUpperCase()] }, skip: false },
           { what: 'the wildcard for a remembered pair: the prompt shows as before', claude: { ...another, approvedAccountMoves: { [pair]: true } }, list: { v: 1, owners: ['*'] }, skip: false },
           { what: 'a file that is not JSON', claude: another, listText: '[[ not json', skip: false },
@@ -771,6 +772,7 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           assert.deepEqual(result.runs[0].args, ['--resume', id], c.what)
           assert.equal(result.runs[0].env.includes('CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'), c.skip, `${c.what}: the variable ${c.skip ? 'set' : 'not set'}`)
           assert.equal(/its account prompt is skipped/.test(result.stdout), c.skip, `${c.what}: said only when skipped`)
+          if (c.said !== undefined) assert.ok(result.stdout.includes(c.said), `${c.what}: the reason says what the skip came from`)
           assert.ok(!result.stdout.includes(ownerHash) && !result.stdout.includes(owner.account) && !result.stdout.includes(login.account), `${c.what}: no account id or hash is printed`)
         }
       })

@@ -705,14 +705,14 @@ export const WT_MIN = { names: '1.8', pos: '1.17', stamps: '1.19' } as const
  * starts claude. A window runs it only from launchScriptPath, with this hash, checked by .NET just
  * before it runs. scripts/embed-launch.mjs writes it.
  */
-export const LAUNCH_SCRIPT_SHA256 = '90e1d6b8f1e4c0ac1fc78fd9d3f4120f961629466e790066122576d492d4101e'
+export const LAUNCH_SCRIPT_SHA256 = 'a2fb5882af201d0e9bdb41aaabfff00012b7c30712e3d3c0ef9161171d75b4a6'
 
 /**
  * claude-launch.ps1's version, its `# claude-launch version <n>` line: one more with every change to the
  * script. The copy kept for use by hand (launchHandPath) is replaced only by a higher one, so plugins of
  * two versions never trade it back and forth. scripts/embed-launch.mjs writes it from the script.
  */
-export const LAUNCH_SCRIPT_VERSION = 17
+export const LAUNCH_SCRIPT_VERSION = 18
 
 /**
  * Where a launch puts claude-launch.ps1 and a window runs it from: beside the slot runner, named by the
@@ -738,7 +738,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# claude-launch.ps1: starts Claude Code as a top-level session. The one script in",
   "# claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the",
   "# coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.",
-  "# claude-launch version 17",
+  "# claude-launch version 18",
   "#",
   "# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody",
   "# copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\\claude-self-tools,",
@@ -900,7 +900,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "$Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'",
   "$AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'",
   "# The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.",
-  "$WrapperSha256 = 'b5ccd16a0d208749cdb623babedc5693ec9cd9afdb8eefb2b3d3ac22d86c616c'",
+  "$WrapperSha256 = '8e89e152578eb92ba0e9522d57a4ce4834e5154aa2d844f523d2f74ba482129c'",
   "",
   "function Stop-Launch($why) {",
   "  Write-Host ('claude-launch: ' + $why + ' Nothing was started.')",
@@ -1025,7 +1025,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "    if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^([0-9a-f]{10}|\\*)\\z' }).Count -gt 0) { return $false }",
   "    $hasher = [Security.Cryptography.SHA256]::Create()",
   "    try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }",
-  "    return ($listed -ccontains '*' -or ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1]))",
+  "    $global:AccountSkipBy = if ($listed -ccontains '*') { 'the skip-owners list says every account (*)' } else { 'both accounts are in your skip-owners list' }; return ($listed -ccontains '*' -or ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1]))",
   "  } catch { return $false }",
   "}",
   "",
@@ -1461,7 +1461,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# A resume Claude Code's account prompt would stop, for two accounts of the person's own list: the variable that skips it, for this claude and what it starts, and said.",
   "if ($Resume -and $null -ne $config -and (Test-AccountPrompt $Resume (Get-Location).ProviderPath $config)) {",
   "  [Environment]::SetEnvironmentVariable($AccountSkip, '1', [EnvironmentVariableTarget]::Process)",
-  "  Write-Host ('claude-launch: conversation ' + $Resume + ' was started on another account or organization than this login, both are in your skip-owners list, and that pair is not one Claude Code was told not to ask about again; its account prompt is skipped for this run (' + $AccountSkip + '=1).')",
+  "  Write-Host ('claude-launch: conversation ' + $Resume + ' was started on another account or organization than this login, ' + $global:AccountSkipBy + ', and that pair is not one Claude Code was told not to ask about again; its account prompt is skipped for this run (' + $AccountSkip + '=1).')",
   "}",
   "# The color, for self-color to set at the session's start: written whole, by its id; one that can't be is said, and the session starts all the same.",
   "if ($Color) {",
@@ -1525,7 +1525,7 @@ export const LAUNCH_SCRIPT_TEXT = [
  * inside its own pinned text, and checks the copy's bytes against it before it defines the function from
  * those bytes. scripts/embed-launch.mjs writes both.
  */
-export const WRAPPER_SCRIPT_SHA256 = 'b5ccd16a0d208749cdb623babedc5693ec9cd9afdb8eefb2b3d3ac22d86c616c'
+export const WRAPPER_SCRIPT_SHA256 = '8e89e152578eb92ba0e9522d57a4ce4834e5154aa2d844f523d2f74ba482129c'
 
 /**
  * Where a launch puts the claude wrapper's copy, and claude-launch.ps1 -Wrapper loads it from: beside the
@@ -1747,7 +1747,7 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^([0-9a-f]{10}|\\*)\\z' }).Count -gt 0) { return $false }",
   "      $hasher = [Security.Cryptography.SHA256]::Create()",
   "      try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }",
-  "      return ($listed -ccontains '*' -or ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1]))",
+  "      $global:AccountSkipBy = if ($listed -ccontains '*') { 'the skip-owners list says every account (*)' } else { 'both accounts are in your skip-owners list' }; return ($listed -ccontains '*' -or ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1]))",
   "    } catch { return $false }",
   "  }",
   "",
@@ -2061,7 +2061,7 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      # The account prompt Claude Code would stop this resume at, for two accounts of the person's own list: skipped for this claude and what it starts, and said.",
   "      if (Test-AccountPrompt $resumeId $t.dir $config) {",
   "        Set-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -Value '1'",
-  "        Write-Host \"claude: $resumeId was started on another account or organization than this login, both are in your skip-owners list; its account prompt is skipped for this run (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1).\"",
+  "        Write-Host \"claude: $resumeId was started on another account or organization than this login, $($global:AccountSkipBy); its account prompt is skipped for this run (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1).\"",
   "      }",
   "      Write-Host \"Resuming $resumeId here, in $($t.dir).\"",
   "      $runStart = [Diagnostics.Stopwatch]::GetTimestamp()",
@@ -2236,7 +2236,7 @@ export const ACCOUNT_CHECK = [
   `    if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^([0-9a-f]{10}|\\*)\\z' }).Count -gt 0) { return $false }`,
   '    $hasher = [Security.Cryptography.SHA256]::Create()',
   "    try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }",
-  "    return ($listed -ccontains '*' -or ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1]))",
+  "    $global:AccountSkipBy = if ($listed -ccontains '*') { 'the skip-owners list says every account (*)' } else { 'both accounts are in your skip-owners list' }; return ($listed -ccontains '*' -or ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1]))",
   '  } catch { return $false }',
   '}',
 ] as const
@@ -7119,7 +7119,7 @@ export function launchScriptText(input: LaunchInput): string {
                 // A tab; or a named window with a better place after it than a plain window (a hosted
                 // window's own ticket): refused, so the caller tries that place next.
                 `if ($wtOld) { Refuse 'wt' ($tool + ': a ${transport === 'tab' ? 'tab' : 'named window'} needs Windows Terminal ${WT_MIN.stamps} or later') }`,
-                "if ($slotAway) { Refuse 'slotscript' ($tool + ': the slot runner is not at ' + $slotScript + ' with the SHA-256 this plugin ships: copy it there, unchanged') }",
+                "if ($slotAway) { Refuse 'slotscript' ($tool + ': the slot runner is not at ' + $slotScript + ' with the SHA-256 this plugin ships: self-switch places it there at each start, so start a session with this plugin, then try again') }",
                 ...(transport === 'tab' ? [] : ['$slotFallback = $null']),
               ]
             : [
