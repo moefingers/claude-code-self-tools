@@ -19,6 +19,7 @@ import {
   type Pane,
   isSafeFolder,
   LAUNCH_ENV_CLEAR,
+  LAUNCH_ENV_DROP,
   LAUNCH_ENV_SET,
   launchScriptText,
   type LaunchInput,
@@ -1032,10 +1033,22 @@ describe('the scripts, as text', () => {
     }
     expect(Object.keys(LAUNCH_ENV_SET)).not.toContain('WT_SESSION')
     expect(Object.keys(LAUNCH_ENV_SET)).not.toContain('WT_PROFILE_ID')
-    // The window and the restart clear and set nothing themselves: claude-launch.ps1 does, right before claude.
+    // The window and the restart clear and set nothing themselves: claude-launch.ps1 does, right before claude. The one
+    // exception is a cmd window's batch file (cmdWindowParts), carried in the launch, which clears and sets the same
+    // names by its own `set` lines (the launch shell order's cmd host, as the batch file's own test rows say).
+    const batchSets = new Set([
+      'set "CLAUDE_SELF_TOOLS_WT_WINDOW="',
+      'set "CLAUDE_SELF_TOOLS_WT_TAB="',
+      ...[...LAUNCH_ENV_CLEAR, ...LAUNCH_ENV_DROP].map(name => `set "${name}="`),
+      ...Object.entries(LAUNCH_ENV_SET).map(([name, value]) => `set "${name}=${value}"`),
+    ])
     for (const script of [restart, window]) {
       expect(script).not.toContain('SetEnvironmentVariable')
-      for (const name of [...SESSION_MARKERS, 'WT_SESSION', 'WT_PROFILE_ID', 'CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP', 'CLAUDE_CODE_FORCE_SESSION_PERSISTENCE']) expect(script).not.toContain(name)
+      const outside = script
+        .split('\r\n')
+        .filter(line => !batchSets.has(line) && !line.includes(`'set "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1"`))
+        .join('\r\n')
+      for (const name of [...SESSION_MARKERS, 'WT_SESSION', 'WT_PROFILE_ID', 'CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP', 'CLAUDE_CODE_FORCE_SESSION_PERSISTENCE']) expect(outside).not.toContain(name)
     }
   })
 

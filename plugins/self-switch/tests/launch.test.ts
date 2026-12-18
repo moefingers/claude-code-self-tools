@@ -221,7 +221,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
     expect(inner.lastIndexOf('try {', run)).toBeGreaterThan(inner.indexOf('$started = Get-Date'))
     const caught = inner.indexOf('} catch {', run)
     expect(caught).toBeGreaterThan(run)
-    expect(inner.slice(caught)).toMatch(/^\} catch \{\r\n  Write-Refused \("claude-launch\.ps1 stopped on an error: " \+ \$_\.Exception\.Message\)\r\n  Write-Host \("claude-launch\.ps1 stopped on an error, so the session may not have resumed here: " \+ \$_\.Exception\.Message\)\r\n  Write-Host \("Once it is safe, resume it yourself: " \+ "& '" \+ \$handPath \+ "' -Resume " \+ \$id \+ " -Dir '" \+ \$folder \+ "'"\)\r\n  Release-Claim\r\n  Read-Host "Press Enter to close this window" \| Out-Null\r\n  exit 1\r\n\}/)
+    expect(inner.slice(caught)).toMatch(/^\} catch \{\r\n  Use-Redirect\r\n  Write-Refused \("claude-launch\.ps1 stopped on an error: " \+ \$_\.Exception\.Message\)\r\n  Write-Host \("claude-launch\.ps1 stopped on an error, so the session may not have resumed here: " \+ \$_\.Exception\.Message\)\r\n  Write-Host \("Once it is safe, resume it yourself: " \+ "& '" \+ \$handPath \+ "' -Resume " \+ \$id \+ " -Dir '" \+ \$folder \+ "'"\)\r\n  Release-Claim\r\n  Read-Host "Press Enter to close this window" \| Out-Null\r\n  exit 1\r\n\}/)
   })
 
   test("no environment is changed but PSModulePath: the launch environment is claude-launch.ps1's, and a cmd window's batch file's alone", () => {
@@ -826,7 +826,7 @@ describe('the checks, the claim and the place, in one run, in that order', () =>
     expect(() => launchScriptText(input({ configDirs: [] }))).toThrow()
     expect(() => launchScriptText(input({ configDirs: Array.from({ length: 9 }, (_, i) => `C:\\c${i}`) }))).toThrow()
     expect(() => launchScriptText(input({ claim: "launch:x'; calc" }))).toThrow()
-    expect(() => launchScriptText(input({ name: 'x' }))).toThrow(/no name/)
+    expect(() => launchScriptText(input({ name: "x'; calc" }))).toThrow(/not a session name/)
     expect(() => launchScriptText(input({ tool: "x'; calc" }))).toThrow()
     expect(() => launchScriptText(input({ waitForExit: { pid: -1, created: '1' } }))).toThrow()
   })

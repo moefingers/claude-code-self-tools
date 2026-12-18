@@ -1,6 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import { GO_IDLE, NO_WAIT, WHY_IDLE } from '../hooks/at-idle'
+import { launchColorOf, launchColorPath, LAUNCH_COLOR_MS } from '../hooks/register'
 import { didntRun, oneLine, sentence, text, why } from '../hooks/text'
 
 const TOOL = 'mcp__self-color__color_after_turn'
@@ -602,8 +603,7 @@ test('#53, guarded: a session end that is no move (an exit) drops nothing', asyn
 
 // A launched session's color (a sibling launch's `color`, left at colorPath in the shared machine code): read for this
 // session's own id, applied once, only while fresh.
-test("a launch's color file: version 1, a color /color takes, written within LAUNCH_COLOR_MS; anything else is no color", async () => {
-  const { launchColorOf, launchColorPath, LAUNCH_COLOR_MS } = await import('../hooks/register')
+test("a launch's color file: version 1, a color /color takes, written within LAUNCH_COLOR_MS; anything else is no color", () => {
   const NOW = 1_800_000_000_000
   const file = (change: Record<string, unknown> = {}) => JSON.stringify({ v: 1, color: 'cyan', at: NOW - 1000, ...change })
   expect(launchColorOf(file(), NOW)).toBe('cyan')
