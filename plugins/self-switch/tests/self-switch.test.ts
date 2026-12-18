@@ -238,6 +238,8 @@ function engine(
   const runs: Run[] = []
   /** #126: each answer the `claude --cloud` start check got, in order. */
   const checks: string[] = []
+  /** The targets of each placed script's PowerShell rename (placeScript): one process run each, none when both copies match. */
+  const renames: string[] = []
   /** The commands the plugin registered. */
   const registered: string[] = []
   const commands: { command: string; args?: string }[] = []
@@ -445,6 +447,7 @@ function engine(
     // A placed script's rename (placeScript in register.ts): the file moves over its target, unless the test fails it.
     const renamed = /\[IO\.File\]::(?:Replace|Move)\('([^']*)', '([^']*)'/.exec(typeof e.init?.stdin === 'string' ? e.init.stdin : '')
     if (renamed !== null) {
+      renames.push(asked(renamed[2] ?? ''))
       if (renameFails) return ok('', 1)
       files.set(asked(renamed[2] ?? ''), files.get(asked(renamed[1] ?? '')) ?? '')
       files.delete(asked(renamed[1] ?? ''))
@@ -588,7 +591,7 @@ function engine(
   // The left record's runs are their own: lefts() (and the tests of the left record) read them.
   const kinds = () => runs.map(r => r.kind).filter(k => k !== 'git' && k !== 'left')
   const lefts = () => runs.filter(r => r.kind === 'left')
-  return { runs, commands, prompts, toasts, logs, screen, writes, files, described, tools, clock, session, world, held, tickets, kinds, lefts, registered, queuedGo, foreignReads, settingReads, checks }
+  return { runs, commands, prompts, toasts, logs, screen, writes, files, described, tools, clock, session, world, held, tickets, kinds, lefts, registered, queuedGo, foreignReads, settingReads, checks, renames }
 }
 
 /** A session id's shape, for the fake's own parsing. */
@@ -4151,6 +4154,22 @@ describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the st
     expect(lines(files)).toHaveLength(1)
   })
 
+  test('both copies match their pins: no PowerShell is run for placement, nothing is written, and placed.log is untouched', async ($, on) => {
+    const { files, writes, renames } = engine(on)
+    files.set(SLOT, PLACED_SCRIPTS[0]?.text ?? '')
+    files.set(LAYOUT, PLACED_SCRIPTS[1]?.text ?? '')
+    await $.session.start(start)
+    expect(renames).toEqual([])
+    expect(writes.filter(w => w.path.startsWith(STATE))).toEqual([])
+    expect(files.has(LOG)).toBe(false)
+  })
+
+  test('a copy that is missing or differs is the only case that runs the rename: one process per placed file', async ($, on) => {
+    const { renames } = engine(on)
+    await $.session.start(start)
+    expect(renames).toEqual([SLOT, LAYOUT])
+  })
+
   test('a shipped copy not at its pin: nothing is written, and the model is told the file and both hashes', async ($, on) => {
     const { files, writes, session } = engine(on)
     const shipped = PLACED_SCRIPTS[0]?.text ?? ''
@@ -4164,19 +4183,24 @@ describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the st
   })
 
   test('a copy that is a symbolic link or junction is refused: nothing written over it', async ($, on) => {
-    const { files, writes, session } = engine(on, { links: [SLOT] })
+    const { files, writes, session, renames } = engine(on, { links: [SLOT] })
     files.set(SLOT, 'an older slot runner\n')
     await $.session.start(start)
     expect(writes.filter(w => w.path.startsWith(SLOT))).toEqual([])
     expect(files.get(SLOT)).toBe('an older slot runner\n')
+    expect(renames).toEqual([LAYOUT])
+    expect(lines(files).filter(line => line.includes('claude-slot.ps1'))).toEqual([])
+    expect(lines(files)).toHaveLength(1)
     expect(texts(session).filter(text => text.includes(`${SLOT} is a symbolic link or junction`))).toHaveLength(1)
   })
 
   test('a state folder that is a link refuses every placement', async ($, on) => {
-    const { files, writes, session } = engine(on, { links: [STATE] })
+    const { files, writes, session, renames } = engine(on, { links: [STATE] })
     files.set(STATE, '')
     await $.session.start(start)
     expect(writes.filter(w => w.path.startsWith(`${STATE}\\claude-`))).toEqual([])
+    expect(renames).toEqual([])
+    expect(files.has(LOG)).toBe(false)
     expect(texts(session).filter(text => text.includes(`${STATE} is a symbolic link or junction`))).toHaveLength(2)
   })
 
