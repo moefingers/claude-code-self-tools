@@ -552,20 +552,24 @@ test('the words: the owner-only line, who sees a change, the note on sensitive f
 
 test('every option on the list is changed through $.config.set, read back, said and toasted', async ($, on) => {
   const isReminder = (key: string): boolean => key === 'self-compact.compactReminder'
+  // The list-valued option (self-switch's skipAccountPromptOwners) is a text list, empty by default, and takes a list.
+  const isList = (key: string): boolean => key === 'self-switch.skipAccountPromptOwners'
   const pluginOf = (key: string): string => key.slice(0, key.indexOf('.'))
   // Every plugin on the list from this marketplace alone; another marketplace's plugin of a name, not enabled, counts for nothing.
   const enabled = { ...ALL_OURS, 'self-check@elsewhere': false }
-  const { sets, toasts } = engine(on, { rows: MAY_SET.map(key => (isReminder(key) ? reminder('') : updateCheck(pluginOf(key)))), enabled })
+  const rowOf = (key: string): ConfigRow => (isReminder(key) ? reminder('') : isList(key) ? row(key, 'Accounts that skip the account prompt', 'text', []) : updateCheck(pluginOf(key)))
+  const { sets, toasts } = engine(on, { rows: MAY_SET.map(rowOf), enabled })
   await $.session.start(START)
-  const asks = MAY_SET.map(key => ({ key, value: isReminder(key) ? '40%' : 'off' }))
+  const asks = MAY_SET.map(key => ({ key, value: isReminder(key) ? '40%' : isList(key) ? ['*'] : 'off' }))
   const answers: [string, string][] = []
   for (const ask of asks) answers.push([ask.key, await set($, ask)])
+  const before = (key: string): string => (isReminder(key) ? '""' : isList(key) ? '[]' : '"on"')
   expect({ answers, sets, toasts }).toEqual({
-    answers: asks.map(({ key, value }) => [key, `result: Set ${key}: it was ${isReminder(key) ? '""' : '"on"'}, and now reads ${JSON.stringify(value)}. ${reloadSaid(pluginOf(key))}`]),
+    answers: asks.map(({ key, value }) => [key, `result: Set ${key}: it was ${before(key)}, and now reads ${JSON.stringify(value)}. ${reloadSaid(pluginOf(key))}`]),
     sets: asks.map(({ key, value }) => `${key}=${JSON.stringify(value)}`),
     toasts: asks.map(({ key, value }) => `self-settings set ${key}: it now reads ${JSON.stringify(value)}`),
   })
-  expect(MAY_SET).toHaveLength(19)
+  expect(MAY_SET).toHaveLength(20)
 })
 
 test("a hook's refusal of a change is passed on as it came, from the serving, and nothing is toasted", async ($, on) => {

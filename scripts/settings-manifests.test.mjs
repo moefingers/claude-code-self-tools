@@ -74,13 +74,14 @@ test('every field off the list is refused with exactly the owner-only line, at t
   assert.deepEqual(said, off.map(f => [f.key, refused, refused, refused, refused]))
 })
 
-test('self-switch.skipAccountPromptOwners (the owners whose conversations skip the account prompt) is the person\'s alone: declared, off the list, refused with the owner-only line to any caller', () => {
+test('self-switch.skipAccountPromptOwners (the owners whose conversations skip the account prompt) is declared, a list, empty by default; settings_set may set it, and a subagent is still refused', () => {
   const field = FIELDS.find(f => f.key === 'self-switch.skipAccountPromptOwners')
   assert.ok(field !== undefined && field.spec.multiple === true && JSON.stringify(field.spec.default) === '[]', 'declared, a list, empty by default')
-  assert.ok(!settings.MAY_SET.includes(field.key))
-  const input = { key: field.key, value: ['a1b2c3d4e5'] }
-  const refused = { deny: settings.OWNER_ONLY }
-  assert.deepEqual([settings.callRefusal('settings_set', input), settings.callRefusal('settings_set', { ...input, agentId: 'a1' }), settings.planSet(input, [rowOf(field)], OURS)], [refused, refused, refused])
+  assert.ok(settings.MAY_SET.includes(field.key))
+  const input = { key: field.key, value: ['a1b2c3d4e5', '*'] }
+  assert.equal(settings.callRefusal('settings_set', input), undefined)
+  assert.deepEqual(settings.callRefusal('settings_set', { ...input, agentId: 'a1' }), { deny: settings.SUBAGENT })
+  assert.ok('change' in settings.planSet(input, [rowOf(field)], OURS))
 })
 
 test("every entry on the list names a field that is there and isn't sensitive, and goes through with its row there", () => {
@@ -99,7 +100,7 @@ test("every entry on the list names a field that is there and isn't sensitive, a
   )
 })
 
-test('the list is the frozen one: self-compact\'s compact reminder and the update check of each plugin that declares one, by name, nothing else', () => {
+test('the list is the frozen one: self-compact\'s compact reminder, the update check of each plugin that declares one, and self-switch\'s skipAccountPromptOwners, by name, nothing else', () => {
   assert.ok(Object.isFrozen(settings.MAY_SET))
   assert.deepEqual(
     [...settings.MAY_SET],
@@ -120,15 +121,17 @@ test('the list is the frozen one: self-compact\'s compact reminder and the updat
       'self-restart.updateCheck',
       'self-secret.updateCheck',
       'self-settings.updateCheck',
+      'self-switch.skipAccountPromptOwners',
       'self-switch.updateCheck',
       'self-update.updateCheck',
       'self-wake.updateCheck',
     ],
   )
-  // Nothing else: each entry is the compact reminder, or the update check of a plugin whose manifest declares one.
+  // Nothing else: each entry is the compact reminder, self-switch's skipAccountPromptOwners, or the update check of a plugin whose manifest declares one.
   const declares = new Set(MANIFESTS.filter(m => 'updateCheck' in m.userConfig).map(m => `${m.name}.updateCheck`))
+  const named = new Set(['self-compact.compactReminder', 'self-switch.skipAccountPromptOwners'])
   assert.deepEqual(
-    settings.MAY_SET.filter(key => key !== 'self-compact.compactReminder' && !declares.has(key)),
+    settings.MAY_SET.filter(key => !named.has(key) && !declares.has(key)),
     [],
   )
 })

@@ -202,10 +202,10 @@ function claude {
       $doc = $null
       try { $doc = [IO.File]::ReadAllText((Join-Path $env:LOCALAPPDATA 'claude-self-tools\skip-owners.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $false }
       $listed = @($doc.owners)
-      if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^[0-9a-f]{10}\z' }).Count -gt 0) { return $false }
+      if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^([0-9a-f]{10}|\*)\z' }).Count -gt 0) { return $false }
       $hasher = [Security.Cryptography.SHA256]::Create()
       try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }
-      return ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1])
+      $global:AccountSkipBy = if ($listed -ccontains '*') { 'the skip-owners list says every account (*)' } else { 'both accounts are in your skip-owners list' }; return ($listed -ccontains '*' -or ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1]))
     } catch { return $false }
   }
 
@@ -519,7 +519,7 @@ function claude {
       # The account prompt Claude Code would stop this resume at, for two accounts of the person's own list: skipped for this claude and what it starts, and said.
       if (Test-AccountPrompt $resumeId $t.dir $config) {
         Set-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -Value '1'
-        Write-Host "claude: $resumeId was started on another account or organization than this login, both are in your skip-owners list; its account prompt is skipped for this run (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1)."
+        Write-Host "claude: $resumeId was started on another account or organization than this login, $($global:AccountSkipBy); its account prompt is skipped for this run (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1)."
       }
       Write-Host "Resuming $resumeId here, in $($t.dir)."
       $runStart = [Diagnostics.Stopwatch]::GetTimestamp()

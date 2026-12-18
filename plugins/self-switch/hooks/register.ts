@@ -134,6 +134,8 @@ import { confirmation, idleWords, notDoneLine, queuedLine, RELOADED_FIRST } from
 import { type ClassicIo, classicRuns, classicSeen, configureClassic, keepClassic, type Move, moveBegins, moveLook, movePending, startPartner, type StartSource, takeOwedStart } from './classic'
 import { configureCloudStart, isCloudStart, startCloudStart, unlessCloudStart } from './cloud-start'
 import { go } from './go'
+import { LAYOUT_SCRIPT_TEXT, SLOT_SCRIPT_TEXT } from './slot-text'
+import { placedVersion, placementOutcome, placementScript } from './place'
 import { runGridSteps, type RunStep, type StepOutcome } from './grid-run'
 import { GO_CODE, GO_ORIGINS, givenBy, goCode, goGivenLine, goRefusalLine, goUsedWords, goVerdict, type InputGo, issueGo, usedFor, waiverLabel } from './input-go'
 import type { AgentLike, GridSession, LaunchChecks, LaunchInput, LaunchWhere, LeftStat, Pane, PlaceSaid, Placement, Probe, ProcessRef, ShellName, ShellOrder, Transport } from './machine'
@@ -147,6 +149,10 @@ import {
   skipOwnersOf,
   skipOwnersPath,
   skipOwnersText,
+  LAYOUT_SCRIPT_SHA256,
+  SLOT_SCRIPT_SHA256,
+  asciiBase64,
+  psQuote,
   AREA_NAME,
   COLORS,
   type LaunchColor,
@@ -2383,7 +2389,7 @@ async function launchShell($: EngineInterface, input: { readonly order?: unknown
 }
 
 /**
- * skip-owners.json (skipOwnersPath): the `skipAccountPromptOwners` setting, which only the person sets (settings_set refuses it),
+ * skip-owners.json (skipOwnersPath): the `skipAccountPromptOwners` setting, which the person sets in /config (or settings_set sets),
  * kept whole in the state folder where the launch scripts and the claude wrapper read it (ACCOUNT_CHECK). Written at each start
  * of this plugin, by this plugin's own code alone: no tool writes it. Nothing is written for an empty list while no file is there
  * (an empty or missing list skips nothing); a file that differs is rewritten, an emptied list included. A write that fails leaves
@@ -2411,6 +2417,102 @@ async function writeSkipOwners($: EngineInterface): Promise<void> {
   }
 }
 
+/** A script placed in the state folder at each start: its file name, its version line's prefix and version, the SHA-256 its shipped text must have, and that text. */
+export type PlacedScript = { readonly name: string; readonly prefix: string; readonly version: number; readonly pin: string; readonly text: string }
+
+/** A placed script from its shipped text, whose `<prefix><n>` version line says the version (placedVersion). */
+function placedScript(name: string, prefix: string, pin: string, text: string): PlacedScript {
+  const version = placedVersion(text, prefix)
+  if (version === undefined) throw new Error(`${name} has no "${prefix}<n>" line`)
+  return { name, prefix, version, pin, text }
+}
+
+/** The scripts placed (SLOT_SCRIPT_SHA256, LAYOUT_SCRIPT_SHA256): the slot runner a pane runs, and the layout script read by hand. */
+export const PLACED_SCRIPTS: readonly PlacedScript[] = [
+  placedScript('claude-slot.ps1', '# claude-slot version ', SLOT_SCRIPT_SHA256, SLOT_SCRIPT_TEXT),
+  placedScript('claude-layout.ps1', '# claude-layout version ', LAYOUT_SCRIPT_SHA256, LAYOUT_SCRIPT_TEXT),
+]
+
+/** How long one placement's PowerShell may take (it starts in well under this). */
+const PLACE_MS = 15_000
+
+/** SHA-256 of a text's UTF-8 bytes, lowercase hex: the hash the pins are written in (crypto.subtle is the plugin's own). */
+async function sha256Hex(text: string): Promise<string> {
+  return [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))].map(b => b.toString(16).padStart(2, '0')).join('')
+}
+
+/**
+ * Places one script in the state folder (placeShippedScripts; the work is placementScript's, in PowerShell). The shipped text
+ * must be the pin, else nothing runs and the model is told. In-process, a copy there that is at the pin, or that says a version
+ * above this one, is left alone with no process run. Only a missing copy, one with another hash and a same, lower or no version
+ * line, runs the placement. Its first output line is the outcome: `placed`, `same` or `kept` are quiet, `failed: <why>` is told.
+ */
+/**
+ * The model's note when a shipped copy is not its pin: the file, and both hashes. Undefined when the text is at the pin. Pure
+ * but for the hash (crypto.subtle), so it can be asked without a session.
+ */
+export async function shippedCopyNote(name: string, text: string, pin: string): Promise<string | undefined> {
+  const hash = await sha256Hex(text)
+  return hash === pin ? undefined : `self-switch: ${name} was not placed in the state folder: the shipped copy has SHA-256 ${hash}, not the pin ${pin}.`
+}
+
+async function placeScript($: EngineInterface, state: string, script: PlacedScript, powershell: string, notes: string[]): Promise<void> {
+  const note = await shippedCopyNote(script.name, script.text, script.pin)
+  if (note !== undefined) {
+    notes.push(note)
+    return
+  }
+  const target = `${state}\\${script.name}`
+  if (await $.fs.exists(target)) {
+    const there = await $.fs.read(target)
+    if ((await sha256Hex(there)) === script.pin) return
+    const version = placedVersion(there, script.prefix)
+    if (version !== undefined && version > script.version) {
+      $.ui.log(`self-switch: ${script.name} in the state folder is version ${version}, above this plugin's ${script.version}: left as it is`)
+      return
+    }
+  }
+  const call = powershellCall(powershell, placementScript({ state, name: script.name, prefix: script.prefix, version: script.version, pin: script.pin, base64: asciiBase64(script.text) }, psQuote))
+  const run = await $.process.run(call.argv, { stdin: call.stdin, timeoutMs: PLACE_MS })
+  const outcome = placementOutcome(run.stdout)
+  if (outcome.startsWith('placed ')) {
+    const warning = run.stdout.split(/\r?\n/).find(line => line.startsWith('warning: '))
+    if (warning !== undefined) $.ui.log(`self-switch: ${script.name} ${warning}`)
+    notes.push(`self-switch placed ${script.name} (${script.pin.slice(0, 12)}) in the state folder.`)
+    return
+  }
+  if (outcome === 'same' || outcome === 'kept') return
+  const reason = outcome.startsWith('failed: ') ? outcome.slice('failed: '.length) : `the placement did not answer (${oneLine(run.stderr, 200)})`
+  $.ui.log(`self-switch: ${script.name} not placed: ${reason}`)
+  notes.push(`self-switch: ${script.name} was not placed in the state folder: ${reason}.`)
+}
+
+/**
+ * claude-slot.ps1 and claude-layout.ps1 in the state folder, from this plugin's own copies (PLACED_SCRIPTS), at each start, on
+ * Windows only. Each script is handled on its own: a throw for one is said to the model and does not stop the other.
+ */
+export async function placeShippedScripts($: EngineInterface, scripts: readonly PlacedScript[] = PLACED_SCRIPTS): Promise<string[]> {
+  let at: Awaited<ReturnType<typeof machine>>
+  try {
+    at = await machine($)
+  } catch (err) {
+    $.ui.log(`self-switch: the state-folder scripts could not be placed (${oneLine(why(err), 200)})`)
+    return []
+  }
+  if ('refusal' in at) return []
+  const notes: string[] = []
+  for (const script of scripts) {
+    try {
+      await placeScript($, at.state, script, at.powershell, notes)
+    } catch (err) {
+      $.ui.log(`self-switch: ${script.name} not placed: ${oneLine(why(err), 200)}`)
+      notes.push(`self-switch: ${script.name} was not placed in the state folder: ${oneLine(why(err), 200)}.`)
+    }
+  }
+  for (const note of notes) await tellModel($, note)
+  return notes
+}
+
 /** A call of launch_shell as its hooks read it: the loop it runs in, and its arguments, checked by launchShell. */
 type ShellCall = { readonly agentId?: string; readonly order?: unknown; readonly allowNoPowerShell?: unknown }
 
@@ -2431,7 +2533,7 @@ export const register: Register = (on, options) => {
     requireCoordinator: options.requireCoordinator === 'on',
     configDirs: Array.isArray(dirs) ? dirs : typeof dirs === 'string' && dirs.trim() !== '' ? [dirs.trim()] : [],
     heavySlotRoot: typeof options.heavySlotRoot === 'string' ? options.heavySlotRoot.trim() : '',
-    // The person's own list (skipAccountPromptOwners), as strictly read as the scripts read the file: anything but a list of at most 20 owner hashes is an empty list.
+    // The person's own list (skipAccountPromptOwners), as strictly read as the scripts read the file: anything but a list of at most 20 owner hashes or `*` is an empty list.
     skipOwners: skipOwnersOf(Array.isArray(options.skipAccountPromptOwners) ? options.skipAccountPromptOwners : typeof options.skipAccountPromptOwners === 'string' && options.skipAccountPromptOwners.trim() !== '' ? [options.skipAccountPromptOwners.trim()] : []),
   }
 
@@ -2449,6 +2551,7 @@ export const register: Register = (on, options) => {
     isTerminal = e.isInteractive && e.surface === 'terminal'
     // The person's skipAccountPromptOwners list, kept in the state folder for the launch scripts to read (writeSkipOwners).
     await writeSkipOwners($)
+    await placeShippedScripts($)
     // The first start's folder only: a reload starts the plugin again from wherever the session is now, so
     // it takes the one `$.state` kept; with none kept anywhere, its own, provisional until known (settleFolder).
     const { value: first } = await $.state.get(folderKey)

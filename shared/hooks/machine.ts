@@ -376,8 +376,8 @@ export const launchShellsPath = (state: string): string => `${state}\\launch-she
 
 /**
  * The owners whose conversations a launch may skip Claude Code's account prompt for (ACCOUNT_CHECK): `{ "v": 1, "owners": [...] }`,
- * each an owner hash (OWNER_HASH). self-switch writes it whole at its own start from its `skipAccountPromptOwners` setting, which
- * only the person sets (settings_set refuses it: `owner only: /config by hand`); no tool writes it. The launch scripts and the
+ * each an owner hash (OWNER_HASH) or EVERY_ACCOUNT. self-switch writes it whole at its own start from its `skipAccountPromptOwners`
+ * setting, set in /config or through self-settings' settings_set; no other tool writes the file. The launch scripts and the
  * claude wrapper read it at their run, by the same rules (skipOwnersOf): anything else is an empty list, and an empty list skips nothing.
  */
 export const skipOwnersPath = (state: string): string => `${state}\\skip-owners.json`
@@ -388,10 +388,18 @@ export const OWNER_HASH = /^[0-9a-f]{10}$/
 /** The most owner hashes the list holds. */
 export const SKIP_OWNERS_MAX = 20
 
-/** The setting's value as the list in force: at most SKIP_OWNERS_MAX owner hashes; anything else (not a list, too long, any entry not a hash) is an empty list. Pure. */
+/** The list's wildcard entry: every account. The scripts skip the prompt for any pair of accounts while the list holds it. */
+export const EVERY_ACCOUNT = '*'
+
+/**
+ * The setting's value as the list in force: at most SKIP_OWNERS_MAX entries, each an owner hash or EVERY_ACCOUNT; anything else
+ * (not a list, too long, any other entry) is an empty list. A list holding EVERY_ACCOUNT is that one entry, whatever else it holds. Pure.
+ */
 export function skipOwnersOf(value: unknown): readonly string[] {
   if (!Array.isArray(value) || value.length > SKIP_OWNERS_MAX) return []
-  return value.every(entry => typeof entry === 'string' && OWNER_HASH.test(entry)) ? [...new Set(value as string[])] : []
+  if (!value.every(entry => typeof entry === 'string' && (entry === EVERY_ACCOUNT || OWNER_HASH.test(entry)))) return []
+  const owners = [...new Set(value as string[])]
+  return owners.includes(EVERY_ACCOUNT) ? [EVERY_ACCOUNT] : owners
 }
 
 /** skip-owners.json's text for `owners` (skipOwnersOf's answer): one line of JSON. Throws on a list skipOwnersOf would empty. */
@@ -653,13 +661,13 @@ export const REGISTRY_VERSION_MARKERS = ['v', 'schema', 'schemaVersion', 'format
 export const LAUNCH_LINE_TRUSTED_AFTER_MS = 60_000
 
 /** The SHA-256 of plugins/self-switch/slot/claude-slot.ps1, as it is committed. */
-export const SLOT_SCRIPT_SHA256 = 'd60394aa191a6d10014b23cc93a447ef89f811009396db856b20da7adc625087'
+export const SLOT_SCRIPT_SHA256 = 'd41e16672001abf72dac6e85641a77e9a51487c74e0d12590c73d1a91e6408f3'
 
 /**
  * The SHA-256 of plugins/self-switch/slot/claude-layout.ps1, as it is committed: a release pin, tested and
  * printed in the README for the person to compare. Nothing runs that script but the person, by hand.
  */
-export const LAYOUT_SCRIPT_SHA256 = '41523d5de67ba338ad636cf6b4c557379714655243f54dad2481fa48cee97942'
+export const LAYOUT_SCRIPT_SHA256 = '23fc5a4add1603b7e7ca691b91fd311ce4a10c435ec20e300542ea592c7f9162'
 
 /**
  * The input check of a launch of another process (PM2), so its new window never opens under someone typing: the whole
@@ -697,14 +705,14 @@ export const WT_MIN = { names: '1.8', pos: '1.17', stamps: '1.19' } as const
  * starts claude. A window runs it only from launchScriptPath, with this hash, checked by .NET just
  * before it runs. scripts/embed-launch.mjs writes it.
  */
-export const LAUNCH_SCRIPT_SHA256 = 'cd264135f313b12c2dba7b659484e603d71a07889389a8be41a924ecd7c4c2b9'
+export const LAUNCH_SCRIPT_SHA256 = 'a2fb5882af201d0e9bdb41aaabfff00012b7c30712e3d3c0ef9161171d75b4a6'
 
 /**
  * claude-launch.ps1's version, its `# claude-launch version <n>` line: one more with every change to the
  * script. The copy kept for use by hand (launchHandPath) is replaced only by a higher one, so plugins of
  * two versions never trade it back and forth. scripts/embed-launch.mjs writes it from the script.
  */
-export const LAUNCH_SCRIPT_VERSION = 16
+export const LAUNCH_SCRIPT_VERSION = 18
 
 /**
  * Where a launch puts claude-launch.ps1 and a window runs it from: beside the slot runner, named by the
@@ -730,7 +738,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# claude-launch.ps1: starts Claude Code as a top-level session. The one script in",
   "# claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the",
   "# coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.",
-  "# claude-launch version 16",
+  "# claude-launch version 18",
   "#",
   "# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody",
   "# copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\\claude-self-tools,",
@@ -892,7 +900,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "$Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'",
   "$AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'",
   "# The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.",
-  "$WrapperSha256 = '10dc2c6c41c13d5b65e63f1565081e49952d82220950947b3255a121267bedc2'",
+  "$WrapperSha256 = '8e89e152578eb92ba0e9522d57a4ce4834e5154aa2d844f523d2f74ba482129c'",
   "",
   "function Stop-Launch($why) {",
   "  Write-Host ('claude-launch: ' + $why + ' Nothing was started.')",
@@ -990,7 +998,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# machine code, line for line. The conversation's first session-owner row (in its first 2000 lines) against the login in",
   "# .claude.json (CLAUDE_CONFIG_DIR's, else the profile's) and the pairs remembered there (approvedAccountMoves), each read",
   "# by a pattern, never the whole file parsed; and, when the prompt would show, only if the conversation's account and the",
-  "# login's both hash (SHA-256, first 10 hex digits) to entries of skip-owners.json, the person's own list. Anything it can't",
+  "# login's both hash (SHA-256, first 10 hex digits) to entries of skip-owners.json, the person's own list, or the list holds `*` (every account). Anything it can't",
   "# read, and an empty list, is $false: no skip.",
   "function Test-AccountPrompt($id, $folder, $config) {",
   "  try {",
@@ -1014,10 +1022,10 @@ export const LAUNCH_SCRIPT_TEXT = [
   "    $doc = $null",
   "    try { $doc = [IO.File]::ReadAllText((Join-Path $env:LOCALAPPDATA 'claude-self-tools\\skip-owners.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $false }",
   "    $listed = @($doc.owners)",
-  "    if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^[0-9a-f]{10}\\z' }).Count -gt 0) { return $false }",
+  "    if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^([0-9a-f]{10}|\\*)\\z' }).Count -gt 0) { return $false }",
   "    $hasher = [Security.Cryptography.SHA256]::Create()",
   "    try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }",
-  "    return ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1])",
+  "    $global:AccountSkipBy = if ($listed -ccontains '*') { 'the skip-owners list says every account (*)' } else { 'both accounts are in your skip-owners list' }; return ($listed -ccontains '*' -or ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1]))",
   "  } catch { return $false }",
   "}",
   "",
@@ -1453,7 +1461,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# A resume Claude Code's account prompt would stop, for two accounts of the person's own list: the variable that skips it, for this claude and what it starts, and said.",
   "if ($Resume -and $null -ne $config -and (Test-AccountPrompt $Resume (Get-Location).ProviderPath $config)) {",
   "  [Environment]::SetEnvironmentVariable($AccountSkip, '1', [EnvironmentVariableTarget]::Process)",
-  "  Write-Host ('claude-launch: conversation ' + $Resume + ' was started on another account or organization than this login, both are in your skip-owners list, and that pair is not one Claude Code was told not to ask about again; its account prompt is skipped for this run (' + $AccountSkip + '=1).')",
+  "  Write-Host ('claude-launch: conversation ' + $Resume + ' was started on another account or organization than this login, ' + $global:AccountSkipBy + ', and that pair is not one Claude Code was told not to ask about again; its account prompt is skipped for this run (' + $AccountSkip + '=1).')",
   "}",
   "# The color, for self-color to set at the session's start: written whole, by its id; one that can't be is said, and the session starts all the same.",
   "if ($Color) {",
@@ -1517,7 +1525,7 @@ export const LAUNCH_SCRIPT_TEXT = [
  * inside its own pinned text, and checks the copy's bytes against it before it defines the function from
  * those bytes. scripts/embed-launch.mjs writes both.
  */
-export const WRAPPER_SCRIPT_SHA256 = '10dc2c6c41c13d5b65e63f1565081e49952d82220950947b3255a121267bedc2'
+export const WRAPPER_SCRIPT_SHA256 = '8e89e152578eb92ba0e9522d57a4ce4834e5154aa2d844f523d2f74ba482129c'
 
 /**
  * Where a launch puts the claude wrapper's copy, and claude-launch.ps1 -Wrapper loads it from: beside the
@@ -1736,10 +1744,10 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      $doc = $null",
   "      try { $doc = [IO.File]::ReadAllText((Join-Path $env:LOCALAPPDATA 'claude-self-tools\\skip-owners.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $false }",
   "      $listed = @($doc.owners)",
-  "      if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^[0-9a-f]{10}\\z' }).Count -gt 0) { return $false }",
+  "      if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^([0-9a-f]{10}|\\*)\\z' }).Count -gt 0) { return $false }",
   "      $hasher = [Security.Cryptography.SHA256]::Create()",
   "      try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }",
-  "      return ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1])",
+  "      $global:AccountSkipBy = if ($listed -ccontains '*') { 'the skip-owners list says every account (*)' } else { 'both accounts are in your skip-owners list' }; return ($listed -ccontains '*' -or ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1]))",
   "    } catch { return $false }",
   "  }",
   "",
@@ -2053,7 +2061,7 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      # The account prompt Claude Code would stop this resume at, for two accounts of the person's own list: skipped for this claude and what it starts, and said.",
   "      if (Test-AccountPrompt $resumeId $t.dir $config) {",
   "        Set-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -Value '1'",
-  "        Write-Host \"claude: $resumeId was started on another account or organization than this login, both are in your skip-owners list; its account prompt is skipped for this run (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1).\"",
+  "        Write-Host \"claude: $resumeId was started on another account or organization than this login, $($global:AccountSkipBy); its account prompt is skipped for this run (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1).\"",
   "      }",
   "      Write-Host \"Resuming $resumeId here, in $($t.dir).\"",
   "      $runStart = [Diagnostics.Stopwatch]::GetTimestamp()",
@@ -2198,8 +2206,8 @@ export const ACCOUNT_SKIP_VAR = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'
  * `login:<account>:<org>>login:<account>:<org>` (read on 2.1.352). Each is found by a pattern: the file is never parsed
  * whole (Windows PowerShell's ConvertFrom-Json refuses two keys that differ only in case, which a projects map can hold).
  * The list is skip-owners.json (skipOwnersPath, from the `skipAccountPromptOwners` setting): the conversation's account and
- * the login's account must each hash (SHA-256, the first 10 hex digits: OWNER_HASH) to an entry of it; a file that is not
- * `{ "v": 1, "owners": [1 to 20 owner hashes] }` is an empty list. Anything it can't read, and an empty list, answers $false:
+ * the login's account must each hash (SHA-256, the first 10 hex digits: OWNER_HASH) to an entry of it, or the list holds `*`
+ * (EVERY_ACCOUNT), which skips for any pair; a file that is not `{ "v": 1, "owners": [1 to 20 owner hashes or "*"] }` is an empty list. Anything it can't read, and an empty list, answers $false:
  * no skip, and the prompt shows. No account id is shown or kept: only its hash is compared.
  */
 export const ACCOUNT_CHECK = [
@@ -2225,10 +2233,10 @@ export const ACCOUNT_CHECK = [
   '    $doc = $null',
   "    try { $doc = [IO.File]::ReadAllText((Join-Path $env:LOCALAPPDATA 'claude-self-tools\\skip-owners.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $false }",
   '    $listed = @($doc.owners)',
-  `    if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^[0-9a-f]{10}\\z' }).Count -gt 0) { return $false }`,
+  `    if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^([0-9a-f]{10}|\\*)\\z' }).Count -gt 0) { return $false }`,
   '    $hasher = [Security.Cryptography.SHA256]::Create()',
   "    try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }",
-  '    return ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1])',
+  "    $global:AccountSkipBy = if ($listed -ccontains '*') { 'the skip-owners list says every account (*)' } else { 'both accounts are in your skip-owners list' }; return ($listed -ccontains '*' -or ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1]))",
   '  } catch { return $false }',
   '}',
 ] as const
@@ -7111,7 +7119,7 @@ export function launchScriptText(input: LaunchInput): string {
                 // A tab; or a named window with a better place after it than a plain window (a hosted
                 // window's own ticket): refused, so the caller tries that place next.
                 `if ($wtOld) { Refuse 'wt' ($tool + ': a ${transport === 'tab' ? 'tab' : 'named window'} needs Windows Terminal ${WT_MIN.stamps} or later') }`,
-                "if ($slotAway) { Refuse 'slotscript' ($tool + ': the slot runner is not at ' + $slotScript + ' with the SHA-256 this plugin ships: copy it there, unchanged') }",
+                "if ($slotAway) { Refuse 'slotscript' ($tool + ': the slot runner is not at ' + $slotScript + ' with the SHA-256 this plugin ships: self-switch places it there at each start, so start a session with this plugin, then try again') }",
                 ...(transport === 'tab' ? [] : ['$slotFallback = $null']),
               ]
             : [

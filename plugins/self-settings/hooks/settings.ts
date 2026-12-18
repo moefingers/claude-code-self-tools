@@ -18,8 +18,9 @@ import type { ConfigValue } from 'claude-code'
 export const OWNER_ONLY = 'owner only: /config by hand'
 
 /**
- * The options settings_set may change, each written out: self-compact's compact reminder, and the update check of each
- * plugin of this marketplace that declares one, self-settings' own among them. Nothing else.
+ * The options settings_set may change, each written out: self-compact's compact reminder, the update check of each
+ * plugin of this marketplace that declares one, self-settings' own among them, and self-switch's list of accounts whose
+ * conversations skip the account prompt. Nothing else.
  */
 export const MAY_SET: readonly string[] = Object.freeze([
   'self-compact.compactReminder',
@@ -38,6 +39,7 @@ export const MAY_SET: readonly string[] = Object.freeze([
   'self-restart.updateCheck',
   'self-secret.updateCheck',
   'self-settings.updateCheck',
+  'self-switch.skipAccountPromptOwners',
   'self-switch.updateCheck',
   'self-update.updateCheck',
   'self-wake.updateCheck',

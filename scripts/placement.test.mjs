@@ -95,7 +95,7 @@ function psTakesRaw(text, script = LAYOUT_51, tag = 'raw') {
   return runLayout(['-WhatIf', '-Placement', path], script)
 }
 
-test('the layout script is pinned by a release hash, ASCII with LF line ends; nothing checks it at run time', () => {
+test('the layout script is pinned by a release hash, ASCII with LF line ends; self-switch checks the placed copy at each start', () => {
   assert.equal(createHash('sha256').update(layoutBytes).digest('hex'), machine.LAYOUT_SCRIPT_SHA256)
   assert.ok(layoutBytes.every(b => b < 128))
   assert.ok(!layoutBytes.includes(13))
