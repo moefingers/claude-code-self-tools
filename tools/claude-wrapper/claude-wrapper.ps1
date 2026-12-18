@@ -325,6 +325,33 @@ function claude {
     } catch { return @{ done = $done; why = 'it could not be renamed (' + $_.Exception.Message + ')' } }
   }
 
+  # A resume sent to another conversation (Resolve-AccountCopy) takes the asked conversation's claim lock and color with it:
+  # the lock's bytes written to the copy's lock (CreateNew: never over one) and the asked one's deleted; colors\<asked>.json
+  # moved to colors\<copy>.json. $global:ClaudeLaunchRedirect names the copy for the window that ran this script, which gives
+  # that claim back. A copy whose claim lock another launch holds stops the move before anything is moved, the color
+  # included: the function answers why (a sentence ending in a period), and the caller stops the launch. Anything else
+  # it can't move is said, and the launch goes on; it answers nothing then.
+  function Move-Redirect($asked, $copy) {
+    try {
+      if (-not $env:LOCALAPPDATA) { return }
+      $state = Join-Path $env:LOCALAPPDATA 'claude-self-tools'
+      $from = Join-Path $state ('claims\' + $asked + '.lock')
+      $to = Join-Path $state ('claims\' + $copy + '.lock')
+      if (Test-Path -LiteralPath $from -PathType Leaf) {
+        $bytes = [IO.File]::ReadAllBytes($from)
+        try { $stream = [IO.File]::Open($to, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read) } catch { return ('conversation ' + $copy + ', the newer account copy of ' + $asked + ', is claimed by another launch, or its claim cannot be taken (' + $_.Exception.Message + ').') }
+        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+        try { [IO.File]::Delete($from) } catch { Write-Host ('claude-launch: the claim on ' + $asked + ' could not be given back (' + $_.Exception.Message + ').') }
+        $global:ClaudeLaunchRedirect = $copy
+      }
+      $fromColor = Join-Path $state ('colors\' + $asked + '.json')
+      if (Test-Path -LiteralPath $fromColor -PathType Leaf) {
+        $toColor = Join-Path $state ('colors\' + $copy + '.json')
+        if ([IO.File]::Exists($toColor)) { [IO.File]::Replace($fromColor, $toColor, [NullString]::Value) } else { [IO.File]::Move($fromColor, $toColor) }
+      }
+    } catch { Write-Host ('claude-launch: the claim and the color of ' + $asked + ' did not move to ' + $copy + ' (' + $_.Exception.Message + ').') }
+  }
+
   # This run: a fresh token, and the pane file naming this PowerShell by its process id and start time.
   # If it can't be written, claude runs all the same, without a token: a restart opens a new window.
   $token = [guid]::NewGuid().ToString()
@@ -404,6 +431,12 @@ function claude {
         if ($null -ne $t.configDirs) { foreach ($dir in @($t.configDirs)) { if (@($lookIn | Where-Object { $_.TrimEnd('\') -eq $dir.TrimEnd('\') }).Count -eq 0) { $lookIn += $dir } } }
         $why = Get-Live $resumeId $lookIn
         if ($null -eq $why -and $null -ne $t.left -and $resumeId -ceq $t.resume) { $why = Test-Left $t.resume $lookIn $t.left.size $t.left.mtime $t.left.exitAt }
+      }
+      # A resume sent to a copy takes the asked conversation's claim lock and color with it, now that the last look holds
+      # (Move-Redirect). A copy another launch claimed stops this ticket's launch: nothing is started, and nothing is renamed.
+      if ($null -eq $why -and $resumeId -cne $t.resume) {
+        $moveWhy = Move-Redirect $t.resume $resumeId
+        if ($null -ne $moveWhy) { Write-Host ("claude: $moveWhy Nothing was started."); break }
       }
       if ($null -ne $why) {
         $hint = if ($t.resume -is [string] -and $t.resume -cmatch $uuid) { " Once it is safe, resume it yourself: claude --resume $($t.resume)" } else { '' }

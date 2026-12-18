@@ -13,7 +13,7 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
@@ -84,6 +84,29 @@ function lab() {
 function ticketFor(dirs, change = {}) {
   const built = JSON.parse(machine.paneTicket({ token: PLACEHOLDER, resume: dirs.id, by: dirs.by, dir: dirs.work, at: 1 }))
   return JSON.stringify({ ...built, token: '{TOKEN}', at: '{NOW}', ...change })
+}
+
+/** The two accounts a copy is made between, and the organization both are in (ids as Claude Code writes them). */
+const OWNER_A = '0a0a0a0a-0000-4000-8000-00000000000a'
+const OWNER_B = '0b0b0b0b-0000-4000-8000-00000000000b'
+const ORG_ID = '0c0c0c0c-0000-4000-8000-00000000000c'
+
+/**
+ * A conversation's transcript in the lab's project, as Claude Code writes it: its session-owner row for `owner`; a copy made
+ * from `from` (on another account) starts with a history-suppression and lists its source in a derived-from row. Last written at `at`.
+ */
+function conversationOf(dirs, id, { owner, from, at }) {
+  const project = join(dirs.config, 'projects', machine.projectName(dirs.work))
+  mkdirSync(project, { recursive: true })
+  const rows = [
+    from === undefined ? { type: 'custom-title', customTitle: 'x', sessionId: id } : { type: 'history-suppression', sessionId: id, cause: 'fork_inherit', ts: new Date(at).toISOString() },
+    { type: 'session-owner', accountUuid: owner, organizationUuid: ORG_ID, sessionId: id },
+    { type: 'user', sessionId: id, timestamp: new Date(at).toISOString(), message: { content: 'x' } },
+    ...(from === undefined ? [] : [{ type: 'derived-from', v: 1, sessionId: id, sessions: [{ type: 'claude_code_session', id: from, via: 'fork' }, { type: 'claude_code_session', id: from, via: 'compact' }] }]),
+  ]
+  const path = join(project, `${id}.jsonl`)
+  writeFileSync(path, `${rows.map(r => JSON.stringify(r)).join('\n')}\n`)
+  utimesSync(path, new Date(at), new Date(at))
 }
 
 /**
@@ -709,6 +732,11 @@ describe('the claude wrapper, in each PowerShell', { skip: !isWindows && 'Window
     assert.ok(text.includes('      if (Test-AccountPrompt $resumeId $t.dir $config) {\n'), 'set only by the account look (the pair is not remembered and both accounts are in the list)')
     // The redirect's resolver, the cache and the claim lock the renamer holds: the launcher's, line for line (the machine code's blocks, above).
     assert.ok(text.includes("        $moved = Rename-Superseded $old $t.dir $config $lookIn $resumeId\n"))
+    // L-1: a copy resumed takes the claim and color (Move-Redirect) after the last look and before the renames, and a copy another launch
+    // claimed stops the ticket's launch.
+    const moved = text.indexOf('        $moveWhy = Move-Redirect $t.resume $resumeId\n')
+    assert.ok(moved > look && moved < text.indexOf("        $moved = Rename-Superseded $old $t.dir $config $lookIn $resumeId\n"), 'the move after the last look, before the renames')
+    assert.ok(text.includes('        if ($null -ne $moveWhy) { Write-Host ("claude: $moveWhy Nothing was started."); break }\n'))
   })
 
   for (const [name, shell] of SHELLS) {
@@ -718,6 +746,48 @@ describe('the claude wrapper, in each PowerShell', { skip: !isWindows && 'Window
       })
       test("under a Restricted execution policy, set for this process alone (Windows' default on a client): the function runs no script file, so a ticket that holds resumes all the same", async () => {
         assert.deepEqual(await resumesOnce(shell, WRAPPER, { PSExecutionPolicyPreference: 'Restricted' }), [])
+      })
+      // L-1: a ticket that resumes a newer account copy takes the asked conversation's claim and color to it (Move-Redirect), then resumes the copy.
+      test("a ticket resuming a newer account copy: the asked conversation's claim and color move to the copy, and claude resumes the copy", async () => {
+        const dirs = lab()
+        const copy = randomUUID()
+        const now = Date.now()
+        conversationOf(dirs, dirs.id, { owner: OWNER_A, at: now - 120_000 })
+        conversationOf(dirs, copy, { owner: OWNER_B, from: dirs.id, at: now - 60_000 })
+        const state = join(dirs.local, 'claude-self-tools')
+        mkdirSync(join(state, 'colors'), { recursive: true })
+        writeFileSync(join(state, 'colors', `${dirs.id}.json`), '{"v":1,"color":"cyan"}')
+        const result = await run(shell, dirs, { plan: { 1: ticketFor(dirs) } })
+        const { found, check } = problems()
+        const second = result.runs[1]
+        check(second !== undefined && JSON.stringify(second.args) === JSON.stringify(['--resume', copy]), `claude resumes the copy (${JSON.stringify(second?.args)})`)
+        check(result.stdout.includes(`its newest copy, ${copy}, is resumed`), 'the copy is said')
+        check(!existsSync(join(state, 'claims', `${dirs.id}.lock`)) && JSON.parse(readFileSync(join(state, 'claims', `${copy}.lock`), 'utf8')).by === dirs.by, 'the claim moved to the copy')
+        check(!existsSync(join(state, 'colors', `${dirs.id}.json`)) && readFileSync(join(state, 'colors', `${copy}.json`), 'utf8') === '{"v":1,"color":"cyan"}', 'the color moved to the copy')
+        leftAsItWas(check, dirs, result)
+        assert.deepEqual(found, [])
+      })
+      test("a ticket resuming a copy another launch has claimed: nothing is started, said in one line, and the asked conversation keeps its claim and color", async () => {
+        const dirs = lab()
+        const copy = randomUUID()
+        const now = Date.now()
+        conversationOf(dirs, dirs.id, { owner: OWNER_A, at: now - 120_000 })
+        conversationOf(dirs, copy, { owner: OWNER_B, from: dirs.id, at: now - 60_000 })
+        const state = join(dirs.local, 'claude-self-tools')
+        mkdirSync(join(state, 'colors'), { recursive: true })
+        writeFileSync(join(state, 'colors', `${dirs.id}.json`), '{"v":1,"color":"cyan"}')
+        const held = JSON.stringify({ v: 1, by: `launch:${randomUUID()}`, pid: 4, created: '1', at: Date.now(), transport: 'pane' })
+        writeFileSync(join(state, 'claims', `${copy}.lock`), held)
+        const result = await run(shell, dirs, { plan: { 1: ticketFor(dirs) } })
+        const { found, check } = problems()
+        check(result.runs.length === 1, `only the user's run: nothing resumed (${result.runs.length})`)
+        check(result.stdout.split(/\r?\n/).some(line => line.includes(`the newer account copy of ${dirs.id}, is claimed by another launch`) && line.includes('Nothing was started.')), `one line says it (${result.stdout.slice(0, 600)})`)
+        check(JSON.parse(readFileSync(join(state, 'claims', `${dirs.id}.lock`), 'utf8')).by === dirs.by, 'the asked conversation keeps its claim')
+        check(readFileSync(join(state, 'claims', `${copy}.lock`), 'utf8') === held, "the copy's own claim is not taken over")
+        check(readFileSync(join(state, 'colors', `${dirs.id}.json`), 'utf8') === '{"v":1,"color":"cyan"}' && !existsSync(join(state, 'colors', `${copy}.json`)), 'no color moved')
+        check(existsSync(join(dirs.config, 'projects', machine.projectName(dirs.work), `${dirs.id}.jsonl`)), 'nothing is renamed')
+        leftAsItWas(check, dirs, result)
+        assert.deepEqual(found, [])
       })
       test("a ticket carrying Remote Control's name: claude --resume <id> --remote-control <name>", async () => {
         assert.deepEqual(await resumesNamed(shell), [])

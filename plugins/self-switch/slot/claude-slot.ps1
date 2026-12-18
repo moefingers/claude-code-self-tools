@@ -688,6 +688,8 @@ function Start-Claude($run) {
   Write-Beacon 'running'
   $policy = [Environment]::GetEnvironmentVariable('PSExecutionPolicyPreference', [EnvironmentVariableTarget]::Process)
   $global:LASTEXITCODE = 0 # this run's exit code below, not one an earlier run here left
+  # The redirect this run made, if any (claude-launch.ps1 sets it, and sets it to nothing when it has none): this run's alone.
+  $global:ClaudeLaunchRedirect = $null
   $threw = $null; $ranFrom = Get-Date
   try { & $launcherPath @run }
   catch { $threw = $_.Exception.Message }
@@ -699,7 +701,9 @@ function Start-Claude($run) {
   # else's. A record's, slot:<id>, only on a throw: see the top of this file. Then the line to run it by hand.
   $heldId = if ($run.ContainsKey('Resume')) { $run.Resume } elseif ($run.ContainsKey('Start')) { $run.Start } else { $null }
   $gaveBack = $null -ne $heldId -and ($null -ne $threw -or ($held -cmatch $LaunchClaim -and $code -ne 0))
-  if ($gaveBack) { Give-Back $heldId $held }
+  # A redirect moved the claim to the copy resumed: that copy's claim is the one given back, when it is a uuid.
+  $givenId = if ($global:ClaudeLaunchRedirect -is [string] -and $global:ClaudeLaunchRedirect -cmatch $SessionId) { $global:ClaudeLaunchRedirect } else { $heldId }
+  if ($gaveBack) { Give-Back $givenId $held }
   if ($null -ne $heldId -and ($null -ne $threw -or ($code -eq 2 -and ((Get-Date) - $ranFrom).TotalSeconds -lt 60))) { Write-Refused $heldId $held $(if ($run.ContainsKey('Start')) { 'start' } else { 'resume' }) $run.Dir $(if ($null -ne $threw) { 'claude-launch.ps1 stopped on an error: ' + $threw } else { 'claude-launch.ps1 ended within a minute with exit code 2: its last look refused the conversation (open elsewhere, or no way to tell), or Claude Code could not start' }) }
   if ($null -ne $threw) { Write-Host ('claude-launch.ps1 stopped on an error, so Claude Code may not have started here: ' + $threw) }
   if ($gaveBack) { Say-ByHand $heldId $(if ($run.ContainsKey('Start')) { $run.Name } else { $null }) $run.Dir }

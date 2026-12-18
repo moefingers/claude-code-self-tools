@@ -157,15 +157,16 @@ test('its account look is ACCOUNT_CHECK, line for line, as the claude wrapper ta
   const wrapper = readFileSync(join(ROOT, 'tools', 'claude-wrapper', 'claude-wrapper.ps1'), 'utf8')
   for (const line of machine.ACCOUNT_CHECK) assert.ok(wrapper.includes(`  ${line}\n`), `missing from the wrapper's account look: ${line}`)
   // F15: the account-copy resolver and renamer, line for line in both.
-  for (const block of [machine.ACCOUNT_COPY_RESOLVE, machine.ACCOUNT_COPY_RENAME]) {
-    assert.ok(script.includes(`${block.join('\n')}\n`), "run the machine code's ACCOUNT_COPY_RESOLVE and ACCOUNT_COPY_RENAME into the script, line for line")
+  for (const block of [machine.ACCOUNT_COPY_RESOLVE, machine.ACCOUNT_COPY_RENAME, machine.MOVE_REDIRECT]) {
+    assert.ok(script.includes(`${block.join('\n')}\n`), "run the machine code's ACCOUNT_COPY_RESOLVE, ACCOUNT_COPY_RENAME and MOVE_REDIRECT into the script, line for line")
     assert.ok(wrapper.includes(`${block.map(line => `  ${line}`).join('\n')}\n`), "and into the wrapper's function, indented")
   }
   // The resolver runs before the last look, the renames after it.
   assert.ok(script.indexOf('$copy = Resolve-AccountCopy $Resume (Get-Location).ProviderPath $config') < script.indexOf('  $why = Get-Live $lookId $lookIn'))
   assert.ok(script.indexOf('  $moved = Rename-Superseded $old') > script.indexOf('  $why = Get-Live $lookId $lookIn'))
   // M2: the asked conversation's claim lock and color go with the redirect, after the last look holds and before the renames.
-  const redirect = script.indexOf('if ($Resume -and $asked -cne $Resume) { Move-Redirect $asked $Resume }')
+  // M-1: a copy another launch claimed stops the launch there, before the first rename and any move.
+  const redirect = script.indexOf('if ($Resume -and $asked -cne $Resume) { $moveWhy = Move-Redirect $asked $Resume; if ($null -ne $moveWhy) { Stop-Launch $moveWhy } }')
   assert.ok(redirect > script.indexOf('  $why = Get-Live $lookId $lookIn') && redirect < script.indexOf('  $moved = Rename-Superseded $old'))
   assert.ok(script.indexOf('$asked = $Resume\n') < script.indexOf('$copy = Resolve-AccountCopy $Resume'))
   // L3: the variable is removed again once claude returns: through the wrapper (in the finally) and direct.
@@ -958,19 +959,25 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           writeFileSync(join(colors, `${a}.json`), color)
           if (copyHeld) writeFileSync(join(claims, `${b}.lock`), other)
           const result = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          if (copyHeld) {
+            // M-1: the copy's claim lock is another launch's, so the launch stops before any rename or move: nothing runs, the
+            // colors stay as they were, and the asked conversation keeps its claim (no -old rename: its lock was never taken).
+            assert.equal(result.code, 2, result.stdout)
+            assert.deepEqual(result.runs, [], result.stdout)
+            assert.match(result.stdout, new RegExp(`claude-launch: conversation ${b}, the newer account copy of ${a}, is claimed by another launch.*Nothing was started\\.`))
+            assert.equal(readFileSync(join(colors, `${a}.json`), 'utf8'), color, 'the asked conversation keeps its color')
+            assert.equal(existsSync(join(colors, `${b}.json`)), false, 'the copy gets no color')
+            assert.equal(readFileSync(join(claims, `${a}.lock`), 'utf8'), claim, "the asked conversation's claim stays")
+            assert.equal(readFileSync(join(claims, `${b}.lock`), 'utf8'), other, "the copy's own claim is not taken over")
+            assert.ok(there(dirs, `${a}.jsonl`) && !there(dirs, `${a}-old.jsonl`), `nothing is renamed: ${result.stdout}`)
+            continue
+          }
           assert.deepEqual(result.runs.map(r => r.args), [['--resume', b]], result.stdout)
           assert.equal(existsSync(join(colors, `${a}.json`)), false, 'the color left the asked conversation')
           assert.equal(readFileSync(join(colors, `${b}.json`), 'utf8'), color, 'the color is the copy')
-          if (!copyHeld) {
-            assert.equal(readFileSync(join(claims, `${b}.lock`), 'utf8'), claim, "the copy has the asked conversation's claim")
-            assert.equal(existsSync(join(claims, `${a}.lock`)), false, 'and the asked one holds none')
-            assert.ok(there(dirs, `${a}-old.jsonl`), result.stdout)
-          } else {
-            assert.equal(readFileSync(join(claims, `${b}.lock`), 'utf8'), other, "the copy's own claim is not taken over")
-            assert.equal(readFileSync(join(claims, `${a}.lock`), 'utf8'), claim, "the asked conversation's claim stays")
-            assert.ok(there(dirs, `${a}.jsonl`) && !there(dirs, `${a}-old.jsonl`), `its lock is held, so it is not renamed: ${result.stdout}`)
-            assert.match(result.stdout, new RegExp(`${a}\\.jsonl is not renamed: its claim lock is held, or cannot be taken`))
-          }
+          assert.equal(readFileSync(join(claims, `${b}.lock`), 'utf8'), claim, "the copy has the asked conversation's claim")
+          assert.equal(existsSync(join(claims, `${a}.lock`)), false, 'and the asked one holds none')
+          assert.ok(there(dirs, `${a}-old.jsonl`), result.stdout)
         }
         // L2: a folder that can't be renamed is said, and logged with "dir":false; the transcript is renamed all the same.
         {

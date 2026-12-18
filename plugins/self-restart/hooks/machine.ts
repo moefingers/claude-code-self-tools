@@ -653,13 +653,13 @@ export const REGISTRY_VERSION_MARKERS = ['v', 'schema', 'schemaVersion', 'format
 export const LAUNCH_LINE_TRUSTED_AFTER_MS = 60_000
 
 /** The SHA-256 of plugins/self-switch/slot/claude-slot.ps1, as it is committed. */
-export const SLOT_SCRIPT_SHA256 = '87a2d3f8b291821e21326b1f8f1cb47718168d7d8b15378a594a70dd7d37e43f'
+export const SLOT_SCRIPT_SHA256 = '923e410fcfff3c6bca43bcca4effa437a984942863e6509026d3f5fb534402de'
 
 /**
  * The SHA-256 of plugins/self-switch/slot/claude-layout.ps1, as it is committed: a release pin, tested and
  * printed in the README for the person to compare. Nothing runs that script but the person, by hand.
  */
-export const LAYOUT_SCRIPT_SHA256 = '4d36aca2328214ebcd60d26a04068131ee090613a3e6c548dfe0b9b61db0cf40'
+export const LAYOUT_SCRIPT_SHA256 = '91ca8b79d5a6c1d0a216d068ab01ee67ced1575ce71769b1fc9fb6d8734081ea'
 
 /**
  * The input check of a launch of another process (PM2), so its new window never opens under someone typing: the whole
@@ -697,14 +697,14 @@ export const WT_MIN = { names: '1.8', pos: '1.17', stamps: '1.19' } as const
  * starts claude. A window runs it only from launchScriptPath, with this hash, checked by .NET just
  * before it runs. scripts/embed-launch.mjs writes it.
  */
-export const LAUNCH_SCRIPT_SHA256 = 'd2657a43a1542c55143f1291633f40254abf42233d33a187e3a7fb2454d12b9b'
+export const LAUNCH_SCRIPT_SHA256 = '867f535c27407e9cd2b9ca9d52cba08d31719f7f47d66f7563fe05dd4f054c2e'
 
 /**
  * claude-launch.ps1's version, its `# claude-launch version <n>` line: one more with every change to the
  * script. The copy kept for use by hand (launchHandPath) is replaced only by a higher one, so plugins of
  * two versions never trade it back and forth. scripts/embed-launch.mjs writes it from the script.
  */
-export const LAUNCH_SCRIPT_VERSION = 10
+export const LAUNCH_SCRIPT_VERSION = 11
 
 /**
  * Where a launch puts claude-launch.ps1 and a window runs it from: beside the slot runner, named by the
@@ -730,7 +730,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# claude-launch.ps1: starts Claude Code as a top-level session. The one script in",
   "# claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the",
   "# coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.",
-  "# claude-launch version 10",
+  "# claude-launch version 11",
   "#",
   "# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody",
   "# copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\\claude-self-tools,",
@@ -892,7 +892,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "$Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'",
   "$AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'",
   "# The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.",
-  "$WrapperSha256 = '589b0afa4afeeba258cfa4a4e92331c856f9427fd48e1b08b622871184fffe81'",
+  "$WrapperSha256 = 'e761e5aaf2b1d49dde97e57a4d2fc28e3a0cfc33557cefe36efc695e88cd06ef'",
   "",
   "function Stop-Launch($why) {",
   "  Write-Host ('claude-launch: ' + $why + ' Nothing was started.')",
@@ -1140,7 +1140,9 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# A resume sent to another conversation (Resolve-AccountCopy) takes the asked conversation's claim lock and color with it:",
   "# the lock's bytes written to the copy's lock (CreateNew: never over one) and the asked one's deleted; colors\\<asked>.json",
   "# moved to colors\\<copy>.json. $global:ClaudeLaunchRedirect names the copy for the window that ran this script, which gives",
-  "# that claim back. Anything it can't move is said, and the launch goes on.",
+  "# that claim back. A copy whose claim lock another launch holds stops the move before anything is moved, the color",
+  "# included: the function answers why (a sentence ending in a period), and the caller stops the launch. Anything else",
+  "# it can't move is said, and the launch goes on; it answers nothing then.",
   "function Move-Redirect($asked, $copy) {",
   "  try {",
   "    if (-not $env:LOCALAPPDATA) { return }",
@@ -1149,13 +1151,10 @@ export const LAUNCH_SCRIPT_TEXT = [
   "    $to = Join-Path $state ('claims\\' + $copy + '.lock')",
   "    if (Test-Path -LiteralPath $from -PathType Leaf) {",
   "      $bytes = [IO.File]::ReadAllBytes($from)",
-  "      $stream = $null",
-  "      try { $stream = [IO.File]::Open($to, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read) } catch { Write-Host ('claude-launch: the claim on ' + $asked + ' stays where it is: ' + $copy + ' has a claim of its own, or its claim cannot be taken (' + $_.Exception.Message + ').') }",
-  "      if ($null -ne $stream) {",
-  "        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }",
-  "        try { [IO.File]::Delete($from) } catch { Write-Host ('claude-launch: the claim on ' + $asked + ' could not be given back (' + $_.Exception.Message + ').') }",
-  "        $global:ClaudeLaunchRedirect = $copy",
-  "      }",
+  "      try { $stream = [IO.File]::Open($to, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read) } catch { return ('conversation ' + $copy + ', the newer account copy of ' + $asked + ', is claimed by another launch, or its claim cannot be taken (' + $_.Exception.Message + ').') }",
+  "      try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }",
+  "      try { [IO.File]::Delete($from) } catch { Write-Host ('claude-launch: the claim on ' + $asked + ' could not be given back (' + $_.Exception.Message + ').') }",
+  "      $global:ClaudeLaunchRedirect = $copy",
   "    }",
   "    $fromColor = Join-Path $state ('colors\\' + $asked + '.json')",
   "    if (Test-Path -LiteralPath $fromColor -PathType Leaf) {",
@@ -1400,7 +1399,8 @@ export const LAUNCH_SCRIPT_TEXT = [
   "  if ($null -ne $why) { Stop-Launch ('conversation ' + $lookId + ' is not run here, so that two copies never write it: ' + $why + '.') }",
   "}",
   "# A resume sent to a copy takes the asked conversation's claim lock and color with it, now that the last look holds (Move-Redirect).",
-  "if ($Resume -and $asked -cne $Resume) { Move-Redirect $asked $Resume }",
+  "# A copy another launch has claimed stops the launch here, before any rename or move.",
+  "if ($Resume -and $asked -cne $Resume) { $moveWhy = Move-Redirect $asked $Resume; if ($null -ne $moveWhy) { Stop-Launch $moveWhy } }",
   "# The transcripts the resumed copy supersedes, renamed <id>-old (Rename-Superseded: only while nothing holds each, never over a file).",
   "foreach ($old in $superseded) {",
   "  $moved = Rename-Superseded $old (Get-Location).ProviderPath $config $lookIn $Resume",
@@ -1481,7 +1481,7 @@ export const LAUNCH_SCRIPT_TEXT = [
  * inside its own pinned text, and checks the copy's bytes against it before it defines the function from
  * those bytes. scripts/embed-launch.mjs writes both.
  */
-export const WRAPPER_SCRIPT_SHA256 = '589b0afa4afeeba258cfa4a4e92331c856f9427fd48e1b08b622871184fffe81'
+export const WRAPPER_SCRIPT_SHA256 = 'e761e5aaf2b1d49dde97e57a4d2fc28e3a0cfc33557cefe36efc695e88cd06ef'
 
 /**
  * Where a launch puts the claude wrapper's copy, and claude-launch.ps1 -Wrapper loads it from: beside the
@@ -1823,6 +1823,33 @@ export const WRAPPER_SCRIPT_TEXT = [
   "    } catch { return @{ done = $done; why = 'it could not be renamed (' + $_.Exception.Message + ')' } }",
   "  }",
   "",
+  "  # A resume sent to another conversation (Resolve-AccountCopy) takes the asked conversation's claim lock and color with it:",
+  "  # the lock's bytes written to the copy's lock (CreateNew: never over one) and the asked one's deleted; colors\\<asked>.json",
+  "  # moved to colors\\<copy>.json. $global:ClaudeLaunchRedirect names the copy for the window that ran this script, which gives",
+  "  # that claim back. A copy whose claim lock another launch holds stops the move before anything is moved, the color",
+  "  # included: the function answers why (a sentence ending in a period), and the caller stops the launch. Anything else",
+  "  # it can't move is said, and the launch goes on; it answers nothing then.",
+  "  function Move-Redirect($asked, $copy) {",
+  "    try {",
+  "      if (-not $env:LOCALAPPDATA) { return }",
+  "      $state = Join-Path $env:LOCALAPPDATA 'claude-self-tools'",
+  "      $from = Join-Path $state ('claims\\' + $asked + '.lock')",
+  "      $to = Join-Path $state ('claims\\' + $copy + '.lock')",
+  "      if (Test-Path -LiteralPath $from -PathType Leaf) {",
+  "        $bytes = [IO.File]::ReadAllBytes($from)",
+  "        try { $stream = [IO.File]::Open($to, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read) } catch { return ('conversation ' + $copy + ', the newer account copy of ' + $asked + ', is claimed by another launch, or its claim cannot be taken (' + $_.Exception.Message + ').') }",
+  "        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }",
+  "        try { [IO.File]::Delete($from) } catch { Write-Host ('claude-launch: the claim on ' + $asked + ' could not be given back (' + $_.Exception.Message + ').') }",
+  "        $global:ClaudeLaunchRedirect = $copy",
+  "      }",
+  "      $fromColor = Join-Path $state ('colors\\' + $asked + '.json')",
+  "      if (Test-Path -LiteralPath $fromColor -PathType Leaf) {",
+  "        $toColor = Join-Path $state ('colors\\' + $copy + '.json')",
+  "        if ([IO.File]::Exists($toColor)) { [IO.File]::Replace($fromColor, $toColor, [NullString]::Value) } else { [IO.File]::Move($fromColor, $toColor) }",
+  "      }",
+  "    } catch { Write-Host ('claude-launch: the claim and the color of ' + $asked + ' did not move to ' + $copy + ' (' + $_.Exception.Message + ').') }",
+  "  }",
+  "",
   "  # This run: a fresh token, and the pane file naming this PowerShell by its process id and start time.",
   "  # If it can't be written, claude runs all the same, without a token: a restart opens a new window.",
   "  $token = [guid]::NewGuid().ToString()",
@@ -1902,6 +1929,12 @@ export const WRAPPER_SCRIPT_TEXT = [
   "        if ($null -ne $t.configDirs) { foreach ($dir in @($t.configDirs)) { if (@($lookIn | Where-Object { $_.TrimEnd('\\') -eq $dir.TrimEnd('\\') }).Count -eq 0) { $lookIn += $dir } } }",
   "        $why = Get-Live $resumeId $lookIn",
   "        if ($null -eq $why -and $null -ne $t.left -and $resumeId -ceq $t.resume) { $why = Test-Left $t.resume $lookIn $t.left.size $t.left.mtime $t.left.exitAt }",
+  "      }",
+  "      # A resume sent to a copy takes the asked conversation's claim lock and color with it, now that the last look holds",
+  "      # (Move-Redirect). A copy another launch claimed stops this ticket's launch: nothing is started, and nothing is renamed.",
+  "      if ($null -eq $why -and $resumeId -cne $t.resume) {",
+  "        $moveWhy = Move-Redirect $t.resume $resumeId",
+  "        if ($null -ne $moveWhy) { Write-Host (\"claude: $moveWhy Nothing was started.\"); break }",
   "      }",
   "      if ($null -ne $why) {",
   "        $hint = if ($t.resume -is [string] -and $t.resume -cmatch $uuid) { \" Once it is safe, resume it yourself: claude --resume $($t.resume)\" } else { '' }",
@@ -2232,6 +2265,44 @@ export const ACCOUNT_COPY_RENAME = [
   "      return @{ done = $true; why = $(if ($null -eq $dirWhy) { $null } else { 'its folder was not renamed (' + $dirWhy + ')' }) }",
   "    } finally { $lock.Dispose(); try { [IO.File]::Delete($lockPath) } catch { } }",
   "  } catch { return @{ done = $done; why = 'it could not be renamed (' + $_.Exception.Message + ')' } }",
+  "}",
+] as const
+
+/**
+ * A resume sent to another conversation (Resolve-AccountCopy) takes the asked conversation's claim lock and color with it:
+ * the lock's bytes written to the copy's lock (CreateNew, never over one) and the asked one's deleted; colors\<asked>.json
+ * moved to colors\<copy>.json. `$global:ClaudeLaunchRedirect` names the copy for the window that ran the script, which gives
+ * that claim back. A copy whose claim lock another launch holds stops the move before anything is moved, the color
+ * included: the function answers why (a sentence ending in a period), and the caller stops the launch. Anything else it
+ * can't move is said, and the launch goes on; it answers nothing then. PowerShell, a function: Move-Redirect $asked $copy.
+ * Carried line for line as ACCOUNT_COPY_RESOLVE is, in claude-launch.ps1 and the claude wrapper (indented there).
+ */
+export const MOVE_REDIRECT = [
+  "# A resume sent to another conversation (Resolve-AccountCopy) takes the asked conversation's claim lock and color with it:",
+  "# the lock's bytes written to the copy's lock (CreateNew: never over one) and the asked one's deleted; colors\\<asked>.json",
+  "# moved to colors\\<copy>.json. $global:ClaudeLaunchRedirect names the copy for the window that ran this script, which gives",
+  "# that claim back. A copy whose claim lock another launch holds stops the move before anything is moved, the color",
+  "# included: the function answers why (a sentence ending in a period), and the caller stops the launch. Anything else",
+  "# it can't move is said, and the launch goes on; it answers nothing then.",
+  "function Move-Redirect($asked, $copy) {",
+  "  try {",
+  "    if (-not $env:LOCALAPPDATA) { return }",
+  "    $state = Join-Path $env:LOCALAPPDATA 'claude-self-tools'",
+  "    $from = Join-Path $state ('claims\\' + $asked + '.lock')",
+  "    $to = Join-Path $state ('claims\\' + $copy + '.lock')",
+  "    if (Test-Path -LiteralPath $from -PathType Leaf) {",
+  "      $bytes = [IO.File]::ReadAllBytes($from)",
+  "      try { $stream = [IO.File]::Open($to, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read) } catch { return ('conversation ' + $copy + ', the newer account copy of ' + $asked + ', is claimed by another launch, or its claim cannot be taken (' + $_.Exception.Message + ').') }",
+  "      try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }",
+  "      try { [IO.File]::Delete($from) } catch { Write-Host ('claude-launch: the claim on ' + $asked + ' could not be given back (' + $_.Exception.Message + ').') }",
+  "      $global:ClaudeLaunchRedirect = $copy",
+  "    }",
+  "    $fromColor = Join-Path $state ('colors\\' + $asked + '.json')",
+  "    if (Test-Path -LiteralPath $fromColor -PathType Leaf) {",
+  "      $toColor = Join-Path $state ('colors\\' + $copy + '.json')",
+  "      if ([IO.File]::Exists($toColor)) { [IO.File]::Replace($fromColor, $toColor, [NullString]::Value) } else { [IO.File]::Move($fromColor, $toColor) }",
+  "    }",
+  "  } catch { Write-Host ('claude-launch: the claim and the color of ' + $asked + ' did not move to ' + $copy + ' (' + $_.Exception.Message + ').') }",
   "}",
 ] as const
 

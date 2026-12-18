@@ -117,7 +117,7 @@ function runnerProblems(text) {
   need(has("if (Test-Shape $folder) { \" -Dir '\" + $folder + \"'\" }"), 'the line names its folder')
   // The launcher refusing or throwing: a tab's claim back on either, a record's on a throw alone, before anything is said (D2).
   const judgedRun = text.indexOf('$gaveBack = $null -ne $heldId -and ($null -ne $threw -or ($held -cmatch $LaunchClaim -and $code -ne 0))')
-  const gaveBack = text.indexOf('if ($gaveBack) { Give-Back $heldId $held }')
+  const gaveBack = text.indexOf('if ($gaveBack) { Give-Back $givenId $held }')
   const errorSaid = text.indexOf("if ($null -ne $threw) { Write-Host ('claude-launch.ps1 stopped on an error")
   const lineSaid = text.indexOf('if ($gaveBack) { Say-ByHand $heldId $(if ($run.ContainsKey(\'Start\')) { $run.Name } else { $null }) $run.Dir }')
   need(judgedRun > text.indexOf('$code = $LASTEXITCODE') && text.indexOf('$code = $LASTEXITCODE') > text.indexOf('try { & $launcherPath @run }') && has('catch { $threw = $_.Exception.Message }'), "a launcher that refused or threw: a tab's claim back on either, a record's on a throw alone")
@@ -211,6 +211,14 @@ test('its last look is RECHECK and LEFT_RECHECK, line for line, and its folder r
 
 test('its record is written by a launch with CreateNew, held open while it is written: the runner reads it at the next look', () => {
   assert.ok(script.includes('} catch { return $null }\n  # You win'))
+})
+
+// L-2: a launch that moved the claim to the copy it resumed (claude-launch.ps1 sets $global:ClaudeLaunchRedirect) has that copy's claim
+// given back on a non-zero exit, not the asked id's, which the move already gave away. This run's redirect is cleared before it runs.
+test("L-2: the give-back names the copy a redirect resumed, when it is a uuid, else the asked id; this run's redirect is cleared first", () => {
+  assert.ok(script.includes('  $global:ClaudeLaunchRedirect = $null\n  $threw = $null; $ranFrom = Get-Date\n  try { & $launcherPath @run }'))
+  assert.ok(script.includes('  $givenId = if ($global:ClaudeLaunchRedirect -is [string] -and $global:ClaudeLaunchRedirect -cmatch $SessionId) { $global:ClaudeLaunchRedirect } else { $heldId }\n  if ($gaveBack) { Give-Back $givenId $held }\n'))
+  assert.ok(launcher.includes('$global:ClaudeLaunchRedirect = $copy'), 'the launcher sets the redirect the runner reads')
 })
 
 for (const [name, from, to, expect] of [
