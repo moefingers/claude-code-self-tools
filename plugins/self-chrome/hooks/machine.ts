@@ -2050,9 +2050,10 @@ export const PSMODULEPATH_RESET =
  * a session restarted or switched out of one would hand the old process's IDE link to the new one.
  * And NO_COLOR, which Claude Code sets to 1 in its tool shells: a session started from one would draw
  * no colour. Set by Claude Code 2.1.352 in its tools' processes too: CLAUDE_CODE_CHILD_NOTES_DIR and
- * CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS. And ACCOUNT_SKIP_VAR, which a launch sets for one claude alone
- * when Claude Code's account prompt would stop its resume (ACCOUNT_CHECK): cleared first everywhere, so a
- * session's own later launches never inherit it.
+ * CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS. And ACCOUNT_SKIP_VAR, which a launch sets only when ACCOUNT_CHECK
+ * passes for that launch: every launch path strips it first, and claude-launch.ps1 removes it after claude
+ * returns (a cmd window's copy lives in that window's own cmd process), so a session's own later launches
+ * never inherit it.
  * claude-launch.ps1 clears these (LAUNCH_ENV_CLEAR), and no other; the claude wrapper and the
  * layout script keep the same list (it is the person's own `claude`, and its tabs start idle). Never one a person sets otherwise; never
  * CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP (LAUNCH_ENV_SET keeps it on: the owner's choice); never
@@ -2086,7 +2087,7 @@ export const SESSION_MARKERS = [
  * The variable that turns Claude Code's account prompt off ("This session belongs to another account"), named in its
  * changelog (2.1.339, 2.1.341) and not in its env-vars page. Measured on 2.1.352 (launch-refine, 2026-12-18): it skips
  * the prompt for an interactive `claude --resume`, where `--allow-account-switch` is ignored (it answers `claude -p`
- * alone). Set for one claude alone, only when ACCOUNT_CHECK says the prompt would show; a session marker, so cleared first.
+ * alone). Set only when ACCOUNT_CHECK passes for a launch; a session marker, stripped first by every launch path.
  */
 export const ACCOUNT_SKIP_VAR = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'
 
@@ -6693,6 +6694,9 @@ export function launchScriptText(input: LaunchInput): string {
   const system32 = input.powershell.slice(0, -'\\WindowsPowerShell\\v1.0\\powershell.exe'.length)
   /** A launch whose window cmd may host, as the order says: its folder and state folder hold no `%` (nor `"`, which no folder holds); else why not. */
   const cmdValueFault = [v.folder, v.state].find(value => CMD_UNSAFE.test(value))
+  /** The folder and the first config folder a cmd window's account checks read: the same for the copy check (cmdChoice) and the prompt check (cmdWrite). */
+  const cmdFolder = v.folder.length > 3 ? v.folder.replace(/\\+$/, '') : v.folder
+  const cmdConfig = v.configDirs[0] as string
   /**
    * A cmd window's batch file (cmdWindowParts), for a launch whose window cmd may host: none for a first prompt's
    * launch (cmd would read % ^ & ! in the prompt: cmdChoice leaves cmd out for it, so its window never runs under cmd).
@@ -6722,7 +6726,17 @@ export function launchScriptText(input: LaunchInput): string {
           "  elseif ([IO.Path]::GetExtension([string]$exe) -ine '.exe') { $cmdFault = 'the claude found here is ' + $exe + ', and a cmd window runs a claude.exe alone' }",
           "  elseif ($exe.IndexOf('%') -ge 0 -or $exe.IndexOf([char]34) -ge 0) { $cmdFault = 'the path of the claude found here, ' + $exe + ', holds a % or a double quote, which a batch file cannot carry' }",
           '}',
-          v.waitFor === undefined ? "if ($cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }" : "if ($null -eq $windowHost -and $cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }",
+          // A resume goes to the conversation's newest account copy (ACCOUNT_COPY_RESOLVE, as claude-launch.ps1 takes it). A cmd
+          // window has no resolver, so a copy that moves the id keeps cmd out: the window goes to the next PowerShell, or is refused.
+          ...(input.kind === 'resume'
+            ? [
+                ...ACCOUNT_COPY_RESOLVE,
+                'if ($cmdBefore -and $null -eq $cmdFault) {',
+                `  try { $cmdCopy = Resolve-AccountCopy $id ${literal(cmdFolder)} ${literal(cmdConfig)}; if ($cmdCopy.id -cne $id) { $cmdFault = ${literal('a newer account copy of this conversation is what a resume opens, and a cmd window has no resolver for it')} } } catch { $cmdFault = 'the account copy check could not run (' + $_.Exception.Message + ')' }`,
+                '}',
+              ]
+            : []),
+          v.waitFor === undefined ? "if ($cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }" :"if ($null -eq $windowHost -and $cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }",
           "if ($windowHost -ceq 'cmd') { $hostWhy = 'the launch order (' + ($shellOrder -join ', ') + '; ' + $shellOrderFrom + ') ' + $(if ($null -ne $windowShell) { 'puts cmd before ' + $windowShell } else { 'has no PowerShell usable here' + $(if ($shellPassed.Count -gt 0) { ' (' + ($shellPassed -join '; ') + ')' } else { '' }) }) + '. Under cmd the session has no claude wrapper (a later restart or switch of it opens a new window), no place of its own and no first prompt, and its window stays at a cmd prompt once claude ends' }",
         ])
   /** What cmd says when nothing hosts a place: not in the order, or why it can't host it there. */
@@ -6765,7 +6779,7 @@ export function launchScriptText(input: LaunchInput): string {
           `$cmdPath = ${literal(windowCmdPath(v.state, input.claim.slice('launch:'.length)))}`,
           '$cmdAccount = $false',
           ...(input.kind === 'resume'
-            ? [...ACCOUNT_CHECK, `try { $cmdAccount = Test-AccountPrompt $id ${literal(v.folder.length > 3 ? v.folder.replace(/\\+$/, '') : v.folder)} ${literal(v.configDirs[0] as string)} } catch { $cmdAccount = $false }`]
+            ? [...ACCOUNT_CHECK, `try { $cmdAccount = Test-AccountPrompt $id ${literal(cmdFolder)} ${literal(cmdConfig)} } catch { $cmdAccount = $false }`]
             : []),
           `$cmdText = ${literal(cmdParts.head)} + $(if ($cmdAccount) { ${literal(cmdParts.account)} } else { '' }) + ${literal(cmdParts.middle)} + [char]34 + $exe + [char]34 + ${literal(cmdParts.tail)}`,
           ...WRITE_CMD_FILE,

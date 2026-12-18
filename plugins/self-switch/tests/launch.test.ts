@@ -585,6 +585,31 @@ describe('launch(): one powershellCall, the script on standard input', () => {
     expect(launchScriptText(input({ promptFile: 'C:\\x\\p.md' }))).not.toContain('$cmdText')
   })
 
+  test('M-2: a cmd window resuming a conversation checks its account copy as claude-launch.ps1 does (cmdChoice carries ACCOUNT_COPY_RESOLVE): a newer copy names the reason and keeps cmd out; no copy leaves cmd as it was; a start is unchanged', () => {
+    const REASON = 'a newer account copy of this conversation is what a resume opens, and a cmd window has no resolver for it'
+    const resume = launchScriptText(input({ where: { window: true } }))
+    const start = launchScriptText(START)
+    // The resolver runs after claude.exe's path is found and checked, before cmd may host the window, and before the refusal `policy`.
+    const found = resume.indexOf("'the path of the claude found here, '")
+    const call = resume.indexOf('$cmdCopy = Resolve-AccountCopy $id ')
+    const hosted = resume.indexOf("$windowHost = 'cmd'; $pwshOk = $false }")
+    const refused = resume.indexOf('can host a new window here: ')
+    expect([resume.includes('function Resolve-AccountCopy($id, $folder, $config) {'), found > 0, call > found, hosted > call, refused > hosted]).toEqual([true, true, true, true, true])
+    // (a) A copy that moves the id: cmd's fault, said as the reason; the window goes to the next PowerShell (cmd's line needs no fault).
+    expect(resume).toContain(`if ($cmdCopy.id -cne $id) { $cmdFault = '${REASON}' }`)
+    expect(resume).toContain("} catch { $cmdFault = 'the account copy check could not run (' + $_.Exception.Message + ')' }")
+    // (b) No copy: the same resolver, its fault unset, so the cmd line that follows is the one a resume had before.
+    expect(resume).toContain("if ($null -eq $windowHost -and $cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }")
+    const lines = resume.split('\r\n')
+    expect(lines.some((line, i) => line === 'if ($cmdBefore -and $null -eq $cmdFault) {' && (lines[i + 1] ?? '').startsWith('  try { $cmdCopy = Resolve-AccountCopy $id '))).toBe(true)
+    // The copy check reads the folder and the first config folder the cmd window's prompt check reads.
+    const copyArgs = /Resolve-AccountCopy \$id ('[^']*' '[^']*')/.exec(resume)?.[1]
+    const promptArgs = /Test-AccountPrompt \$id ('[^']*' '[^']*')/.exec(resume)?.[1]
+    expect(copyArgs).toBe(promptArgs)
+    // (c) A start: no resolver, and cmd's line as it was.
+    expect([start.includes('Resolve-AccountCopy'), start.includes("$windowHost = 'cmd'; $pwshOk = $false }")]).toEqual([false, true])
+  })
+
   test("#145: a tab's PowerShell by the one interpreter rule, its line built from it: Windows PowerShell or PowerShell 7 at its standard path, and no other", () => {
     const PWSH = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'
     const tab = { stateDir: STATE, window: 'claude-1', title: 'tab one', folder: ELSEWHERE, run: { resume: T, claim: `launch:${T}` } } as const
