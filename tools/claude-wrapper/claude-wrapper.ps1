@@ -327,12 +327,41 @@ function claude {
     } catch { return @{ done = $done; why = 'it could not be renamed (' + $_.Exception.Message + ')' } }
   }
 
+  # A stale claim lock (its creator isn't running, and it is older than 15 minutes; one that can't be read, by its file's age)
+  # is taken over as TAKE_CLAIM takes one: opened once for writing, read and judged through that handle, and emptied and
+  # written by the caller. $null when it is live or can't be opened.
+  function Open-Stale-Claim($path) {
+    $stream = $null
+    try { $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read) } catch { return $null }
+    $over = $false
+    try {
+      function Test-Creator($pidValue, $createdValue) {
+        $creator = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $([long]$pidValue)" -ErrorAction SilentlyContinue
+        return ($null -ne $creator -and $null -ne $creator.CreationDate -and [math]::Abs([long]$creator.CreationDate.ToFileTimeUtc() - [long]"$createdValue") -le 10000)
+      }
+      $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $true, 4096, $true)
+      $oldText = $reader.ReadToEnd()
+      $reader.Dispose()
+      $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+      $old = $null
+      try { $old = $oldText | ConvertFrom-Json } catch { $old = $null }
+      if ($null -ne $old -and $old.pid -is [ValueType] -and "$($old.created)" -match '^\d{1,20}\z' -and $old.at -is [ValueType]) {
+        $over = (-not (Test-Creator $old.pid $old.created)) -and (($nowMs - [double]$old.at) -gt 900000)
+      } else {
+        $over = ($nowMs - ([DateTimeOffset]([IO.File]::GetLastWriteTimeUtc($path))).ToUnixTimeMilliseconds()) -gt 900000
+      }
+      # A process the lock was re-owned to (relockScript): the lock stands while it runs, whoever made it.
+      if ($over -and $null -ne $old -and $null -ne $old.holder -and $old.holder.pid -is [ValueType] -and "$($old.holder.created)" -match '^\d{1,20}\z' -and (Test-Creator $old.holder.pid $old.holder.created)) { $over = $false }
+    } catch { $over = $false } finally { if (-not $over) { $stream.Dispose() } }
+    if ($over) { return $stream }
+    return $null
+  }
   # A resume sent to another conversation (Resolve-AccountCopy) takes the asked conversation's claim lock and color with it:
-  # the lock's bytes written to the copy's lock (CreateNew: never over one) and the asked one's deleted; colors\<asked>.json
-  # moved to colors\<copy>.json. $global:ClaudeLaunchRedirect names the copy for the window that ran this script, which gives
-  # that claim back. A copy whose claim lock another launch holds stops the move before anything is moved, the color
-  # included: the function answers why (a sentence ending in a period), and the caller stops the launch. Anything else
-  # it can't move is said, and the launch goes on; it answers nothing then.
+  # the lock's bytes written to the copy's lock (CreateNew: never over one, a stale one taken over: Open-Stale-Claim) and the
+  # asked one's deleted; colors\<asked>.json moved to colors\<copy>.json. $global:ClaudeLaunchRedirect names the copy for the
+  # window that ran this script, which gives that claim back. A copy whose claim lock a live launch holds stops the move before
+  # anything is moved, the color included: the function answers why (a sentence ending in a period), and the caller stops the
+  # launch. Anything else it can't move is said, and the launch goes on; it answers nothing then.
   function Move-Redirect($asked, $copy) {
     try {
       if (-not $env:LOCALAPPDATA) { return }
@@ -341,8 +370,13 @@ function claude {
       $to = Join-Path $state ('claims\' + $copy + '.lock')
       if (Test-Path -LiteralPath $from -PathType Leaf) {
         $bytes = [IO.File]::ReadAllBytes($from)
-        try { $stream = [IO.File]::Open($to, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read) } catch { return ('conversation ' + $copy + ', the newer account copy of ' + $asked + ', is claimed by another launch, or its claim cannot be taken (' + $_.Exception.Message + ').') }
-        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+        $stream = $null
+        try { $stream = [IO.File]::Open($to, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read) } catch {
+          $openError = $_.Exception.Message
+          $stream = Open-Stale-Claim $to
+          if ($null -eq $stream) { return ('conversation ' + $copy + ', the newer account copy of ' + $asked + ', is claimed by another launch, or its claim cannot be taken (' + $openError + ').') }
+        }
+        try { $stream.SetLength(0); $stream.Write($bytes, 0, $bytes.Length); $stream.Flush() } finally { $stream.Dispose() }
         try { [IO.File]::Delete($from) } catch { Write-Host ('claude-launch: the claim on ' + $asked + ' could not be given back (' + $_.Exception.Message + ').') }
         $global:ClaudeLaunchRedirect = $copy
       }
@@ -377,6 +411,8 @@ function claude {
   }
 
   $resumes = @()
+  # Set when this ticket's Move-Redirect ran: the global's value before it, given back once the ticket is done.
+  $redirectSaved = $false; $redirectBefore = $null
   # The resumes in a row whose session each ended within $shortSecs of its start.
   $shortRuns = 0
   $code = 0
@@ -401,7 +437,7 @@ function claude {
         $seen = @{}; $seen[$t.resume] = $true
         for ($hop = 0; $hop -lt 8 -and -not (Test-Path -LiteralPath (Join-Path $renamedProject ($t.resume + '.jsonl')) -PathType Leaf); $hop++) {
           $next = $null
-          try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($t.resume + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r.from -ceq ($t.resume + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\z')) { $next = $r.resumed } } } } catch { $next = $null }
+          try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($t.resume + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r -is [Management.Automation.PSCustomObject] -and $line.TrimStart().StartsWith('{') -and $r.from -ceq ($t.resume + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\z')) { $next = $r.resumed } } } } catch { $next = $null }
           if ($null -eq $next -or $seen.ContainsKey($next)) { break }
           $seen[$next] = $true
           $t.resume = $next
@@ -451,11 +487,16 @@ function claude {
       }
       # A resume sent to a copy takes the asked conversation's claim lock and color with it, now that the last look holds
       # (Move-Redirect). A copy another launch claimed stops this ticket's launch: nothing is started, and nothing is renamed.
+      # The global is saved here and given back after this ticket's claude (or on a refusal): a window's own give-back never
+      # points at a ticket's copy, and the value does not carry to the next ticket.
       if ($null -eq $why -and $resumeId -cne $t.resume) {
+        $redirectBefore = $global:ClaudeLaunchRedirect
+        $redirectSaved = $true
         $moveWhy = Move-Redirect $t.resume $resumeId
-        if ($null -ne $moveWhy) { Write-Host ("claude: $moveWhy Nothing was started."); break }
+        if ($null -ne $moveWhy) { $why = $moveWhy.TrimEnd('.') }
       }
       if ($null -ne $why) {
+        if ($redirectSaved) { $global:ClaudeLaunchRedirect = $redirectBefore; $redirectSaved = $false }
         $hint = if ($t.resume -is [string] -and $t.resume -cmatch $uuid) { " Once it is safe, resume it yourself: claude --resume $($t.resume)" } else { '' }
         Write-Host "claude: the ticket to resume a session in this tab was not used: $why.$hint"
         # For the script that called this function (claude-launch.ps1 in a window): the ticket not used, and why.
@@ -492,10 +533,12 @@ function claude {
       & $exe --resume $resumeId @named @remote
       $code = $LASTEXITCODE
       Remove-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -ErrorAction SilentlyContinue
+      if ($redirectSaved) { $global:ClaudeLaunchRedirect = $redirectBefore; $redirectSaved = $false }
       if (([Diagnostics.Stopwatch]::GetTimestamp() - $runStart) / $ticks -lt $shortSecs) { $shortRuns++ } else { $shortRuns = 0 }
     }
   } finally {
     Pop-Location
+    if ($redirectSaved) { $global:ClaudeLaunchRedirect = $redirectBefore }
     foreach ($name in $names) {
       if ($null -eq $saved[$name]) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue } else { Set-Item -LiteralPath "Env:$name" -Value $saved[$name] }
     }

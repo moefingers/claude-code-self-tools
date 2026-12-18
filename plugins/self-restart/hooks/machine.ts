@@ -697,14 +697,14 @@ export const WT_MIN = { names: '1.8', pos: '1.17', stamps: '1.19' } as const
  * starts claude. A window runs it only from launchScriptPath, with this hash, checked by .NET just
  * before it runs. scripts/embed-launch.mjs writes it.
  */
-export const LAUNCH_SCRIPT_SHA256 = '2f2825697250b8ef070c4b26497e12c9335f984c89f67420b3547bb8e2919323'
+export const LAUNCH_SCRIPT_SHA256 = '3c83101ebddc1a753ad48c021b15c7b871b84751257c4abca915c83f1d5a723d'
 
 /**
  * claude-launch.ps1's version, its `# claude-launch version <n>` line: one more with every change to the
  * script. The copy kept for use by hand (launchHandPath) is replaced only by a higher one, so plugins of
  * two versions never trade it back and forth. scripts/embed-launch.mjs writes it from the script.
  */
-export const LAUNCH_SCRIPT_VERSION = 14
+export const LAUNCH_SCRIPT_VERSION = 15
 
 /**
  * Where a launch puts claude-launch.ps1 and a window runs it from: beside the slot runner, named by the
@@ -730,7 +730,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# claude-launch.ps1: starts Claude Code as a top-level session. The one script in",
   "# claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the",
   "# coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.",
-  "# claude-launch version 14",
+  "# claude-launch version 15",
   "#",
   "# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody",
   "# copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\\claude-self-tools,",
@@ -892,7 +892,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "$Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'",
   "$AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'",
   "# The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.",
-  "$WrapperSha256 = 'b7756e3c9e591f81ab3db9b4463d1e470867e0aa7e99340c7350e56ded23ca26'",
+  "$WrapperSha256 = 'c70a49de86d18c6bf7cc5d08f163aeef452a71f31c9c671328aa06bd1ba0c446'",
   "",
   "function Stop-Launch($why) {",
   "  Write-Host ('claude-launch: ' + $why + ' Nothing was started.')",
@@ -1047,7 +1047,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "    $seen = @{}; $seen[$id] = $true",
   "    for ($hop = 0; $hop -lt 8 -and $null -ne $state -and -not $files.ContainsKey($id); $hop++) {",
   "      $next = $null",
-  "      try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
+  "      try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r -is [Management.Automation.PSCustomObject] -and $line.TrimStart().StartsWith('{') -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
   "      if ($null -eq $next -or $seen.ContainsKey($next)) { break }",
   "      $seen[$next] = $true",
   "      $id = $next",
@@ -1139,12 +1139,41 @@ export const LAUNCH_SCRIPT_TEXT = [
   "  } catch { return @{ done = $done; why = 'it could not be renamed (' + $_.Exception.Message + ')' } }",
   "}",
   "",
+  "# A stale claim lock (its creator isn't running, and it is older than 15 minutes; one that can't be read, by its file's age)",
+  "# is taken over as TAKE_CLAIM takes one: opened once for writing, read and judged through that handle, and emptied and",
+  "# written by the caller. $null when it is live or can't be opened.",
+  "function Open-Stale-Claim($path) {",
+  "  $stream = $null",
+  "  try { $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read) } catch { return $null }",
+  "  $over = $false",
+  "  try {",
+  "    function Test-Creator($pidValue, $createdValue) {",
+  "      $creator = Get-CimInstance -ClassName Win32_Process -Filter \"ProcessId = $([long]$pidValue)\" -ErrorAction SilentlyContinue",
+  "      return ($null -ne $creator -and $null -ne $creator.CreationDate -and [math]::Abs([long]$creator.CreationDate.ToFileTimeUtc() - [long]\"$createdValue\") -le 10000)",
+  "    }",
+  "    $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $true, 4096, $true)",
+  "    $oldText = $reader.ReadToEnd()",
+  "    $reader.Dispose()",
+  "    $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()",
+  "    $old = $null",
+  "    try { $old = $oldText | ConvertFrom-Json } catch { $old = $null }",
+  "    if ($null -ne $old -and $old.pid -is [ValueType] -and \"$($old.created)\" -match '^\\d{1,20}\\z' -and $old.at -is [ValueType]) {",
+  "      $over = (-not (Test-Creator $old.pid $old.created)) -and (($nowMs - [double]$old.at) -gt 900000)",
+  "    } else {",
+  "      $over = ($nowMs - ([DateTimeOffset]([IO.File]::GetLastWriteTimeUtc($path))).ToUnixTimeMilliseconds()) -gt 900000",
+  "    }",
+  "    # A process the lock was re-owned to (relockScript): the lock stands while it runs, whoever made it.",
+  "    if ($over -and $null -ne $old -and $null -ne $old.holder -and $old.holder.pid -is [ValueType] -and \"$($old.holder.created)\" -match '^\\d{1,20}\\z' -and (Test-Creator $old.holder.pid $old.holder.created)) { $over = $false }",
+  "  } catch { $over = $false } finally { if (-not $over) { $stream.Dispose() } }",
+  "  if ($over) { return $stream }",
+  "  return $null",
+  "}",
   "# A resume sent to another conversation (Resolve-AccountCopy) takes the asked conversation's claim lock and color with it:",
-  "# the lock's bytes written to the copy's lock (CreateNew: never over one) and the asked one's deleted; colors\\<asked>.json",
-  "# moved to colors\\<copy>.json. $global:ClaudeLaunchRedirect names the copy for the window that ran this script, which gives",
-  "# that claim back. A copy whose claim lock another launch holds stops the move before anything is moved, the color",
-  "# included: the function answers why (a sentence ending in a period), and the caller stops the launch. Anything else",
-  "# it can't move is said, and the launch goes on; it answers nothing then.",
+  "# the lock's bytes written to the copy's lock (CreateNew: never over one, a stale one taken over: Open-Stale-Claim) and the",
+  "# asked one's deleted; colors\\<asked>.json moved to colors\\<copy>.json. $global:ClaudeLaunchRedirect names the copy for the",
+  "# window that ran this script, which gives that claim back. A copy whose claim lock a live launch holds stops the move before",
+  "# anything is moved, the color included: the function answers why (a sentence ending in a period), and the caller stops the",
+  "# launch. Anything else it can't move is said, and the launch goes on; it answers nothing then.",
   "function Move-Redirect($asked, $copy) {",
   "  try {",
   "    if (-not $env:LOCALAPPDATA) { return }",
@@ -1153,8 +1182,13 @@ export const LAUNCH_SCRIPT_TEXT = [
   "    $to = Join-Path $state ('claims\\' + $copy + '.lock')",
   "    if (Test-Path -LiteralPath $from -PathType Leaf) {",
   "      $bytes = [IO.File]::ReadAllBytes($from)",
-  "      try { $stream = [IO.File]::Open($to, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read) } catch { return ('conversation ' + $copy + ', the newer account copy of ' + $asked + ', is claimed by another launch, or its claim cannot be taken (' + $_.Exception.Message + ').') }",
-  "      try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }",
+  "      $stream = $null",
+  "      try { $stream = [IO.File]::Open($to, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read) } catch {",
+  "        $openError = $_.Exception.Message",
+  "        $stream = Open-Stale-Claim $to",
+  "        if ($null -eq $stream) { return ('conversation ' + $copy + ', the newer account copy of ' + $asked + ', is claimed by another launch, or its claim cannot be taken (' + $openError + ').') }",
+  "      }",
+  "      try { $stream.SetLength(0); $stream.Write($bytes, 0, $bytes.Length); $stream.Flush() } finally { $stream.Dispose() }",
   "      try { [IO.File]::Delete($from) } catch { Write-Host ('claude-launch: the claim on ' + $asked + ' could not be given back (' + $_.Exception.Message + ').') }",
   "      $global:ClaudeLaunchRedirect = $copy",
   "    }",
@@ -1483,7 +1517,7 @@ export const LAUNCH_SCRIPT_TEXT = [
  * inside its own pinned text, and checks the copy's bytes against it before it defines the function from
  * those bytes. scripts/embed-launch.mjs writes both.
  */
-export const WRAPPER_SCRIPT_SHA256 = 'b7756e3c9e591f81ab3db9b4463d1e470867e0aa7e99340c7350e56ded23ca26'
+export const WRAPPER_SCRIPT_SHA256 = 'c70a49de86d18c6bf7cc5d08f163aeef452a71f31c9c671328aa06bd1ba0c446'
 
 /**
  * Where a launch puts the claude wrapper's copy, and claude-launch.ps1 -Wrapper loads it from: beside the
@@ -1827,12 +1861,41 @@ export const WRAPPER_SCRIPT_TEXT = [
   "    } catch { return @{ done = $done; why = 'it could not be renamed (' + $_.Exception.Message + ')' } }",
   "  }",
   "",
+  "  # A stale claim lock (its creator isn't running, and it is older than 15 minutes; one that can't be read, by its file's age)",
+  "  # is taken over as TAKE_CLAIM takes one: opened once for writing, read and judged through that handle, and emptied and",
+  "  # written by the caller. $null when it is live or can't be opened.",
+  "  function Open-Stale-Claim($path) {",
+  "    $stream = $null",
+  "    try { $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read) } catch { return $null }",
+  "    $over = $false",
+  "    try {",
+  "      function Test-Creator($pidValue, $createdValue) {",
+  "        $creator = Get-CimInstance -ClassName Win32_Process -Filter \"ProcessId = $([long]$pidValue)\" -ErrorAction SilentlyContinue",
+  "        return ($null -ne $creator -and $null -ne $creator.CreationDate -and [math]::Abs([long]$creator.CreationDate.ToFileTimeUtc() - [long]\"$createdValue\") -le 10000)",
+  "      }",
+  "      $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $true, 4096, $true)",
+  "      $oldText = $reader.ReadToEnd()",
+  "      $reader.Dispose()",
+  "      $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()",
+  "      $old = $null",
+  "      try { $old = $oldText | ConvertFrom-Json } catch { $old = $null }",
+  "      if ($null -ne $old -and $old.pid -is [ValueType] -and \"$($old.created)\" -match '^\\d{1,20}\\z' -and $old.at -is [ValueType]) {",
+  "        $over = (-not (Test-Creator $old.pid $old.created)) -and (($nowMs - [double]$old.at) -gt 900000)",
+  "      } else {",
+  "        $over = ($nowMs - ([DateTimeOffset]([IO.File]::GetLastWriteTimeUtc($path))).ToUnixTimeMilliseconds()) -gt 900000",
+  "      }",
+  "      # A process the lock was re-owned to (relockScript): the lock stands while it runs, whoever made it.",
+  "      if ($over -and $null -ne $old -and $null -ne $old.holder -and $old.holder.pid -is [ValueType] -and \"$($old.holder.created)\" -match '^\\d{1,20}\\z' -and (Test-Creator $old.holder.pid $old.holder.created)) { $over = $false }",
+  "    } catch { $over = $false } finally { if (-not $over) { $stream.Dispose() } }",
+  "    if ($over) { return $stream }",
+  "    return $null",
+  "  }",
   "  # A resume sent to another conversation (Resolve-AccountCopy) takes the asked conversation's claim lock and color with it:",
-  "  # the lock's bytes written to the copy's lock (CreateNew: never over one) and the asked one's deleted; colors\\<asked>.json",
-  "  # moved to colors\\<copy>.json. $global:ClaudeLaunchRedirect names the copy for the window that ran this script, which gives",
-  "  # that claim back. A copy whose claim lock another launch holds stops the move before anything is moved, the color",
-  "  # included: the function answers why (a sentence ending in a period), and the caller stops the launch. Anything else",
-  "  # it can't move is said, and the launch goes on; it answers nothing then.",
+  "  # the lock's bytes written to the copy's lock (CreateNew: never over one, a stale one taken over: Open-Stale-Claim) and the",
+  "  # asked one's deleted; colors\\<asked>.json moved to colors\\<copy>.json. $global:ClaudeLaunchRedirect names the copy for the",
+  "  # window that ran this script, which gives that claim back. A copy whose claim lock a live launch holds stops the move before",
+  "  # anything is moved, the color included: the function answers why (a sentence ending in a period), and the caller stops the",
+  "  # launch. Anything else it can't move is said, and the launch goes on; it answers nothing then.",
   "  function Move-Redirect($asked, $copy) {",
   "    try {",
   "      if (-not $env:LOCALAPPDATA) { return }",
@@ -1841,8 +1904,13 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      $to = Join-Path $state ('claims\\' + $copy + '.lock')",
   "      if (Test-Path -LiteralPath $from -PathType Leaf) {",
   "        $bytes = [IO.File]::ReadAllBytes($from)",
-  "        try { $stream = [IO.File]::Open($to, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read) } catch { return ('conversation ' + $copy + ', the newer account copy of ' + $asked + ', is claimed by another launch, or its claim cannot be taken (' + $_.Exception.Message + ').') }",
-  "        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }",
+  "        $stream = $null",
+  "        try { $stream = [IO.File]::Open($to, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read) } catch {",
+  "          $openError = $_.Exception.Message",
+  "          $stream = Open-Stale-Claim $to",
+  "          if ($null -eq $stream) { return ('conversation ' + $copy + ', the newer account copy of ' + $asked + ', is claimed by another launch, or its claim cannot be taken (' + $openError + ').') }",
+  "        }",
+  "        try { $stream.SetLength(0); $stream.Write($bytes, 0, $bytes.Length); $stream.Flush() } finally { $stream.Dispose() }",
   "        try { [IO.File]::Delete($from) } catch { Write-Host ('claude-launch: the claim on ' + $asked + ' could not be given back (' + $_.Exception.Message + ').') }",
   "        $global:ClaudeLaunchRedirect = $copy",
   "      }",
@@ -1877,6 +1945,8 @@ export const WRAPPER_SCRIPT_TEXT = [
   "  }",
   "",
   "  $resumes = @()",
+  "  # Set when this ticket's Move-Redirect ran: the global's value before it, given back once the ticket is done.",
+  "  $redirectSaved = $false; $redirectBefore = $null",
   "  # The resumes in a row whose session each ended within $shortSecs of its start.",
   "  $shortRuns = 0",
   "  $code = 0",
@@ -1901,7 +1971,7 @@ export const WRAPPER_SCRIPT_TEXT = [
   "        $seen = @{}; $seen[$t.resume] = $true",
   "        for ($hop = 0; $hop -lt 8 -and -not (Test-Path -LiteralPath (Join-Path $renamedProject ($t.resume + '.jsonl')) -PathType Leaf); $hop++) {",
   "          $next = $null",
-  "          try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($t.resume + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r.from -ceq ($t.resume + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
+  "          try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($t.resume + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r -is [Management.Automation.PSCustomObject] -and $line.TrimStart().StartsWith('{') -and $r.from -ceq ($t.resume + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
   "          if ($null -eq $next -or $seen.ContainsKey($next)) { break }",
   "          $seen[$next] = $true",
   "          $t.resume = $next",
@@ -1951,11 +2021,16 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      }",
   "      # A resume sent to a copy takes the asked conversation's claim lock and color with it, now that the last look holds",
   "      # (Move-Redirect). A copy another launch claimed stops this ticket's launch: nothing is started, and nothing is renamed.",
+  "      # The global is saved here and given back after this ticket's claude (or on a refusal): a window's own give-back never",
+  "      # points at a ticket's copy, and the value does not carry to the next ticket.",
   "      if ($null -eq $why -and $resumeId -cne $t.resume) {",
+  "        $redirectBefore = $global:ClaudeLaunchRedirect",
+  "        $redirectSaved = $true",
   "        $moveWhy = Move-Redirect $t.resume $resumeId",
-  "        if ($null -ne $moveWhy) { Write-Host (\"claude: $moveWhy Nothing was started.\"); break }",
+  "        if ($null -ne $moveWhy) { $why = $moveWhy.TrimEnd('.') }",
   "      }",
   "      if ($null -ne $why) {",
+  "        if ($redirectSaved) { $global:ClaudeLaunchRedirect = $redirectBefore; $redirectSaved = $false }",
   "        $hint = if ($t.resume -is [string] -and $t.resume -cmatch $uuid) { \" Once it is safe, resume it yourself: claude --resume $($t.resume)\" } else { '' }",
   "        Write-Host \"claude: the ticket to resume a session in this tab was not used: $why.$hint\"",
   "        # For the script that called this function (claude-launch.ps1 in a window): the ticket not used, and why.",
@@ -1992,10 +2067,12 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      & $exe --resume $resumeId @named @remote",
   "      $code = $LASTEXITCODE",
   "      Remove-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -ErrorAction SilentlyContinue",
+  "      if ($redirectSaved) { $global:ClaudeLaunchRedirect = $redirectBefore; $redirectSaved = $false }",
   "      if (([Diagnostics.Stopwatch]::GetTimestamp() - $runStart) / $ticks -lt $shortSecs) { $shortRuns++ } else { $shortRuns = 0 }",
   "    }",
   "  } finally {",
   "    Pop-Location",
+  "    if ($redirectSaved) { $global:ClaudeLaunchRedirect = $redirectBefore }",
   "    foreach ($name in $names) {",
   "      if ($null -eq $saved[$name]) { Remove-Item -LiteralPath \"Env:$name\" -ErrorAction SilentlyContinue } else { Set-Item -LiteralPath \"Env:$name\" -Value $saved[$name] }",
   "    }",
@@ -2190,7 +2267,7 @@ export const ACCOUNT_COPY_RESOLVE = [
   "    $seen = @{}; $seen[$id] = $true",
   "    for ($hop = 0; $hop -lt 8 -and $null -ne $state -and -not $files.ContainsKey($id); $hop++) {",
   "      $next = $null",
-  "      try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
+  "      try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r -is [Management.Automation.PSCustomObject] -and $line.TrimStart().StartsWith('{') -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
   "      if ($null -eq $next -or $seen.ContainsKey($next)) { break }",
   "      $seen[$next] = $true",
   "      $id = $next",
@@ -2322,20 +2399,50 @@ export const ACCOUNT_COPY_RENAME = [
 
 /**
  * A resume sent to another conversation (Resolve-AccountCopy) takes the asked conversation's claim lock and color with it:
- * the lock's bytes written to the copy's lock (CreateNew, never over one) and the asked one's deleted; colors\<asked>.json
+ * the lock's bytes written to the copy's lock (CreateNew, never over a live one) and the asked one's deleted; colors\<asked>.json
  * moved to colors\<copy>.json. `$global:ClaudeLaunchRedirect` names the copy for the window that ran the script, which gives
- * that claim back. A copy whose claim lock another launch holds stops the move before anything is moved, the color
- * included: the function answers why (a sentence ending in a period), and the caller stops the launch. Anything else it
- * can't move is said, and the launch goes on; it answers nothing then. PowerShell, a function: Move-Redirect $asked $copy.
+ * that claim back. A copy whose claim lock a live launch holds stops the move before anything is moved, the color
+ * included: the function answers why (a sentence ending in a period), and the caller stops the launch. A stale lock on the
+ * copy is taken over (Open-Stale-Claim, TAKE_CLAIM's rule). Anything else it can't move is said, and the launch goes on;
+ * it answers nothing then. PowerShell, a function: Move-Redirect $asked $copy.
  * Carried line for line as ACCOUNT_COPY_RESOLVE is, in claude-launch.ps1 and the claude wrapper (indented there).
  */
 export const MOVE_REDIRECT = [
+  String.raw`# A stale claim lock (its creator isn't running, and it is older than 15 minutes; one that can't be read, by its file's age)`,
+  String.raw`# is taken over as TAKE_CLAIM takes one: opened once for writing, read and judged through that handle, and emptied and`,
+  String.raw`# written by the caller. $null when it is live or can't be opened.`,
+  String.raw`function Open-Stale-Claim($path) {`,
+  String.raw`  $stream = $null`,
+  String.raw`  try { $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read) } catch { return $null }`,
+  String.raw`  $over = $false`,
+  String.raw`  try {`,
+  String.raw`    function Test-Creator($pidValue, $createdValue) {`,
+  String.raw`      $creator = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $([long]$pidValue)" -ErrorAction SilentlyContinue`,
+  String.raw`      return ($null -ne $creator -and $null -ne $creator.CreationDate -and [math]::Abs([long]$creator.CreationDate.ToFileTimeUtc() - [long]"$createdValue") -le ${PROC_START_TOLERANCE})`,
+  String.raw`    }`,
+  String.raw`    $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $true, 4096, $true)`,
+  String.raw`    $oldText = $reader.ReadToEnd()`,
+  String.raw`    $reader.Dispose()`,
+  String.raw`    $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()`,
+  String.raw`    $old = $null`,
+  String.raw`    try { $old = $oldText | ConvertFrom-Json } catch { $old = $null }`,
+  String.raw`    if ($null -ne $old -and $old.pid -is [ValueType] -and "$($old.created)" -match '^\d{1,20}\z' -and $old.at -is [ValueType]) {`,
+  String.raw`      $over = (-not (Test-Creator $old.pid $old.created)) -and (($nowMs - [double]$old.at) -gt ${CLAIM_STALE_MS})`,
+  String.raw`    } else {`,
+  String.raw`      $over = ($nowMs - ([DateTimeOffset]([IO.File]::GetLastWriteTimeUtc($path))).ToUnixTimeMilliseconds()) -gt ${CLAIM_STALE_MS}`,
+  String.raw`    }`,
+  String.raw`    # A process the lock was re-owned to (relockScript): the lock stands while it runs, whoever made it.`,
+  String.raw`    if ($over -and $null -ne $old -and $null -ne $old.holder -and $old.holder.pid -is [ValueType] -and "$($old.holder.created)" -match '^\d{1,20}\z' -and (Test-Creator $old.holder.pid $old.holder.created)) { $over = $false }`,
+  String.raw`  } catch { $over = $false } finally { if (-not $over) { $stream.Dispose() } }`,
+  String.raw`  if ($over) { return $stream }`,
+  String.raw`  return $null`,
+  String.raw`}`,
   "# A resume sent to another conversation (Resolve-AccountCopy) takes the asked conversation's claim lock and color with it:",
-  "# the lock's bytes written to the copy's lock (CreateNew: never over one) and the asked one's deleted; colors\\<asked>.json",
-  "# moved to colors\\<copy>.json. $global:ClaudeLaunchRedirect names the copy for the window that ran this script, which gives",
-  "# that claim back. A copy whose claim lock another launch holds stops the move before anything is moved, the color",
-  "# included: the function answers why (a sentence ending in a period), and the caller stops the launch. Anything else",
-  "# it can't move is said, and the launch goes on; it answers nothing then.",
+  "# the lock's bytes written to the copy's lock (CreateNew: never over one, a stale one taken over: Open-Stale-Claim) and the",
+  "# asked one's deleted; colors\\<asked>.json moved to colors\\<copy>.json. $global:ClaudeLaunchRedirect names the copy for the",
+  "# window that ran this script, which gives that claim back. A copy whose claim lock a live launch holds stops the move before",
+  "# anything is moved, the color included: the function answers why (a sentence ending in a period), and the caller stops the",
+  "# launch. Anything else it can't move is said, and the launch goes on; it answers nothing then.",
   "function Move-Redirect($asked, $copy) {",
   "  try {",
   "    if (-not $env:LOCALAPPDATA) { return }",
@@ -2344,8 +2451,13 @@ export const MOVE_REDIRECT = [
   "    $to = Join-Path $state ('claims\\' + $copy + '.lock')",
   "    if (Test-Path -LiteralPath $from -PathType Leaf) {",
   "      $bytes = [IO.File]::ReadAllBytes($from)",
-  "      try { $stream = [IO.File]::Open($to, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read) } catch { return ('conversation ' + $copy + ', the newer account copy of ' + $asked + ', is claimed by another launch, or its claim cannot be taken (' + $_.Exception.Message + ').') }",
-  "      try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }",
+  "      $stream = $null",
+  "      try { $stream = [IO.File]::Open($to, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read) } catch {",
+  "        $openError = $_.Exception.Message",
+  "        $stream = Open-Stale-Claim $to",
+  "        if ($null -eq $stream) { return ('conversation ' + $copy + ', the newer account copy of ' + $asked + ', is claimed by another launch, or its claim cannot be taken (' + $openError + ').') }",
+  "      }",
+  "      try { $stream.SetLength(0); $stream.Write($bytes, 0, $bytes.Length); $stream.Flush() } finally { $stream.Dispose() }",
   "      try { [IO.File]::Delete($from) } catch { Write-Host ('claude-launch: the claim on ' + $asked + ' could not be given back (' + $_.Exception.Message + ').') }",
   "      $global:ClaudeLaunchRedirect = $copy",
   "    }",
@@ -6727,7 +6839,8 @@ export function launchScriptText(input: LaunchInput): string {
   /** Whether this launch may start a shell of its own: a window (plain, named or 'auto''s) or a tab. */
   const picksShell = windowed !== undefined || v.wtParts !== undefined
   /**
-   * The host of a window or a tab, chosen before anything is written or claimed, by the launch shell order (SHELLS,
+   * The host of a window or a tab, chosen before anything is claimed (the account-copy check it reads may first write
+   * resolve-cache.json and create the state folder), by the launch shell order (SHELLS,
    * launch-shells.json, read at this run): its PowerShells walked in its order (WINDOW_SHELL_RULE: PowerShell 7 by its
    * standard path while its own Group Policy execution policy runs an unsigned script file; Windows PowerShell by its
    * known path while its own does). The window script, claude-launch.ps1, the claude wrapper and the slot runner run in
@@ -6796,7 +6909,8 @@ export function launchScriptText(input: LaunchInput): string {
   const refuseNoHost = (place: string, cmd: string): string =>
     `if ($null -eq $windowHost) { Refuse 'policy' ($tool + ': no shell in the launch order (' + ($shellOrder -join ', ') + '; ' + $shellOrderFrom + ') can host ${place} here: ' + ((@($shellPassed) + @(${cmd})) -join '; ')) }`
   /**
-   * The refusal `policy`, before anything is written or claimed, the old process still running: nothing in the launch
+   * The refusal `policy`, before anything is claimed, the old process still running (the account-copy check may first write
+   * resolve-cache.json): nothing in the launch
    * order can host the place. A PowerShell whose Group Policy execution policy runs no unsigned script file (AllSigned,
    * Restricted) would end the window on its error before its script's first line, with the old process gone; a tab, a
    * named window's tab and a slot run the slot runner, which is PowerShell, so cmd never hosts them. A plain window, or

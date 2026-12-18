@@ -1233,6 +1233,17 @@ async function followedId($: EngineInterface, state: string, to: string): Promis
   }
 }
 
+/**
+ * Whether conversation `id` has a transcript on this machine, by a probe that names it (the claim that probe takes on
+ * `id` is given back at once); or why the probe gave no answer.
+ */
+async function transcriptOn($: EngineInterface, ctx: Context, id: string): Promise<boolean | { failure: string }> {
+  const found = await probe($, ctx, id)
+  if ('failure' in found) return found
+  if (found.claim?.taken === true) await release($, ctx.powershell, ctx.state, id, found.claim.by)
+  return found.transcripts.some(t => t.id === id)
+}
+
 /** The probe, with the claim on `to` taken in the same run; or why it gave no answer. */
 async function probe($: EngineInterface, ctx: Context, to: string): Promise<Probe | { failure: string }> {
   try {
@@ -1541,13 +1552,18 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
   if (armed !== value) return
   await pruneTickets($, await $.clock.now())
 
-  // A renamed -old id reaches its account copy before the probe, so the probe, the claim and the launch are about the copy.
+  // A renamed -old id reaches its account copy before the probe, so the probe, the claim and the launch are about the copy,
+  // when no transcript of the asked id is on this machine (the wrapper's and the launcher's rule).
   const followed = await followedId($, ctx.state, to)
   if (followed !== to) {
-    $.ui.log(`${to} was renamed -old (an account copy supersedes it); resuming ${followed}`)
-    if (followed === ctx.own) return notRun(`${to} was renamed -old (an account copy supersedes it), and its account copy is this session's own conversation`)
-    renamed = { asked: to, resumed: followed }
-    to = followed
+    const own = await transcriptOn($, ctx, to)
+    if (typeof own !== 'boolean') return notRun(`the machine probe failed (${own.failure}), so whether ${to} has a transcript is unknown`)
+    if (!own) {
+      $.ui.log(`${to} was renamed -old (an account copy supersedes it); resuming ${followed}`)
+      if (followed === ctx.own) return notRun(`${to} was renamed -old (an account copy supersedes it), and its account copy is this session's own conversation`)
+      renamed = { asked: to, resumed: followed }
+      to = followed
+    }
   }
   /**
    * The probe, the claim it took, and the verdict on `to`: with its left record, which may waive L3 and
@@ -1613,7 +1629,8 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
   // another conversation): its --name, its tab's title, and its Remote Control name in the process a slot, a tab or a
   // window places, from its first connect, when Remote Control is on here: a tab whose claude wrapper passes no name on
   // its resume is passed over for it. An in-place move keeps this process, and its Remote Control with it.
-  const targetName = await laneNameOf($, ctx.configDirs[0] as string, to)
+  // A followed copy with no lane name of its own keeps the asked id's (the lane recorded under the old id).
+  const targetName = (await laneNameOf($, ctx.configDirs[0] as string, to)) ?? (renamed === undefined ? undefined : await laneNameOf($, ctx.configDirs[0] as string, renamed.asked))
   const remote = await remoteOf($, targetName)
   const rcName = 'name' in remote ? remote.name : undefined
   const picked = pickTransport(found, ctx.own, to, beat?.folder === '' ? undefined : beat?.folder, tab !== undefined && 'pane' in tab ? tab : undefined, ctx.configDirs.length, rcName !== undefined)

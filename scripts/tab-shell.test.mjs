@@ -106,10 +106,10 @@ describe("the interpreter rule, and a tab's line built from its choice", { skip:
       assert.notEqual(shell, undefined, `${name}: no SHELL= line in the output:\n${out}`)
       const seven = join(pf[folder], 'PowerShell', '7', 'pwsh.exe')
       const chose = shell === WINDOWS_POWERSHELL ? '5.1' : shell === seven ? '7' : shell === '' ? 'none' : `other: ${shell}`
-      // No PowerShell usable (SHELL= empty, $windowShell $null): no tab line is built, so none is compared.
-      if (shell === '') return [name, chose, true]
-      // The line: the head, the PowerShell chosen as one wt argument, the tail.
       const line = said(out, 'LINE')
+      // No PowerShell usable (SHELL= empty, $windowShell $null): no tab line is built, and LINE= is empty.
+      if (shell === '') return [name, chose, line === '']
+      // The line: the head, the PowerShell chosen as one wt argument, the tail.
       return [name, chose, line === `${parts.head} ${machine.wtArgument(shell)} ${parts.tail}`]
     })
     assert.deepEqual(got, rows.map(([name, , , , chose]) => [name, chose, true]))

@@ -1064,6 +1064,26 @@ function orderFile(dirs, order) {
   writeFileSync(machine.launchShellsPath(dirs.state), machine.shellOrderText(order, Date.now()))
 }
 
+/**
+ * A transcript of conversation `id` in the lab's project for `folder`, written as Claude Code writes one: its owner row, last
+ * written at `at`; with `from`, a copy on another account of conversation `from` (its derived-from row names it), which
+ * Resolve-AccountCopy takes as the newer copy. Made-up account ids only.
+ */
+function writeConversation(dirs, folder, id, { at, from } = {}) {
+  const project = join(dirs.config, 'projects', machine.projectName(folder))
+  mkdirSync(project, { recursive: true })
+  const when = new Date(at).toISOString()
+  const rows = [
+    from === undefined ? { type: 'custom-title', customTitle: 'x', sessionId: id } : { type: 'history-suppression', sessionId: id, cause: 'fork_inherit', ts: when },
+    { type: 'session-owner', accountUuid: from === undefined ? '00000000-0000-4000-a000-0000000000a1' : '00000000-0000-4000-a000-0000000000b2', organizationUuid: '00000000-0000-4000-a000-0000000000c3', sessionId: id },
+    { type: 'user', sessionId: id, timestamp: when, message: { content: 'x' } },
+    ...(from === undefined ? [] : [{ type: 'derived-from', v: 1, sessionId: id, sessions: [{ type: 'claude_code_session', id: from, via: 'fork' }, { type: 'claude_code_session', id: from, via: 'compact' }] }]),
+  ]
+  const path = join(project, `${id}.jsonl`)
+  writeFileSync(path, `${rows.map(row => JSON.stringify(row)).join('\n')}\n`)
+  utimesSync(path, new Date(at), new Date(at))
+}
+
 /** cmd.exe, as a launch starts it: from System32 under the Windows folder. */
 const CMD = join(SYSTEM_ROOT, 'System32', 'cmd.exe')
 
@@ -1156,7 +1176,7 @@ describe('the launch shell order and Group Policy: read for the shell the window
         orderFile(held, ['powershell', 'pwsh7'])
         const refused = await launchWindow(held, randomUUID(), {}, script => withPolicy(withProgramFiles(script, pf, 'both'), hives))
         assert.equal(refused.answer.refused?.code, 'policy', `${name}\n${refused.ran.stdout}${refused.ran.stderr}`)
-        assert.match(refused.answer.refused.why, /\(powershell, pwsh7; launch-shells\.json\) can host a new window here: powershell: its Group Policy execution policy is AllSigned, which runs no unsigned script file; pwsh7: its Group Policy execution policy is AllSigned, which runs no unsigned script file; cmd: not in the order$/, name)
+        assert.match(refused.answer.refused.why, /^self-restart: no shell in the launch order \(powershell, pwsh7; launch-shells\.json\) can host a new window here: powershell: its Group Policy execution policy is AllSigned, which runs no unsigned script file; pwsh7: its Group Policy execution policy is AllSigned, which runs no unsigned script file; cmd: not in the order$/, name)
         nothingWritten(held, refused.input)
         continue
       }
@@ -1169,6 +1189,30 @@ describe('the launch shell order and Group Policy: read for the shell the window
     orderFile(first, ['powershell', 'pwsh7', 'cmd'])
     const launched = await launchWindow(first, randomUUID(), {}, script => withPolicy(withProgramFiles(script, pf, 'both'), {}))
     assert.equal(launched.window?.file.toLowerCase(), WINDOWS_POWERSHELL.toLowerCase(), launched.ran.stdout + launched.ran.stderr)
+  })
+
+  // M-2, as a run: a resume that is not a restart (no wait for an exit) takes cmd first under this order. A cmd window has no
+  // account-copy resolver, so a resume whose id has a newer copy goes to Windows PowerShell; with no copy, cmd hosts it.
+  test('M-2: under an order that puts cmd first, a resume whose id has a newer account copy is hosted by Windows PowerShell, not cmd', async () => {
+    const dirs = lab()
+    orderFile(dirs, ['cmd', 'powershell'])
+    const id = randomUUID()
+    const now = Date.now()
+    writeConversation(dirs, dirs.folder, id, { at: now - 120_000 })
+    writeConversation(dirs, dirs.folder, randomUUID(), { at: now - 60_000, from: id })
+    const launched = await launchWindow(dirs, id, {}, windowsOnly({}), { waitForExit: undefined })
+    assert.equal(launched.answer.launched?.transport, 'window', launched.ran.stdout + launched.ran.stderr)
+    assert.equal(launched.window.file.toLowerCase(), WINDOWS_POWERSHELL.toLowerCase())
+    assert.equal(launched.answer.host, undefined)
+  })
+
+  test('M-2: under the same order, a resume with no newer copy is hosted by cmd (host cmd)', async () => {
+    const dirs = lab()
+    orderFile(dirs, ['cmd', 'powershell'])
+    const id = randomUUID()
+    writeConversation(dirs, dirs.folder, id, { at: Date.now() - 120_000 })
+    const launched = await launchWindow(dirs, id, {}, windowsOnly({}), { waitForExit: undefined })
+    assertCmdWindow(launched, dirs, 'no newer copy')
   })
 
   test('a restart under an order that puts cmd first: Windows PowerShell all the same while it can run the window (cmd hosts a move that replaces its caller only when no PowerShell can); a first prompt cmd would host refused policy, its why naming cmd\'s reason, nothing written', async () => {

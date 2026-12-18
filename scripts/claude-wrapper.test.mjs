@@ -139,6 +139,7 @@ Set-Location -LiteralPath $env:TEST_START
 # A process that names the conversation on its command line and has exited, this shell still holding a handle to it.
 $exited = $null
 if ($env:TEST_HELD_EXITED) { $exited = Start-Process -FilePath $env:ComSpec -ArgumentList '/c', 'exit', '--resume', $env:TEST_HELD_EXITED -PassThru -NoNewWindow; $exited.WaitForExit() }
+if ($env:TEST_PRESET_REDIRECT) { $global:ClaudeLaunchRedirect = $env:TEST_PRESET_REDIRECT }
 if ($env:TEST_FIRST_RESUME) { claude --resume $env:TEST_FIRST_RESUME } else { claude --first 'two words' -c }
 $code = $LASTEXITCODE
 if ($null -ne $exited) { $exited.Dispose() }
@@ -148,6 +149,12 @@ $after = [ordered]@{
   pid = $PID
   created = $created
   lastExit = $code
+  # The window's record of the ticket not used (ClaudeWrapperUnused, which claude-launch.ps1 gives the claim back from and exits 3 on),
+  # and the redirect global as the driver leaves it.
+  unused = $(if ($null -ne $script:ClaudeWrapperUnused) { $true } else { $false })
+  unusedBy = $(if ($null -ne $script:ClaudeWrapperUnused) { $script:ClaudeWrapperUnused.by } else { $null })
+  unusedResume = $(if ($null -ne $script:ClaudeWrapperUnused) { $script:ClaudeWrapperUnused.resume } else { $null })
+  redirect = $global:ClaudeLaunchRedirect
   location = (Get-Location).ProviderPath
   tokenSet = $null -ne [Environment]::GetEnvironmentVariable('CLAUDE_PANE_TOKEN')
   forceSet = $null -ne [Environment]::GetEnvironmentVariable('CLAUDE_CODE_FORCE_SESSION_PERSISTENCE')
@@ -742,7 +749,16 @@ describe('the claude wrapper, in each PowerShell', { skip: !isWindows && 'Window
     // claimed stops the ticket's launch.
     const moved = text.indexOf('        $moveWhy = Move-Redirect $t.resume $resumeId\n')
     assert.ok(moved > look && moved < text.indexOf("        $moved = Rename-Superseded $old $t.dir $config $lookIn $resumeId\n"), 'the move after the last look, before the renames')
-    assert.ok(text.includes('        if ($null -ne $moveWhy) { Write-Host ("claude: $moveWhy Nothing was started."); break }\n'))
+    // M-a: a copy another launch holds is a refusal like the others: its sentence is the why, and the refusal block records it
+    // (ClaudeWrapperUnused, so the window gives A's claim back) instead of a bare break.
+    assert.ok(text.includes("        if ($null -ne $moveWhy) { $why = $moveWhy.TrimEnd('.') }\n"), 'the held copy sets the why the refusal block records')
+    assert.ok(!text.includes('Nothing was started.'), 'no bare break after the held copy')
+    // L-b: the global is saved before the move, given back after the ticket's claude (and on a refusal), and in the finally.
+    assert.ok(text.includes('        $redirectBefore = $global:ClaudeLaunchRedirect\n        $redirectSaved = $true\n'), 'saved before the move')
+    assert.ok(text.includes('      $code = $LASTEXITCODE\n      Remove-Item -LiteralPath \'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG\' -ErrorAction SilentlyContinue\n      if ($redirectSaved) { $global:ClaudeLaunchRedirect = $redirectBefore; $redirectSaved = $false }\n'), 'given back after the ticket\'s claude')
+    assert.ok(text.includes('      if ($null -ne $why) {\n        if ($redirectSaved) { $global:ClaudeLaunchRedirect = $redirectBefore; $redirectSaved = $false }\n'), 'given back on a refusal')
+    assert.ok(text.includes('    if ($redirectSaved) { $global:ClaudeLaunchRedirect = $redirectBefore }\n'), 'given back in the finally')
+    assert.ok(text.indexOf('        $redirectBefore = $global:ClaudeLaunchRedirect') < text.indexOf('        $moveWhy = Move-Redirect $t.resume $resumeId\n'), 'saved before the move')
   })
 
   for (const [name, shell] of SHELLS) {
@@ -806,11 +822,43 @@ describe('the claude wrapper, in each PowerShell', { skip: !isWindows && 'Window
         const result = await run(shell, dirs, { plan: { 1: ticketFor(dirs) } })
         const { found, check } = problems()
         check(result.runs.length === 1, `only the user's run: nothing resumed (${result.runs.length})`)
-        check(result.stdout.split(/\r?\n/).some(line => line.includes(`the newer account copy of ${dirs.id}, is claimed by another launch`) && line.includes('Nothing was started.')), `one line says it (${result.stdout.slice(0, 600)})`)
-        check(JSON.parse(readFileSync(join(state, 'claims', `${dirs.id}.lock`), 'utf8')).by === dirs.by, 'the asked conversation keeps its claim')
+        check(result.stdout.split(/\r?\n/).some(line => line.includes(`the newer account copy of ${dirs.id}, is claimed by another launch`) && line.includes('was not used:')), `one line says it (${result.stdout.slice(0, 600)})`)
+        // M-a: the refusal is recorded as the ticket not used (the window's exit 3 and give-back read it): the ticket's by and A.
+        check(result.after?.unused === true && result.after?.unusedBy === dirs.by && result.after?.unusedResume === dirs.id, `the refusal is recorded for the window, naming A's claim (${JSON.stringify(result.after)})`)
+        check(JSON.parse(readFileSync(join(state, 'claims', `${dirs.id}.lock`), 'utf8')).by === dirs.by, 'the asked conversation keeps its claim until the window gives it back')
         check(readFileSync(join(state, 'claims', `${copy}.lock`), 'utf8') === held, "the copy's own claim is not taken over")
         check(readFileSync(join(state, 'colors', `${dirs.id}.json`), 'utf8') === '{"v":1,"color":"cyan"}' && !existsSync(join(state, 'colors', `${copy}.json`)), 'no color moved')
         check(existsSync(join(dirs.config, 'projects', machine.projectName(dirs.work), `${dirs.id}.jsonl`)), 'nothing is renamed')
+        leftAsItWas(check, dirs, result)
+        assert.deepEqual(found, [])
+      })
+      // L-a: a copy's claim lock that is stale (its creator isn't running, and it is older than 15 minutes) is taken over, and the copy resumes.
+      test("a ticket resuming a copy whose claim lock is stale: the lock is taken over (one handle), and claude resumes the copy", async () => {
+        const dirs = lab()
+        const copy = randomUUID()
+        const now = Date.now()
+        conversationOf(dirs, dirs.id, { owner: OWNER_A, at: now - 120_000 })
+        conversationOf(dirs, copy, { owner: OWNER_B, from: dirs.id, at: now - 60_000 })
+        const state = join(dirs.local, 'claude-self-tools')
+        writeFileSync(join(state, 'claims', `${copy}.lock`), JSON.stringify({ v: 1, by: `launch:${randomUUID()}`, pid: 4, created: '1', at: now - 16 * 60_000, transport: 'pane' }))
+        const result = await run(shell, dirs, { plan: { 1: ticketFor(dirs) } })
+        const { found, check } = problems()
+        check(result.runs.length === 2 && JSON.stringify(result.runs[1].args) === JSON.stringify(['--resume', copy]), `the copy is resumed (${JSON.stringify(result.runs[1]?.args)})`)
+        check(!existsSync(join(state, 'claims', `${dirs.id}.lock`)) && JSON.parse(readFileSync(join(state, 'claims', `${copy}.lock`), 'utf8')).by === dirs.by, 'the claim moved over the stale lock')
+        leftAsItWas(check, dirs, result)
+        assert.deepEqual(found, [])
+      })
+      // L-b: the window's own redirect value (set before the wrapper runs) is the value after a ticket that moved the claim to its copy.
+      test("a ticket resuming a copy leaves the redirect global as the window set it: the copy's value does not carry past the ticket", async () => {
+        const dirs = lab()
+        const copy = randomUUID()
+        const now = Date.now()
+        conversationOf(dirs, dirs.id, { owner: OWNER_A, at: now - 120_000 })
+        conversationOf(dirs, copy, { owner: OWNER_B, from: dirs.id, at: now - 60_000 })
+        const result = await run(shell, dirs, { plan: { 1: ticketFor(dirs) }, env: { TEST_PRESET_REDIRECT: 'window-claim' } })
+        const { found, check } = problems()
+        check(result.runs.length === 2 && JSON.stringify(result.runs[1].args) === JSON.stringify(['--resume', copy]), 'the copy is resumed')
+        check(result.after?.redirect === 'window-claim', `the window's value is put back after the ticket's claude (${result.after?.redirect})`)
         leftAsItWas(check, dirs, result)
         assert.deepEqual(found, [])
       })

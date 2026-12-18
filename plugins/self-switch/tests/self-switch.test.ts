@@ -2534,6 +2534,20 @@ describe("S10w: a wake-up armed with self-wake holds the switch (self-wake's mar
     expect(texts(session).some(t => t.startsWith(`${T} was renamed -old (an account copy supersedes it); resuming ${COPY}. `))).toBe(true)
   })
 
+  // L-c: a renamed -old id whose own transcript is on this machine again is resumed as asked, not followed to its copy.
+  test('a renamed -old id whose own transcript exists again is not followed: the switch resumes the asked id (L-c)', async ($, on) => {
+    const COPY = '00000000-0000-4000-a000-0000000000c2'
+    const line = `${JSON.stringify({ v: 1, at: NOW, from: `${T}.jsonl`, to: `${T}-old.jsonl`, resumed: COPY, dir: true })}\n`
+    const { commands, logs, clock } = engine(on, {
+      renamed: line,
+      probe: machine(p => void p.transcripts.push({ id: COPY, dir: 0, project: PROJECT, mtime: NOW - 30_000 })),
+    })
+    await $.session.start(start)
+    await switchNow($, clock)
+    expect(commands).toEqual([{ command: 'resume', args: T }])
+    expect(logs.some(entry => entry.includes('was renamed -old'))).toBe(false)
+  })
+
   test('a renamed -old id whose account copy is this session\'s own conversation: nothing resumes, said (L-4)', async ($, on) => {
     const line = `${JSON.stringify({ v: 1, at: NOW, from: `${T}.jsonl`, to: `${T}-old.jsonl`, resumed: W, dir: true })}\n`
     const { commands, logs, session, clock } = engine(on, { renamed: line, probe: machine(p => void (p.transcripts = p.transcripts.filter(t => t.id !== T))) })

@@ -254,7 +254,7 @@ test("-Wrapper: the copy's bytes read once, their SHA-256 checked, the function 
   assert.deepEqual(code.filter(line => /(^|[{;]\s*)claude( |\s*\}|$)/.test(line.trim())), [], 'claude is never called by its name')
   // Hosted when -Hosted says so (a launch's window, alone): the wrapper reads $ClaudeWrapperHosted in this
   // script's scope, set right before the call; what it leaves goes to the window.
-  assert.match(script, /^param\(.*\[switch\]\$Wrapper, \[switch\]\$Hosted, \[switch\]\$RemoteControl, \[string\]\$PromptFile(, \[string\]\$Color)?\)$/m)
+  assert.match(script, /^param\(.*\[switch\]\$Wrapper, \[switch\]\$Hosted, \[switch\]\$RemoteControl, \[string\]\$PromptFile, \[string\]\$Color\)$/m)
   const host = script.indexOf('  $script:ClaudeWrapperHosted = [bool]$Hosted\n')
   assert.ok(host > via && host < script.indexOf('    & $wrapperClaude @claudeArgs\n'))
   assert.ok(script.includes('  $global:ClaudeLaunchLast = $script:ClaudeWrapperLast\n  $global:ClaudeLaunchUnused = $script:ClaudeWrapperUnused\n'))
@@ -980,6 +980,23 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           assert.equal(readFileSync(join(claims, `${b}.lock`), 'utf8'), claim, "the copy has the asked conversation's claim")
           assert.equal(existsSync(join(claims, `${a}.lock`)), false, 'and the asked one holds none')
           assert.ok(there(dirs, `${a}-old.jsonl`), result.stdout)
+        }
+        // L-a: a copy's claim lock that is stale (its creator isn't running, and it is older than 15 minutes) is taken over, as
+        // TAKE_CLAIM takes one: the asked conversation's claim moves onto it, and the copy resumes.
+        {
+          const dirs = lab()
+          const [a, b] = [randomUUID(), randomUUID()]
+          transcript(dirs, a, { owner: OA, at: T0 })
+          transcript(dirs, b, { owner: OB, from: a, at: T0 + 60_000 })
+          const claims = join(stateOf(dirs), 'claims')
+          mkdirSync(claims, { recursive: true })
+          const claim = JSON.stringify({ v: 1, by: `launch:${randomUUID()}`, pid: 4, created: '1', at: Date.now(), transport: 'window' })
+          writeFileSync(join(claims, `${a}.lock`), claim)
+          writeFileSync(join(claims, `${b}.lock`), JSON.stringify({ v: 1, by: `launch:${randomUUID()}`, pid: 4, created: '1', at: Date.now() - 16 * 60_000, transport: 'window' }))
+          const result = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          assert.deepEqual(result.runs.map(r => r.args), [['--resume', b]], result.stdout)
+          assert.equal(readFileSync(join(claims, `${b}.lock`), 'utf8'), claim, "the copy has the asked conversation's claim, over the stale lock")
+          assert.equal(existsSync(join(claims, `${a}.lock`)), false, 'and the asked one holds none')
         }
         // L2: a folder that can't be renamed is said, and logged with "dir":false; the transcript is renamed all the same.
         {
