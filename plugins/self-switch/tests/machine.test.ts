@@ -51,6 +51,9 @@ import {
   SLOT_SCRIPT_SHA256,
   SLOT_SHELL,
   PWSH_RULE,
+  PWSH_STORE_NAME,
+  PWSH_STORE_PATH,
+  pickPwsh,
   safePoint,
   checkPaneTicket,
   PANE_TICKET_MS,
@@ -1257,6 +1260,51 @@ test("R10: a script's raw error record is never shown, and its own message is", 
   expect(plainOutput(raw)).toBe('Exception calling "Move" with "2" argument(s): "Cannot create a file when that file already exists."')
   expect(plainOutput(`left 1\r\n${raw}`)).toBe('left 1 Exception calling "Move" with "2" argument(s): "Cannot create a file when that file already exists."')
   expect(plainOutput('plain words')).toBe('plain words')
+})
+
+describe("pickPwsh: PowerShell 7 at its standard path, else the Microsoft Store package for this user (the rule PWSH_RULE's lines follow)", () => {
+  const PF = 'C:\\Program Files'
+  const STD = `${PF}\\PowerShell\\7\\pwsh.exe`
+  const folder = (name: string) => `${PF}\\WindowsApps\\${name}`
+  const v = (version: string, arch = 'x64') => `Microsoft.PowerShell_${version}_${arch}__8wekyb3d8bbwe`
+  const root = (name: string) => folder(name)
+  const exe = (name: string) => `${folder(name)}\\pwsh.exe`
+  type Row = [string, Parameters<typeof pickPwsh>[0], string | undefined]
+  const pkg = (fullName: string, packageRootFolder: string | undefined = root(fullName)) => ({ fullName, packageRootFolder })
+  const rows: Row[] = [
+    ['the standard install only', { programFiles: PF, hostArch: 'x64', packages: [], majors: new Map([[STD, 7]]) }, STD],
+    ['the Store only', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'))], majors: new Map([[exe(v('7.6.11.0')), 7]]) }, exe(v('7.6.11.0'))],
+    ['both: the standard wins', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'))], majors: new Map([[STD, 7], [exe(v('7.6.11.0')), 7]]) }, STD],
+    ['two Store versions: the highest wins', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.5.4.0')), pkg(v('7.6.11.0')), pkg(v('7.6.2.0'))], majors: new Map([[exe(v('7.5.4.0')), 7], [exe(v('7.6.11.0')), 7], [exe(v('7.6.2.0')), 7]]) }, exe(v('7.6.11.0'))],
+    ['a wrong publisher id', { programFiles: PF, hostArch: 'x64', packages: [pkg('Microsoft.PowerShell_7.6.11.0_x64__abc')], majors: new Map([[`${folder('Microsoft.PowerShell_7.6.11.0_x64__abc')}\\pwsh.exe`, 7]]) }, undefined],
+    ['a PackageRootFolder outside WindowsApps', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'), `${PF}\\Elsewhere\\${v('7.6.11.0')}`)], majors: new Map([[exe(v('7.6.11.0')), 7]]) }, undefined],
+    ['a PackageRootFolder naming another folder', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'), folder(v('7.6.2.0')))], majors: new Map([[exe(v('7.6.11.0')), 7]]) }, undefined],
+    ['a PackageRootFolder with a ..', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'), `${folder(v('7.6.11.0'))}\\..`)], majors: new Map([[exe(v('7.6.11.0')), 7]]) }, undefined],
+    ['a PackageRootFolder with no value', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'), undefined)], majors: new Map([[exe(v('7.6.11.0')), 7]]) }, undefined],
+    ['a PackageRootFolder in other case passes', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'), folder(v('7.6.11.0')).toUpperCase())], majors: new Map([[exe(v('7.6.11.0')), 7]]) }, exe(v('7.6.11.0'))],
+    ['major version 6', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'))], majors: new Map([[exe(v('7.6.11.0')), 6]]) }, undefined],
+    ['arm64 on an x64 host', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0', 'arm64'))], majors: new Map([[exe(v('7.6.11.0', 'arm64')), 7]]) }, undefined],
+    ['arm64 on an arm64 host', { programFiles: PF, hostArch: 'arm64', packages: [pkg(v('7.6.11.0', 'arm64'))], majors: new Map([[exe(v('7.6.11.0', 'arm64')), 7]]) }, exe(v('7.6.11.0', 'arm64'))],
+    ['no pwsh.exe in the folder', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'))], majors: new Map() }, undefined],
+  ]
+  test('each row picks the expected path, or none with a reason', () => {
+    const got = rows.map(([name, input]) => {
+      const pick = pickPwsh(input)
+      return [name, pick.path, pick.why.length > 0]
+    })
+    expect(got).toEqual(rows.map(([name, , expected]) => [name, expected, true]))
+  })
+  test('the Store name and path shapes: the publisher id, the three architectures, and the pwsh.exe path', () => {
+    expect([PWSH_STORE_NAME.test(v('7.6.11.0')), PWSH_STORE_NAME.test(v('7.6.11.0', 'arm64')), PWSH_STORE_NAME.test(v('7.6.11.0', 'x86')), PWSH_STORE_NAME.test(v('7.6.11.0', 'ia64')), PWSH_STORE_NAME.test('Microsoft.PowerShell_7.6.11.0_x64__8wekyb3d8bbwe.Extra')]).toEqual([true, true, true, false, false])
+    expect(PWSH_STORE_PATH.test(exe(v('7.6.11.0')))).toBe(true)
+    expect(PWSH_STORE_PATH.test(`${folder(v('7.6.11.0'))}\\other.exe`)).toBe(false)
+    expect(PWSH_STORE_PATH.test(`${PF}\\PowerShell\\7\\pwsh.exe`)).toBe(false)
+  })
+  test('PWSH_RULE carries the Store block after the standard lines, with the same name pattern and repository as the function', () => {
+    expect(PWSH_RULE.length).toBeGreaterThan(3)
+    expect(PWSH_RULE[3] ?? '').toContain(PWSH_STORE_NAME.source.replace(/\$$/, '\\z'))
+    expect(PWSH_RULE[3] ?? '').toContain('Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages')
+  })
 })
 
 describe('followRenamed: a renamed -old id reaches its account copy through renamed.jsonl (L-4)', () => {

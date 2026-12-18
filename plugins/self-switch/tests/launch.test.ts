@@ -612,6 +612,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
 
   test("#145: a tab's PowerShell by the one interpreter rule, its line built from it: Windows PowerShell or PowerShell 7 at its standard path, and no other", () => {
     const PWSH = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'
+    const STORE = 'C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.6.11.0_x64__8wekyb3d8bbwe\\pwsh.exe'
     const tab = { stateDir: STATE, window: 'claude-1', title: 'tab one', folder: ELSEWHERE, run: { resume: T, claim: `launch:${T}` } } as const
     const parts = wtTabParts(tab)
     // wtTabLine with each PowerShell, compared whole; every other path refused.
@@ -619,12 +620,14 @@ describe('launch(): one powershellCall, the script on standard input', () => {
       ['Windows PowerShell by its known path', POWERSHELL, `${parts.head} ${POWERSHELL} ${parts.tail}`],
       ['PowerShell 7 at its standard path, quoted for its space', PWSH, `${parts.head} "${PWSH}" ${parts.tail}`],
       ['PowerShell 7 under a Program Files folder with no space', 'D:\\Apps\\PowerShell\\7\\pwsh.exe', `${parts.head} D:\\Apps\\PowerShell\\7\\pwsh.exe ${parts.tail}`],
+      ['PowerShell 7 in its Microsoft Store package, quoted for its space', STORE, `${parts.head} "${STORE}" ${parts.tail}`],
     ]
     expect(rows.map(([name, powershell]) => [name, wtTabLine({ ...tab, powershell })])).toEqual(rows.map(([name, , line]) => [name, line]))
     expect(parts.head).toBe(`-w claude-1 nt --title "tab one" --suppressApplicationTitle -d ${ELSEWHERE} --`)
     expect(parts.tail).toBe(`-NoExit -NoProfile -ExecutionPolicy RemoteSigned -File ${STATE}\\claude-slot.ps1 -Resume ${T} -Claim launch:${T} -Launcher ${LAUNCH_SCRIPT_SHA256}`)
     const refused = [
-      ['a pwsh.exe of the Store', 'C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.6.11.0_x64__8wekyb3d8bbwe\\pwsh.exe'],
+      ['a pwsh.exe in a Store package folder that is not the Store package', 'C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.6.11.0_x64__8wekyb3d8bbwe\\other.exe'],
+      ['a Store-shaped folder with a wrong publisher id', 'C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.6.11.0_x64__abc\\pwsh.exe'],
       ['a preview', 'C:\\Program Files\\PowerShell\\7-preview\\pwsh.exe'],
       ["scoop's", 'C:\\Users\\u\\scoop\\apps\\pwsh\\current\\pwsh.exe'],
       ['PowerShell 6', 'C:\\Program Files\\PowerShell\\6\\pwsh.exe'],

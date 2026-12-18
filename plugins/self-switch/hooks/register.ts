@@ -2324,7 +2324,7 @@ const SUBAGENT_SHELL = "A subagent can't change how this machine's sessions laun
 
 /** What each name of the launch shell order means, one line each, in SHELLS' order. */
 const SHELL_MEANINGS: Readonly<Record<ShellName, string>> = {
-  pwsh7: 'pwsh7: PowerShell 7 at its standard path (%ProgramFiles%\\PowerShell\\7\\pwsh.exe), of version 7 or later, while its own Group Policy execution policy runs an unsigned script file.',
+  pwsh7: 'pwsh7: PowerShell 7 at its standard path (%ProgramFiles%\\PowerShell\\7\\pwsh.exe), of version 7 or later, or else its Microsoft Store package for this user (the highest version of this machine\'s architecture, in %ProgramFiles%\\WindowsApps, its pwsh.exe of version 7 or later), while its own Group Policy execution policy runs an unsigned script file.',
   powershell: 'powershell: Windows PowerShell 5.1 by its known path, while its own Group Policy execution policy runs an unsigned script file.',
   cmd: 'cmd: cmd.exe, for a plain window alone: a start or a resume of another session at its place in the order, a restart or a switch only when no PowerShell in the order is usable. Under it the session has no claude wrapper (a later restart or switch of it opens a new window), no first prompt and no place of its own, and its window stays at a cmd prompt once claude ends.',
 }

@@ -121,6 +121,7 @@ describe("the interpreter rule, and a tab's line built from its choice", { skip:
     const rows = [
       ['Windows PowerShell by its known path', WINDOWS_POWERSHELL],
       ['PowerShell 7 at its standard path', STANDARD],
+      ['PowerShell 7 in its Microsoft Store package', 'C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.6.11.0_x64__8wekyb3d8bbwe\\pwsh.exe'],
     ]
     const got = rows.map(([name, shell]) => {
       const out = ps([`$windowShell = ${lit(shell)}`, ...machine.wtTabLines(parts), '"LINE=" + $wtLine'].join('\r\n'))
@@ -128,8 +129,8 @@ describe("the interpreter rule, and a tab's line built from its choice", { skip:
     })
     assert.deepEqual(got, rows.map(([name]) => [name, true]))
     assert.ok(machine.wtTabLine({ ...TAB, powershell: STANDARD }).includes(` -- "${STANDARD}" -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File `))
-    for (const other of ['C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.6.11.0_x64__8wekyb3d8bbwe\\pwsh.exe', 'C:\\Program Files\\PowerShell\\7-preview\\pwsh.exe', 'pwsh.exe']) {
-      assert.throws(() => machine.wtTabLine({ ...TAB, powershell: other }), /not PowerShell 7 at its standard path, or Windows PowerShell by its known path/, other)
+    for (const other of ['C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.6.11.0_x64__8wekyb3d8bbwe\\other.exe', 'C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.6.11.0_x64__abc\\pwsh.exe', 'C:\\Program Files\\PowerShell\\7-preview\\pwsh.exe', 'pwsh.exe']) {
+      assert.throws(() => machine.wtTabLine({ ...TAB, powershell: other }), /not PowerShell 7 at its standard path or in its Store package, or Windows PowerShell by its known path/, other)
     }
   })
 })
@@ -185,9 +186,9 @@ describe('the launch shell order: launch-shells.json read by the scripts as read
     const rows = [
       ['Windows PowerShell first, both there', 'seven', ['powershell', 'pwsh7'], {}, '5.1', 'False', ''],
       ['cmd alone: no PowerShell for a tab', 'seven', ['cmd'], {}, 'none', 'True', ''],
-      ['PowerShell 7 alone, not there', 'none', ['pwsh7'], {}, 'none', 'False', 'pwsh7: PowerShell 7 is not at its standard path, of version 7 or later'],
+      ['PowerShell 7 alone, not there', 'none', ['pwsh7'], {}, 'none', 'False', 'pwsh7: PowerShell 7 is not at its standard path or in its Store package, of version 7 or later'],
       ['cmd first, then PowerShell 7: the walk takes PowerShell 7, cmd named before it', 'seven', ['cmd', 'pwsh7'], {}, '7', 'True', ''],
-      ['the default order, no PowerShell 7 and Windows PowerShell AllSigned', 'none', undefined, { machine: { [WINDOWS_KEY]: allSigned } }, 'none', 'True', 'pwsh7: PowerShell 7 is not at its standard path, of version 7 or later|powershell: its Group Policy execution policy is AllSigned, which runs no unsigned script file'],
+      ['the default order, no PowerShell 7 and Windows PowerShell AllSigned', 'none', undefined, { machine: { [WINDOWS_KEY]: allSigned } }, 'none', 'True', 'pwsh7: PowerShell 7 is not at its standard path or in its Store package, of version 7 or later|powershell: its Group Policy execution policy is AllSigned, which runs no unsigned script file'],
       ["the default order, PowerShell 7's own AllSigned", 'seven', undefined, { machine: { [CORE_KEY]: allSigned } }, '5.1', 'False', 'pwsh7: its Group Policy execution policy is AllSigned, which runs no unsigned script file'],
     ]
     const got = rows.map(([name, folder, order, hives], i) => {
@@ -211,14 +212,15 @@ describe('which parent is a slot runner', { skip: !isWindows && 'Windows only', 
       ['PowerShell 7 at its standard path', 'pwsh.exe', STANDARD, true, 'slot'],
       ['PowerShell 7 at its standard path, in other case', 'PWSH.EXE', STANDARD.toUpperCase(), true, 'slot'],
       ['PowerShell 7 at its standard path, where the rule finds none there', 'pwsh.exe', STANDARD, false, 'no'],
-      ["the Store's pwsh.exe", 'pwsh.exe', 'C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.6.11.0_x64__8wekyb3d8bbwe\\pwsh.exe', true, 'no'],
+      ["the Store's pwsh.exe, where the rule takes it", 'pwsh.exe', 'C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.6.11.0_x64__8wekyb3d8bbwe\\pwsh.exe', true, 'slot', 'C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.6.11.0_x64__8wekyb3d8bbwe\\pwsh.exe'],
+      ["the Store's pwsh.exe, where the rule takes none", 'pwsh.exe', 'C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.6.11.0_x64__8wekyb3d8bbwe\\pwsh.exe', false, 'no'],
       ['a preview', 'pwsh.exe', 'C:\\Program Files\\PowerShell\\7-preview\\pwsh.exe', true, 'no'],
       ["scoop's", 'pwsh.exe', 'C:\\Users\\u\\scoop\\apps\\pwsh\\current\\pwsh.exe', true, 'no'],
       ['a pwsh.exe whose path is unread', 'pwsh.exe', null, true, 'no'],
       ['cmd.exe', 'cmd.exe', 'C:\\Windows\\System32\\cmd.exe', true, 'no'],
     ]
-    const lines = rows.map(([, name, path, ok], i) => [
-      `$pwsh = ${lit(STANDARD)}`,
+    const lines = rows.map(([, name, path, ok, , pwsh], i) => [
+      `$pwsh = ${lit(pwsh ?? STANDARD)}`,
       `$pwshOk = $${ok}`,
       ...machine.SLOT_SHELL,
       `"row${i}=" + $(if (Test-SlotShell ([pscustomobject]@{ Name = ${lit(name)}; ExecutablePath = ${path === null ? '$null' : lit(path)} })) { 'slot' } else { 'no' })`,
@@ -232,9 +234,9 @@ describe('which parent is a slot runner', { skip: !isWindows && 'Windows only', 
    * probe under claude.exe; PowerShell 7's standard path stood in for PWSH_RULE's reading. 'slot' (a slot runner, its
    * script hashed: none is there, so its hash error says so), 'seen' (claude-slot.ps1 run some other way), or 'none'.
    */
-  function slotLook(parent) {
+  function slotLook(parent, stoodPath = STANDARD) {
     const [name, path, line] = parent
-    const stood = ['$pwsh = ' + lit(STANDARD), '$pwshOk = $true'].join('\r\n')
+    const stood = ['$pwsh = ' + lit(stoodPath), '$pwshOk = $true'].join('\r\n')
     const probe = machine.probeScript({ ids: [W], configDirs: [] })
     assert.equal(probe.split(machine.PWSH_RULE.join('\r\n')).length, 2, 'the probe reads PowerShell 7 once')
     const out = ps([
@@ -268,7 +270,8 @@ describe('which parent is a slot runner', { skip: !isWindows && 'Windows only', 
     const rows = [
       ['PowerShell 7 at its standard path, -File and an absolute path', ['pwsh.exe', STANDARD, `"${STANDARD}" ${flags} -File ${script} -Idle`], 'slot'],
       ['PowerShell 7 at its standard path, the path quoted', ['pwsh.exe', STANDARD, `"${STANDARD}" ${flags} -File "${spaced}" -Idle`], 'slot'],
-      ["the Store's pwsh.exe, -File and an absolute path", ['pwsh.exe', store, `"${store}" ${flags} -File ${script} -Idle`], 'seen'],
+      ["the Store's pwsh.exe, where the rule takes it, -File and an absolute path", ['pwsh.exe', store, `"${store}" ${flags} -File ${script} -Idle`], 'slot', store],
+      ["the Store's pwsh.exe, where the rule takes none, -File and an absolute path", ['pwsh.exe', store, `"${store}" ${flags} -File ${script} -Idle`], 'seen'],
       ['a pwsh.exe whose path is unread', ['pwsh.exe', null, `pwsh.exe ${flags} -File ${script} -Idle`], 'seen'],
       ['PowerShell 7 at its standard path, -f', ['pwsh.exe', STANDARD, `"${STANDARD}" ${flags} -f ${script} -Idle`], 'seen'],
       ['PowerShell 7 at its standard path, a relative path', ['pwsh.exe', STANDARD, `"${STANDARD}" ${flags} -File claude-slot.ps1 -Idle`], 'seen'],
@@ -276,7 +279,7 @@ describe('which parent is a slot runner', { skip: !isWindows && 'Windows only', 
       ['Windows PowerShell, -f', ['powershell.exe', WINDOWS_POWERSHELL, `${WINDOWS_POWERSHELL} ${flags} -f ${script} -Idle`], 'seen'],
       ['a PowerShell 7 tab running no slot runner', ['pwsh.exe', STANDARD, `"${STANDARD}" -NoExit`], 'none'],
     ]
-    assert.deepEqual(rows.map(([name, parent]) => [name, slotLook(parent)]), rows.map(([name, , expected]) => [name, expected]))
+    assert.deepEqual(rows.map(([name, parent, , stoodPath]) => [name, slotLook(parent, stoodPath)]), rows.map(([name, , expected]) => [name, expected]))
   })
 })
 
