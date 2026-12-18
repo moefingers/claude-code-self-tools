@@ -176,7 +176,7 @@ test('its account look is ACCOUNT_CHECK, line for line, as the claude wrapper ta
   // B: only the person's own list skips: read from skip-owners.json, 20 entries of 10 lowercase hex at most.
   assert.ok(machine.ACCOUNT_CHECK.some(line => line.includes("'claude-self-tools\\skip-owners.json'")))
   assert.equal(machine.skipOwnersPath('C:\\s'), 'C:\\s\\skip-owners.json')
-  assert.ok(machine.ACCOUNT_CHECK.some(line => line.includes('$listed.Count -lt 1 -or $listed.Count -gt 20') && line.includes("'^[0-9a-f]{10}\\z'")))
+  assert.ok(machine.ACCOUNT_CHECK.some(line => line.includes('$listed.Count -lt 1 -or $listed.Count -gt 20') && line.includes("'^([0-9a-f]{10}|\\*)\\z'")))
   assert.ok(machine.LAUNCH_ENV_CLEAR.includes(machine.ACCOUNT_SKIP_VAR))
   assert.ok(script.includes(`$AccountSkip = '${machine.ACCOUNT_SKIP_VAR}'`))
   assert.ok(script.includes(`$Colors = ${machine.COLORS.map(c => `'${c}'`).join(', ')}\n`))

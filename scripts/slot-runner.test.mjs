@@ -191,7 +191,8 @@ function runnerProblems(text) {
   need(has("$stampWindow = $env:CLAUDE_SELF_TOOLS_WT_WINDOW") && has("$stampTab = $env:CLAUDE_SELF_TOOLS_WT_TAB"), 'its stamp')
   need(has("if ($stampWindow -cnotmatch '^[A-Za-z0-9_-]{1,40}\\z' -or $stampWindow -match '^-?\\d+\\z' -or $stampWindow -match '^(new|last|_quake)\\z') { $stampWindow = $null }"), 'a bad stamp dropped')
   need(has("$beacon['claude'] = $used"), 'the beacon records which claude')
-  need(text.split('\n')[6].includes('-File "%LOCALAPPDATA%\\claude-self-tools\\claude-slot.ps1" -Idle'), 'the header documents the profile line with -Idle')
+  const profileLine = text.split('\n').findIndex(line => line.includes('-File "%LOCALAPPDATA%\\claude-self-tools\\claude-slot.ps1"'))
+  need(profileLine > 0 && profileLine < 12 && text.split('\n')[profileLine].includes(' -Idle'), 'the header documents the profile line with -Idle')
   return problems
 }
 

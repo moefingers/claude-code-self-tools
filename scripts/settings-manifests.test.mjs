@@ -100,7 +100,7 @@ test("every entry on the list names a field that is there and isn't sensitive, a
   )
 })
 
-test('the list is the frozen one: self-compact\'s compact reminder and the update check of each plugin that declares one, by name, nothing else', () => {
+test('the list is the frozen one: self-compact\'s compact reminder, the update check of each plugin that declares one, and self-switch\'s skipAccountPromptOwners, by name, nothing else', () => {
   assert.ok(Object.isFrozen(settings.MAY_SET))
   assert.deepEqual(
     [...settings.MAY_SET],
@@ -121,6 +121,7 @@ test('the list is the frozen one: self-compact\'s compact reminder and the updat
       'self-restart.updateCheck',
       'self-secret.updateCheck',
       'self-settings.updateCheck',
+      'self-switch.skipAccountPromptOwners',
       'self-switch.updateCheck',
       'self-update.updateCheck',
       'self-wake.updateCheck',
