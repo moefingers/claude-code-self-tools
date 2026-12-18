@@ -4106,7 +4106,7 @@ describe('skipAccountPromptOwners: the person\'s own list, kept for the launch s
     expect(files.get(FILE)).toBe('{"v":1,"owners":[]}\n')
   })
 
-  test("its place is skip-owners.json in the state folder; the setting is owner only (scripts/settings-manifests.test.mjs: settings_set refuses a field off MAY_SET)", () => {
+  test("its place is skip-owners.json in the state folder; settings_set may set the setting (scripts/settings-manifests.test.mjs: MAY_SET holds its key)", () => {
     expect(skipOwnersPath(STATE)).toBe(`${STATE}\\skip-owners.json`)
   })
 })

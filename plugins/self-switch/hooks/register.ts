@@ -2387,7 +2387,7 @@ async function launchShell($: EngineInterface, input: { readonly order?: unknown
 }
 
 /**
- * skip-owners.json (skipOwnersPath): the `skipAccountPromptOwners` setting, which only the person sets (settings_set refuses it),
+ * skip-owners.json (skipOwnersPath): the `skipAccountPromptOwners` setting, which the person sets in /config (or settings_set sets),
  * kept whole in the state folder where the launch scripts and the claude wrapper read it (ACCOUNT_CHECK). Written at each start
  * of this plugin, by this plugin's own code alone: no tool writes it. Nothing is written for an empty list while no file is there
  * (an empty or missing list skips nothing); a file that differs is rewritten, an emptied list included. A write that fails leaves

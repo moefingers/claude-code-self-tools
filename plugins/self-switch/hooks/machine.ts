@@ -376,8 +376,8 @@ export const launchShellsPath = (state: string): string => `${state}\\launch-she
 
 /**
  * The owners whose conversations a launch may skip Claude Code's account prompt for (ACCOUNT_CHECK): `{ "v": 1, "owners": [...] }`,
- * each an owner hash (OWNER_HASH). self-switch writes it whole at its own start from its `skipAccountPromptOwners` setting, which
- * only the person sets (settings_set refuses it: `owner only: /config by hand`); no tool writes it. The launch scripts and the
+ * each an owner hash (OWNER_HASH) or EVERY_ACCOUNT. self-switch writes it whole at its own start from its `skipAccountPromptOwners`
+ * setting, set in /config or through self-settings' settings_set; no other tool writes the file. The launch scripts and the
  * claude wrapper read it at their run, by the same rules (skipOwnersOf): anything else is an empty list, and an empty list skips nothing.
  */
 export const skipOwnersPath = (state: string): string => `${state}\\skip-owners.json`

@@ -2,6 +2,10 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-18: settings_set may set skipAccountPromptOwners: self-settings 0.1.6, self-switch 0.7.5
+
+- **settings_set may write `self-switch.skipAccountPromptOwners`** (MAY_SET). The owner approved it for this list. Every other key is refused as before, and a subagent is refused as before. The setting is still a list read strictly by self-switch.
+
 ## 2026-12-18: `*` in skipAccountPromptOwners means every account: self-switch 0.7.5, claude-launch.ps1 version 17
 
 - **`*` is every account.** An entry `*` in the list skips Claude Code's account prompt for any pair of accounts, the login's and the conversation's, when the prompt would show. A list holding `*` is that entry alone; a blank list is still none. `skipOwnersOf` keeps the list strict otherwise. The check is `ACCOUNT_CHECK` in the machine code, `claude-launch.ps1` (version 17) and the claude wrapper, line for line; their pins moved with it.
