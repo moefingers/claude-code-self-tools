@@ -2267,7 +2267,7 @@ export const ACCOUNT_COPY_RESOLVE = [
   "    $seen = @{}; $seen[$id] = $true",
   "    for ($hop = 0; $hop -lt 8 -and $null -ne $state -and -not $files.ContainsKey($id); $hop++) {",
   "      $next = $null",
-  "      try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r -is [Management.Automation.PSCustomObject] -and $line -cmatch '^\s*\{' -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
+  "      try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r -is [Management.Automation.PSCustomObject] -and $line -cmatch '^\\s*\\{' -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
   "      if ($null -eq $next -or $seen.ContainsKey($next)) { break }",
   "      $seen[$next] = $true",
   "      $id = $next",

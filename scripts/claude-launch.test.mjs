@@ -1008,6 +1008,8 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           transcript(dirs, b, { owner: OB, from: a, at: T0 + 60_000 })
           const claims = join(stateOf(dirs), 'claims')
           mkdirSync(claims, { recursive: true })
+          // The asked conversation holds its claim, as in M-2 above, so the redirect reaches the copy's lock (Open-Stale-Claim).
+          writeFileSync(join(claims, `${a}.lock`), JSON.stringify({ v: 1, by: `launch:${randomUUID()}`, pid: 4, created: '1', at: Date.now(), transport: 'window' }))
           const live = await holder({ stub, work, env: envOf(dirs) })
           try {
             const lock = JSON.stringify({

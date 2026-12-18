@@ -234,5 +234,7 @@ export async function underStub({ stub, work, env, script, args = [] }) {
     return { stdout: read(files.out), stderr: read(files.err), self }
   } finally {
     clearTimeout(timer)
+    // A throw from `script` (or a failed read) ends here too: the stub is not left running. A no-op once it has exited.
+    child.kill()
   }
 }
