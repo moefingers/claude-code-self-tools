@@ -216,7 +216,8 @@ test('its record is written by a launch with CreateNew, held open while it is wr
 // L-2: a launch that moved the claim to the copy it resumed (claude-launch.ps1 sets $global:ClaudeLaunchRedirect) has that copy's claim
 // given back on a non-zero exit, not the asked id's, which the move already gave away. This run's redirect is cleared before it runs.
 test("L-2: the give-back names the copy a redirect resumed, when it is a uuid, else the asked id; this run's redirect is cleared first", () => {
-  assert.ok(script.includes('  $global:ClaudeLaunchRedirect = $null\n  $threw = $null; $ranFrom = Get-Date\n  try { & $launcherPath @run }'))
+  assert.ok(script.includes('  $global:ClaudeLaunchRedirect = $null\n  $actual = $null\n'), 'cleared before the hash check')
+  assert.ok(script.includes('  $threw = $null; $ranFrom = Get-Date\n  try { & $launcherPath @run }'), 'the run follows its own bookkeeping')
   assert.ok(script.includes('  $givenId = if ($global:ClaudeLaunchRedirect -is [string] -and $global:ClaudeLaunchRedirect -cmatch $SessionId) { $global:ClaudeLaunchRedirect } else { $heldId }\n  if ($gaveBack) { Give-Back $givenId $held }\n'))
   assert.ok(launcher.includes('$global:ClaudeLaunchRedirect = $copy'), 'the launcher sets the redirect the runner reads')
 })

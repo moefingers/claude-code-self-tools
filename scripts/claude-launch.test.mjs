@@ -1027,6 +1027,8 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           const cache = JSON.parse(readFileSync(file, 'utf8'))
           cache.e[b] = { ...cache.e[b], s: 'false', d: wrong }
           writeFileSync(file, JSON.stringify(cache))
+          // The run list is the stub's log, which holds every run of this lab: clear it so this run's list is its own claude alone.
+          rmSync(join(dirs.root, 'log.jsonl'), { force: true })
           const result = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
           assert.deepEqual(result.runs.map(r => r.args), [['--resume', b]], result.stdout)
           const after = JSON.parse(readFileSync(file, 'utf8'))

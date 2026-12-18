@@ -677,6 +677,9 @@ function Start-Claude($run) {
     return
   }
   $launcherPath = Join-Path $state ('claude-launch-' + $sha.Substring(0, 8) + '.ps1')
+  # The redirect this run made, if any (claude-launch.ps1 sets it, and sets it to nothing when it has none): this run's alone.
+  # It is cleared before the hash check, so nothing sits between the check and the run.
+  $global:ClaudeLaunchRedirect = $null
   $actual = $null
   try { $actual = Get-Sha256 $launcherPath } catch { $actual = $null }
   if ($actual -cne $sha) {
@@ -688,8 +691,6 @@ function Start-Claude($run) {
   Write-Beacon 'running'
   $policy = [Environment]::GetEnvironmentVariable('PSExecutionPolicyPreference', [EnvironmentVariableTarget]::Process)
   $global:LASTEXITCODE = 0 # this run's exit code below, not one an earlier run here left
-  # The redirect this run made, if any (claude-launch.ps1 sets it, and sets it to nothing when it has none): this run's alone.
-  $global:ClaudeLaunchRedirect = $null
   $threw = $null; $ranFrom = Get-Date
   try { & $launcherPath @run }
   catch { $threw = $_.Exception.Message }

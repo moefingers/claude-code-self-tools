@@ -1641,7 +1641,7 @@ const FAULTS = [
   ['a policy that could not be read refused on', 'windowPolicy', "} catch { $policy = 'Undefined' } finally {", "} catch { $policy = 'Restricted' } finally {"],
   ["'auto' walking the order when it goes to this pane's slot", 'windowPolicy', `transport === 'auto' ? "$transport -eq 'window'" :`, "transport === 'auto' ? undefined :"],
   ["cmd let host a named window's tab", 'windowPolicy', "'$null -ne $slotFallback' : undefined", 'undefined : undefined'],
-  ['cmd taken before a usable PowerShell for a move that replaces its caller', 'windowPolicy', ": \"if ($null -eq $windowHost -and $cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }\"", ": \"if ($cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }\""],
+  ['cmd taken before a usable PowerShell for a move that replaces its caller', 'windowPolicy', ":\"if ($null -eq $windowHost -and $cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }\"", ":\"if ($cmdBefore -and $null -eq $cmdFault) { $windowHost = 'cmd'; $pwshOk = $false }\""],
   ['the walk taking cmd itself, for a tab too', 'windowPolicy', "\"  if ($shellName -ceq 'cmd') { $cmdBefore = $true }\",", "\"  if ($shellName -ceq 'cmd') { $cmdBefore = $true; $windowHost = 'cmd' }\","],
   ['a place nothing hosts let through', 'windowPolicy', "`if ($null -eq $windowHost) { Refuse 'policy' ", "`if ($false) { Refuse 'policy' "],
   ["a slot's record under an order of cmd alone let through", 'windowPolicy', "transport === 'slot'\n      ? [`if (@($shellOrder", "transport === 'none'\n      ? [`if (@($shellOrder"],
