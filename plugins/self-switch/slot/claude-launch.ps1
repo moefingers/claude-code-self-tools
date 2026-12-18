@@ -1,7 +1,7 @@
 # claude-launch.ps1: starts Claude Code as a top-level session. The one script in
 # claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the
 # coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.
-# claude-launch version 13
+# claude-launch version 14
 #
 # Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody
 # copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\claude-self-tools,
@@ -163,7 +163,7 @@ $Set = [ordered]@{ CLAUDE_CODE_FORCE_SESSION_PERSISTENCE = '1'; CLAUDE_CODE_DISA
 $Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'
 $AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'
 # The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.
-$WrapperSha256 = '294348300e02e07d1d322c1b62c82291d9dd4ec8ee5fc819ab707ade07c3a59f'
+$WrapperSha256 = 'b7756e3c9e591f81ab3db9b4463d1e470867e0aa7e99340c7350e56ded23ca26'
 
 function Stop-Launch($why) {
   Write-Host ('claude-launch: ' + $why + ' Nothing was started.')
@@ -315,10 +315,12 @@ function Resolve-AccountCopy($id, $folder, $config) {
     foreach ($f in @(Get-ChildItem -LiteralPath $project -Filter '*.jsonl' -File -Force)) { if ($f.Name -cmatch ('^(' + $uuid + ')\.jsonl\z')) { $files[$Matches[1]] = $f } }
     $state = $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'claude-self-tools' } else { $null })
     # An id renamed -old reaches its copy: the last line of renamed.jsonl that names it, followed up to 8 times.
+    $seen = @{}; $seen[$id] = $true
     for ($hop = 0; $hop -lt 8 -and $null -ne $state -and -not $files.ContainsKey($id); $hop++) {
       $next = $null
       try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\z')) { $next = $r.resumed } } } } catch { $next = $null }
-      if ($null -eq $next) { break }
+      if ($null -eq $next -or $seen.ContainsKey($next)) { break }
+      $seen[$next] = $true
       $id = $next
     }
     if (-not $files.ContainsKey($id)) { return $found }

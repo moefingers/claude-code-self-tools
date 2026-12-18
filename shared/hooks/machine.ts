@@ -697,14 +697,14 @@ export const WT_MIN = { names: '1.8', pos: '1.17', stamps: '1.19' } as const
  * starts claude. A window runs it only from launchScriptPath, with this hash, checked by .NET just
  * before it runs. scripts/embed-launch.mjs writes it.
  */
-export const LAUNCH_SCRIPT_SHA256 = '20526e6b16633ee2f2bbb6d28996be8de839c55231e0f76b290cb1618125a73c'
+export const LAUNCH_SCRIPT_SHA256 = '2f2825697250b8ef070c4b26497e12c9335f984c89f67420b3547bb8e2919323'
 
 /**
  * claude-launch.ps1's version, its `# claude-launch version <n>` line: one more with every change to the
  * script. The copy kept for use by hand (launchHandPath) is replaced only by a higher one, so plugins of
  * two versions never trade it back and forth. scripts/embed-launch.mjs writes it from the script.
  */
-export const LAUNCH_SCRIPT_VERSION = 13
+export const LAUNCH_SCRIPT_VERSION = 14
 
 /**
  * Where a launch puts claude-launch.ps1 and a window runs it from: beside the slot runner, named by the
@@ -730,7 +730,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# claude-launch.ps1: starts Claude Code as a top-level session. The one script in",
   "# claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the",
   "# coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.",
-  "# claude-launch version 13",
+  "# claude-launch version 14",
   "#",
   "# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody",
   "# copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\\claude-self-tools,",
@@ -892,7 +892,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "$Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'",
   "$AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'",
   "# The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.",
-  "$WrapperSha256 = '294348300e02e07d1d322c1b62c82291d9dd4ec8ee5fc819ab707ade07c3a59f'",
+  "$WrapperSha256 = 'b7756e3c9e591f81ab3db9b4463d1e470867e0aa7e99340c7350e56ded23ca26'",
   "",
   "function Stop-Launch($why) {",
   "  Write-Host ('claude-launch: ' + $why + ' Nothing was started.')",
@@ -1044,10 +1044,12 @@ export const LAUNCH_SCRIPT_TEXT = [
   "    foreach ($f in @(Get-ChildItem -LiteralPath $project -Filter '*.jsonl' -File -Force)) { if ($f.Name -cmatch ('^(' + $uuid + ')\\.jsonl\\z')) { $files[$Matches[1]] = $f } }",
   "    $state = $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'claude-self-tools' } else { $null })",
   "    # An id renamed -old reaches its copy: the last line of renamed.jsonl that names it, followed up to 8 times.",
+  "    $seen = @{}; $seen[$id] = $true",
   "    for ($hop = 0; $hop -lt 8 -and $null -ne $state -and -not $files.ContainsKey($id); $hop++) {",
   "      $next = $null",
   "      try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
-  "      if ($null -eq $next) { break }",
+  "      if ($null -eq $next -or $seen.ContainsKey($next)) { break }",
+  "      $seen[$next] = $true",
   "      $id = $next",
   "    }",
   "    if (-not $files.ContainsKey($id)) { return $found }",
@@ -1481,7 +1483,7 @@ export const LAUNCH_SCRIPT_TEXT = [
  * inside its own pinned text, and checks the copy's bytes against it before it defines the function from
  * those bytes. scripts/embed-launch.mjs writes both.
  */
-export const WRAPPER_SCRIPT_SHA256 = '294348300e02e07d1d322c1b62c82291d9dd4ec8ee5fc819ab707ade07c3a59f'
+export const WRAPPER_SCRIPT_SHA256 = 'b7756e3c9e591f81ab3db9b4463d1e470867e0aa7e99340c7350e56ded23ca26'
 
 /**
  * Where a launch puts the claude wrapper's copy, and claude-launch.ps1 -Wrapper loads it from: beside the
@@ -1730,10 +1732,12 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      foreach ($f in @(Get-ChildItem -LiteralPath $project -Filter '*.jsonl' -File -Force)) { if ($f.Name -cmatch ('^(' + $uuid + ')\\.jsonl\\z')) { $files[$Matches[1]] = $f } }",
   "      $state = $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'claude-self-tools' } else { $null })",
   "      # An id renamed -old reaches its copy: the last line of renamed.jsonl that names it, followed up to 8 times.",
+  "      $seen = @{}; $seen[$id] = $true",
   "      for ($hop = 0; $hop -lt 8 -and $null -ne $state -and -not $files.ContainsKey($id); $hop++) {",
   "        $next = $null",
   "        try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
-  "        if ($null -eq $next) { break }",
+  "        if ($null -eq $next -or $seen.ContainsKey($next)) { break }",
+  "        $seen[$next] = $true",
   "        $id = $next",
   "      }",
   "      if (-not $files.ContainsKey($id)) { return $found }",
@@ -1894,10 +1898,12 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      if ($t -is [Management.Automation.PSCustomObject] -and $t.resume -is [string] -and $t.resume -cmatch $uuid -and $t.dir -is [string] -and $t.dir -cmatch '^[A-Za-z]:\\\\' -and $t.dir -notmatch '[\\x00-\\x1f\"''\\u2018-\\u201e]' -and $null -ne $state) {",
   "        $asked = $t.resume",
   "        $renamedProject = Join-Path $config ('projects\\' + ($t.dir -replace '[^A-Za-z0-9]', '-'))",
+  "        $seen = @{}; $seen[$t.resume] = $true",
   "        for ($hop = 0; $hop -lt 8 -and -not (Test-Path -LiteralPath (Join-Path $renamedProject ($t.resume + '.jsonl')) -PathType Leaf); $hop++) {",
   "          $next = $null",
   "          try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($t.resume + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r.from -ceq ($t.resume + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
-  "          if ($null -eq $next) { break }",
+  "          if ($null -eq $next -or $seen.ContainsKey($next)) { break }",
+  "          $seen[$next] = $true",
   "          $t.resume = $next",
   "        }",
   "        if ($t.resume -cne $asked) { Write-Host \"claude: $asked was renamed -old (an account copy supersedes it); resuming $($t.resume).\" }",
@@ -2181,10 +2187,12 @@ export const ACCOUNT_COPY_RESOLVE = [
   "    foreach ($f in @(Get-ChildItem -LiteralPath $project -Filter '*.jsonl' -File -Force)) { if ($f.Name -cmatch ('^(' + $uuid + ')\\.jsonl\\z')) { $files[$Matches[1]] = $f } }",
   "    $state = $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'claude-self-tools' } else { $null })",
   "    # An id renamed -old reaches its copy: the last line of renamed.jsonl that names it, followed up to 8 times.",
+  "    $seen = @{}; $seen[$id] = $true",
   "    for ($hop = 0; $hop -lt 8 -and $null -ne $state -and -not $files.ContainsKey($id); $hop++) {",
   "      $next = $null",
   "      try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\\z')) { $next = $r.resumed } } } } catch { $next = $null }",
-  "      if ($null -eq $next) { break }",
+  "      if ($null -eq $next -or $seen.ContainsKey($next)) { break }",
+  "      $seen[$next] = $true",
   "      $id = $next",
   "    }",
   "    if (-not $files.ContainsKey($id)) { return $found }",

@@ -1060,6 +1060,17 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
           assert.ok(Math.abs(statSync(file).mtimeMs - marked.getTime()) < 1000, 'the owner-less entry is trusted: the cache is not written again')
         }
+        // L-4 cycle rule: renamed.jsonl holding A -> B and B -> A stops at the first repeat, as followRenamed does: a resume of A goes to B.
+        {
+          const dirs = lab()
+          const [a, b] = [randomUUID(), randomUUID()]
+          transcript(dirs, b, { owner: OB, at: T0 })
+          mkdirSync(stateOf(dirs), { recursive: true })
+          const hop = (from, resumed) => `${JSON.stringify({ v: 1, at: T0, from: `${from}.jsonl`, to: `${from}-old.jsonl`, resumed, dir: true })}\n`
+          writeFileSync(join(stateOf(dirs), 'renamed.jsonl'), hop(a, b) + hop(b, a))
+          const result = await run(shell, dirs, ['-Resume', a, '-Dir', dirs.work])
+          assert.deepEqual(result.runs.map(r => r.args), [['--resume', b]], result.stdout)
+        }
       })
 
       test('-Color <color>: the color left at colorPath for self-color, by the id; a color /color does not take, or one with no id, refuses', async () => {

@@ -2518,7 +2518,7 @@ describe("S10w: a wake-up armed with self-wake holds the switch (self-wake's mar
   test('a switch to a renamed -old id (superseded by an account copy in renamed.jsonl) resumes the copy: the probe is about the copy, said in one line (L-4)', async ($, on) => {
     const COPY = '00000000-0000-4000-a000-0000000000c1'
     const line = `${JSON.stringify({ v: 1, at: NOW, from: `${T}.jsonl`, to: `${T}-old.jsonl`, resumed: COPY, dir: true })}\n`
-    const { commands, logs, runs, clock } = engine(on, {
+    const { commands, logs, session, clock } = engine(on, {
       renamed: line,
       // The renamed id has no transcript; its copy has one, in the project the session runs in.
       probe: machine(p => {
@@ -2530,6 +2530,18 @@ describe("S10w: a wake-up armed with self-wake holds the switch (self-wake's mar
     await switchNow($, clock)
     expect(commands).toEqual([{ command: 'resume', args: COPY }])
     expect(logs).toContain(`${T} was renamed -old (an account copy supersedes it); resuming ${COPY}`)
+    // The answer the switch gives: the leaving row the model reads, which opens with the same line.
+    expect(texts(session).some(t => t.startsWith(`${T} was renamed -old (an account copy supersedes it); resuming ${COPY}. `))).toBe(true)
+  })
+
+  test('a renamed -old id whose account copy is this session\'s own conversation: nothing resumes, said (L-4)', async ($, on) => {
+    const line = `${JSON.stringify({ v: 1, at: NOW, from: `${T}.jsonl`, to: `${T}-old.jsonl`, resumed: W, dir: true })}\n`
+    const { commands, logs, session, clock } = engine(on, { renamed: line, probe: machine(p => void (p.transcripts = p.transcripts.filter(t => t.id !== T))) })
+    await $.session.start(start)
+    await switchNow($, clock)
+    expect(commands).toEqual([])
+    expect(logs).toContain(`${T} was renamed -old (an account copy supersedes it); resuming ${W}`)
+    expect(rows(session)).toContain(`${notSwitched()}${T} was renamed -old (an account copy supersedes it), and its account copy is this session's own conversation`)
   })
 
   test("no classic SessionStart reaches the plugin (a managed or Team/Enterprise guard keeps classic hooks from mods): after an in-place /clear, $.session.id() is read, and the switch goes (D-1)", async ($, on) => {

@@ -1377,8 +1377,12 @@ function notWritten($: EngineInterface, id: string, reason: string, code?: strin
  * switch's confirmation, which the session that called it waits for: this conversation ends here, so the row is where
  * it reads it, once resumed. Its own reason and notes, quoted all the same: one line each, at most 400 characters.
  */
-const leaving = (own: string, value: Queued, at: number, fallback?: string): string =>
-  `${switchedLine(value.to)} This session was switched away at ${stamp(at)} (switch_after_turn), to conversation ${quoted(value.to)}${fallback === undefined ? '' : `, in a new window, not this pane's slot: ${quoted(fallback)}`}. Its reason: ${quoted(value.reason)}. Its notes: ${quoted(value.notes)}. ${DROPPED_HERE} Its context is untouched: resume it (claude --resume ${own}) to pick up here.`
+const leaving = (own: string, value: Queued, at: number, fallback?: string, renamed?: { readonly asked: string; readonly resumed: string }): string => {
+  // The conversation resumed: the account copy a renamed -old id reached, when it did; the line says so in the row.
+  const target = renamed?.resumed ?? value.to
+  const followed = renamed === undefined ? '' : `${renamed.asked} was renamed -old (an account copy supersedes it); resuming ${renamed.resumed}. `
+  return `${followed}${switchedLine(target)} This session was switched away at ${stamp(at)} (switch_after_turn), to conversation ${quoted(target)}${fallback === undefined ? '' : `, in a new window, not this pane's slot: ${quoted(fallback)}`}. Its reason: ${quoted(value.reason)}. Its notes: ${quoted(value.notes)}. ${DROPPED_HERE} Its context is untouched: resume it (claude --resume ${own}) to pick up here.`
+}
 
 /** What the leaving row says of wake-ups: the switch dropped them. */
 const DROPPED_HERE = 'Wake-ups pending in this process were dropped with the switch: set them again in the conversation switched to, or here when this one is resumed, if they are still needed.'
@@ -1508,6 +1512,8 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
   }
   $.ui.status(undefined)
   let { to } = value
+  /** The asked id, when a renamed -old id was followed to its account copy (`resumed`): said in the leaving row. */
+  let renamed: { readonly asked: string; readonly resumed: string } | undefined
   const notRun = async (said: string): Promise<void> => {
     if (armed === value) armed = undefined
     await notSwitched($, value, `Switch didn't run: ${said}.`, said)
@@ -1535,16 +1541,18 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
   if (armed !== value) return
   await pruneTickets($, await $.clock.now())
 
-  /**
-   * The probe, the claim it took, and the verdict on `to`: with its left record, which may waive L3 and
-   * L5 (liveness, \u00a73.4); `plain` is the verdict without it, for a transport whose last look can't check it.
-   */
   // A renamed -old id reaches its account copy before the probe, so the probe, the claim and the launch are about the copy.
   const followed = await followedId($, ctx.state, to)
   if (followed !== to) {
     $.ui.log(`${to} was renamed -old (an account copy supersedes it); resuming ${followed}`)
+    if (followed === ctx.own) return notRun(`${to} was renamed -old (an account copy supersedes it), and its account copy is this session's own conversation`)
+    renamed = { asked: to, resumed: followed }
     to = followed
   }
+  /**
+   * The probe, the claim it took, and the verdict on `to`: with its left record, which may waive L3 and
+   * L5 (liveness, \u00a73.4); `plain` is the verdict without it, for a transport whose last look can't check it.
+   */
   const look = async () => {
     const found = await probe($, ctx, to)
     if ('failure' in found) return found
@@ -1687,7 +1695,7 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
    * switch back (undo), so its not-done line follows that row. Nothing runs between a kept ticket and the command.
    */
   const commit = async (): Promise<string | undefined> => {
-    await tellModel($, leaving(ctx.own, value, at, fallback))
+    await tellModel($, leaving(ctx.own, value, at, fallback, renamed))
     ownTickets.set(to, ticket.at)
     try {
       await keepTicket($, to, ticket)

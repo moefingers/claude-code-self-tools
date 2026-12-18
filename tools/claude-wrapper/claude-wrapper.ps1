@@ -232,10 +232,12 @@ function claude {
       foreach ($f in @(Get-ChildItem -LiteralPath $project -Filter '*.jsonl' -File -Force)) { if ($f.Name -cmatch ('^(' + $uuid + ')\.jsonl\z')) { $files[$Matches[1]] = $f } }
       $state = $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'claude-self-tools' } else { $null })
       # An id renamed -old reaches its copy: the last line of renamed.jsonl that names it, followed up to 8 times.
+      $seen = @{}; $seen[$id] = $true
       for ($hop = 0; $hop -lt 8 -and $null -ne $state -and -not $files.ContainsKey($id); $hop++) {
         $next = $null
         try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($id + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r.from -ceq ($id + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\z')) { $next = $r.resumed } } } } catch { $next = $null }
-        if ($null -eq $next) { break }
+        if ($null -eq $next -or $seen.ContainsKey($next)) { break }
+        $seen[$next] = $true
         $id = $next
       }
       if (-not $files.ContainsKey($id)) { return $found }
@@ -396,10 +398,12 @@ function claude {
       if ($t -is [Management.Automation.PSCustomObject] -and $t.resume -is [string] -and $t.resume -cmatch $uuid -and $t.dir -is [string] -and $t.dir -cmatch '^[A-Za-z]:\\' -and $t.dir -notmatch '[\x00-\x1f"''\u2018-\u201e]' -and $null -ne $state) {
         $asked = $t.resume
         $renamedProject = Join-Path $config ('projects\' + ($t.dir -replace '[^A-Za-z0-9]', '-'))
+        $seen = @{}; $seen[$t.resume] = $true
         for ($hop = 0; $hop -lt 8 -and -not (Test-Path -LiteralPath (Join-Path $renamedProject ($t.resume + '.jsonl')) -PathType Leaf); $hop++) {
           $next = $null
           try { foreach ($line in [IO.File]::ReadAllLines((Join-Path $state 'renamed.jsonl'), [Text.Encoding]::UTF8)) { if ($line.Contains($t.resume + '.jsonl')) { $r = $null; try { $r = $line | ConvertFrom-Json } catch { $r = $null }; if ($null -ne $r -and $r.from -ceq ($t.resume + '.jsonl') -and $r.resumed -is [string] -and $r.resumed -cmatch ('^' + $uuid + '\z')) { $next = $r.resumed } } } } catch { $next = $null }
-          if ($null -eq $next) { break }
+          if ($null -eq $next -or $seen.ContainsKey($next)) { break }
+          $seen[$next] = $true
           $t.resume = $next
         }
         if ($t.resume -cne $asked) { Write-Host "claude: $asked was renamed -old (an account copy supersedes it); resuming $($t.resume)." }
