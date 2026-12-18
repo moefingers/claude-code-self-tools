@@ -3,7 +3,7 @@ import type { AgentInfo, AgentStatus, On } from 'claude-code'
 import { GO_IDLE, idleWords } from '../hooks/at-idle'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { encodeCommand, launchScriptText, SESSION_MARKERS } from '../hooks/launcher'
-import { ACCOUNT_CHECK, cmdWindowParts, LAUNCH_ENV_CLEAR, LAUNCH_ENV_DROP, LAUNCH_ENV_SET, LAUNCH_SCRIPT_SHA256, type LaunchInput, SLOT_SCRIPT_SHA256, STDIN_BOOTSTRAP } from '../hooks/machine'
+import { ACCOUNT_CHECK, ACCOUNT_COPY_RESOLVE, cmdWindowParts, LAUNCH_ENV_CLEAR, LAUNCH_ENV_DROP, LAUNCH_ENV_SET, LAUNCH_SCRIPT_SHA256, type LaunchInput, SLOT_SCRIPT_SHA256, STDIN_BOOTSTRAP } from '../hooks/machine'
 
 const TOOL = 'mcp__self-restart__restart_after_turn'
 /** The confirmation the session waits for after the call, word for word. */
@@ -401,8 +401,10 @@ test('the launch script: quiet progress, parents older than their children, valu
   expect(script).not.toContain('$table[[int]$at.ParentProcessId]')
   // The id, the folder and the claim go in as single-quoted literals, checked before: nothing is escaped at run time.
   expect(script).toContain(`$folder = 'C:\\work\\repo'`)
-  // But the account prompt's look a cmd window's batch file rests on (ACCOUNT_CHECK: the folder's project name): no value escaped.
-  expect(script.split('\r\n').filter(line => !ACCOUNT_CHECK.some(check => check.trim() === line.trim())).join('\r\n')).not.toContain('-replace')
+  // But the carried blocks a cmd window rests on, the account prompt's look (ACCOUNT_CHECK) and a resume's account copy
+  // (ACCOUNT_COPY_RESOLVE), each taking the folder's project name: no value escaped.
+  const carried = [...ACCOUNT_CHECK, ...ACCOUNT_COPY_RESOLVE].map(check => check.trim())
+  expect(script.split('\r\n').filter(line => !carried.includes(line.trim())).join('\r\n')).not.toContain('-replace')
   // An error, or an end within 10 seconds: the window says how to resume by hand, and waits.
   expect(script).toContain('$code = $LASTEXITCODE')
   expect(script).toContain('if ($code -ne 0 -or ((Get-Date) - $started).TotalSeconds -lt 10) {')
