@@ -53,6 +53,7 @@ import {
   PWSH_RULE,
   PWSH_STORE_NAME,
   PWSH_STORE_PATH,
+  PWSH_ALIAS_PATH,
   pickPwsh,
   safePoint,
   checkPaneTicket,
@@ -1160,14 +1161,14 @@ describe('the scripts, as text', () => {
       expect(script).toContain(seen)
     }
     expect(probe).toContain('if ($slotSeen) { $result["slotSeen"] = $true }')
-    expect(restart).toContain('if ($slotSeen) { $slotFallback = "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, or PowerShell 7 at its standard path, with -File and the script" + [char]39 + "s absolute path), so it is no slot" }')
+    expect(restart).toContain('if ($slotSeen) { $slotFallback = "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, or PowerShell 7 at its standard path or in its Store package, with -File and the script" + [char]39 + "s absolute path), so it is no slot" }')
   })
 
   test('#145: a slot runner counts in Windows PowerShell, or in PowerShell 7 at its standard path alone, by the path Windows gives the process; the probe and the launch read PowerShell 7 once, before the slot look', () => {
     // The rows: which parent is a slot runner (Test-SlotShell), as fixed text; scripts/tab-shell.test.mjs runs them in PowerShell.
     expect(SLOT_SHELL).toEqual([
       '$slotPwsh = $null',
-      'if ($pwshOk) { $slotPwsh = $pwsh }',
+      'if ($pwshOk) { $slotPwsh = $pwshRun }',
       'function Test-SlotShell($p) { return ($p.Name -eq "powershell.exe" -or ($p.Name -eq "pwsh.exe" -and $null -ne $slotPwsh -and "$($p.ExecutablePath)" -ieq $slotPwsh)) }',
     ])
     for (const [name, script] of [
@@ -1262,52 +1263,68 @@ test("R10: a script's raw error record is never shown, and its own message is", 
   expect(plainOutput('plain words')).toBe('plain words')
 })
 
-describe("pickPwsh: PowerShell 7 at its standard path, else the Microsoft Store package for this user (the rule PWSH_RULE's lines follow)", () => {
+describe("pickPwsh: PowerShell 7 at its standard path, else the Microsoft Store package for this user, started through its App Execution Alias (the rule PWSH_RULE's lines follow)", () => {
   const PF = 'C:\\Program Files'
+  const LAD = 'C:\\Users\\u\\AppData\\Local'
+  const ALIAS = `${LAD}\\Microsoft\\WindowsApps\\pwsh.exe`
   const STD = `${PF}\\PowerShell\\7\\pwsh.exe`
-  const folder = (name: string) => `${PF}\\WindowsApps\\${name}`
   const v = (version: string, arch = 'x64') => `Microsoft.PowerShell_${version}_${arch}__8wekyb3d8bbwe`
-  const root = (name: string) => folder(name)
+  const folder = (name: string) => `${PF}\\WindowsApps\\${name}`
   const exe = (name: string) => `${folder(name)}\\pwsh.exe`
-  type Row = [string, Parameters<typeof pickPwsh>[0], string | undefined]
-  const pkg = (fullName: string, packageRootFolder: string | undefined = root(fullName)) => ({ fullName, packageRootFolder })
-  const rows: Row[] = [
-    ['the standard install only', { programFiles: PF, hostArch: 'x64', packages: [], majors: new Map([[STD, 7]]) }, STD],
-    ['the Store only', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'))], majors: new Map([[exe(v('7.6.11.0')), 7]]) }, exe(v('7.6.11.0'))],
-    ['both: the standard wins', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'))], majors: new Map([[STD, 7], [exe(v('7.6.11.0')), 7]]) }, STD],
-    ['two Store versions: the highest wins', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.5.4.0')), pkg(v('7.6.11.0')), pkg(v('7.6.2.0'))], majors: new Map([[exe(v('7.5.4.0')), 7], [exe(v('7.6.11.0')), 7], [exe(v('7.6.2.0')), 7]]) }, exe(v('7.6.11.0'))],
-    ['a wrong publisher id', { programFiles: PF, hostArch: 'x64', packages: [pkg('Microsoft.PowerShell_7.6.11.0_x64__abc')], majors: new Map([[`${folder('Microsoft.PowerShell_7.6.11.0_x64__abc')}\\pwsh.exe`, 7]]) }, undefined],
-    ['a PackageRootFolder outside WindowsApps', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'), `${PF}\\Elsewhere\\${v('7.6.11.0')}`)], majors: new Map([[exe(v('7.6.11.0')), 7]]) }, undefined],
-    ['a PackageRootFolder naming another folder', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'), folder(v('7.6.2.0')))], majors: new Map([[exe(v('7.6.11.0')), 7]]) }, undefined],
-    ['a PackageRootFolder with a ..', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'), `${folder(v('7.6.11.0'))}\\..`)], majors: new Map([[exe(v('7.6.11.0')), 7]]) }, undefined],
-    ['a PackageRootFolder with no value', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'), undefined)], majors: new Map([[exe(v('7.6.11.0')), 7]]) }, undefined],
-    ['a PackageRootFolder in other case passes', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'), folder(v('7.6.11.0')).toUpperCase())], majors: new Map([[exe(v('7.6.11.0')), 7]]) }, exe(v('7.6.11.0'))],
-    ['major version 6', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'))], majors: new Map([[exe(v('7.6.11.0')), 6]]) }, undefined],
-    ['arm64 on an x64 host: accepted, as the registry holds only what installed for this user', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0', 'arm64'))], majors: new Map([[exe(v('7.6.11.0', 'arm64')), 7]]) }, exe(v('7.6.11.0', 'arm64'))],
-    ['arm64 on an arm64 host', { programFiles: PF, hostArch: 'arm64', packages: [pkg(v('7.6.11.0', 'arm64'))], majors: new Map([[exe(v('7.6.11.0', 'arm64')), 7]]) }, exe(v('7.6.11.0', 'arm64'))],
-    ['x86 on an x64 host: accepted', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0', 'x86'))], majors: new Map([[exe(v('7.6.11.0', 'x86')), 7]]) }, exe(v('7.6.11.0', 'x86'))],
-    ['a higher arm64 beats a lower x64', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.5.4.0')), pkg(v('7.6.11.0', 'arm64'))], majors: new Map([[exe(v('7.5.4.0')), 7], [exe(v('7.6.11.0', 'arm64')), 7]]) }, exe(v('7.6.11.0', 'arm64'))],
-    ['equal versions: the host architecture wins (arm64 host)', { programFiles: PF, hostArch: 'arm64', packages: [pkg(v('7.6.11.0', 'x64')), pkg(v('7.6.11.0', 'arm64'))], majors: new Map([[exe(v('7.6.11.0', 'x64')), 7], [exe(v('7.6.11.0', 'arm64')), 7]]) }, exe(v('7.6.11.0', 'arm64'))],
-    ['equal versions, neither the host architecture: the first name in order (x64 before x86)', { programFiles: PF, hostArch: 'arm64', packages: [pkg(v('7.6.11.0', 'x86')), pkg(v('7.6.11.0', 'x64'))], majors: new Map([[exe(v('7.6.11.0', 'x86')), 7], [exe(v('7.6.11.0', 'x64')), 7]]) }, exe(v('7.6.11.0', 'x64'))],
-    ['no pwsh.exe in the folder', { programFiles: PF, hostArch: 'x64', packages: [pkg(v('7.6.11.0'))], majors: new Map() }, undefined],
+  const ok = { exists: true, reparsePoint: true }
+  type Input = Parameters<typeof pickPwsh>[0]
+  const base = (over: Partial<Input>): Input => ({ programFiles: PF, localAppData: LAD, hostArch: 'x64', packages: [], majors: new Map(), alias: ok, ...over })
+  // [name, input, the path started (undefined: none), the running path (undefined: none)]
+  const rows: [string, Input, string | undefined, string | undefined][] = [
+    ['the standard install only', base({ majors: new Map([[STD, 7]]) }), STD, STD],
+    ['the Store only: started by its alias, running its own pwsh.exe', base({ packages: [{ fullName: v('7.6.11.0'), packageRootFolder: folder(v('7.6.11.0')) }], majors: new Map([[exe(v('7.6.11.0')), 7]]) }), ALIAS, exe(v('7.6.11.0'))],
+    ['both: the standard wins', base({ packages: [{ fullName: v('7.6.11.0'), packageRootFolder: folder(v('7.6.11.0')) }], majors: new Map([[STD, 7], [exe(v('7.6.11.0')), 7]]) }), STD, STD],
+    ['two Store versions: the highest wins', base({ packages: [v('7.5.4.0'), v('7.6.11.0'), v('7.6.2.0')].map(n => ({ fullName: n, packageRootFolder: folder(n) })), majors: new Map([[exe(v('7.5.4.0')), 7], [exe(v('7.6.11.0')), 7], [exe(v('7.6.2.0')), 7]]) }), ALIAS, exe(v('7.6.11.0'))],
+    ['a wrong publisher id', base({ packages: [{ fullName: 'Microsoft.PowerShell_7.6.11.0_x64__abc', packageRootFolder: folder('Microsoft.PowerShell_7.6.11.0_x64__abc') }], majors: new Map([[exe('Microsoft.PowerShell_7.6.11.0_x64__abc'), 7]]) }), undefined, undefined],
+    ['a PackageRootFolder outside WindowsApps', base({ packages: [{ fullName: v('7.6.11.0'), packageRootFolder: `${PF}\\Elsewhere\\${v('7.6.11.0')}` }], majors: new Map([[exe(v('7.6.11.0')), 7]]) }), undefined, undefined],
+    ['a PackageRootFolder naming another folder', base({ packages: [{ fullName: v('7.6.11.0'), packageRootFolder: folder(v('7.6.2.0')) }], majors: new Map([[exe(v('7.6.11.0')), 7]]) }), undefined, undefined],
+    ['a PackageRootFolder with a ..', base({ packages: [{ fullName: v('7.6.11.0'), packageRootFolder: `${folder(v('7.6.11.0'))}\\..` }], majors: new Map([[exe(v('7.6.11.0')), 7]]) }), undefined, undefined],
+    ['a PackageRootFolder with no value', base({ packages: [{ fullName: v('7.6.11.0'), packageRootFolder: undefined }], majors: new Map([[exe(v('7.6.11.0')), 7]]) }), undefined, undefined],
+    ['a PackageRootFolder on another volume is refused, with its reason', base({ packages: [{ fullName: v('7.6.11.0'), packageRootFolder: `D:\\WindowsApps\\${v('7.6.11.0')}` }], majors: new Map([[exe(v('7.6.11.0')), 7]]) }), undefined, undefined],
+    ['a PackageRootFolder in other case passes', base({ packages: [{ fullName: v('7.6.11.0'), packageRootFolder: folder(v('7.6.11.0')).toUpperCase() }], majors: new Map([[exe(v('7.6.11.0')), 7]]) }), ALIAS, exe(v('7.6.11.0'))],
+    ['major version 6', base({ packages: [{ fullName: v('7.6.11.0'), packageRootFolder: folder(v('7.6.11.0')) }], majors: new Map([[exe(v('7.6.11.0')), 6]]) }), undefined, undefined],
+    ['arm64 on an x64 host: accepted', base({ packages: [{ fullName: v('7.6.11.0', 'arm64'), packageRootFolder: folder(v('7.6.11.0', 'arm64')) }], majors: new Map([[exe(v('7.6.11.0', 'arm64')), 7]]) }), ALIAS, exe(v('7.6.11.0', 'arm64'))],
+    ['arm64 on an arm64 host', base({ hostArch: 'arm64', packages: [{ fullName: v('7.6.11.0', 'arm64'), packageRootFolder: folder(v('7.6.11.0', 'arm64')) }], majors: new Map([[exe(v('7.6.11.0', 'arm64')), 7]]) }), ALIAS, exe(v('7.6.11.0', 'arm64'))],
+    ['x86 on an x64 host: accepted', base({ packages: [{ fullName: v('7.6.11.0', 'x86'), packageRootFolder: folder(v('7.6.11.0', 'x86')) }], majors: new Map([[exe(v('7.6.11.0', 'x86')), 7]]) }), ALIAS, exe(v('7.6.11.0', 'x86'))],
+    ['a higher arm64 beats a lower x64', base({ packages: [{ fullName: v('7.5.4.0'), packageRootFolder: folder(v('7.5.4.0')) }, { fullName: v('7.6.11.0', 'arm64'), packageRootFolder: folder(v('7.6.11.0', 'arm64')) }], majors: new Map([[exe(v('7.5.4.0')), 7], [exe(v('7.6.11.0', 'arm64')), 7]]) }), ALIAS, exe(v('7.6.11.0', 'arm64'))],
+    ['equal versions: the host architecture wins (arm64 host)', base({ hostArch: 'arm64', packages: [{ fullName: v('7.6.11.0', 'x64'), packageRootFolder: folder(v('7.6.11.0', 'x64')) }, { fullName: v('7.6.11.0', 'arm64'), packageRootFolder: folder(v('7.6.11.0', 'arm64')) }], majors: new Map([[exe(v('7.6.11.0', 'x64')), 7], [exe(v('7.6.11.0', 'arm64')), 7]]) }), ALIAS, exe(v('7.6.11.0', 'arm64'))],
+    ['equal versions, neither the host architecture: the first name in order (x64 before x86)', base({ hostArch: 'arm64', packages: [{ fullName: v('7.6.11.0', 'x86'), packageRootFolder: folder(v('7.6.11.0', 'x86')) }, { fullName: v('7.6.11.0', 'x64'), packageRootFolder: folder(v('7.6.11.0', 'x64')) }], majors: new Map([[exe(v('7.6.11.0', 'x86')), 7], [exe(v('7.6.11.0', 'x64')), 7]]) }), ALIAS, exe(v('7.6.11.0', 'x64'))],
+    ['no pwsh.exe in the package folder', base({ packages: [{ fullName: v('7.6.11.0'), packageRootFolder: folder(v('7.6.11.0')) }], majors: new Map() }), undefined, undefined],
+    ['the alias is missing: the Store PowerShell is unusable, with the reason', base({ packages: [{ fullName: v('7.6.11.0'), packageRootFolder: folder(v('7.6.11.0')) }], majors: new Map([[exe(v('7.6.11.0')), 7]]), alias: { exists: false, reparsePoint: false } }), undefined, undefined],
+    ['the alias is a plain file, not a reparse point: unusable', base({ packages: [{ fullName: v('7.6.11.0'), packageRootFolder: folder(v('7.6.11.0')) }], majors: new Map([[exe(v('7.6.11.0')), 7]]), alias: { exists: true, reparsePoint: false } }), undefined, undefined],
+    ['a LocalAppData past ASCII: the alias is not of the shape, unusable', base({ localAppData: 'C:\\Users\\\u00e9\\AppData\\Local', packages: [{ fullName: v('7.6.11.0'), packageRootFolder: folder(v('7.6.11.0')) }], majors: new Map([[exe(v('7.6.11.0')), 7]]) }), undefined, undefined],
   ]
-  test('each row picks the expected path, or none with a reason', () => {
+  test('each row picks the expected start and running path, or none with a reason', () => {
     const got = rows.map(([name, input]) => {
       const pick = pickPwsh(input)
-      return [name, pick.path, pick.why.length > 0]
+      return [name, pick.path, pick.running, pick.why.length > 0]
     })
-    expect(got).toEqual(rows.map(([name, , expected]) => [name, expected, true]))
+    expect(got).toEqual(rows.map(([name, , path, running]) => [name, path, running, true]))
+  })
+  test('the reasons say why: another volume, and the missing alias', () => {
+    const volume = pickPwsh(rows[9]?.[1] ?? base({}))
+    const missing = pickPwsh(rows[19]?.[1] ?? base({}))
+    expect([volume.why.includes('another volume'), missing.why.includes(`the Store's pwsh has no App Execution Alias at ${ALIAS}`)]).toEqual([true, true])
   })
   test('the Store name and path shapes: the publisher id, the three architectures, and the pwsh.exe path', () => {
     expect([PWSH_STORE_NAME.test(v('7.6.11.0')), PWSH_STORE_NAME.test(v('7.6.11.0', 'arm64')), PWSH_STORE_NAME.test(v('7.6.11.0', 'x86')), PWSH_STORE_NAME.test(v('7.6.11.0', 'ia64')), PWSH_STORE_NAME.test('Microsoft.PowerShell_7.6.11.0_x64__8wekyb3d8bbwe.Extra')]).toEqual([true, true, true, false, false])
     expect(PWSH_STORE_PATH.test(exe(v('7.6.11.0')))).toBe(true)
     expect(PWSH_STORE_PATH.test(`${folder(v('7.6.11.0'))}\\other.exe`)).toBe(false)
     expect(PWSH_STORE_PATH.test(`${PF}\\PowerShell\\7\\pwsh.exe`)).toBe(false)
+    expect(PWSH_ALIAS_PATH.test(ALIAS)).toBe(true)
+    expect(PWSH_ALIAS_PATH.test(`${LAD}\\Microsoft\\WindowsApps\\..\\pwsh.exe`)).toBe(false)
   })
-  test('PWSH_RULE carries the Store block after the standard lines, with the same name pattern and repository as the function', () => {
+  test('PWSH_RULE: the Program Files folder is read once; the Store block follows the standard lines and names the same pattern and repository', () => {
+    expect(PWSH_RULE.join('\n').split("GetFolderPath('ProgramFiles').TrimEnd").length - 1).toBe(1)
     expect(PWSH_RULE.length).toBeGreaterThan(3)
     expect(PWSH_RULE[3] ?? '').toContain(PWSH_STORE_NAME.source.replace(/\$$/, '\\z'))
     expect(PWSH_RULE[3] ?? '').toContain('Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages')
+    expect(PWSH_RULE[3] ?? '').toContain(PWSH_ALIAS_PATH.source.replace(/\$$/, '\\z'))
   })
 })
 

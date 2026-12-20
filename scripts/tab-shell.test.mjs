@@ -236,7 +236,7 @@ describe('which parent is a slot runner', { skip: !isWindows && 'Windows only', 
    */
   function slotLook(parent, stoodPath = STANDARD) {
     const [name, path, line] = parent
-    const stood = ['$pwsh = ' + lit(stoodPath), '$pwshOk = $true'].join('\r\n')
+    const stood = ['$pwsh = ' + lit(stoodPath), '$pwshRun = ' + lit(stoodPath), '$pwshOk = $true'].join('\r\n')
     const probe = machine.probeScript({ ids: [W], configDirs: [] })
     assert.equal(probe.split(machine.PWSH_RULE.join('\r\n')).length, 2, 'the probe reads PowerShell 7 once')
     const out = ps([

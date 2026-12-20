@@ -18,6 +18,15 @@ const slotText = await import(pathToFileURL(join(ROOT, 'plugins', 'self-switch',
 const POWERSHELL = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
 const PIN = machine.SLOT_SCRIPT_SHA256
 const TEXT = slotText.SLOT_SCRIPT_TEXT
+// The shipped runner's version line, read from its text: the next raise moves every test below with it.
+const VERSION = place.placedVersion(TEXT, '# claude-slot version ')
+assert.equal(typeof VERSION, 'number', 'the shipped runner has a version line')
+/** The shipped runner with its version line set to `to`; the replace must change the text, or the test built nothing. */
+const withVersion = to => {
+  const text = TEXT.replace(`# claude-slot version ${VERSION}`, `# claude-slot version ${to}`)
+  assert.notEqual(text, TEXT, 'the shipped text has its version line')
+  return text
+}
 const SLOT = 'claude-slot.ps1'
 const LOG_LINE = /^\d{4}-\d{2}-\d{2}T[\d:.]+Z\tclaude-slot\.ps1\t(none|[0-9a-f]{64})\t[0-9a-f]{64}\r?$/
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -29,7 +38,7 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
  */
 const RELEASED = [
   { name: 'claude-slot.ps1', version: 2, sha256: '6a7c2d62b2573a16b3a3999979b8b7cb844c01ca9dc746fb7661e0182afcec61' },
-  { name: 'claude-layout.ps1', version: 2, sha256: '98b323cc40fa6a79fdf9bb59a62667a8b5b13ca4966d80d1d88e4bf8f69d6124' },
+  { name: 'claude-layout.ps1', version: 2, sha256: 'b74d140b95e73a1695ad325cddd1c93d5d0cb65761060cc15ef1ab688f350819' },
 ]
 
 test('a placed script whose bytes change raises its version line: the table of released versions holds', () => {
@@ -67,7 +76,7 @@ function scratch() {
 
 /** One placement of `text` (the shipped runner by default) into `state`: the script's whole output. */
 function runPlacement(state, text = TEXT) {
-  const script = place.placementScript({ state, name: SLOT, prefix: '# claude-slot version ', version: 1, pin: PIN, base64: machine.asciiBase64(text) }, machine.psQuote)
+  const script = place.placementScript({ state, name: SLOT, prefix: '# claude-slot version ', version: VERSION, pin: PIN, base64: machine.asciiBase64(text) }, machine.psQuote)
   const call = machine.powershellCall(POWERSHELL, script)
   const run = spawnSync(call.argv[0], call.argv.slice(1), { input: call.stdin, encoding: 'utf8', timeout: 120_000, windowsHide: true })
   return run.stdout ?? ''
@@ -127,7 +136,7 @@ test('a copy at the pin is left alone (same), and a copy at a higher version is 
   try {
     writeFileSync(join(state, SLOT), TEXT)
     assert.equal(place1(state), 'same')
-    const newer = TEXT.replace('# claude-slot version 1', '# claude-slot version 2')
+    const newer = withVersion(VERSION + 1)
     writeFileSync(join(state, SLOT), newer)
     assert.equal(place1(state), 'kept')
     assert.equal(readFileSync(join(state, SLOT), 'utf8'), newer)
@@ -156,7 +165,7 @@ test('a copy at the same version with other bytes is edited or broken: replaced,
 test('a copy at a lower version is replaced, and its bytes are kept as .bak', { skip: !isWindows && 'Windows only' }, () => {
   const { state, names } = scratch()
   try {
-    const lower = TEXT.replace('# claude-slot version 1', '# claude-slot version 0')
+    const lower = withVersion(VERSION - 1)
     writeFileSync(join(state, SLOT), lower)
     assert.equal(place1(state), `placed ${sha256(Buffer.from(lower))} ${PIN}`)
     assert.equal(readFileSync(join(state, SLOT), 'utf8'), TEXT)

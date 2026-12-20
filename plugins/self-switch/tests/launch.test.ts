@@ -613,6 +613,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
   test("#145: a tab's PowerShell by the one interpreter rule, its line built from it: Windows PowerShell or PowerShell 7 at its standard path, and no other", () => {
     const PWSH = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'
     const STORE = 'C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.6.11.0_x64__8wekyb3d8bbwe\\pwsh.exe'
+    const ALIAS = 'C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe'
     const tab = { stateDir: STATE, window: 'claude-1', title: 'tab one', folder: ELSEWHERE, run: { resume: T, claim: `launch:${T}` } } as const
     const parts = wtTabParts(tab)
     // wtTabLine with each PowerShell, compared whole; every other path refused.
@@ -621,6 +622,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
       ['PowerShell 7 at its standard path, quoted for its space', PWSH, `${parts.head} "${PWSH}" ${parts.tail}`],
       ['PowerShell 7 under a Program Files folder with no space', 'D:\\Apps\\PowerShell\\7\\pwsh.exe', `${parts.head} D:\\Apps\\PowerShell\\7\\pwsh.exe ${parts.tail}`],
       ['PowerShell 7 in its Microsoft Store package, quoted for its space', STORE, `${parts.head} "${STORE}" ${parts.tail}`],
+      ['PowerShell 7 started through its Store App Execution Alias', ALIAS, `${parts.head} ${ALIAS} ${parts.tail}`],
     ]
     expect(rows.map(([name, powershell]) => [name, wtTabLine({ ...tab, powershell })])).toEqual(rows.map(([name, , line]) => [name, line]))
     expect(parts.head).toBe(`-w claude-1 nt --title "tab one" --suppressApplicationTitle -d ${ELSEWHERE} --`)
