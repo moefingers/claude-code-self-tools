@@ -293,7 +293,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
     const lines = script.split('\r\n').map(line => line.trim())
     const shell = lines.indexOf(`$windowShell = '${POWERSHELL}'`)
     // The Program Files folder as Windows names it, never the ProgramFiles variable a process can set.
-    const path = lines.indexOf("try { $pwsh = [Environment]::GetFolderPath('ProgramFiles').TrimEnd([char]92) + '\\PowerShell\\7\\pwsh.exe' } catch { $pwsh = $null }")
+    const path = lines.indexOf("try { $pwshProgramFiles = [Environment]::GetFolderPath('ProgramFiles').TrimEnd([char]92); $pwsh = $pwshProgramFiles + '\\PowerShell\\7\\pwsh.exe' } catch { $pwsh = $null; $pwshProgramFiles = $null }")
     const rule = lines.indexOf("$pwshOk = $null -ne $pwsh -and $pwsh -cmatch '^[A-Za-z]:\\\\[A-Za-z0-9_ -]{1,64}\\\\PowerShell\\\\7\\\\pwsh\\.exe\\z' -and (Test-Path -LiteralPath $pwsh -PathType Leaf)")
     const version = lines.indexOf('if ($pwshOk) { try { $pwshOk = [Diagnostics.FileVersionInfo]::GetVersionInfo($pwsh).FileMajorPart -ge 7 } catch { $pwshOk = $false } }')
     // The order read at the run, then walked: each PowerShell in its turn, its own Group Policy read.
@@ -525,7 +525,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
     const cmdAlone = auto.indexOf("if ($slotOk -and @($shellOrder | Where-Object { $_ -cne 'cmd' }).Count -eq 0) { $slotOk = $false; $slotFallback = ")
     const autoRead = auto.indexOf("\r\nif ($transport -eq 'window') {\r\n  $shellPowershell = $windowShell\r\n")
     const autoRefused = auto.indexOf("\r\nif ($transport -eq 'window') {\r\n  if ($null -eq $windowHost) { Refuse 'policy' ")
-    expect([cmdAlone > 0, decided > cmdAlone, autoRead > decided, autoRefused > autoRead, auto.indexOf("Refuse 'policy'") < auto.indexOf('$taken = New-Claim'), auto.split("try { $pwsh = [Environment]::GetFolderPath('ProgramFiles')").length, auto.split("$shellOrder = @('pwsh7', 'powershell', 'cmd')").length]).toEqual([true, true, true, true, true, 2, 2])
+    expect([cmdAlone > 0, decided > cmdAlone, autoRead > decided, autoRefused > autoRead, auto.indexOf("Refuse 'policy'") < auto.indexOf('$taken = New-Claim'), auto.split("try { $pwshProgramFiles = [Environment]::GetFolderPath('ProgramFiles')").length, auto.split("$shellOrder = @('pwsh7', 'powershell', 'cmd')").length]).toEqual([true, true, true, true, true, 2, 2])
     // A named window chooses its host whichever way it opens (its tab runs in it, and so does its plain fallback); cmd only
     // for its plain fallback; refused when nothing hosts it, either way.
     for (const [name, script, after] of [
@@ -613,7 +613,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
   test("#145: a tab's PowerShell by the one interpreter rule, its line built from it: Windows PowerShell or PowerShell 7 at its standard path, and no other", () => {
     const PWSH = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'
     const STORE = 'C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.6.11.0_x64__8wekyb3d8bbwe\\pwsh.exe'
-    const ALIAS = 'C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe'
+    const ALIAS = 'C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\Microsoft.PowerShell_8wekyb3d8bbwe\\pwsh.exe'
     const tab = { stateDir: STATE, window: 'claude-1', title: 'tab one', folder: ELSEWHERE, run: { resume: T, claim: `launch:${T}` } } as const
     const parts = wtTabParts(tab)
     // wtTabLine with each PowerShell, compared whole; every other path refused.
@@ -630,6 +630,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
     const refused = [
       ['a pwsh.exe in a Store package folder that is not the Store package', 'C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.6.11.0_x64__8wekyb3d8bbwe\\other.exe'],
       ['a Store-shaped folder with a wrong publisher id', 'C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.6.11.0_x64__abc\\pwsh.exe'],
+      ['the shared pwsh.exe alias, which any package can hold', 'C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe'],
       ['a preview', 'C:\\Program Files\\PowerShell\\7-preview\\pwsh.exe'],
       ["scoop's", 'C:\\Users\\u\\scoop\\apps\\pwsh\\current\\pwsh.exe'],
       ['PowerShell 6', 'C:\\Program Files\\PowerShell\\6\\pwsh.exe'],

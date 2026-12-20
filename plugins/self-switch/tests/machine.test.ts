@@ -1266,7 +1266,7 @@ test("R10: a script's raw error record is never shown, and its own message is", 
 describe("pickPwsh: PowerShell 7 at its standard path, else the Microsoft Store package for this user, started through its App Execution Alias (the rule PWSH_RULE's lines follow)", () => {
   const PF = 'C:\\Program Files'
   const LAD = 'C:\\Users\\u\\AppData\\Local'
-  const ALIAS = `${LAD}\\Microsoft\\WindowsApps\\pwsh.exe`
+  const ALIAS = `${LAD}\\Microsoft\\WindowsApps\\Microsoft.PowerShell_8wekyb3d8bbwe\\pwsh.exe`
   const STD = `${PF}\\PowerShell\\7\\pwsh.exe`
   const v = (version: string, arch = 'x64') => `Microsoft.PowerShell_${version}_${arch}__8wekyb3d8bbwe`
   const folder = (name: string) => `${PF}\\WindowsApps\\${name}`
@@ -1317,7 +1317,8 @@ describe("pickPwsh: PowerShell 7 at its standard path, else the Microsoft Store 
     expect(PWSH_STORE_PATH.test(`${folder(v('7.6.11.0'))}\\other.exe`)).toBe(false)
     expect(PWSH_STORE_PATH.test(`${PF}\\PowerShell\\7\\pwsh.exe`)).toBe(false)
     expect(PWSH_ALIAS_PATH.test(ALIAS)).toBe(true)
-    expect(PWSH_ALIAS_PATH.test(`${LAD}\\Microsoft\\WindowsApps\\..\\pwsh.exe`)).toBe(false)
+    // Never the shared name one folder up, which a preview can hold, nor another package's folder.
+    for (const other of ['pwsh.exe', '..\\pwsh.exe', 'Microsoft.PowerShellPreview_8wekyb3d8bbwe\\pwsh.exe', 'Microsoft.PowerShell_abc\\pwsh.exe']) expect([other, PWSH_ALIAS_PATH.test(`${LAD}\\Microsoft\\WindowsApps\\${other}`)]).toEqual([other, false])
   })
   test('PWSH_RULE: the Program Files folder is read once; the Store block follows the standard lines and names the same pattern and repository', () => {
     expect(PWSH_RULE.join('\n').split("GetFolderPath('ProgramFiles').TrimEnd").length - 1).toBe(1)
@@ -1325,6 +1326,7 @@ describe("pickPwsh: PowerShell 7 at its standard path, else the Microsoft Store 
     expect(PWSH_RULE[3] ?? '').toContain(PWSH_STORE_NAME.source.replace(/\$$/, '\\z'))
     expect(PWSH_RULE[3] ?? '').toContain('Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages')
     expect(PWSH_RULE[3] ?? '').toContain(PWSH_ALIAS_PATH.source.replace(/\$$/, '\\z'))
+    expect(PWSH_RULE[3] ?? '').toContain("GetFolderPath('LocalApplicationData') + '\\Microsoft\\WindowsApps\\Microsoft.PowerShell_8wekyb3d8bbwe\\pwsh.exe'")
   })
 })
 

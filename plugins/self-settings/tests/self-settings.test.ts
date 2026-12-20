@@ -552,8 +552,8 @@ test('the words: the owner-only line, who sees a change, the note on sensitive f
 
 test('every option on the list is changed through $.config.set, read back, said and toasted', async ($, on) => {
   const isReminder = (key: string): boolean => key === 'self-compact.compactReminder'
-  // The text option self-switch's skipAccountPromptOwners is empty by default, and takes a text (`*`).
-  const isText = (key: string): boolean => key === 'self-switch.skipAccountPromptOwners'
+  // The text option self-switch's skipAccountPrompt is empty by default, and takes a text (`*`).
+  const isText = (key: string): boolean => key === 'self-switch.skipAccountPrompt'
   const pluginOf = (key: string): string => key.slice(0, key.indexOf('.'))
   // Every plugin on the list from this marketplace alone; another marketplace's plugin of a name, not enabled, counts for nothing.
   const enabled = { ...ALL_OURS, 'self-check@elsewhere': false }

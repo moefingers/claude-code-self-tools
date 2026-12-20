@@ -4066,7 +4066,7 @@ describe('launch_shell: the launch shell order every launch on this machine walk
   })
 })
 
-describe('skipAccountPromptOwners: the person\'s own list, kept for the launch scripts', () => {
+describe('skipAccountPrompt and skipAccountPromptOwners: the person\'s own list, kept for the launch scripts', () => {
   const FILE = skipOwnersPath(STATE)
   const A = 'a1b2c3d4e5'
   const B = '0123456789'
@@ -4088,16 +4088,17 @@ describe('skipAccountPromptOwners: the person\'s own list, kept for the launch s
     expect(skipOwnersOf([A, ' *'])).toEqual([])
     expect(skipOwnersOf([])).toEqual([])
     expect(skipOwnersText(['*'])).toBe('{"v":1,"owners":["*"]}\n')
-    // The setting is a text: `*`, or hashes separated by commas or spaces; a list is read as before.
-    expect(skipOwnersValue('*')).toEqual(['*'])
-    expect(skipOwnersValue(` ${A},${B}\n`)).toEqual([A, B])
-    expect(skipOwnersValue(`${A} ${B}`)).toEqual([A, B])
-    expect(skipOwnersValue(`${A}, ${A}`)).toEqual([A])
-    expect(skipOwnersValue(`${A}, *`)).toEqual(['*'])
-    expect(skipOwnersValue([A, B])).toEqual([A, B])
-    expect(skipOwnersValue(['*'])).toEqual(['*'])
-    for (const blank of ['', '   ', undefined, 7]) expect(skipOwnersValue(blank)).toEqual([])
-    for (const bad of [`${A}, nope`, A.toUpperCase(), '**', `${A};${B}`, Array.from({ length: 21 }, (_, i) => `${i}`.padStart(10, '0')).join(',')]) expect(skipOwnersValue(bad)).toEqual([])
+  })
+
+  test('skipAccountPrompt is a text: `*`, or hashes separated by commas or spaces; the list is read only while the text is blank, never in place of a bad text', () => {
+    expect(skipOwnersValue('*', [])).toEqual(['*'])
+    expect(skipOwnersValue(` ${A},${B}\n`, [])).toEqual([A, B])
+    expect(skipOwnersValue(`${A} ${B}`, [])).toEqual([A, B])
+    expect(skipOwnersValue(`${A}, ${A}`, [])).toEqual([A])
+    expect(skipOwnersValue(`${A}, *`, [])).toEqual(['*'])
+    for (const blank of ['', '   ', undefined, 7]) expect([skipOwnersValue(blank, undefined), skipOwnersValue(blank, []), skipOwnersValue(blank, [A, B]), skipOwnersValue(blank, ['*'])]).toEqual([[], [], [A, B], ['*']])
+    expect(skipOwnersValue(A, ['*'])).toEqual([A])
+    for (const bad of [`${A}, nope`, A.toUpperCase(), '**', `${A};${B}`, '["*"]', Array.from({ length: 21 }, (_, i) => `${i}`.padStart(10, '0')).join(',')]) expect(skipOwnersValue(bad, ['*'])).toEqual([])
   })
 
   test('an empty or missing setting writes nothing, and the prompt shows (no list, no skip)', async ($, on) => {
@@ -4111,6 +4112,19 @@ describe('skipAccountPromptOwners: the person\'s own list, kept for the launch s
     await $.session.start(start)
     expect(writes.filter(w => w.path === FILE).map(w => w.text)).toEqual([skipOwnersText([A, B])])
     expect(files.get(FILE)).toBe(skipOwnersText([A, B]))
+  })
+
+  test('the text in skipAccountPrompt is written whole to skip-owners.json at the start, in place of the list', { options: { skipAccountPrompt: '*', skipAccountPromptOwners: [A] } }, async ($, on) => {
+    const { writes, files } = engine(on)
+    await $.session.start(start)
+    expect(writes.filter(w => w.path === FILE).map(w => w.text)).toEqual([skipOwnersText(['*'])])
+    expect(files.get(FILE)).toBe('{"v":1,"owners":["*"]}\n')
+  })
+
+  test('a bad text in skipAccountPrompt is an empty list: the list is not read in its place', { options: { skipAccountPrompt: `${A}, nope`, skipAccountPromptOwners: ['*'] } }, async ($, on) => {
+    const { writes } = engine(on)
+    await $.session.start(start)
+    expect(writes.filter(w => w.path === FILE)).toEqual([])
   })
 
   test('a bad entry makes the list empty: nothing written while no file is there', { options: { skipAccountPromptOwners: [A, 'not-a-hash'] } }, async ($, on) => {
@@ -4134,7 +4148,7 @@ describe('skipAccountPromptOwners: the person\'s own list, kept for the launch s
     const said = texts(session).filter(text => text.includes('skip-owners.json could not be rewritten'))
     expect(said).toHaveLength(1)
     expect(said[0]).toContain('may still be in force')
-    expect(said[0]).toContain('skipAccountPromptOwners')
+    expect(said[0]).toContain('set skipAccountPrompt (and skipAccountPromptOwners, if a settings file holds it) once more')
     expect(writes.filter(w => w.path === FILE)).toEqual([])
     expect(files.get(FILE)).toBe(skipOwnersText([A]))
   })

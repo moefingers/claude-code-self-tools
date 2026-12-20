@@ -2389,8 +2389,8 @@ async function launchShell($: EngineInterface, input: { readonly order?: unknown
 }
 
 /**
- * skip-owners.json (skipOwnersPath): the `skipAccountPromptOwners` setting, which the person sets in /config (or settings_set sets),
- * kept whole in the state folder where the launch scripts and the claude wrapper read it (ACCOUNT_CHECK). Written at each start
+ * skip-owners.json (skipOwnersPath): the `skipAccountPrompt` setting, which the person sets in /config (or settings_set sets),
+ * or the list `skipAccountPromptOwners` while that is empty (skipOwnersValue), kept whole in the state folder where the launch scripts and the claude wrapper read it (ACCOUNT_CHECK). Written at each start
  * of this plugin, by this plugin's own code alone: no tool writes it. Nothing is written for an empty list while no file is there
  * (an empty or missing list skips nothing); a file that differs is rewritten, an emptied list included. A write that fails leaves
  * the file as it was: said in the log, and to the session once, at its start (tellModel).
@@ -2409,7 +2409,7 @@ async function writeSkipOwners($: EngineInterface): Promise<void> {
     } catch (err) {
       $.ui.log(`self-switch: skip-owners.json could not be written (${oneLine(why(err), 200)}); the file there, if any, is in force as it was`)
       // The file layer has no delete, so the list the file last held may still be in force: the session is told so, once.
-      await tellModel($, 'self-switch: skip-owners.json could not be rewritten, so the account list it last held may still be in force. To clear it, empty the skipAccountPromptOwners setting again, or delete that file by hand at the terminal.')
+      await tellModel($, 'self-switch: skip-owners.json could not be rewritten, so the account list it last held may still be in force. To try again, set skipAccountPrompt (and skipAccountPromptOwners, if a settings file holds it) once more, or delete that file by hand at the terminal.')
       return
     }
   } catch (err) {
@@ -2533,8 +2533,8 @@ export const register: Register = (on, options) => {
     requireCoordinator: options.requireCoordinator === 'on',
     configDirs: Array.isArray(dirs) ? dirs : typeof dirs === 'string' && dirs.trim() !== '' ? [dirs.trim()] : [],
     heavySlotRoot: typeof options.heavySlotRoot === 'string' ? options.heavySlotRoot.trim() : '',
-    // The person's own list (skipAccountPromptOwners, a text of owner hashes or `*`, or a list stored before), as strictly read as the scripts read the file: anything else is an empty list.
-    skipOwners: skipOwnersValue(options.skipAccountPromptOwners),
+    // The person's own list (skipAccountPrompt's text, or skipAccountPromptOwners' list while that is empty), as strictly read as the scripts read the file: anything else is an empty list.
+    skipOwners: skipOwnersValue(options.skipAccountPrompt, options.skipAccountPromptOwners),
   }
 
   // First, so it is outermost on this plugin's tools: it sees each answer, and adds the update
@@ -2549,7 +2549,7 @@ export const register: Register = (on, options) => {
     await startCloudStart($)
     const started = await next(e)
     isTerminal = e.isInteractive && e.surface === 'terminal'
-    // The person's skipAccountPromptOwners list, kept in the state folder for the launch scripts to read (writeSkipOwners).
+    // The person's account list (settings.skipOwners), kept in the state folder for the launch scripts to read (writeSkipOwners).
     await writeSkipOwners($)
     await placeShippedScripts($)
     // The first start's folder only: a reload starts the plugin again from wherever the session is now, so

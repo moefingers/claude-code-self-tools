@@ -220,7 +220,8 @@ describe('which parent is a slot runner', { skip: !isWindows && 'Windows only', 
       ['cmd.exe', 'cmd.exe', 'C:\\Windows\\System32\\cmd.exe', true, 'no'],
     ]
     const lines = rows.map(([, name, path, ok, , pwsh], i) => [
-      `$pwsh = ${lit(pwsh ?? STANDARD)}`,
+      // As PWSH_RULE leaves them: `$pwshRun` is the path a running PowerShell 7 has, which SLOT_SHELL compares.
+      `$pwshRun = ${lit(pwsh ?? STANDARD)}`,
       `$pwshOk = $${ok}`,
       ...machine.SLOT_SHELL,
       `"row${i}=" + $(if (Test-SlotShell ([pscustomobject]@{ Name = ${lit(name)}; ExecutablePath = ${path === null ? '$null' : lit(path)} })) { 'slot' } else { 'no' })`,

@@ -376,8 +376,8 @@ export const launchShellsPath = (state: string): string => `${state}\\launch-she
 
 /**
  * The owners whose conversations a launch may skip Claude Code's account prompt for (ACCOUNT_CHECK): `{ "v": 1, "owners": [...] }`,
- * each an owner hash (OWNER_HASH) or EVERY_ACCOUNT. self-switch writes it whole at its own start from its `skipAccountPromptOwners`
- * setting, set in /config or through self-settings' settings_set; no other tool writes the file. The launch scripts and the
+ * each an owner hash (OWNER_HASH) or EVERY_ACCOUNT. self-switch writes it whole at its own start from its `skipAccountPrompt`
+ * setting, set in /config or through self-settings' settings_set, or its list `skipAccountPromptOwners` (skipOwnersValue); no other tool writes the file. The launch scripts and the
  * claude wrapper read it at their run, by the same rules (skipOwnersOf): anything else is an empty list, and an empty list skips nothing.
  */
 export const skipOwnersPath = (state: string): string => `${state}\\skip-owners.json`
@@ -409,14 +409,14 @@ export function skipOwnersText(owners: readonly string[]): string {
 }
 
 /**
- * The setting's value as the list in force, read from a text (self-switch's skipAccountPromptOwners is a text field):
- * `*` alone, or owner hashes separated by commas or spaces, each as skipOwnersOf reads them; a list (a value stored
- * before the field was text) is read as skipOwnersOf reads it. Empty or blank is an empty list. Pure.
+ * The list in force from self-switch's two settings: `text` (skipAccountPrompt), `*` or owner hashes separated by commas
+ * or spaces, each entry as skipOwnersOf reads it; and `list` (skipAccountPromptOwners), read only while the text is empty
+ * or blank. A text that isn't of those is an empty list, never the other setting's. They are two settings because /config
+ * has no row for a list, and a plugin whose stored value isn't of its manifest's type doesn't load at all. Pure.
  */
-export function skipOwnersValue(value: unknown): readonly string[] {
-  if (Array.isArray(value)) return skipOwnersOf(value)
-  if (typeof value !== 'string' || value.trim() === '') return []
-  return skipOwnersOf(value.trim().split(/[\s,]+/).filter(entry => entry !== ''))
+export function skipOwnersValue(text: unknown, list: unknown): readonly string[] {
+  if (typeof text !== 'string' || text.trim() === '') return skipOwnersOf(list)
+  return skipOwnersOf(text.split(/[\s,]+/).filter(entry => entry !== ''))
 }
 
 /** The coordinator's gate file for conversation `id`. Throws on an id that isn't a session id. */
@@ -678,7 +678,7 @@ export const SLOT_SCRIPT_SHA256 = '6a7c2d62b2573a16b3a3999979b8b7cb844c01ca9dc74
  * The SHA-256 of plugins/self-switch/slot/claude-layout.ps1, as it is committed: a release pin, tested and
  * printed in the README for the person to compare. Nothing runs that script but the person, by hand.
  */
-export const LAYOUT_SCRIPT_SHA256 = 'b74d140b95e73a1695ad325cddd1c93d5d0cb65761060cc15ef1ab688f350819'
+export const LAYOUT_SCRIPT_SHA256 = '8a05c1a89e4cc643974db261ae6c9b9ef78a58e6ffd986fbef31dc7da37204bf'
 
 /**
  * The input check of a launch of another process (PM2), so its new window never opens under someone typing: the whole
@@ -2123,10 +2123,12 @@ export const PWSH_STORE_NAME = /^Microsoft\.PowerShell_([0-9]+(?:\.[0-9]+){1,3})
 export const PWSH_STORE_PATH = /^[A-Za-z]:\\[A-Za-z0-9_ -]{1,64}\\WindowsApps\\Microsoft\.PowerShell_[0-9]+(?:\.[0-9]+){1,3}_(?:x64|arm64|x86)__8wekyb3d8bbwe\\pwsh\.exe$/
 
 /**
- * The App Execution Alias a Store PowerShell 7 is started by: `%LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe`, of plain
- * folders (a dot only between name characters, so no `..`).
+ * The App Execution Alias a Store PowerShell 7 is started by, in its package's own alias folder:
+ * `%LOCALAPPDATA%\Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe`, of plain folders (a dot only
+ * between name characters, so no `..`). The `pwsh.exe` one folder up belongs to whichever package claimed the name last,
+ * a preview's included.
  */
-export const PWSH_ALIAS_PATH = /^[A-Za-z]:\\(?:[A-Za-z0-9_ -]+(?:\.[A-Za-z0-9_ -]+)*\\)+Microsoft\\WindowsApps\\pwsh\.exe$/
+export const PWSH_ALIAS_PATH = /^[A-Za-z]:\\(?:[A-Za-z0-9_ -]+(?:\.[A-Za-z0-9_ -]+)*\\)+Microsoft\\WindowsApps\\Microsoft\.PowerShell_8wekyb3d8bbwe\\pwsh\.exe$/
 
 /** The per-user package repository, where Windows records each installed package and its PackageRootFolder. */
 export const PWSH_STORE_REPOSITORY = 'Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages'
@@ -2203,9 +2205,9 @@ export function pickPwsh(input: {
     const seen = refused.length > 0 ? refused.join('; ') : 'no PowerShell 7 Store package is registered for this user'
     return { path: undefined, running: undefined, why: `no PowerShell 7 at its standard path (${standard}), and no Store package passed: ${seen}` }
   }
-  const alias = `${input.localAppData.replace(/\\+$/, '')}\\Microsoft\\WindowsApps\\pwsh.exe`
+  const alias = `${input.localAppData.replace(/\\+$/, '')}\\Microsoft\\WindowsApps\\Microsoft.PowerShell_8wekyb3d8bbwe\\pwsh.exe`
   if (!PWSH_ALIAS_PATH.test(alias) || !input.alias.exists || !input.alias.reparsePoint) {
-    return { path: undefined, running: undefined, why: `the Store's pwsh has no App Execution Alias at ${alias}` }
+    return { path: undefined, running: undefined, why: `the Store's pwsh has no App Execution Alias at ${alias} (a reparse point, in folders of plain ASCII names)` }
   }
   return { path: alias, running: best.path, why: `the Microsoft Store package ${best.name}, started through its App Execution Alias` }
 }
@@ -2223,7 +2225,7 @@ export const PWSH_RULE = [
   String.raw`try { $pwshProgramFiles = [Environment]::GetFolderPath('ProgramFiles').TrimEnd([char]92); $pwsh = $pwshProgramFiles + '\PowerShell\7\pwsh.exe' } catch { $pwsh = $null; $pwshProgramFiles = $null }`,
   `$pwshOk = $null -ne $pwsh -and $pwsh -cmatch '${PWSH_PATH.source.replace(/\$$/, '\\z')}' -and (Test-Path -LiteralPath $pwsh -PathType Leaf)`,
   'if ($pwshOk) { try { $pwshOk = [Diagnostics.FileVersionInfo]::GetVersionInfo($pwsh).FileMajorPart -ge 7 } catch { $pwshOk = $false } }',
-  String.raw`if (-not $pwshOk -and $null -ne $pwshProgramFiles) { try { $pwshStoreRoot = $pwshProgramFiles + '\WindowsApps'; $pwshStoreArch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant(); $pwshStoreRepo = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('${PWSH_STORE_REPOSITORY}'); $pwshStoreFound = @(); $pwshStoreWhy = ''; if ($null -ne $pwshStoreRepo) { foreach ($pwshStoreName in $pwshStoreRepo.GetSubKeyNames()) { try { if ($pwshStoreName -cnotmatch '${PWSH_STORE_NAME.source.replace(/\$$/, '\\z')}') { continue }; $pwshStoreVer = [version]$Matches[1]; $pwshStoreHost = ($Matches[2] -ceq $pwshStoreArch); $pwshStoreFolder = $pwshStoreRoot + '\' + $pwshStoreName; $pwshStoreExe = $pwshStoreFolder + '\pwsh.exe'; if ($pwshStoreExe -cnotmatch '${PWSH_STORE_PATH.source.replace(/\$$/, '\\z')}') { continue }; $pwshStoreKey = $pwshStoreRepo.OpenSubKey($pwshStoreName); if ($null -eq $pwshStoreKey) { continue }; $pwshStoreRootValue = $pwshStoreKey.GetValue('PackageRootFolder'); $pwshStoreKey.Dispose(); if ($pwshStoreRootValue -isnot [string]) { continue }; if ($pwshStoreRootValue.EndsWith('\WindowsApps\' + $pwshStoreName, 'OrdinalIgnoreCase') -and -not $pwshStoreRootValue.StartsWith($pwshStoreRoot, 'OrdinalIgnoreCase')) { if ($pwshStoreWhy -eq '') { $pwshStoreWhy = '; its PackageRootFolder is on another drive, which this rule does not read' }; continue }; if (-not [string]::Equals($pwshStoreRootValue, $pwshStoreFolder, 'OrdinalIgnoreCase') -or $pwshStoreRootValue.Contains('..') -or -not [IO.File]::Exists($pwshStoreExe)) { continue }; if ([Diagnostics.FileVersionInfo]::GetVersionInfo($pwshStoreExe).FileMajorPart -lt 7) { continue }; $pwshStoreFound += [pscustomobject]@{ Version = $pwshStoreVer; Host = $pwshStoreHost; Name = $pwshStoreName; Exe = $pwshStoreExe } } catch { } } }; if ($null -ne $pwshStoreRepo) { $pwshStoreRepo.Dispose() }; if ($pwshStoreFound.Count -gt 0) { $pwshStoreExeBest = ($pwshStoreFound | Sort-Object -Property @{ Expression = { $_.Version }; Descending = $true }, @{ Expression = { if ($_.Host) { 0 } else { 1 } } }, Name | Select-Object -First 1).Exe; $pwshStoreAlias = [Environment]::GetFolderPath('LocalApplicationData') + '\Microsoft\WindowsApps\pwsh.exe'; $pwshStoreAliasOk = $false; try { $pwshStoreAliasOk = [IO.File]::Exists($pwshStoreAlias) -and (([IO.File]::GetAttributes($pwshStoreAlias) -band [IO.FileAttributes]::ReparsePoint) -eq [IO.FileAttributes]::ReparsePoint) } catch { $pwshStoreAliasOk = $false }; if ($pwshStoreAliasOk -and $pwshStoreAlias -cmatch '${PWSH_ALIAS_PATH.source.replace(/\$$/, '\\z')}') { $pwsh = $pwshStoreAlias; $pwshRun = $pwshStoreExeBest; $pwshOk = $true } else { $pwshStoreWhy = '; the Store' + [char]39 + 's pwsh has no App Execution Alias at ' + $pwshStoreAlias } } } catch { } }`,
+  String.raw`if (-not $pwshOk -and $null -ne $pwshProgramFiles) { try { $pwshStoreRoot = $pwshProgramFiles + '\WindowsApps'; $pwshStoreArch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant(); $pwshStoreRepo = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('${PWSH_STORE_REPOSITORY}'); $pwshStoreFound = @(); $pwshStoreWhy = ''; if ($null -ne $pwshStoreRepo) { foreach ($pwshStoreName in $pwshStoreRepo.GetSubKeyNames()) { try { if ($pwshStoreName -cnotmatch '${PWSH_STORE_NAME.source.replace(/\$$/, '\\z')}') { continue }; $pwshStoreVer = [version]$Matches[1]; $pwshStoreHost = ($Matches[2] -ceq $pwshStoreArch); $pwshStoreFolder = $pwshStoreRoot + '\' + $pwshStoreName; $pwshStoreExe = $pwshStoreFolder + '\pwsh.exe'; if ($pwshStoreExe -cnotmatch '${PWSH_STORE_PATH.source.replace(/\$$/, '\\z')}') { continue }; $pwshStoreKey = $pwshStoreRepo.OpenSubKey($pwshStoreName); if ($null -eq $pwshStoreKey) { continue }; $pwshStoreRootValue = $pwshStoreKey.GetValue('PackageRootFolder'); $pwshStoreKey.Dispose(); if ($pwshStoreRootValue -isnot [string]) { continue }; if ($pwshStoreRootValue.EndsWith('\WindowsApps\' + $pwshStoreName, 'OrdinalIgnoreCase') -and -not $pwshStoreRootValue.StartsWith($pwshStoreRoot, 'OrdinalIgnoreCase')) { if ($pwshStoreWhy -eq '') { $pwshStoreWhy = '; its PackageRootFolder is on another drive, which this rule does not read' }; continue }; if (-not [string]::Equals($pwshStoreRootValue, $pwshStoreFolder, 'OrdinalIgnoreCase') -or $pwshStoreRootValue.Contains('..') -or -not [IO.File]::Exists($pwshStoreExe)) { continue }; if ([Diagnostics.FileVersionInfo]::GetVersionInfo($pwshStoreExe).FileMajorPart -lt 7) { continue }; $pwshStoreFound += [pscustomobject]@{ Version = $pwshStoreVer; Host = $pwshStoreHost; Name = $pwshStoreName; Exe = $pwshStoreExe } } catch { } } }; if ($null -ne $pwshStoreRepo) { $pwshStoreRepo.Dispose() }; if ($pwshStoreFound.Count -gt 0) { $pwshStoreExeBest = ($pwshStoreFound | Sort-Object -Property @{ Expression = { $_.Version }; Descending = $true }, @{ Expression = { if ($_.Host) { 0 } else { 1 } } }, Name | Select-Object -First 1).Exe; $pwshStoreAlias = [Environment]::GetFolderPath('LocalApplicationData') + '\Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe'; $pwshStoreAliasOk = $false; try { $pwshStoreAliasOk = [IO.File]::Exists($pwshStoreAlias) -and (([IO.File]::GetAttributes($pwshStoreAlias) -band [IO.FileAttributes]::ReparsePoint) -eq [IO.FileAttributes]::ReparsePoint) } catch { $pwshStoreAliasOk = $false }; if ($pwshStoreAliasOk -and $pwshStoreAlias -cmatch '${PWSH_ALIAS_PATH.source.replace(/\$$/, '\\z')}') { $pwsh = $pwshStoreAlias; $pwshRun = $pwshStoreExeBest; $pwshOk = $true } else { $pwshStoreWhy = '; the Store' + [char]39 + 's pwsh has no App Execution Alias at ' + $pwshStoreAlias + ' (a reparse point, in folders of plain ASCII names)' } } } catch { } }`,
   'if ($null -eq $pwshRun -and $pwshOk) { $pwshRun = $pwsh }',
 ]
 
@@ -2318,7 +2320,7 @@ export const ACCOUNT_SKIP_VAR = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'
  * `.claude.json`'s `oauthAccount` (CLAUDE_CONFIG_DIR's, else the profile's) and its `approvedAccountMoves` key
  * `login:<account>:<org>>login:<account>:<org>` (read on 2.1.352). Each is found by a pattern: the file is never parsed
  * whole (Windows PowerShell's ConvertFrom-Json refuses two keys that differ only in case, which a projects map can hold).
- * The list is skip-owners.json (skipOwnersPath, from the `skipAccountPromptOwners` setting): the conversation's account and
+ * The list is skip-owners.json (skipOwnersPath, from self-switch's settings by skipOwnersValue): the conversation's account and
  * the login's account must each hash (SHA-256, the first 10 hex digits: OWNER_HASH) to an entry of it, or the list holds `*`
  * (EVERY_ACCOUNT), which skips for any pair; a file that is not `{ "v": 1, "owners": [1 to 20 owner hashes or "*"] }` is an empty list. Anything it can't read, and an empty list, answers $false:
  * no skip, and the prompt shows. No account id is shown or kept: only its hash is compared.
