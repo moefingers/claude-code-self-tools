@@ -532,7 +532,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
       ['a named window', SCRIPTS[11]?.[1] ?? '', '$slotFallback = $null'],
       ['a named window refused rather than a plain one', launchScriptText(noWait({ where: { window: { name: 'claude-overflow' } }, claim: `launch:${T}`, checks: ANOTHER, noPlainFallback: true })), "if ($slotAway) { Refuse 'slotscript'"],
     ] as const) {
-      const chosen = script.indexOf(`\r\n$windowShell = '${POWERSHELL}'\r\ntry { $pwsh = `)
+      const chosen = script.indexOf(`\r\n$windowShell = '${POWERSHELL}'\r\ntry { $pwshProgramFiles = `)
       const cmdOnFallback = script.indexOf('\r\nif ($null -ne $slotFallback) {\r\n  $cmdExe = ')
       const refused = script.indexOf("\r\nif ($null -eq $windowHost) { Refuse 'policy' ($tool + ': no shell in the launch order (' + ($shellOrder -join ', ') + '; ' + $shellOrderFrom + ') can host a named window here: '")
       expect([name, chosen > script.indexOf(after), cmdOnFallback > chosen, refused > cmdOnFallback, refused < script.indexOf('$taken = New-Claim')]).toEqual([name, true, true, true, true])
