@@ -146,7 +146,7 @@ import {
   SHELLS,
   shellOrderFault,
   shellOrderText,
-  skipOwnersOf,
+  skipOwnersValue,
   skipOwnersPath,
   skipOwnersText,
   LAYOUT_SCRIPT_SHA256,
@@ -2315,7 +2315,7 @@ const SHELL_DESCRIPTION = [
   "Without `order`, it answers the order in force (launch-shells.json's, or the default pwsh7, powershell, cmd, saying which) and what each name means.",
   'With `order` (1 to 3 of pwsh7, powershell and cmd, each once), it writes that order whole to launch-shells.json in %LOCALAPPDATA%\\claude-self-tools, reads it back, and answers the order now in force. A name left out is never used.',
   'An order with no PowerShell in it (cmd alone) is refused unless the call passes `allowNoPowerShell: true`: it takes from every window on this machine the claude wrapper (a later restart or switch of a session would open a new window), the last look before claude (RECHECK) and the window\'s own place, and refuses every tab and slot.',
-  'A launch takes the first shell of the order that can host its place: pwsh7 (PowerShell 7 at its standard path) and powershell (Windows PowerShell 5.1) while their own Group Policy execution policy runs an unsigned script file; cmd (cmd.exe) for a plain window alone: for a start or a resume of another session at its place in the order, and for a restart or a switch only when no PowerShell in the order is usable.',
+  'A launch takes the first shell of the order that can host its place: pwsh7 (PowerShell 7 at its standard path, or else its Microsoft Store package through its App Execution Alias) and powershell (Windows PowerShell 5.1) while their own Group Policy execution policy runs an unsigned script file; cmd (cmd.exe) for a plain window alone: for a start or a resume of another session at its place in the order, and for a restart or a switch only when no PowerShell in the order is usable.',
   "A tab and a named window's tab run in PowerShell alone, and are refused when no PowerShell of the order is usable; a slot is refused under an order that names no PowerShell. A session under cmd has no claude wrapper (its later restarts and switches open new windows), no first prompt and no place of its own, and its window stays at a cmd prompt once claude ends.",
   'Windows only; never from a subagent.',
 ].join(' ')
@@ -2324,7 +2324,7 @@ const SUBAGENT_SHELL = "A subagent can't change how this machine's sessions laun
 
 /** What each name of the launch shell order means, one line each, in SHELLS' order. */
 const SHELL_MEANINGS: Readonly<Record<ShellName, string>> = {
-  pwsh7: 'pwsh7: PowerShell 7 at its standard path (%ProgramFiles%\\PowerShell\\7\\pwsh.exe), of version 7 or later, while its own Group Policy execution policy runs an unsigned script file.',
+  pwsh7: 'pwsh7: PowerShell 7 at its standard path (%ProgramFiles%\\PowerShell\\7\\pwsh.exe), of version 7 or later, or else its Microsoft Store package for this user (the highest version, then this machine\'s architecture, in %ProgramFiles%\\WindowsApps, its pwsh.exe of version 7 or later), while its own Group Policy execution policy runs an unsigned script file.',
   powershell: 'powershell: Windows PowerShell 5.1 by its known path, while its own Group Policy execution policy runs an unsigned script file.',
   cmd: 'cmd: cmd.exe, for a plain window alone: a start or a resume of another session at its place in the order, a restart or a switch only when no PowerShell in the order is usable. Under it the session has no claude wrapper (a later restart or switch of it opens a new window), no first prompt and no place of its own, and its window stays at a cmd prompt once claude ends.',
 }
@@ -2389,8 +2389,8 @@ async function launchShell($: EngineInterface, input: { readonly order?: unknown
 }
 
 /**
- * skip-owners.json (skipOwnersPath): the `skipAccountPromptOwners` setting, which the person sets in /config (or settings_set sets),
- * kept whole in the state folder where the launch scripts and the claude wrapper read it (ACCOUNT_CHECK). Written at each start
+ * skip-owners.json (skipOwnersPath): the `skipAccountPrompt` setting, which the person sets in /config (or settings_set sets),
+ * or the list `skipAccountPromptOwners` while that is empty (skipOwnersValue), kept whole in the state folder where the launch scripts and the claude wrapper read it (ACCOUNT_CHECK). Written at each start
  * of this plugin, by this plugin's own code alone: no tool writes it. Nothing is written for an empty list while no file is there
  * (an empty or missing list skips nothing); a file that differs is rewritten, an emptied list included. A write that fails leaves
  * the file as it was: said in the log, and to the session once, at its start (tellModel).
@@ -2409,7 +2409,7 @@ async function writeSkipOwners($: EngineInterface): Promise<void> {
     } catch (err) {
       $.ui.log(`self-switch: skip-owners.json could not be written (${oneLine(why(err), 200)}); the file there, if any, is in force as it was`)
       // The file layer has no delete, so the list the file last held may still be in force: the session is told so, once.
-      await tellModel($, 'self-switch: skip-owners.json could not be rewritten, so the account list it last held may still be in force. To clear it, empty the skipAccountPromptOwners setting again, or delete that file by hand at the terminal.')
+      await tellModel($, 'self-switch: skip-owners.json could not be rewritten, so the account list it last held may still be in force. To try again, set skipAccountPrompt (and skipAccountPromptOwners, if a settings file holds it) once more, or delete that file by hand at the terminal.')
       return
     }
   } catch (err) {
@@ -2533,8 +2533,8 @@ export const register: Register = (on, options) => {
     requireCoordinator: options.requireCoordinator === 'on',
     configDirs: Array.isArray(dirs) ? dirs : typeof dirs === 'string' && dirs.trim() !== '' ? [dirs.trim()] : [],
     heavySlotRoot: typeof options.heavySlotRoot === 'string' ? options.heavySlotRoot.trim() : '',
-    // The person's own list (skipAccountPromptOwners), as strictly read as the scripts read the file: anything but a list of at most 20 owner hashes or `*` is an empty list.
-    skipOwners: skipOwnersOf(Array.isArray(options.skipAccountPromptOwners) ? options.skipAccountPromptOwners : typeof options.skipAccountPromptOwners === 'string' && options.skipAccountPromptOwners.trim() !== '' ? [options.skipAccountPromptOwners.trim()] : []),
+    // The person's own list (skipAccountPrompt's text, or skipAccountPromptOwners' list while that is empty), as strictly read as the scripts read the file: anything else is an empty list.
+    skipOwners: skipOwnersValue(options.skipAccountPrompt, options.skipAccountPromptOwners),
   }
 
   // First, so it is outermost on this plugin's tools: it sees each answer, and adds the update
@@ -2549,7 +2549,7 @@ export const register: Register = (on, options) => {
     await startCloudStart($)
     const started = await next(e)
     isTerminal = e.isInteractive && e.surface === 'terminal'
-    // The person's skipAccountPromptOwners list, kept in the state folder for the launch scripts to read (writeSkipOwners).
+    // The person's account list (settings.skipOwners), kept in the state folder for the launch scripts to read (writeSkipOwners).
     await writeSkipOwners($)
     await placeShippedScripts($)
     // The first start's folder only: a reload starts the plugin again from wherever the session is now, so

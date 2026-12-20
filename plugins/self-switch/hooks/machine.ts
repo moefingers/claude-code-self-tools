@@ -48,7 +48,7 @@
 //   person's own list (ACCOUNT_CHECK, skipOwnersPath), and remove it once claude returns. A launch's `color` is
 //   left at colorPath for self-color. A window, and a tab's slot runner, runs in the first shell of the
 //   launch shell order (SHELLS, launch-shells.json at launchShellsPath, read at each run: WINDOW_SHELL_RULE)
-//   that can host it: PowerShell 7 at its standard path (PWSH_PATH), or Windows PowerShell, while its own
+//   that can host it: PowerShell 7 at its standard path (PWSH_PATH) or in its Store package (PWSH_RULE), or Windows PowerShell, while its own
 //   Group Policy execution policy runs an unsigned script file; or cmd.exe, for a plain window alone (the
 //   launcher's comment below says when, and what it can't do). A PowerShell window runs claude through the
 //   claude wrapper's verified copy (WRAPPER_SCRIPT_TEXT, wrapperScriptPath, claude-launch.ps1 -Wrapper), so
@@ -376,8 +376,8 @@ export const launchShellsPath = (state: string): string => `${state}\\launch-she
 
 /**
  * The owners whose conversations a launch may skip Claude Code's account prompt for (ACCOUNT_CHECK): `{ "v": 1, "owners": [...] }`,
- * each an owner hash (OWNER_HASH) or EVERY_ACCOUNT. self-switch writes it whole at its own start from its `skipAccountPromptOwners`
- * setting, set in /config or through self-settings' settings_set; no other tool writes the file. The launch scripts and the
+ * each an owner hash (OWNER_HASH) or EVERY_ACCOUNT. self-switch writes it whole at its own start from its `skipAccountPrompt`
+ * setting, set in /config or through self-settings' settings_set, or its list `skipAccountPromptOwners` (skipOwnersValue); no other tool writes the file. The launch scripts and the
  * claude wrapper read it at their run, by the same rules (skipOwnersOf): anything else is an empty list, and an empty list skips nothing.
  */
 export const skipOwnersPath = (state: string): string => `${state}\\skip-owners.json`
@@ -406,6 +406,17 @@ export function skipOwnersOf(value: unknown): readonly string[] {
 export function skipOwnersText(owners: readonly string[]): string {
   if (skipOwnersOf(owners).length !== owners.length) throw new Error('not a list of owner hashes')
   return `${JSON.stringify({ v: 1, owners: [...owners] })}\n`
+}
+
+/**
+ * The list in force from self-switch's two settings: `text` (skipAccountPrompt), `*` or owner hashes separated by commas
+ * or spaces, each entry as skipOwnersOf reads it; and `list` (skipAccountPromptOwners), read only while the text is empty
+ * or blank. A text that isn't of those is an empty list, never the other setting's. They are two settings because /config
+ * has no row for a list, and a plugin whose stored value isn't of its manifest's type doesn't load at all. Pure.
+ */
+export function skipOwnersValue(text: unknown, list: unknown): readonly string[] {
+  if (typeof text !== 'string' || text.trim() === '') return skipOwnersOf(list)
+  return skipOwnersOf(text.split(/[\s,]+/).filter(entry => entry !== ''))
 }
 
 /** The coordinator's gate file for conversation `id`. Throws on an id that isn't a session id. */
@@ -661,13 +672,13 @@ export const REGISTRY_VERSION_MARKERS = ['v', 'schema', 'schemaVersion', 'format
 export const LAUNCH_LINE_TRUSTED_AFTER_MS = 60_000
 
 /** The SHA-256 of plugins/self-switch/slot/claude-slot.ps1, as it is committed. */
-export const SLOT_SCRIPT_SHA256 = 'd41e16672001abf72dac6e85641a77e9a51487c74e0d12590c73d1a91e6408f3'
+export const SLOT_SCRIPT_SHA256 = '6a7c2d62b2573a16b3a3999979b8b7cb844c01ca9dc746fb7661e0182afcec61'
 
 /**
  * The SHA-256 of plugins/self-switch/slot/claude-layout.ps1, as it is committed: a release pin, tested and
  * printed in the README for the person to compare. Nothing runs that script but the person, by hand.
  */
-export const LAYOUT_SCRIPT_SHA256 = '23fc5a4add1603b7e7ca691b91fd311ce4a10c435ec20e300542ea592c7f9162'
+export const LAYOUT_SCRIPT_SHA256 = '8a05c1a89e4cc643974db261ae6c9b9ef78a58e6ffd986fbef31dc7da37204bf'
 
 /**
  * The input check of a launch of another process (PM2), so its new window never opens under someone typing: the whole
@@ -2095,7 +2106,7 @@ export const WRAPPER_SCRIPT_TEXT = [
  * PowerShell 7 by its standard install path, `%ProgramFiles%\PowerShell\7\pwsh.exe`, as powershellPath
  * names Windows PowerShell: a drive, one plain folder, the fixed rest. A launch's window and tab run in it
  * when it is there and allowed and the launch shell order takes it (`pwsh7`, the interpreter rule,
- * WINDOW_SHELL_RULE); a slot runner counts in it there alone (SLOT_SHELL).
+ * WINDOW_SHELL_RULE); a slot runner counts in it, or in the Store package's pwsh.exe (SLOT_SHELL).
  */
 export const PWSH_PATH = /^[A-Za-z]:\\[A-Za-z0-9_ -]{1,64}\\PowerShell\\7\\pwsh\.exe$/
 
@@ -2103,27 +2114,131 @@ export const PWSH_PATH = /^[A-Za-z]:\\[A-Za-z0-9_ -]{1,64}\\PowerShell\\7\\pwsh\
 export const pwshPath = (programFiles: string): string => `${programFiles.replace(/\\+$/, '')}\\PowerShell\\7\\pwsh.exe`
 
 /**
- * Whether PowerShell 7 is at its standard path: `$pwshOk`, with its path in `$pwsh`. Its standard path under the
- * Program Files folder as Windows names it (never the ProgramFiles variable, which a process can set to anything), of
- * PWSH_PATH's shape, there, and a program of version 7 or later. The interpreter rule (WINDOW_SHELL_RULE) adds its
- * Group Policy and the launch shell order; the slot look (SLOT_SHELL) takes it as it is. A script runs it once.
+ * The Microsoft Store (MSIX) package's full name for PowerShell 7 or later: its version, its architecture (x64,
+ * arm64 or x86) and the Microsoft publisher id. Its folder is `<Program Files>\WindowsApps\<full name>`.
+ */
+export const PWSH_STORE_NAME = /^Microsoft\.PowerShell_([0-9]+(?:\.[0-9]+){1,3})_(x64|arm64|x86)__8wekyb3d8bbwe$/
+
+/** The Store package's pwsh.exe by its full path: `<drive>:\<one folder>\WindowsApps\<PWSH_STORE_NAME>\pwsh.exe`. */
+export const PWSH_STORE_PATH = /^[A-Za-z]:\\[A-Za-z0-9_ -]{1,64}\\WindowsApps\\Microsoft\.PowerShell_[0-9]+(?:\.[0-9]+){1,3}_(?:x64|arm64|x86)__8wekyb3d8bbwe\\pwsh\.exe$/
+
+/**
+ * The App Execution Alias a Store PowerShell 7 is started by, in its package's own alias folder:
+ * `%LOCALAPPDATA%\Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe`, of plain folders (a dot only
+ * between name characters, so no `..`). The `pwsh.exe` one folder up belongs to whichever package claimed the name last,
+ * a preview's included.
+ */
+export const PWSH_ALIAS_PATH = /^[A-Za-z]:\\(?:[A-Za-z0-9_ -]+(?:\.[A-Za-z0-9_ -]+)*\\)+Microsoft\\WindowsApps\\Microsoft\.PowerShell_8wekyb3d8bbwe\\pwsh\.exe$/
+
+/** The per-user package repository, where Windows records each installed package and its PackageRootFolder. */
+export const PWSH_STORE_REPOSITORY = 'Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages'
+
+/** What to start (`path`: the standard pwsh.exe, or the Store's App Execution Alias) and what a running one is (`running`: the pwsh.exe Windows reports for it). */
+export type PwshPick = { path: string; running: string; why: string } | { path: undefined; running: undefined; why: string }
+
+/**
+ * The PowerShell 7 a launch or a slot runner runs, as PWSH_RULE chooses it, given the Program Files and LocalAppData
+ * folders, the host's architecture (`x64`, `arm64` or `x86`, as RuntimeInformation.OSArchitecture names it in lower
+ * case), the per-user package entries (full name and PackageRootFolder, the latter undefined when unread), the major
+ * version of each program that exists (`majors`, keyed by its path) and whether the Store's App Execution Alias exists
+ * and is a reparse point. The standard path wins. Otherwise a Store package passes when its name is PWSH_STORE_NAME's
+ * shape (of any of the three architectures), its PackageRootFolder is its folder under `<Program Files>\WindowsApps`
+ * (case ignored) with no `..`, and its pwsh.exe is of major version 7 or later. Of those the highest version wins; at
+ * equal versions the host's own architecture, then the first name in ordinal order. The Store PowerShell is started by
+ * its alias, which must exist as a reparse point; a running one is the package's pwsh.exe. Anything else is no
+ * PowerShell 7 and says why.
+ */
+export function pickPwsh(input: {
+  programFiles: string
+  localAppData: string
+  hostArch: string
+  packages: ReadonlyArray<{ fullName: string; packageRootFolder: string | undefined }>
+  majors: ReadonlyMap<string, number>
+  alias: { exists: boolean; reparsePoint: boolean }
+}): PwshPick {
+  const root = input.programFiles.replace(/\\+$/, '')
+  const standard = pwshPath(root)
+  const standardMajor = input.majors.get(standard)
+  if (standardMajor !== undefined && standardMajor >= 7 && PWSH_PATH.test(standard)) return { path: standard, running: standard, why: 'PowerShell 7 at its standard path' }
+  const refused: string[] = []
+  const passed: { path: string; version: string; host: boolean; name: string }[] = []
+  // Positive when `a` is newer than `b`, as [version] compares: missing parts count as -1.
+  const newer = (a: string, b: string): boolean => {
+    const x = a.split('.').map(Number)
+    const y = b.split('.').map(Number)
+    for (let i = 0; i < Math.max(x.length, y.length); i++) {
+      const p = x[i] ?? -1
+      const q = y[i] ?? -1
+      if (p !== q) return p > q
+    }
+    return false
+  }
+  for (const pkg of input.packages) {
+    const match = PWSH_STORE_NAME.exec(pkg.fullName)
+    if (match === null) continue
+    const folder = `${root}\\WindowsApps\\${pkg.fullName}`
+    const exe = `${folder}\\pwsh.exe`
+    const value = pkg.packageRootFolder
+    if (value !== undefined && value.toLowerCase().endsWith(`\\windowsapps\\${pkg.fullName}`.toLowerCase()) && !value.toLowerCase().startsWith(`${root}\\windowsapps`.toLowerCase())) {
+      refused.push(`${pkg.fullName}: its PackageRootFolder is on another volume (${value.slice(0, 2)}), which this rule does not read`)
+      continue
+    }
+    if (value === undefined || value.toLowerCase() !== folder.toLowerCase() || value.includes('..')) {
+      refused.push(`${pkg.fullName}: its PackageRootFolder is not ${folder}`)
+      continue
+    }
+    if (!PWSH_STORE_PATH.test(exe)) { refused.push(`${pkg.fullName}: its pwsh.exe is not at a path of the Store shape`); continue }
+    const major = input.majors.get(exe)
+    if (major === undefined) { refused.push(`${pkg.fullName}: no pwsh.exe in it`); continue }
+    if (major < 7) { refused.push(`${pkg.fullName}: its pwsh.exe is of major version ${major}`); continue }
+    passed.push({ path: exe, version: match[1] ?? '', host: match[2] === input.hostArch, name: pkg.fullName })
+  }
+  // The order PWSH_RULE's Sort-Object follows: the newest version, then the host's architecture, then the name.
+  passed.sort((a, b) => {
+    if (newer(a.version, b.version)) return -1
+    if (newer(b.version, a.version)) return 1
+    if (a.host !== b.host) return a.host ? -1 : 1
+    return a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+  })
+  const best = passed[0]
+  if (best === undefined) {
+    const seen = refused.length > 0 ? refused.join('; ') : 'no PowerShell 7 Store package is registered for this user'
+    return { path: undefined, running: undefined, why: `no PowerShell 7 at its standard path (${standard}), and no Store package passed: ${seen}` }
+  }
+  const alias = `${input.localAppData.replace(/\\+$/, '')}\\Microsoft\\WindowsApps\\Microsoft.PowerShell_8wekyb3d8bbwe\\pwsh.exe`
+  if (!PWSH_ALIAS_PATH.test(alias) || !input.alias.exists || !input.alias.reparsePoint) {
+    return { path: undefined, running: undefined, why: `the Store's pwsh has no App Execution Alias at ${alias} (a reparse point, in folders of plain ASCII names)` }
+  }
+  return { path: alias, running: best.path, why: `the Microsoft Store package ${best.name}, started through its App Execution Alias` }
+}
+
+/**
+ * Whether PowerShell 7 is there: `$pwshOk`, with its path in `$pwsh`. Its standard path under the Program Files folder
+ * as Windows names it (never the ProgramFiles variable, which a process can set to anything), of PWSH_PATH's shape,
+ * there, and a program of version 7 or later. Otherwise the Microsoft Store package of PowerShell 7 for this user
+ * (pickPwsh's rule, read from the per-user package repository without running a program), started through its App
+ * Execution Alias (`$pwsh`, when the alias is a reparse point), while a running one is the package's pwsh.exe
+ * (`$pwshRun`, which SLOT_SHELL compares). The interpreter rule (WINDOW_SHELL_RULE) adds its Group Policy and the launch shell order; the slot look
+ * (SLOT_SHELL) takes it as it is. A script runs it once.
  */
 export const PWSH_RULE = [
-  String.raw`try { $pwsh = [Environment]::GetFolderPath('ProgramFiles').TrimEnd([char]92) + '\PowerShell\7\pwsh.exe' } catch { $pwsh = $null }`,
+  String.raw`try { $pwshProgramFiles = [Environment]::GetFolderPath('ProgramFiles').TrimEnd([char]92); $pwsh = $pwshProgramFiles + '\PowerShell\7\pwsh.exe' } catch { $pwsh = $null; $pwshProgramFiles = $null }`,
   `$pwshOk = $null -ne $pwsh -and $pwsh -cmatch '${PWSH_PATH.source.replace(/\$$/, '\\z')}' -and (Test-Path -LiteralPath $pwsh -PathType Leaf)`,
   'if ($pwshOk) { try { $pwshOk = [Diagnostics.FileVersionInfo]::GetVersionInfo($pwsh).FileMajorPart -ge 7 } catch { $pwshOk = $false } }',
+  String.raw`if (-not $pwshOk -and $null -ne $pwshProgramFiles) { try { $pwshStoreRoot = $pwshProgramFiles + '\WindowsApps'; $pwshStoreArch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant(); $pwshStoreRepo = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('${PWSH_STORE_REPOSITORY}'); $pwshStoreFound = @(); $pwshStoreWhy = ''; if ($null -ne $pwshStoreRepo) { foreach ($pwshStoreName in $pwshStoreRepo.GetSubKeyNames()) { try { if ($pwshStoreName -cnotmatch '${PWSH_STORE_NAME.source.replace(/\$$/, '\\z')}') { continue }; $pwshStoreVer = [version]$Matches[1]; $pwshStoreHost = ($Matches[2] -ceq $pwshStoreArch); $pwshStoreFolder = $pwshStoreRoot + '\' + $pwshStoreName; $pwshStoreExe = $pwshStoreFolder + '\pwsh.exe'; if ($pwshStoreExe -cnotmatch '${PWSH_STORE_PATH.source.replace(/\$$/, '\\z')}') { continue }; $pwshStoreKey = $pwshStoreRepo.OpenSubKey($pwshStoreName); if ($null -eq $pwshStoreKey) { continue }; $pwshStoreRootValue = $pwshStoreKey.GetValue('PackageRootFolder'); $pwshStoreKey.Dispose(); if ($pwshStoreRootValue -isnot [string]) { continue }; if ($pwshStoreRootValue.EndsWith('\WindowsApps\' + $pwshStoreName, 'OrdinalIgnoreCase') -and -not $pwshStoreRootValue.StartsWith($pwshStoreRoot, 'OrdinalIgnoreCase')) { if ($pwshStoreWhy -eq '') { $pwshStoreWhy = '; its PackageRootFolder is on another drive, which this rule does not read' }; continue }; if (-not [string]::Equals($pwshStoreRootValue, $pwshStoreFolder, 'OrdinalIgnoreCase') -or $pwshStoreRootValue.Contains('..') -or -not [IO.File]::Exists($pwshStoreExe)) { continue }; if ([Diagnostics.FileVersionInfo]::GetVersionInfo($pwshStoreExe).FileMajorPart -lt 7) { continue }; $pwshStoreFound += [pscustomobject]@{ Version = $pwshStoreVer; Host = $pwshStoreHost; Name = $pwshStoreName; Exe = $pwshStoreExe } } catch { } } }; if ($null -ne $pwshStoreRepo) { $pwshStoreRepo.Dispose() }; if ($pwshStoreFound.Count -gt 0) { $pwshStoreExeBest = ($pwshStoreFound | Sort-Object -Property @{ Expression = { $_.Version }; Descending = $true }, @{ Expression = { if ($_.Host) { 0 } else { 1 } } }, Name | Select-Object -First 1).Exe; $pwshStoreAlias = [Environment]::GetFolderPath('LocalApplicationData') + '\Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe'; $pwshStoreAliasOk = $false; try { $pwshStoreAliasOk = [IO.File]::Exists($pwshStoreAlias) -and (([IO.File]::GetAttributes($pwshStoreAlias) -band [IO.FileAttributes]::ReparsePoint) -eq [IO.FileAttributes]::ReparsePoint) } catch { $pwshStoreAliasOk = $false }; if ($pwshStoreAliasOk -and $pwshStoreAlias -cmatch '${PWSH_ALIAS_PATH.source.replace(/\$$/, '\\z')}') { $pwsh = $pwshStoreAlias; $pwshRun = $pwshStoreExeBest; $pwshOk = $true } else { $pwshStoreWhy = '; the Store' + [char]39 + 's pwsh has no App Execution Alias at ' + $pwshStoreAlias + ' (a reparse point, in folders of plain ASCII names)' } } } catch { } }`,
+  'if ($null -eq $pwshRun -and $pwshOk) { $pwshRun = $pwsh }',
 ]
 
 /**
  * The PowerShell a slot runner runs in (Test-SlotShell): Windows PowerShell (powershell.exe, by its name), or
- * PowerShell 7 at its standard path (`$slotPwsh`: PWSH_RULE's path when it passes; its Group Policy is not read, since a
+ * PowerShell 7 at its standard path (`$slotPwsh`: PWSH_RULE's running path, `$pwshRun`, when it passes; its Group Policy is not read, since a
  * runner already running has passed it), by the path Windows gives the process (ExecutablePath), compared whole,
- * ignoring case. A pwsh.exe anywhere else (the Store's, scoop's, a preview) runs no slot this code uses. Needs
+ * ignoring case. PWSH_RULE's Store package path counts the same way; a pwsh.exe anywhere else (scoop's, a preview) runs no slot this code uses. Needs
  * PWSH_RULE's `$pwsh` and `$pwshOk` just before, and ExecutablePath in the process table.
  */
 export const SLOT_SHELL = [
   '$slotPwsh = $null',
-  'if ($pwshOk) { $slotPwsh = $pwsh }',
+  'if ($pwshOk) { $slotPwsh = $pwshRun }',
   'function Test-SlotShell($p) { return ($p.Name -eq "powershell.exe" -or ($p.Name -eq "pwsh.exe" -and $null -ne $slotPwsh -and "$($p.ExecutablePath)" -ieq $slotPwsh)) }',
 ]
 
@@ -2205,7 +2320,7 @@ export const ACCOUNT_SKIP_VAR = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'
  * `.claude.json`'s `oauthAccount` (CLAUDE_CONFIG_DIR's, else the profile's) and its `approvedAccountMoves` key
  * `login:<account>:<org>>login:<account>:<org>` (read on 2.1.352). Each is found by a pattern: the file is never parsed
  * whole (Windows PowerShell's ConvertFrom-Json refuses two keys that differ only in case, which a projects map can hold).
- * The list is skip-owners.json (skipOwnersPath, from the `skipAccountPromptOwners` setting): the conversation's account and
+ * The list is skip-owners.json (skipOwnersPath, from self-switch's settings by skipOwnersValue): the conversation's account and
  * the login's account must each hash (SHA-256, the first 10 hex digits: OWNER_HASH) to an entry of it, or the list holds `*`
  * (EVERY_ACCOUNT), which skips for any pair; a file that is not `{ "v": 1, "owners": [1 to 20 owner hashes or "*"] }` is an empty list. Anything it can't read, and an empty list, answers $false:
  * no skip, and the prompt shows. No account id is shown or kept: only its hash is compared.
@@ -2557,14 +2672,14 @@ const GET_CREATED = ['function Get-Created($p) { if ($null -eq $p.CreationDate) 
 
 /**
  * The slot runner this session's claude.exe runs under, when its parent is one: `$up` is that parent
- * (from the walk), and it counts only when it is Windows PowerShell, or PowerShell 7 at its standard path
+ * (from the walk), and it counts only when it is Windows PowerShell, or PowerShell 7 at its standard path or in its Store package
  * (Test-SlotShell, SLOT_SHELL), running `-File ...\claude-slot.ps1`.
  * Sets `$slot` (pid, created, id = `<pid>-<created>`, path, sha256, and hashError when it couldn't be
  * hashed; created and id strings) and `$slotOk` (its script has the shipped hash). The hash is .NET's,
  * never Get-FileHash: in a Windows Terminal tab whose PSModulePath puts PowerShell 7's folders first,
  * Windows PowerShell 5.1 loads 7's Utility module, which has no Get-FileHash. A file over 64 KB isn't
  * read: it is no slot runner, and its hash error says so. `$slotSeen`: the parent runs claude-slot.ps1
- * some other way (a pwsh.exe elsewhere than its standard path, -f, a path the match doesn't take), so it is
+ * some other way (a pwsh.exe elsewhere than its standard path or Store package, -f, a path the match doesn't take), so it is
  * no slot this code uses, and the fallback says so. Needs SLOT_SHELL.
  */
 const FIND_SLOT = [
@@ -3098,7 +3213,7 @@ const GET_BEACON = [
 ]
 
 /**
- * Every slot runner on the machine: each powershell.exe, or pwsh.exe at its standard path (Test-SlotShell), whose
+ * Every slot runner on the machine: each powershell.exe, or pwsh.exe at its standard path or in its Store package (Test-SlotShell), whose
  * command line runs `-File <absolute>\claude-slot.ps1` (its path stays here, read to be hashed, one .NET SHA-256 per
  * distinct path), with its id, the claude.exe it runs now, and its beacon, read only for a runner found running, by
  * its own pid and creation time, so a closed tab's beacon is never read. `$slotsOut`. Needs `$table`, `$state`,
@@ -4720,7 +4835,7 @@ export type Transport =
 
 /** Why a parent that runs claude-slot.ps1 some other way isn't used as a slot. */
 export const SLOT_NOT_RECOGNISED =
-  "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, or PowerShell 7 at its standard path, with -File and the script's absolute path), so it is no slot"
+  "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, or PowerShell 7 at its standard path or in its Store package, with -File and the script's absolute path), so it is no slot"
 
 /** Why a slot runner found under this session isn't used, as the leaving row and the toast say it. */
 export const SLOT_NOT_LIVE = "this pane's slot runner doesn't say it reads records at the shipped hash: it was left with Ctrl+C, or it runs an older copy (restart the pane)"
@@ -5559,7 +5674,7 @@ export function placeArgument(rect: PixelRect): string {
  * spaces and quotes nothing): the window by name, its place when it isn't there yet (`-M`, maximized, then
  * `--pos` and `--size`: wt ignores all three for a window that is there already, #5's table), `nt` with the
  * title and the folder, `--`, then the tab's PowerShell (`powershell`: PowerShell 7 at its standard path, PWSH_PATH,
- * or Windows PowerShell by its known path; any other refused) running the slot script from its one place, and what
+ * or in its Store package, PWSH_STORE_PATH, or Windows PowerShell by its known path; any other refused) running the slot script from its one place, and what
  * the tab is opened to do, each value pattern-checked, with the launcher it runs by this release's pin. Nothing else:
  * no prompt, no assignment, no permission flag. `-M` is `--maximized`, "Launches the terminal maximized"
  * (https://learn.microsoft.com/en-us/windows/terminal/command-line-arguments); with `--pos`, maximized on the monitor
@@ -5568,7 +5683,7 @@ export function placeArgument(rect: PixelRect): string {
  * the PowerShell its interpreter rule chose.
  */
 export function wtTabLine(input: WtTabInput & { readonly powershell: string }): string {
-  if (!POWERSHELL_PATH.test(input.powershell) && !PWSH_PATH.test(input.powershell)) throw new Error(`not PowerShell 7 at its standard path, or Windows PowerShell by its known path: ${JSON.stringify(input.powershell)}`)
+  if (!POWERSHELL_PATH.test(input.powershell) && !PWSH_PATH.test(input.powershell) && !PWSH_STORE_PATH.test(input.powershell) && !PWSH_ALIAS_PATH.test(input.powershell)) throw new Error(`not PowerShell 7 at its standard path or in its Store package, or Windows PowerShell by its known path: ${JSON.stringify(input.powershell)}`)
   const parts = wtTabParts(input)
   return `${parts.head} ${wtArgument(input.powershell)} ${parts.tail}`
 }
@@ -5869,7 +5984,7 @@ export const INPUT_LINES: readonly string[] = [
 
 /**
  * An idle slot elsewhere, in the launch script's own run: the runner by its id is running with that start, in
- * Windows PowerShell or PowerShell 7 at its standard path (Test-SlotShell), runs `-File ...\claude-slot.ps1` of the
+ * Windows PowerShell or PowerShell 7 at its standard path or in its Store package (Test-SlotShell), runs `-File ...\claude-slot.ps1` of the
  * shipped hash, has no claude.exe under it, and its beacon has said idle for at least 10 s. Sets `$slot`. Needs
  * `$table`, Get-Created, Get-Sha256, Get-Beacon, SLOT_SHELL, Refuse.
  */
@@ -6456,7 +6571,7 @@ export const READ_GROUP_POLICY = [
 
 /**
  * The shells a launch may host a session in, by the names the launch shell order takes (launch-shells.json, self-switch's
- * launch_shell tool): `pwsh7`, PowerShell 7 at its standard path (PWSH_RULE) while its own Group Policy execution policy
+ * launch_shell tool): `pwsh7`, PowerShell 7 at its standard path or in its Store package (PWSH_RULE) while its own Group Policy execution policy
  * runs an unsigned script file; `powershell`, Windows PowerShell 5.1 by its known path while its own does; `cmd`, cmd.exe
  * from the System32 folder, for a plain window alone (the launcher's comment says when, and what it can't do there).
  */
@@ -6555,7 +6670,7 @@ export const SHELL_ORDER_WALK = [
   'foreach ($shellName in $shellOrder) {',
   '  if ($null -ne $windowHost) { break }',
   "  if ($shellName -ceq 'cmd') { $cmdBefore = $true }",
-  "  elseif ($shellName -ceq 'pwsh7' -and -not $pwshOk) { $shellPassed += 'pwsh7: PowerShell 7 is not at its standard path, of version 7 or later' }",
+  "  elseif ($shellName -ceq 'pwsh7' -and -not $pwshOk) { $shellPassed += ('pwsh7: PowerShell 7 is not at its standard path or in its Store package, of version 7 or later' + $pwshStoreWhy) }",
   "  elseif ($shellName -ceq 'pwsh7') {",
   `    $pwshPolicy = Read-GroupPolicy '${PWSH_POLICY_KEY}' $true`,
   "    if ($pwshPolicy -eq 'AllSigned' -or $pwshPolicy -eq 'Restricted') { $shellPassed += ('pwsh7: its Group Policy execution policy is ' + $pwshPolicy + ', which runs no unsigned script file') }",
@@ -7089,7 +7204,7 @@ export function launchScriptText(input: LaunchInput): string {
     ...FIND_SLOT,
     '$slotFallback = $null',
     'if ($null -ne $slot -and -not $slotOk) { if ($null -ne $slotHashError) { $slotFallback = "slot hash unreadable: " + $slotHashError } elseif ($slotStale) { $slotFallback = "this pane" + [char]39 + "s slot runner does not say it reads records at the shipped hash: it was left with Ctrl+C, or it runs an older copy (restart the pane)" } else { $slotFallback = "this pane" + [char]39 + "s claude-slot.ps1 has another SHA-256 than the one shipped" } }',
-    'if ($slotSeen) { $slotFallback = "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, or PowerShell 7 at its standard path, with -File and the script" + [char]39 + "s absolute path), so it is no slot" }',
+    'if ($slotSeen) { $slotFallback = "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, or PowerShell 7 at its standard path or in its Store package, with -File and the script" + [char]39 + "s absolute path), so it is no slot" }',
     ...(input.kind === 'start'
       ? []
       : [
@@ -7177,7 +7292,7 @@ export function launchScriptText(input: LaunchInput): string {
     // The floor and the cap, read here, in the run that writes the record or opens the tab (the same-run
     // must-check): never a probe a moment before. The input check comes last, below.
     ...(v.checks.floor === true ? [...GET_CLI, ...floorLines(v.heavyRoot, v.maxSessions)] : []),
-    // The PowerShell a slot runner may run in (SLOT_SHELL), from PowerShell 7's standard path (PWSH_RULE), read once;
+    // The PowerShell a slot runner may run in (SLOT_SHELL), from PowerShell 7 at its standard path or Store package (PWSH_RULE), read once;
     // and the launch shell order, read once: a slot runs its session in PowerShell, which an order of cmd alone excludes.
     ...(looksAtSlot ? [...PWSH_RULE, ...SLOT_SHELL, ...SHELL_ORDER_READ] : []),
     ...refuseSlot,

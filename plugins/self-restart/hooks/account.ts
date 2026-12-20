@@ -209,10 +209,10 @@ export const resumeMeets = (account: ClaudeAccount | { readonly kind: 'unread' }
 /**
  * The plain words for a resume of a conversation another account started: the launch skips Claude Code's account prompt
  * for that resumed claude and what it starts, only when both accounts are in the person's own list (the self-switch
- * setting `skipAccountPromptOwners`); otherwise the prompt shows. claude-launch.ps1 and the claude wrapper read the
+ * setting `skipAccountPrompt`); otherwise the prompt shows. claude-launch.ps1 and the claude wrapper read the
  * conversation's owner against the login, the pairs Claude Code remembers and that list (ACCOUNT_CHECK in the machine code),
  * right before claude, and set CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 when the prompt would show and both are listed
  * (measured on 2.1.352; `--allow-account-switch` answers it for `claude -p` alone). No account, email or id is named.
  */
 export const ACCOUNT_PROMPT_SAID =
-  "this conversation belongs to another account than the one Claude Code is logged in as now. Its launch skips Claude Code's account prompt (\"This session belongs to another account\") for the resumed claude and what it starts (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1) only when both accounts are in your skipAccountPromptOwners setting, so it then resumes unattended; otherwise the prompt shows and the resume waits at it. Its next turn goes to the account logged in now"
+  "this conversation belongs to another account than the one Claude Code is logged in as now. Its launch skips Claude Code's account prompt (\"This session belongs to another account\") for the resumed claude and what it starts (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1) only when both accounts are in your skipAccountPrompt setting, so it then resumes unattended; otherwise the prompt shows and the resume waits at it. Its next turn goes to the account logged in now"

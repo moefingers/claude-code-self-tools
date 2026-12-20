@@ -552,18 +552,18 @@ test('the words: the owner-only line, who sees a change, the note on sensitive f
 
 test('every option on the list is changed through $.config.set, read back, said and toasted', async ($, on) => {
   const isReminder = (key: string): boolean => key === 'self-compact.compactReminder'
-  // The list-valued option (self-switch's skipAccountPromptOwners) is a text list, empty by default, and takes a list.
-  const isList = (key: string): boolean => key === 'self-switch.skipAccountPromptOwners'
+  // The text option self-switch's skipAccountPrompt is empty by default, and takes a text (`*`).
+  const isText = (key: string): boolean => key === 'self-switch.skipAccountPrompt'
   const pluginOf = (key: string): string => key.slice(0, key.indexOf('.'))
   // Every plugin on the list from this marketplace alone; another marketplace's plugin of a name, not enabled, counts for nothing.
   const enabled = { ...ALL_OURS, 'self-check@elsewhere': false }
-  const rowOf = (key: string): ConfigRow => (isReminder(key) ? reminder('') : isList(key) ? row(key, 'Accounts that skip the account prompt', 'text', []) : updateCheck(pluginOf(key)))
+  const rowOf = (key: string): ConfigRow => (isReminder(key) ? reminder('') : isText(key) ? row(key, 'Accounts that skip the account prompt', 'text', '') : updateCheck(pluginOf(key)))
   const { sets, toasts } = engine(on, { rows: MAY_SET.map(rowOf), enabled })
   await $.session.start(START)
-  const asks = MAY_SET.map(key => ({ key, value: isReminder(key) ? '40%' : isList(key) ? ['*'] : 'off' }))
+  const asks = MAY_SET.map(key => ({ key, value: isReminder(key) ? '40%' : isText(key) ? '*' : 'off' }))
   const answers: [string, string][] = []
   for (const ask of asks) answers.push([ask.key, await set($, ask)])
-  const before = (key: string): string => (isReminder(key) ? '""' : isList(key) ? '[]' : '"on"')
+  const before = (key: string): string => (isReminder(key) ? '""' : isText(key) ? '""' : '"on"')
   expect({ answers, sets, toasts }).toEqual({
     answers: asks.map(({ key, value }) => [key, `result: Set ${key}: it was ${before(key)}, and now reads ${JSON.stringify(value)}. ${reloadSaid(pluginOf(key))}`]),
     sets: asks.map(({ key, value }) => `${key}=${JSON.stringify(value)}`),

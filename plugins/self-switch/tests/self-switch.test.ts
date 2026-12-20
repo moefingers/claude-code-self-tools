@@ -5,7 +5,7 @@ import { confirmation, GO_IDLE, idleWords, MAY_CONTINUE, WHY_IDLE } from '../hoo
 import { go } from '../hooks/go'
 import type { AgentInfo, AgentStatus, On, PromptOrigin } from 'claude-code'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
-import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, lanesPath, launchScriptText, launchShellsPath, placementPath, readShellOrder, shellOrderText, skipOwnersOf, skipOwnersPath, skipOwnersText, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
+import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, lanesPath, launchScriptText, launchShellsPath, placementPath, readShellOrder, shellOrderText, skipOwnersOf, skipOwnersPath, skipOwnersText, skipOwnersValue, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
 import { PLACED_SCRIPTS, shippedCopyNote } from '../hooks/register'
 import { placedVersion } from '../hooks/place'
 import { decode, ELSEWHERE, elsewhere, entry, ft, inSlot, LAUNCH, leftExit, machine, NOW, OTHER, PERMISSION_FLAGS, PROJECT, type RawProbe, REPO, T, under, W, X } from './fixtures'
@@ -4066,7 +4066,7 @@ describe('launch_shell: the launch shell order every launch on this machine walk
   })
 })
 
-describe('skipAccountPromptOwners: the person\'s own list, kept for the launch scripts', () => {
+describe('skipAccountPrompt and skipAccountPromptOwners: the person\'s own list, kept for the launch scripts', () => {
   const FILE = skipOwnersPath(STATE)
   const A = 'a1b2c3d4e5'
   const B = '0123456789'
@@ -4090,6 +4090,17 @@ describe('skipAccountPromptOwners: the person\'s own list, kept for the launch s
     expect(skipOwnersText(['*'])).toBe('{"v":1,"owners":["*"]}\n')
   })
 
+  test('skipAccountPrompt is a text: `*`, or hashes separated by commas or spaces; the list is read only while the text is blank, never in place of a bad text', () => {
+    expect(skipOwnersValue('*', [])).toEqual(['*'])
+    expect(skipOwnersValue(` ${A},${B}\n`, [])).toEqual([A, B])
+    expect(skipOwnersValue(`${A} ${B}`, [])).toEqual([A, B])
+    expect(skipOwnersValue(`${A}, ${A}`, [])).toEqual([A])
+    expect(skipOwnersValue(`${A}, *`, [])).toEqual(['*'])
+    for (const blank of ['', '   ', undefined, 7]) expect([skipOwnersValue(blank, undefined), skipOwnersValue(blank, []), skipOwnersValue(blank, [A, B]), skipOwnersValue(blank, ['*'])]).toEqual([[], [], [A, B], ['*']])
+    expect(skipOwnersValue(A, ['*'])).toEqual([A])
+    for (const bad of [`${A}, nope`, A.toUpperCase(), '**', `${A};${B}`, '["*"]', Array.from({ length: 21 }, (_, i) => `${i}`.padStart(10, '0')).join(',')]) expect(skipOwnersValue(bad, ['*'])).toEqual([])
+  })
+
   test('an empty or missing setting writes nothing, and the prompt shows (no list, no skip)', async ($, on) => {
     const { writes } = engine(on)
     await $.session.start(start)
@@ -4101,6 +4112,19 @@ describe('skipAccountPromptOwners: the person\'s own list, kept for the launch s
     await $.session.start(start)
     expect(writes.filter(w => w.path === FILE).map(w => w.text)).toEqual([skipOwnersText([A, B])])
     expect(files.get(FILE)).toBe(skipOwnersText([A, B]))
+  })
+
+  test('the text in skipAccountPrompt is written whole to skip-owners.json at the start, in place of the list', { options: { skipAccountPrompt: '*', skipAccountPromptOwners: [A] } }, async ($, on) => {
+    const { writes, files } = engine(on)
+    await $.session.start(start)
+    expect(writes.filter(w => w.path === FILE).map(w => w.text)).toEqual([skipOwnersText(['*'])])
+    expect(files.get(FILE)).toBe('{"v":1,"owners":["*"]}\n')
+  })
+
+  test('a bad text in skipAccountPrompt is an empty list: the list is not read in its place', { options: { skipAccountPrompt: `${A}, nope`, skipAccountPromptOwners: ['*'] } }, async ($, on) => {
+    const { writes } = engine(on)
+    await $.session.start(start)
+    expect(writes.filter(w => w.path === FILE)).toEqual([])
   })
 
   test('a bad entry makes the list empty: nothing written while no file is there', { options: { skipAccountPromptOwners: [A, 'not-a-hash'] } }, async ($, on) => {
@@ -4124,7 +4148,7 @@ describe('skipAccountPromptOwners: the person\'s own list, kept for the launch s
     const said = texts(session).filter(text => text.includes('skip-owners.json could not be rewritten'))
     expect(said).toHaveLength(1)
     expect(said[0]).toContain('may still be in force')
-    expect(said[0]).toContain('skipAccountPromptOwners')
+    expect(said[0]).toContain('set skipAccountPrompt (and skipAccountPromptOwners, if a settings file holds it) once more')
     expect(writes.filter(w => w.path === FILE)).toEqual([])
     expect(files.get(FILE)).toBe(skipOwnersText([A]))
   })
@@ -4146,8 +4170,17 @@ describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the st
   const SLOT = `${STATE}\\claude-slot.ps1`
   const LAYOUT = `${STATE}\\claude-layout.ps1`
   const hex = async (text: string): Promise<string> => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))].map(b => b.toString(16).padStart(2, '0')).join('')
-  const SLOT_V1 = PLACED_SCRIPTS[0]?.text ?? ''
-  const LAYOUT_V1 = PLACED_SCRIPTS[1]?.text ?? ''
+  const SLOT_SHIPPED = PLACED_SCRIPTS[0]?.text ?? ''
+  const LAYOUT_SHIPPED = PLACED_SCRIPTS[1]?.text ?? ''
+  // The shipped versions, read from the shipped text: the next raise moves every line below with it.
+  const SLOT_VERSION = placedVersion(SLOT_SHIPPED, '# claude-slot version ')
+  const LAYOUT_VERSION = placedVersion(LAYOUT_SHIPPED, '# claude-layout version ')
+  /** The shipped copy with its version line set to `to`; the replace must change the text, or the test built nothing. */
+  const withSlotVersion = (to: number): string => {
+    const text = SLOT_SHIPPED.replace(`# claude-slot version ${SLOT_VERSION}`, `# claude-slot version ${to}`)
+    expect(text).not.toBe(SLOT_SHIPPED)
+    return text
+  }
 
   test('placedVersion reads a version line on any line, a CRLF line too, and reads none of a missing line, a 7-digit number or a line that is not whole', () => {
     expect(placedVersion('# claude-slot version 3\n', '# claude-slot version ')).toBe(3)
@@ -4161,15 +4194,16 @@ describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the st
 
   test('the shipped copies are at their pins, and each says its version line', async () => {
     for (const script of PLACED_SCRIPTS) expect(await hex(script.text)).toBe(script.pin)
-    expect(PLACED_SCRIPTS.map(script => script.version)).toEqual([1, 1])
+    expect(PLACED_SCRIPTS.map(script => script.version)).toEqual([SLOT_VERSION, LAYOUT_VERSION])
+    expect(typeof SLOT_VERSION).toBe('number')
   })
 
   test('a missing copy: one placement per file (the PowerShell does the write), and the model is told once for each', async ($, on) => {
     const { files, session, renames } = engine(on, { placed: false })
     await $.session.start(start)
     expect(renames).toEqual([SLOT, LAYOUT])
-    expect(files.get(SLOT)).toBe(SLOT_V1)
-    expect(files.get(LAYOUT)).toBe(LAYOUT_V1)
+    expect(files.get(SLOT)).toBe(SLOT_SHIPPED)
+    expect(files.get(LAYOUT)).toBe(LAYOUT_SHIPPED)
     expect(texts(session).filter(text => text.includes(`self-switch placed claude-slot.ps1 (${PLACED_SCRIPTS[0]?.pin.slice(0, 12)}) in the state folder.`))).toHaveLength(1)
     expect(texts(session).filter(text => text.includes('self-switch placed claude-layout.ps1'))).toHaveLength(1)
   })
@@ -4179,11 +4213,11 @@ describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the st
     files.set(SLOT, 'an older slot runner\n')
     await $.session.start(start)
     expect(renames).toContain(SLOT)
-    expect(files.get(SLOT)).toBe(SLOT_V1)
+    expect(files.get(SLOT)).toBe(SLOT_SHIPPED)
   })
 
   test('a copy at a higher version stays, whatever its hash, with no placement run', async ($, on) => {
-    const newer = SLOT_V1.replace('# claude-slot version 1', '# claude-slot version 2')
+    const newer = withSlotVersion((SLOT_VERSION ?? 0) + 1)
     const { files, renames } = engine(on)
     files.set(SLOT, newer)
     await $.session.start(start)
@@ -4192,22 +4226,22 @@ describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the st
   })
 
   test('a copy at the same version with other bytes is edited or broken: one placement replaces it', async ($, on) => {
-    const edited = SLOT_V1.replace('# Part of self-switch', '# edited by hand\n# Part of self-switch')
+    const edited = SLOT_SHIPPED.replace('# Part of self-switch', '# edited by hand\n# Part of self-switch')
     const { files, renames } = engine(on)
     files.set(SLOT, edited)
     await $.session.start(start)
     expect(renames).toContain(SLOT)
-    expect(files.get(SLOT)).toBe(SLOT_V1)
+    expect(files.get(SLOT)).toBe(SLOT_SHIPPED)
   })
 
   test('both copies match their pins: no placement process at all, and nothing is written there', async ($, on) => {
     const { files, writes, renames } = engine(on)
-    files.set(SLOT, SLOT_V1)
-    files.set(LAYOUT, LAYOUT_V1)
+    files.set(SLOT, SLOT_SHIPPED)
+    files.set(LAYOUT, LAYOUT_SHIPPED)
     await $.session.start(start)
     expect(renames).toEqual([])
     expect(writes.filter(w => w.path.startsWith(STATE))).toEqual([])
-    expect(files.get(SLOT)).toBe(SLOT_V1)
+    expect(files.get(SLOT)).toBe(SLOT_SHIPPED)
   })
 
   test('a placement that fails is said to the model once per script, and changes no copy', async ($, on) => {
@@ -4224,7 +4258,7 @@ describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the st
     await $.session.start(start)
     expect(renames).toEqual([SLOT, LAYOUT])
     expect(files.get(SLOT)).toBe('an older slot runner\n')
-    expect(files.get(LAYOUT)).toBe(LAYOUT_V1)
+    expect(files.get(LAYOUT)).toBe(LAYOUT_SHIPPED)
     expect(texts(session).filter(text => text.includes(`${SLOT} is a symbolic link or junction`))).toHaveLength(1)
   })
 
@@ -4239,10 +4273,10 @@ describe('placed scripts: claude-slot.ps1 and claude-layout.ps1 come into the st
 
   test('a shipped copy not at its pin gives one note naming the file and both hashes; the copy at its pin gives none', async () => {
     // Pure: the pin check is shippedCopyNote, which placeScript calls first. Nothing runs and nothing is written for a note.
-    expect(await shippedCopyNote('claude-slot.ps1', SLOT_V1, '0'.repeat(64))).toBe(
-      `self-switch: claude-slot.ps1 was not placed in the state folder: the shipped copy has SHA-256 ${await hex(SLOT_V1)}, not the pin ${'0'.repeat(64)}.`,
+    expect(await shippedCopyNote('claude-slot.ps1', SLOT_SHIPPED, '0'.repeat(64))).toBe(
+      `self-switch: claude-slot.ps1 was not placed in the state folder: the shipped copy has SHA-256 ${await hex(SLOT_SHIPPED)}, not the pin ${'0'.repeat(64)}.`,
     )
-    expect(await shippedCopyNote('claude-slot.ps1', SLOT_V1, PLACED_SCRIPTS[0]?.pin ?? '')).toBeUndefined()
+    expect(await shippedCopyNote('claude-slot.ps1', SLOT_SHIPPED, PLACED_SCRIPTS[0]?.pin ?? '')).toBeUndefined()
   })
 
   test('not on Windows, nothing is placed', async ($, on) => {

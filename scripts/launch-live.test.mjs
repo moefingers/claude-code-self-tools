@@ -1137,7 +1137,7 @@ describe('the launch shell order and Group Policy: read for the shell the window
       orderFile(dirs, ['pwsh7', 'powershell'])
       const launched = await launchWindow(dirs, randomUUID(), {}, windowsOnly(hives))
       assert.equal(launched.answer.refused?.code, 'policy', launched.ran.stdout + launched.ran.stderr)
-      assert.match(launched.answer.refused.why, /^self-restart: no shell in the launch order \(pwsh7, powershell; launch-shells\.json\) can host a new window here: pwsh7: PowerShell 7 is not at its standard path, of version 7 or later; /)
+      assert.match(launched.answer.refused.why, /^self-restart: no shell in the launch order \(pwsh7, powershell; launch-shells\.json\) can host a new window here: pwsh7: PowerShell 7 is not at its standard path or in its Store package, of version 7 or later; /)
       assert.match(launched.answer.refused.why, said)
       assert.match(launched.answer.refused.why, /; cmd: not in the order$/)
       assert.equal(launched.answer.claim, undefined, 'no claim taken')
