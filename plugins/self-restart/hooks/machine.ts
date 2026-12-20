@@ -408,6 +408,17 @@ export function skipOwnersText(owners: readonly string[]): string {
   return `${JSON.stringify({ v: 1, owners: [...owners] })}\n`
 }
 
+/**
+ * The setting's value as the list in force, read from a text (self-switch's skipAccountPromptOwners is a text field):
+ * `*` alone, or owner hashes separated by commas or spaces, each as skipOwnersOf reads them; a list (a value stored
+ * before the field was text) is read as skipOwnersOf reads it. Empty or blank is an empty list. Pure.
+ */
+export function skipOwnersValue(value: unknown): readonly string[] {
+  if (Array.isArray(value)) return skipOwnersOf(value)
+  if (typeof value !== 'string' || value.trim() === '') return []
+  return skipOwnersOf(value.trim().split(/[\s,]+/).filter(entry => entry !== ''))
+}
+
 /** The coordinator's gate file for conversation `id`. Throws on an id that isn't a session id. */
 export const gatePath = (state: string, id: string): string => idPath(state, 'gate', id)
 

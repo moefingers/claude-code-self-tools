@@ -5,7 +5,7 @@ import { confirmation, GO_IDLE, idleWords, MAY_CONTINUE, WHY_IDLE } from '../hoo
 import { go } from '../hooks/go'
 import type { AgentInfo, AgentStatus, On, PromptOrigin } from 'claude-code'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
-import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, lanesPath, launchScriptText, launchShellsPath, placementPath, readShellOrder, shellOrderText, skipOwnersOf, skipOwnersPath, skipOwnersText, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
+import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, lanesPath, launchScriptText, launchShellsPath, placementPath, readShellOrder, shellOrderText, skipOwnersOf, skipOwnersPath, skipOwnersText, skipOwnersValue, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
 import { PLACED_SCRIPTS, shippedCopyNote } from '../hooks/register'
 import { placedVersion } from '../hooks/place'
 import { decode, ELSEWHERE, elsewhere, entry, ft, inSlot, LAUNCH, leftExit, machine, NOW, OTHER, PERMISSION_FLAGS, PROJECT, type RawProbe, REPO, T, under, W, X } from './fixtures'
@@ -4088,6 +4088,16 @@ describe('skipAccountPromptOwners: the person\'s own list, kept for the launch s
     expect(skipOwnersOf([A, ' *'])).toEqual([])
     expect(skipOwnersOf([])).toEqual([])
     expect(skipOwnersText(['*'])).toBe('{"v":1,"owners":["*"]}\n')
+    // The setting is a text: `*`, or hashes separated by commas or spaces; a list is read as before.
+    expect(skipOwnersValue('*')).toEqual(['*'])
+    expect(skipOwnersValue(` ${A},${B}\n`)).toEqual([A, B])
+    expect(skipOwnersValue(`${A} ${B}`)).toEqual([A, B])
+    expect(skipOwnersValue(`${A}, ${A}`)).toEqual([A])
+    expect(skipOwnersValue(`${A}, *`)).toEqual(['*'])
+    expect(skipOwnersValue([A, B])).toEqual([A, B])
+    expect(skipOwnersValue(['*'])).toEqual(['*'])
+    for (const blank of ['', '   ', undefined, 7]) expect(skipOwnersValue(blank)).toEqual([])
+    for (const bad of [`${A}, nope`, A.toUpperCase(), '**', `${A};${B}`, Array.from({ length: 21 }, (_, i) => `${i}`.padStart(10, '0')).join(',')]) expect(skipOwnersValue(bad)).toEqual([])
   })
 
   test('an empty or missing setting writes nothing, and the prompt shows (no list, no skip)', async ($, on) => {

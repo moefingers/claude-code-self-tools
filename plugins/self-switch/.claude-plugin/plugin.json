@@ -39,9 +39,8 @@
     "skipAccountPromptOwners": {
       "type": "string",
       "title": "Accounts whose conversations skip the account prompt",
-      "description": "Owner hashes: the first 10 hex digits (lowercase) of the SHA-256 of an account id, as a conversation's session-owner row carries it. A resume of a conversation owned by one of these accounts, under a login that is another one of them, skips Claude Code's account prompt (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1) for that claude and what it starts; both must be listed. An entry `*` means every account. At most 20 entries; anything else is an empty list, and an empty list skips nothing, so the prompt shows. Set it in /config, or through settings_set (self-settings).",
-      "multiple": true,
-      "default": []
+      "description": "Either `*`, every account, or owner hashes separated by commas or spaces. An owner hash is the first 10 hex digits (lowercase) of the SHA-256 of an account id, as a conversation's session-owner row carries it. A resume of a conversation owned by one of these accounts, under a login that is another one of them, skips Claude Code's account prompt (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1) for that claude and what it starts; both must be listed. At most 20 hashes; anything else is an empty list, and an empty list skips nothing, so the prompt shows. Set it in /config, or through settings_set (self-settings).",
+      "default": ""
     }
   }
 }

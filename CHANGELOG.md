@@ -2,6 +2,11 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-20: skipAccountPromptOwners is a text, so /config and settings_set can set it: self-settings 0.1.7
+
+- **A text field.** `self-switch.skipAccountPromptOwners` takes `*` (every account), or owner hashes separated by commas or spaces. The rule is unchanged: at most 20 hashes of 10 lowercase hex digits, `*` alone means all, anything else is an empty list. A value stored as a list by an earlier release is still read. What is written to `skip-owners.json` is unchanged. `configDirs` stays a list and stays owner only.
+- **Versions.** self-settings 0.1.7 (its KNOWN default and README follow the manifest).
+
 ## 2026-12-18: pwsh7 is PowerShell 7 at its standard path, or else its Microsoft Store package for this user; the slot runner and the layout script carry version 2: self-switch 0.7.5, self-check 0.2.23, self-chrome 0.5.5, self-color 0.1.9, self-exit 0.2.5, self-restart 0.5.5, self-wake 0.5.5
 
 - **pwsh7 takes the Store package.** A PowerShell 7 installed from the Microsoft Store (MSIX) is found by its package: the per-user package repository names its `PackageRootFolder`, which must be its folder under `%ProgramFiles%\WindowsApps` (a `..` refused), its full name is `Microsoft.PowerShell_<version>_<arch>__8wekyb3d8bbwe` with any of x64, arm64 or x86, and its `pwsh.exe` is of major version 7 or later. The highest version wins; at equal versions the host's architecture, then the first name in order; the standard path wins over any package. `pickPwsh` in the machine code is the rule, and PWSH_RULE's lines (the launch, the layout script, the slot look) follow it. The Store PowerShell is started through its App Execution Alias, `%LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe`, which must exist as a reparse point (a missing alias makes pwsh7 unusable, with the reason). A process started through it runs the package's `pwsh.exe`, which is the path a slot reports. Windows Terminal starts it this way too.
