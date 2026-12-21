@@ -651,6 +651,24 @@ test('a descriptor is the one the setup makes: protected, three entries, the per
   expect(bad.map(sddl => descriptorOk(sddl, SID))).toEqual(bad.map(() => false))
 })
 
+test("SDDL writes a local account's built-in Administrator (RID 500) as LA and the Guest (RID 501) as LG: the person's entry is found under the alias, and only for that account, and only while it writes nothing", () => {
+  const ADMIN = 'S-1-5-21-1326781838-1725453237-3268527573-500'
+  const GUEST = 'S-1-5-21-1326781838-1725453237-3268527573-501'
+  // The descriptor as Task Scheduler gave it back on a runner whose account is the built-in Administrator.
+  const runner = 'O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;LA)(A;;FR;;;SY)'
+  expect(descriptorOk(runner, ADMIN)).toBe(true)
+  // LA is someone else for any other account.
+  expect(descriptorOk(runner, SID)).toBe(false)
+  expect(descriptorOk(runner, GUEST)).toBe(false)
+  // An entry that writes is not the person's, alias or not.
+  expect(descriptorOk('O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;LA)', ADMIN)).toBe(false)
+  expect(descriptorOk('O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;LG)', GUEST)).toBe(true)
+  expect(descriptorOk('O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;LG)', ADMIN)).toBe(false)
+  expect(descriptorOk('O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;LG)', SID)).toBe(false)
+  // The SID itself still works for the same account.
+  expect(descriptorOk(`O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;${ADMIN})`, ADMIN)).toBe(true)
+})
+
 test('what stands is none, the same, or another: the action, the principal, the script hash and the descriptor all must match', () => {
   const same = (check: Check) => kindOf(check, SID, FLUSH_SCRIPT_SHA256)
   expect(same({ ...INSTALLED, task: false })).toBe('none')

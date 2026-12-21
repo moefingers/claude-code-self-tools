@@ -420,6 +420,15 @@ function maskOf(rights: string): number | undefined {
 }
 
 /**
+ * Whether an ACE's trustee is the person. SDDL writes a local account's well-known ones by alias: the built-in Administrator
+ * (RID 500) as `LA` and the Guest (RID 501) as `LG`, so Task Scheduler gives the person's SID back under that alias. An
+ * entry counts as the person's only if it writes nothing (see descriptorOk), so matching the alias is safe either way.
+ */
+function isPerson(who: string, sid: string): boolean {
+  return who === sid || (who === 'LA' && /^S-1-5-21(?:-\d{1,10}){3}-500$/.test(sid)) || (who === 'LG' && /^S-1-5-21(?:-\d{1,10}){3}-501$/.test(sid))
+}
+
+/**
  * Whether a task's descriptor (owner and DACL as SDDL) is what the setup makes, by what its rights mean (Task Scheduler
  * keeps a descriptor in its own form: it may drop the protected flag, spell a generic right as its file-right equivalent,
  * or add a read entry for SYSTEM): owned by Administrators or SYSTEM; SYSTEM and Administrators in full control; the person
@@ -439,7 +448,7 @@ export function descriptorOk(sddl: string, sid: string): boolean {
     if (mask === undefined) return false
     if (who === 'SY' || who === 'S-1-5-18') system |= mask
     else if (who === 'BA' || who === 'S-1-5-32-544') admins |= mask
-    else if (who === sid && (mask & WRITE_BITS) === 0) person |= mask
+    else if (isPerson(who, sid) && (mask & WRITE_BITS) === 0) person |= mask
     else return false
   }
   const isFull = (rights: number): boolean => (rights & 0x1f01ff) === 0x1f01ff || (rights & 0x10000000) !== 0
