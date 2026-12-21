@@ -453,16 +453,29 @@ export function descriptorOk(sddl: string, sid: string): boolean {
  */
 export function kindOf(check: Check, sid: string, flushSha256: string): 'none' | 'same' | 'other' {
   if (!check.task) return 'none'
-  const isSystem = check.user === 'S-1-5-18' || check.user.toUpperCase() === 'SYSTEM'
-  const isSame =
-    check.command.toLowerCase() === POWERSHELL.toLowerCase() &&
-    check.arguments === TASK_ARGUMENTS &&
-    isSystem &&
-    check.runLevel === 'HighestAvailable' &&
-    check.scriptHash === flushSha256 &&
-    descriptorOk(check.sddl, sid) &&
-    FOLDERS.every(path => dirClosed(check.dirs.find(dir => dir.path === path)))
-  return isSame ? 'same' : 'other'
+  return differences(check, sid, flushSha256).length === 0 ? 'same' : 'other'
+}
+
+/**
+ * Each part of what stands that is not what the setup makes, named with the value read: the task's command, arguments,
+ * principal and run level, its descriptor, the installed script's SHA-256, and each folder's owner and rules. Empty when it
+ * is all as made (kindOf's `same`). It holds only this PC's own task and folder facts, shown to its own owner.
+ */
+export function differences(check: Check, sid: string, flushSha256: string): string[] {
+  if (!check.task) return ['the task is not there']
+  const found: string[] = []
+  const said = (value: string): string => JSON.stringify(value)
+  if (check.command.toLowerCase() !== POWERSHELL.toLowerCase()) found.push(`the task's command is ${said(check.command)}, not ${said(POWERSHELL)}`)
+  if (check.arguments !== TASK_ARGUMENTS) found.push(`the task's arguments are ${said(check.arguments)}, not ${said(TASK_ARGUMENTS)}`)
+  if (!(check.user === 'S-1-5-18' || check.user.toUpperCase() === 'SYSTEM')) found.push(`the task runs as ${said(check.user)}, not SYSTEM`)
+  if (check.runLevel !== 'HighestAvailable') found.push(`the task's run level is ${said(check.runLevel)}, not "HighestAvailable"`)
+  if (check.scriptHash !== flushSha256) found.push(`the installed script's SHA-256 is ${said(check.scriptHash)}, not ${said(flushSha256)}`)
+  if (!descriptorOk(check.sddl, sid)) found.push(`the task's descriptor is ${said(check.sddl)}, which is not owned by Administrators or SYSTEM with SYSTEM and Administrators in full control and the person (${sid}) holding some right that writes nothing`)
+  for (const path of FOLDERS) {
+    const dir = check.dirs.find(entry => entry.path === path)
+    if (!dirClosed(dir)) found.push(dir === undefined ? `the folder ${path} was not read` : `the folder ${path} is ${dir.exists ? `owned by ${said(dir.owner)} with rules ${said(dir.rules.join(' '))}, which is not closed to everyone but SYSTEM and Administrators writing` : 'not there'}`)
+  }
+  return found
 }
 
 // ---------------------------------------------------------------------------------------------

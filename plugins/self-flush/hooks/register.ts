@@ -13,6 +13,7 @@ import {
   ASK_OPTIONS,
   ASK_QUESTION,
   CHECK_SCRIPT,
+  differences,
   elevatedArguments,
   freeLine,
   type Check,
@@ -185,7 +186,7 @@ async function setupCommand($: EngineInterface, args: string, origin: { readonly
   if (check === undefined) return { text: "Couldn't read what is set up from Windows PowerShell, so nothing was changed." }
   const kind = kindOf(check, sid, FLUSH_SCRIPT_SHA256)
   if (kind === 'same') return { text: `Already set up, and it is this version's: nothing was changed. The task is ${TASK}.` }
-  if (kind === 'other' && word !== 'update') return { text: `Already set up another way (the task ${TASK} exists, and it isn't this plugin's): it works as it is. Type /FlushFileCacheSetup update to replace it with this plugin's.` }
+  if (kind === 'other' && word !== 'update') return { text: `Already set up another way (the task ${TASK} exists, and it isn't this plugin's: ${differences(check, sid, FLUSH_SCRIPT_SHA256).join('; ')}): it works as it is. Type /FlushFileCacheSetup update to replace it with this plugin's.` }
 
   // What is made and with what rights, and which prompt to press Yes to, asked before anything is written or started: a toast
   // lasts about 4 seconds, and Windows' prompt dims the screen about a second after. Only "Continue" goes on.
@@ -225,7 +226,11 @@ async function setupCommand($: EngineInterface, args: string, origin: { readonly
   const said = ran.ok ? ran.out.trim().split(/\r?\n/).pop() ?? '' : ran.why
   const words = launchWords(said)
   if (!ran.ok || words.code === undefined) return { text: notDone(`Not set up: ${words.words}.`, line) }
-  if (words.code === 0) return { text: notDone(`The setup ran (exit 0), but what stands is not what it makes${after === undefined ? ", and Windows PowerShell couldn't read it back" : ''}.`, line) }
+  if (words.code === 0) {
+    // After the reason, what differs, so the person can see why.
+    const differs = after === undefined ? '' : ` What differs: ${differences(after, sid, FLUSH_SCRIPT_SHA256).join('; ')}.`
+    return { text: notDone(`The setup ran (exit 0), but what stands is not what it makes${after === undefined ? ", and Windows PowerShell couldn't read it back" : ''}.${differs}`, line) }
+  }
   // Exit code 12 leaves a registered task that is not what was set: its words point to the undo lines, so they are printed.
   if (words.code === 12) {
     return {

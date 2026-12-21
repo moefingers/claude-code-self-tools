@@ -134,20 +134,23 @@ test('the setup, run as that command line: exit 0, the folders, the task, the sc
   assert.equal(done.status, 0, `${done.stdout}\n${done.stderr}`)
   assert.match(done.stdout, /self-flush: set up\./)
   const now = check()
-  assert.equal(lib.kindOf(now, sid, texts.FLUSH_SCRIPT_SHA256), 'same')
-  assert.equal(now.scriptHash, texts.FLUSH_SCRIPT_SHA256)
+  const read = JSON.stringify(now)
+  // The detailed checks come first, so the first part that differs is named; the plugin's own read comes last.
+  assert.equal(now.scriptHash, texts.FLUSH_SCRIPT_SHA256, read)
   // The two folders: owned by Administrators; SYSTEM and Administrators in full control, Users read and run.
   assert.deepEqual(
     now.dirs.map(dir => [dir.path, dir.exists, dir.owner, [...dir.rules].sort()]),
     lib.FOLDERS.map(path => [path, true, 'S-1-5-32-544', ['Allow:S-1-5-18:2032127', 'Allow:S-1-5-32-544:2032127', 'Allow:S-1-5-32-545:1179817']]),
   )
   // The task: Windows PowerShell by its full path, SYSTEM, the highest privileges, one script; its owner and rights.
-  assert.equal(now.command.toLowerCase(), lib.POWERSHELL.toLowerCase())
-  assert.equal(now.arguments, lib.TASK_ARGUMENTS)
-  assert.ok(['S-1-5-18', 'SYSTEM'].includes(now.user.toUpperCase()))
-  assert.equal(now.runLevel, 'HighestAvailable')
-  assert.ok(lib.descriptorOk(now.sddl, sid), now.sddl)
+  assert.equal(now.command.toLowerCase(), lib.POWERSHELL.toLowerCase(), read)
+  assert.equal(now.arguments, lib.TASK_ARGUMENTS, read)
+  assert.ok(['S-1-5-18', 'SYSTEM'].includes(now.user.toUpperCase()), read)
+  assert.equal(now.runLevel, 'HighestAvailable', read)
+  assert.ok(lib.descriptorOk(now.sddl, sid), `the task's descriptor ${JSON.stringify(now.sddl)} for ${sid}: ${read}`)
   assert.match(now.sddl, /^O:(BA|S-1-5-32-544)/)
+  assert.deepEqual(lib.differences(now, sid, texts.FLUSH_SCRIPT_SHA256), [], read)
+  assert.equal(lib.kindOf(now, sid, texts.FLUSH_SCRIPT_SHA256), 'same', read)
   // Its Task Scheduler folder: owned by Administrators.
   const owner = ps("$s = [Activator]::CreateInstance([Type]::GetTypeFromCLSID('0F87369F-A4E5-4CFC-BD3E-73E6154572DD')); $s.Connect(); $s.GetFolder('\\MachineAdmin').GetSecurityDescriptor(1)")
   assert.match(owner.stdout.trim(), /^O:(BA|S-1-5-32-544)/)
@@ -211,7 +214,9 @@ test('a second setup run keeps the log lines, and what it leaves is the same', o
   const done = setup()
   assert.equal(done.status, 0, `${done.stdout}\n${done.stderr}`)
   assert.deepEqual(logLines(), before)
-  assert.equal(lib.kindOf(check(), sid, texts.FLUSH_SCRIPT_SHA256), 'same')
+  const now = check()
+  assert.deepEqual(lib.differences(now, sid, texts.FLUSH_SCRIPT_SHA256), [], JSON.stringify(now))
+  assert.equal(lib.kindOf(now, sid, texts.FLUSH_SCRIPT_SHA256), 'same', JSON.stringify(now))
 })
 
 test('a refusal: C:\\ProgramData\\MachineAdmin as a junction ends with exit code 6, and nothing is changed', options, () => {

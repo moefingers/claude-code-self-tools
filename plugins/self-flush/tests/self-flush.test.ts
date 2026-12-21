@@ -5,6 +5,7 @@ import {
   CLEARED_VARIABLES,
   CMD,
   descriptorOk,
+  differences,
   dirClosed,
   elevatedArguments,
   elevatedBody,
@@ -366,7 +367,8 @@ test('/FlushFileCacheSetup that ran (exit 0) but left something else says so, wi
   engine(on, { check: null, afterLaunch: HAND_MADE, launch: 'exit 0' })
   await $.session.start(START)
   const done = await $.command.run(typed())
-  expect(done.text).toMatch(/^The setup ran \(exit 0\), but what stands is not what it makes\./)
+  expect(done.text).toMatch(/^The setup ran \(exit 0\), but what stands is not what it makes\. What differs: the task's command is /)
+  expect(done.text).toContain(`the installed script's SHA-256 is "${'f'.repeat(64)}"`)
   expect(done.text).toContain(pasteLine(SETUP_PATH, SETUP_SCRIPT_SHA256, SID))
 })
 
@@ -685,6 +687,32 @@ test("the SID the elevated setup is given is an account's: a local, domain or Mi
 test('free memory is read from the raw memory counters of WMI, which have no translated name: no performance counter by name', () => {
   expect(MEMORY_SCRIPT).toContain('Win32_PerfRawData_PerfOS_Memory')
   expect(MEMORY_SCRIPT).not.toMatch(/Get-Counter|\\Memory\\/)
+})
+
+test('differences is empty when it is all as made, and names each part that is not, with the value read; kindOf is "same" exactly when it is empty', () => {
+  const open = { ...CLOSED('C:\\ProgramData\\MachineAdmin'), rules: [...CLOSED('x').rules, 'Allow:S-1-5-32-545:6'] }
+  expect(differences(INSTALLED, SID, FLUSH_SCRIPT_SHA256)).toEqual([])
+  expect(differences({ ...INSTALLED, task: false }, SID, FLUSH_SCRIPT_SHA256)).toEqual(['the task is not there'])
+  const parts: [string, Check, RegExp][] = [
+    ['command', { ...INSTALLED, command: 'C:\\Windows\\System32\\cmd.exe' }, /^the task's command is "C:\\\\Windows\\\\System32\\\\cmd\.exe", not /],
+    ['arguments', { ...INSTALLED, arguments: `${TASK_ARGUMENTS} -x` }, /^the task's arguments are .* -x", not /],
+    ['user', { ...INSTALLED, user: SID }, /^the task runs as ".*", not SYSTEM$/],
+    ['run level', { ...INSTALLED, runLevel: 'LeastPrivilege' }, /^the task's run level is "LeastPrivilege", not "HighestAvailable"$/],
+    ['script hash', { ...INSTALLED, scriptHash: 'abc' }, /^the installed script's SHA-256 is "abc", not /],
+    ['descriptor', { ...INSTALLED, sddl: `O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;${SID})` }, /^the task's descriptor is ".*FA;;;S-1-5-21.*", which is not owned by Administrators or SYSTEM/],
+    ['an open folder', { ...INSTALLED, dirs: [CLOSED('C:\\Program Files\\MachineAdmin'), open] }, /^the folder C:\\ProgramData\\MachineAdmin is owned by "S-1-5-32-544" with rules ".*Allow:S-1-5-32-545:6", which is not closed/],
+    ['a folder not read', { ...INSTALLED, dirs: [CLOSED('C:\\Program Files\\MachineAdmin')] }, /^the folder C:\\ProgramData\\MachineAdmin was not read$/],
+    ['a folder not there', { ...INSTALLED, dirs: [CLOSED('C:\\Program Files\\MachineAdmin'), { path: 'C:\\ProgramData\\MachineAdmin', exists: false, owner: '', rules: [] }] }, /^the folder C:\\ProgramData\\MachineAdmin is not there$/],
+  ]
+  for (const [, check, pattern] of parts) {
+    const found = differences(check, SID, FLUSH_SCRIPT_SHA256)
+    expect(found).toHaveLength(1)
+    expect(found[0]).toMatch(pattern)
+    expect(kindOf(check, SID, FLUSH_SCRIPT_SHA256)).toBe('other')
+  }
+  expect(kindOf(INSTALLED, SID, FLUSH_SCRIPT_SHA256)).toBe('same')
+  // The setup made another way: its command and its script differ, and each is named.
+  expect(differences(HAND_MADE, SID, FLUSH_SCRIPT_SHA256).map(line => line.split(' is ')[0])).toEqual(["the task's command", "the installed script's SHA-256"])
 })
 
 test('the log line and the memory: parsed as the task writes them, and plenty means 8 GB and a quarter', () => {
