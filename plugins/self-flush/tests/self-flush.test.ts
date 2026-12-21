@@ -1,0 +1,697 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
+import {
+  bootstrap,
+  CLEARED_VARIABLES,
+  CMD,
+  descriptorOk,
+  dirClosed,
+  elevatedArguments,
+  elevatedBody,
+  encodeCommand,
+  gb,
+  isPlenty,
+  kindOf,
+  launchWords,
+  LOG_PATH,
+  parseCheck,
+  parseLine,
+  pasteLine,
+  POWERSHELL,
+  ASK_OPTIONS,
+  ASK_QUESTION,
+  NOT_STARTED,
+  PROMPT_WORDS,
+  CLOSED_WORDS,
+  MEMORY_SCRIPT,
+  SID as SID_SHAPE,
+  UNDO_NOTE,
+  REFUSALS,
+  SCHTASKS,
+  SCRIPT_PATH,
+  setupPathIn,
+  TASK,
+  TASK_ARGUMENTS,
+  UNDO,
+  utf8Base64,
+  type Check,
+} from '../hooks/flush'
+import { FLUSH_SCRIPT_SHA256, SETUP_SCRIPT_SHA256, SETUP_SCRIPT_TEXT } from '../hooks/flush-text'
+
+const TOOL = 'mcp__self-flush__flush_file_cache'
+const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
+const presentation = { isFullscreen: false, columns: 120 } as const
+/** /FlushFileCache as a plugin's own call runs it: it asks no origin. */
+const FLUSH_RUN = { command: 'FlushFileCache', args: '', origin: { kind: 'plugin', name: 'test' }, presentation } as const
+const NOW = Date.UTC(2026, 11, 21, 12, 0, 0)
+const SID = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+const DATA = 'C:\\Users\\someone\\.claude\\plugins\\data\\self-flush'
+const SETUP_PATH = `${DATA}\\setup.ps1`
+
+/** The words a machine that isn't Windows is told, spelled out here so that a change to them shows. */
+const WINDOWS_ONLY = 'self-flush is for Windows only, so it adds nothing here. Linux and macOS hand this memory back by themselves. You can uninstall it.'
+const NOT_SET_UP = 'Not set up yet. Type /FlushFileCacheSetup once: Windows asks for permission, and you press Yes.'
+
+/** The command line of every unelevated PowerShell the plugin runs: the fixed bootstrap, encoded, and the script on standard input. */
+const STDIN_BOOTSTRAP = '& ([scriptblock]::Create([IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false)).ReadToEnd()))'
+const POWERSHELL_ARGV = [POWERSHELL, '-NoProfile', '-NonInteractive', '-EncodedCommand', encodeCommand(STDIN_BOOTSTRAP)]
+
+/** UTF-16 little-endian base64 back to text, written out here: the test's own reading of what `-EncodedCommand` carries. */
+function decode(b64: string): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+  const bytes: number[] = []
+  let bits = 0
+  let held = 0
+  for (const ch of b64.replace(/=+$/, '')) {
+    held = (held << 6) | alphabet.indexOf(ch)
+    bits += 6
+    if (bits >= 8) {
+      bits -= 8
+      bytes.push((held >> bits) & 0xff)
+    }
+  }
+  let out = ''
+  for (let i = 0; i + 1 < bytes.length; i += 2) out += String.fromCharCode((bytes[i] ?? 0) | ((bytes[i + 1] ?? 0) << 8))
+  return out
+}
+
+/** A folder as the setup leaves it: owned by Administrators; SYSTEM and Administrators in full control, Users read and run. */
+const CLOSED = (path: string) => ({ path, exists: true, owner: 'S-1-5-32-544', rules: ['Allow:S-1-5-18:2032127', 'Allow:S-1-5-32-544:2032127', 'Allow:S-1-5-32-545:1179817'] })
+const INSTALLED: Check = {
+  task: true,
+  command: POWERSHELL,
+  arguments: TASK_ARGUMENTS,
+  user: 'S-1-5-18',
+  runLevel: 'HighestAvailable',
+  sddl: `O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;${SID})`,
+  scriptHash: FLUSH_SCRIPT_SHA256,
+  dirs: [CLOSED('C:\\Program Files\\MachineAdmin'), CLOSED('C:\\ProgramData\\MachineAdmin')],
+}
+/** The hand-made task this one replaces: pwsh 7, and another script. */
+const HAND_MADE: Check = { ...INSTALLED, command: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe', scriptHash: 'f'.repeat(64) }
+
+type World = {
+  platform?: 'windows' | 'macos' | 'linux' | 'wsl' | 'unknown'
+  isHosted?: boolean
+  /** The OS variable; Windows' when left out. */
+  os?: string | null
+  /** What the check reads; none when the task isn't there. After the launch: `afterLaunch`. */
+  check?: Check | null
+  afterLaunch?: Check | null
+  /** What the launch answers: its one line. */
+  launch?: string
+  /** The log's lines; the task adds `logged` when it is started. */
+  log?: string[]
+  logged?: string | null
+  /** A flush that also cuts the log: the lines kept of it before the new line goes on. */
+  cutTo?: number
+  /** What the person answers the setup's question; "Continue" when left out. `dismissed`: the question is dismissed. */
+  answer?: string
+  /** Free memory, the cache and all memory, in MB. */
+  memory?: { freeMb: number; cacheMb: number; totalMb: number }
+}
+
+/** The engine beneath the plugin, and everything the plugin ran, wrote, registered and toasted. */
+function engine(on: On, world: World = {}) {
+  const runs: { argv: string[]; stdin: string | undefined }[] = []
+  const toasts: string[] = []
+  const asks: string[] = []
+  const commands: { name: string; immediate: unknown; isTerminalOnly: unknown }[] = []
+  const tools: string[] = []
+  const writes: { path: string; data: string }[] = []
+  const held = new Map<string, unknown>()
+  const log = world.log ?? []
+  let check: Check | null = world.check === undefined ? null : world.check
+  const out = (stdout: string, exitCode = 0, stderr = '') => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } })
+  mock.env(on, world.os === null ? {} : { OS: world.os ?? 'Windows_NT' })
+  const clock = mock.clock(on, { now: NOW })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: 'fe351ac5-c1fa-411e-a004-65d1f15b60bc' }))
+  on('session.info', () => ({ value: { transcriptPath: '', platform: world.platform ?? 'windows', isHosted: world.isHosted === true } }))
+  on('tool.register', (_, e) => {
+    tools.push(e.name)
+    return { value: { tool: `mcp__self-flush__${e.name}` } }
+  })
+  on('command.register', (_, e) => {
+    commands.push({ name: e.name, immediate: e.immediate, isTerminalOnly: e.isTerminalOnly })
+    return { value: { command: e.name } }
+  })
+  on('ui.toast', (_, e) => {
+    toasts.push(String(e.text))
+    return { value: undefined }
+  })
+  on('ui.status', () => ({ value: undefined }))
+  // $.ui.ask is a call of Claude Code's own AskUserQuestion tool: the person's answer, or a dismissal. The answer is the
+  // tool's own record (its questions, and each question's text to its answer), which the engine checks against its schema.
+  on('tool.call', { tool: 'AskUserQuestion' }, (_, e) => {
+    asks.push(JSON.stringify(e))
+    if (world.answer === 'dismissed') return { deny: 'The question was dismissed.' }
+    return { result: { questions: e.questions, answers: { [ASK_QUESTION]: world.answer ?? 'Continue' } } }
+  })
+  on('store.get', (_, e) => ({ value: held.get(e.key) }))
+  on('store.set', (_, e) => {
+    held.set(e.key, JSON.parse(JSON.stringify(e.value)))
+    return { value: undefined }
+  })
+  on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_DATA: DATA } }))
+  on('fs.read', (_, e) => (e.path === LOG_PATH ? { value: log.map(line => `${line}\r\n`).join('') } : { deny: `ENOENT: ${e.path}` }))
+  on('fs.write', (_, e) => {
+    writes.push({ path: e.path, data: e.text })
+    return { value: undefined }
+  })
+  on('process.run', (_, e) => {
+    const stdin = e.init?.stdin === undefined ? undefined : String(e.init.stdin)
+    runs.push({ argv: [...e.argv], stdin })
+    if (e.argv[0] === SCHTASKS) {
+      if (e.argv[1] === '/query') return out('', check === null ? 1 : 0, check === null ? 'ERROR: The system cannot find the file specified.' : '')
+      if (world.cutTo !== undefined) log.splice(0, Math.max(0, log.length - world.cutTo))
+      if (world.logged !== undefined && world.logged !== null) log.push(world.logged)
+      return out('SUCCESS: Attempted to run the scheduled task.')
+    }
+    if (stdin === '[Security.Principal.WindowsIdentity]::GetCurrent().User.Value') return out(`${SID}\r\n`)
+    if (stdin?.includes("'{\"freeMb\":'")) return out(`${JSON.stringify(world.memory ?? { freeMb: 6144, cacheMb: 12288, totalMb: 32768 })}\r\n`)
+    if (stdin?.includes('$o | ConvertTo-Json -Compress')) return out(`${JSON.stringify(check ?? { task: false })}\r\n`)
+    if (stdin?.includes('-Verb RunAs')) {
+      if (world.afterLaunch !== undefined) check = world.afterLaunch
+      return out(`${world.launch ?? 'exit 0'}\r\n`)
+    }
+    return out('', 1, 'no such script')
+  })
+  return { runs, toasts, asks, commands, tools, writes, log, clock }
+}
+
+const argvsOf = (runs: { argv: string[] }[]) => runs.map(r => r.argv)
+
+// ---------------------------------------------------------------------------------------------
+// Windows only: nothing registered, nothing run, one line once per machine.
+
+test('on Windows: both commands and the tool are registered, and nothing is run or said', async ($, on) => {
+  const { commands, tools, runs, toasts } = engine(on)
+  await $.session.start(START)
+  expect(commands).toEqual([
+    { name: 'FlushFileCache', immediate: true, isTerminalOnly: undefined },
+    { name: 'FlushFileCacheSetup', immediate: undefined, isTerminalOnly: true },
+  ])
+  expect(tools).toEqual(['flush_file_cache'])
+  expect(runs).toEqual([])
+  expect(toasts).toEqual([])
+})
+
+const ELSEWHERE: [string, World][] = [
+  ['Linux', { platform: 'linux', os: null }],
+  ['macOS', { platform: 'macos', os: null }],
+  ['WSL', { platform: 'wsl', os: null }],
+  ['a hosted session', { platform: 'linux', isHosted: true, os: null }],
+  ['a hosted session that says Windows', { platform: 'windows', isHosted: true }],
+  ['a platform Claude Code does not name', { platform: 'unknown', os: null }],
+]
+
+for (const [where, world] of ELSEWHERE) {
+  test(`on ${where}: no command and no tool is registered, no process is started, and the line shows once over two starts`, async ($, on) => {
+    const { commands, tools, runs, toasts } = engine(on, world)
+    await $.session.start(START)
+    await $.session.start(START)
+    expect({ commands, tools, runs }).toEqual({ commands: [], tools: [], runs: [] })
+    expect(toasts).toEqual([WINDOWS_ONLY])
+  })
+}
+
+test('where each hook that would start a process asks again: a command or a tool called on another platform answers the same words and starts nothing', async ($, on) => {
+  const { runs } = engine(on, { platform: 'linux', os: null })
+  await $.session.start(START)
+  expect((await $.command.run(FLUSH_RUN)).text).toBe(WINDOWS_ONLY)
+  expect((await $.command.run({ command: 'FlushFileCacheSetup', args: '', origin: { kind: 'composer' }, presentation })).text).toBe(WINDOWS_ONLY)
+  expect((await $.tool.call({ tool: TOOL })).result).toBe(WINDOWS_ONLY)
+  expect(runs).toEqual([])
+})
+
+// ---------------------------------------------------------------------------------------------
+// /FlushFileCache
+
+test('/FlushFileCache with no task there says to set it up, after one query and nothing else', async ($, on) => {
+  const { runs } = engine(on, { check: null })
+  await $.session.start(START)
+  const done = await $.command.run(FLUSH_RUN)
+  expect(done.text).toBe(NOT_SET_UP)
+  expect(argvsOf(runs)).toEqual([[SCHTASKS, '/query', '/tn', '\\MachineAdmin\\FlushFileCache']])
+})
+
+test('/FlushFileCache starts the task, reads the log for its new line and prints the free memory before and after', async ($, on) => {
+  const { runs } = engine(on, { check: INSTALLED, log: ['2026-12-20 10:00:00Z flushed; available 100 MB -> 200 MB'], logged: '2026-12-21 12:00:01Z flushed; available 6144 MB -> 10650 MB' })
+  await $.session.start(START)
+  const done = await $.command.run(FLUSH_RUN)
+  expect(done.text).toBe('Free memory: 6.0 GB → 10.4 GB.')
+  expect(argvsOf(runs)).toEqual([
+    [SCHTASKS, '/query', '/tn', '\\MachineAdmin\\FlushFileCache'],
+    [SCHTASKS, '/run', '/tn', '\\MachineAdmin\\FlushFileCache'],
+  ])
+})
+
+test('/FlushFileCache when the flush also cuts the log: the new last line is found though the log is shorter than before', async ($, on) => {
+  const old = Array.from({ length: 6 }, (_, i) => `2026-12-20 10:00:0${i}Z flushed; available 100 MB -> 200 MB`)
+  engine(on, { check: INSTALLED, log: old, cutTo: 2, logged: '2026-12-21 12:00:01Z flushed; available 6144 MB -> 10650 MB' })
+  await $.session.start(START)
+  expect((await $.command.run(FLUSH_RUN)).text).toBe('Free memory: 6.0 GB → 10.4 GB.')
+})
+
+test('/FlushFileCache says why a failed flush failed, in the log own words', async ($, on) => {
+  engine(on, { check: INSTALLED, logged: '2026-12-21 12:00:01Z failed: SetSystemFileCacheSize failed with Windows error 1314' })
+  await $.session.start(START)
+  expect((await $.command.run(FLUSH_RUN)).text).toBe('The flush failed: SetSystemFileCacheSize failed with Windows error 1314')
+})
+
+test('/FlushFileCache waits a minute at most for the log, then says it does not know', async ($, on) => {
+  const { clock } = engine(on, { check: INSTALLED, logged: null })
+  await $.session.start(START)
+  const running = $.command.run(FLUSH_RUN)
+  await clock.settle()
+  await clock.advance(60_000)
+  await clock.settle()
+  expect((await running).text).toMatch(/^Windows didn't write the log's new line within 60 seconds/)
+})
+
+// ---------------------------------------------------------------------------------------------
+// /FlushFileCacheSetup
+
+const SETUP = { command: 'FlushFileCacheSetup', args: '', presentation } as const
+const typed = (args = '') => ({ ...SETUP, args, origin: { kind: 'composer' } as const })
+
+test('/FlushFileCacheSetup runs only for the person: a plugin, a bridge or any other origin gets a line and nothing starts', async ($, on) => {
+  const { runs, writes } = engine(on)
+  await $.session.start(START)
+  for (const origin of [{ kind: 'plugin', name: 'another' }, { kind: 'bridge' }] as const) {
+    const done = await $.command.run({ ...SETUP, origin })
+    expect(done.text).toMatch(/^\/FlushFileCacheSetup is for you to type at this PC/)
+  }
+  expect({ runs, writes }).toEqual({ runs: [], writes: [] })
+})
+
+test('/FlushFileCacheSetup with the same setup there says so and changes nothing', async ($, on) => {
+  const { writes, runs } = engine(on, { check: INSTALLED })
+  await $.session.start(START)
+  expect((await $.command.run(typed())).text).toBe(`Already set up, and it is this version's: nothing was changed. The task is ${TASK}.`)
+  expect(writes).toEqual([])
+  expect(runs.some(r => r.stdin?.includes('-Verb RunAs'))).toBe(false)
+})
+
+test('/FlushFileCacheSetup with the hand-made setup there says it works as it is, and that update replaces it; update replaces it', async ($, on) => {
+  const { writes, runs } = engine(on, { check: HAND_MADE, afterLaunch: INSTALLED })
+  await $.session.start(START)
+  expect((await $.command.run(typed())).text).toMatch(/it works as it is\. Type \/FlushFileCacheSetup update to replace it with this plugin's\.$/)
+  expect(writes).toEqual([])
+  const updated = await $.command.run(typed('update'))
+  expect(updated.text).toMatch(/^Set up\. Made: the task /)
+  expect(writes).toEqual([{ path: SETUP_PATH, data: SETUP_SCRIPT_TEXT }])
+  expect(runs.filter(r => r.stdin?.includes('-Verb RunAs'))).toHaveLength(1)
+})
+
+test('/FlushFileCacheSetup with nothing there writes the setup file, asks Windows for permission with the pinned command, checks the result from outside and says how to undo it', async ($, on) => {
+  const { writes, runs, toasts, asks } = engine(on, { check: null, afterLaunch: INSTALLED })
+  await $.session.start(START)
+  const done = await $.command.run(typed())
+  expect(writes).toEqual([{ path: SETUP_PATH, data: SETUP_SCRIPT_TEXT }])
+  // What is made, with what rights, where, and that it can be undone, and which prompt to press Yes to: asked first, in one
+  // question (a toast lasts about 4 seconds, and the prompt covers it), with the answers Continue and Stop.
+  expect(toasts).toEqual([])
+  expect(asks).toHaveLength(1)
+  const asked = String(asks[0])
+  expect(asked).toContain(JSON.stringify(ASK_QUESTION).slice(1, -1))
+  for (const option of ASK_OPTIONS) expect(asked).toContain(option)
+  expect(ASK_QUESTION).toBe(
+    'Setup makes a Windows task that runs a script with full system rights (as SYSTEM), kept under C:\\Program Files\\MachineAdmin, with its log under C:\\ProgramData\\MachineAdmin. It can be undone: the two lines for that are printed when it is done. Windows asks for permission next: one prompt only, named "Windows Command Processor", from Microsoft. Press Yes only if its details start with "C:\\Windows\\System32\\cmd.exe" /d /s /c "cd /d C:\\Windows\\System32. Press No to any other. Continue with the setup?',
+  )
+  expect(ASK_QUESTION).toContain(PROMPT_WORDS[0])
+  expect(ASK_QUESTION).toContain(PROMPT_WORDS[1])
+  expect([...ASK_OPTIONS]).toEqual(['Continue', 'Stop'])
+  const launch = runs.find(r => r.stdin?.includes('-Verb RunAs'))
+  expect(launch?.argv).toEqual(POWERSHELL_ARGV)
+  expect(launch?.stdin).toBe(
+    [
+      "$ErrorActionPreference = 'Stop'",
+      'try {',
+      `  $process = Start-Process -FilePath '${CMD}' -ArgumentList '${elevatedArguments(SETUP_PATH, SETUP_SCRIPT_SHA256, SID)}' -WorkingDirectory 'C:\\Windows\\System32' -Verb RunAs -Wait -PassThru`,
+      "  'exit ' + $process.ExitCode",
+      "} catch { 'refused: ' + $_.Exception.Message }",
+    ].join('\n'),
+  )
+  expect(done.text).toContain(`Set up. Made: the task ${TASK}`)
+  expect(done.text).toContain(SCRIPT_PATH)
+  expect(done.text).toContain(FLUSH_SCRIPT_SHA256)
+  // The undo removes the task, the script and the log, each by name and each command by a full path or its module's name;
+  // the two folders, the Task Scheduler folder and the setup file stay.
+  expect(done.text).toContain('C:\\Windows\\System32\\schtasks.exe /delete /tn "\\MachineAdmin\\FlushFileCache" /f')
+  expect(done.text).toContain("Microsoft.PowerShell.Management\\Remove-Item -LiteralPath 'C:\\Program Files\\MachineAdmin\\flush-file-cache.ps1', 'C:\\ProgramData\\MachineAdmin\\flush-file-cache.log' -Force")
+  expect(done.text).not.toContain('-Recurse')
+  expect(done.text).toContain(UNDO_NOTE)
+  expect(UNDO_NOTE).toContain('The two folders stay, empty and still closed to users')
+  expect(UNDO_NOTE).toContain('\\MachineAdmin and the setup file')
+  expect([...UNDO]).toHaveLength(2)
+  for (const line of UNDO) expect(line).toMatch(/^(C:\\Windows\\System32\\schtasks\.exe |Microsoft\.PowerShell\.Management\\Remove-Item )/)
+  // The check from outside: the state before the launch, and again after it.
+  expect(runs.filter(r => r.stdin?.includes('$o | ConvertTo-Json -Compress'))).toHaveLength(2)
+})
+
+test("/FlushFileCacheSetup when the person presses No: it says so and prints the one line to paste in a terminal opened as administrator, the same command", async ($, on) => {
+  const { writes } = engine(on, { check: null, afterLaunch: null, launch: 'refused: The operation was canceled by the user.' })
+  await $.session.start(START)
+  const done = await $.command.run(typed())
+  expect(writes).toHaveLength(1)
+  expect(done.text).toBe(
+    `Not set up: you pressed No, or Windows couldn't show its permission prompt (The operation was canceled by the user.). To do the same by hand, open a terminal as administrator (Win+X, then Terminal (Admin)) and paste this one line:\n${pasteLine(SETUP_PATH, SETUP_SCRIPT_SHA256, SID)}`,
+  )
+})
+
+test('/FlushFileCacheSetup that ran (exit 0) but left something else says so, with the same line', async ($, on) => {
+  engine(on, { check: null, afterLaunch: HAND_MADE, launch: 'exit 0' })
+  await $.session.start(START)
+  const done = await $.command.run(typed())
+  expect(done.text).toMatch(/^The setup ran \(exit 0\), but what stands is not what it makes\./)
+  expect(done.text).toContain(pasteLine(SETUP_PATH, SETUP_SCRIPT_SHA256, SID))
+})
+
+for (const answer of ['Stop', 'Other words typed', 'dismissed']) {
+  test(`/FlushFileCacheSetup when the answer to its question is ${JSON.stringify(answer)}: nothing is written or started, and it says so`, async ($, on) => {
+    const { writes, runs, asks } = engine(on, { check: null, afterLaunch: INSTALLED, answer })
+    await $.session.start(START)
+    const done = await $.command.run(typed())
+    expect(done.text).toBe(NOT_STARTED)
+    expect(asks).toHaveLength(1)
+    expect(writes).toEqual([])
+    expect(runs.some(r => r.stdin?.includes('-Verb RunAs'))).toBe(false)
+  })
+}
+
+test('/FlushFileCacheSetup with exit code 12 (a task left that is not what was set) prints the undo lines it points to, then the line to set up again', async ($, on) => {
+  engine(on, { check: null, afterLaunch: null, launch: 'exit 12' })
+  await $.session.start(START)
+  const done = await $.command.run(typed())
+  expect(done.text).toBe(
+    [
+      `Not set up: ${REFUSALS[12]}`,
+      `To undo it, run these two lines in a terminal opened as administrator (Win+X, then Terminal (Admin)). ${UNDO_NOTE}`,
+      ...UNDO,
+      `To set it up again by hand instead, paste this one line there:\n${pasteLine(SETUP_PATH, SETUP_SCRIPT_SHA256, SID)}`,
+    ].join('\n'),
+  )
+})
+
+test('refusals 6 and 7 can come after the first folder was made: their words say what is true, not "nothing was changed"', () => {
+  for (const code of [6, 7]) {
+    expect(REFUSALS[code]).not.toMatch(/Nothing was changed/)
+    expect(REFUSALS[code]).toContain('a folder it made or closed before that stays, closed to users, and nothing else was changed')
+  }
+  for (const code of [4, 5, 11, 13]) expect(REFUSALS[code]).toMatch(/Nothing was changed|nothing was changed/)
+})
+
+/** Each refusal of the elevated side has its own exit code, and the person reads its reason in plain words with the way on. */
+const CODES = [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] as const
+
+for (const code of CODES.filter(code => code !== 12)) {
+  test(`/FlushFileCacheSetup when the elevated side ends with exit code ${code}: its reason in plain words, and the line to paste`, async ($, on) => {
+    const { writes } = engine(on, { check: null, afterLaunch: null, launch: `exit ${code}` })
+    await $.session.start(START)
+    const done = await $.command.run(typed())
+    expect(writes).toHaveLength(1)
+    expect(done.text).toBe(`Not set up: ${REFUSALS[code]} To do the same by hand, open a terminal as administrator (Win+X, then Terminal (Admin)) and paste this one line:\n${pasteLine(SETUP_PATH, SETUP_SCRIPT_SHA256, SID)}`)
+  })
+}
+
+test('the refusals: each exit code has words of its own, each says what to do, and none is a dead end', () => {
+  expect(CODES.map(code => REFUSALS[code])).toHaveLength(new Set(CODES.map(code => REFUSALS[code])).size)
+  for (const code of CODES) expect(REFUSALS[code]).toMatch(/\.$/)
+  for (const code of CODES) expect(REFUSALS[code]).toMatch(/Type \/FlushFileCacheSetup again|paste the one line|two lines below|uninstall/)
+  expect(launchWords('exit 99')).toEqual({ code: 99, words: 'the setup ended with exit code 99' })
+  // A window closed before the setup ended: Windows gives a negative exit code, which is no "you pressed No".
+  expect(launchWords('exit -1073741510')).toEqual({ code: -1073741510, words: CLOSED_WORDS })
+  expect(CLOSED_WORDS).toMatch(/Type \/FlushFileCacheSetup again/)
+  expect(launchWords('refused: The operation was canceled by the user.')).toEqual({ code: undefined, words: "you pressed No, or Windows couldn't show its permission prompt (The operation was canceled by the user.)" })
+})
+
+test('/FlushFileCacheSetup refuses another argument, before anything is run', async ($, on) => {
+  const { runs } = engine(on)
+  await $.session.start(START)
+  expect((await $.command.run(typed('now'))).text).toBe('Type /FlushFileCacheSetup alone, or /FlushFileCacheSetup update.')
+  expect(runs).toEqual([])
+})
+
+// ---------------------------------------------------------------------------------------------
+// The tool
+
+test('the tool does nothing while at least 8 GB and a quarter of the memory is free, and says so with the numbers; force runs it anyway', async ($, on) => {
+  const { runs } = engine(on, { check: INSTALLED, memory: { freeMb: 20480, cacheMb: 4096, totalMb: 32768 }, logged: '2026-12-21 12:00:01Z flushed; available 20480 MB -> 24576 MB' })
+  await $.session.start(START)
+  const idle = await $.tool.call({ tool: TOOL })
+  expect(idle.result).toBe('Not run: 20.0 GB of 32.0 GB is free, which is plenty (at least 8 GB and a quarter of all). The file cache holds 4.0 GB. Call with force: true to run it anyway.')
+  expect(runs.filter(r => r.argv[0] === SCHTASKS)).toEqual([])
+  const forced = await $.tool.call({ tool: TOOL, force: true })
+  expect(forced.result).toBe('Free memory before: 20.0 GB (read just before: 20.0 GB); after: 24.0 GB. The file cache holds 4.0 GB.')
+})
+
+test('the tool runs when memory is short, and a second call within 60 seconds answers with the last run, starting nothing', async ($, on) => {
+  const { runs, clock } = engine(on, { check: INSTALLED, memory: { freeMb: 3072, cacheMb: 20480, totalMb: 32768 }, logged: '2026-12-21 12:00:01Z flushed; available 3072 MB -> 22528 MB' })
+  await $.session.start(START)
+  const first = await $.tool.call({ tool: TOOL })
+  expect(first.result).toBe('Free memory before: 3.0 GB (read just before: 3.0 GB); after: 22.0 GB. The file cache holds 20.0 GB.')
+  const started = runs.length
+  await clock.advance(30_000)
+  const again = await $.tool.call({ tool: TOOL })
+  expect(again.result).toBe(`Last run, 30 s ago, within the last minute: ${first.result}`)
+  expect(runs).toHaveLength(started)
+  await clock.advance(31_000)
+  expect(String((await $.tool.call({ tool: TOOL })).result)).not.toMatch(/^Last run/)
+})
+
+test('the tool with no task there says to ask the person to type /FlushFileCacheSetup, and sets nothing up', async ($, on) => {
+  const { runs, writes } = engine(on, { check: null, memory: { freeMb: 1024, cacheMb: 1024, totalMb: 8192 } })
+  await $.session.start(START)
+  const done = await $.tool.call({ tool: TOOL })
+  expect(done.result).toBe('Not set up. Ask the person to type /FlushFileCacheSetup once (Windows asks them for permission). This tool never sets anything up.')
+  expect(writes).toEqual([])
+  expect(runs.some(r => r.stdin?.includes('-Verb RunAs'))).toBe(false)
+})
+
+test('the tool refuses a `force` that is not true or false', async ($, on) => {
+  engine(on)
+  await $.session.start(START)
+  expect((await $.tool.call({ tool: TOOL, force: 'yes' })).deny).toBe('`force` is true or false.')
+})
+
+// ---------------------------------------------------------------------------------------------
+// The elevated command, whole.
+
+/** The names the elevated command empties, spelled out here so that a change to the list shows. */
+const CLEARED = [
+  'COR_ENABLE_PROFILING',
+  'COR_PROFILER',
+  'COR_PROFILER_PATH',
+  'COR_PROFILER_PATH_32',
+  'COR_PROFILER_PATH_64',
+  'CORECLR_ENABLE_PROFILING',
+  'CORECLR_PROFILER',
+  'CORECLR_PROFILER_PATH',
+  'CORECLR_PROFILER_PATH_32',
+  'CORECLR_PROFILER_PATH_64',
+  'COMPLUS_ENABLE_PROFILING',
+  'COMPLUS_PROFILER',
+  'COMPLUS_PROFILER_PATH',
+  'COMPLUS_PROFILER_PATH_32',
+  'COMPLUS_PROFILER_PATH_64',
+  'COMPLUS_AppDomainManagerAsm',
+  'COMPLUS_AppDomainManagerType',
+  'COMPLUS_ProfAPI_ProfilerCompatibilitySetting',
+  'COMPLUS_Version',
+  'COMPLUS_InstallRoot',
+  'COMPLUS_ApplicationMigrationRuntimeActivationConfigPath',
+  'COMPLUS_DefaultVersion',
+  'COMPLUS_OnlyUseLatestCLR',
+  'COMPLUS_CLRLoadLogDir',
+  'COMPLUS_GCName',
+  'COMPLUS_JitName',
+  'COMPLUS_AltJit',
+  'COMPLUS_AltJitName',
+  'COMPLUS_AltJitNgen',
+  'COMPLUS_NGen_JitName',
+  'COMPLUS_MdaConfig',
+  'COMPLUS_NGenAssemblyUsageLog',
+  'COMPLUS_JitTimeLogFile',
+  'COMPLUS_ShimHookLibrary',
+  'COMPLUS_RegistryRoot',
+  'COMPLUS_FodPath',
+  'OAPERUSERTLIBREG',
+  'DEVPATH',
+  'APPDOMAIN_MANAGER_ASM',
+  'APPDOMAIN_MANAGER_TYPE',
+  'DOTNET_ENABLE_PROFILING',
+  'DOTNET_PROFILER',
+  'DOTNET_PROFILER_PATH',
+  'DOTNET_PROFILER_PATH_32',
+  'DOTNET_PROFILER_PATH_64',
+  'DOTNET_STARTUP_HOOKS',
+  'DOTNET_ADDITIONAL_DEPS',
+  'DOTNET_SHARED_STORE',
+  'PSExecutionPolicyPreference',
+  '__PSLockdownPolicy',
+  '__COMPAT_LAYER',
+]
+
+test('the elevated command line: cmd.exe from a literal path with no AutoRun, in the system folder with the system PATH, .NET variables emptied, the module path the system own, Windows PowerShell by its full path with no profile, and the bootstrap encoded', () => {
+  const bootstrapText = [
+    "$env:PSModulePath = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules'",
+    "$ErrorActionPreference = 'Stop'",
+    `$path = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${utf8Base64(SETUP_PATH)}'))`,
+    `$expected = '${SETUP_SCRIPT_SHA256}'`,
+    '$bytes = [IO.File]::ReadAllBytes($path)',
+    '$hasher = [Security.Cryptography.SHA256]::Create()',
+    "if (([BitConverter]::ToString($hasher.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()) -cne $expected) { Write-Output 'self-flush: the setup file changed after it was made, so nothing was done.'; exit 3 }",
+    `& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($bytes))) -UserSid '${SID}'`,
+  ].join('; ')
+  expect(bootstrap(SETUP_PATH, SETUP_SCRIPT_SHA256, SID)).toBe(bootstrapText)
+  const expectedBody = [
+    'cd /d C:\\Windows\\System32',
+    ...CLEARED.map(name => `set ${name}=`),
+    'set PATH=C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\Wbem;C:\\Windows\\System32\\WindowsPowerShell\\v1.0',
+    'set PSModulePath=C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules',
+    'set PSModuleAnalysisCachePath=nul',
+    'set TEMP=C:\\Windows\\Temp',
+    'set TMP=C:\\Windows\\Temp',
+    'set SystemRoot=C:\\Windows',
+    'set windir=C:\\Windows',
+    `C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${encodeCommand(bootstrapText)}`,
+  ].join('& ')
+  expect(elevatedBody(SETUP_PATH, SETUP_SCRIPT_SHA256, SID)).toBe(expectedBody)
+  expect([...CLEARED_VARIABLES]).toEqual(CLEARED)
+  expect(elevatedArguments(SETUP_PATH, SETUP_SCRIPT_SHA256, SID)).toBe(`/d /s /c "${expectedBody}"`)
+  // The line to paste is that command, the same arguments, from the same literal path.
+  expect(pasteLine(SETUP_PATH, SETUP_SCRIPT_SHA256, SID)).toBe(`C:\\Windows\\System32\\cmd.exe /d /s /c "${expectedBody}"`)
+  expect(CMD).toBe('C:\\Windows\\System32\\cmd.exe')
+  // What PowerShell decodes is the bootstrap, and it names the setup's own hash, which the elevated side checks before it runs a byte.
+  expect(decode(encodeCommand(bootstrapText))).toBe(bootstrapText)
+  expect(expectedBody).not.toMatch(/%|\^|"/)
+})
+
+test('the elevated command takes a SID, a hash and a path of their shape alone', () => {
+  expect(() => bootstrap(SETUP_PATH, SETUP_SCRIPT_SHA256, 'S-1-5-21')).toThrow(/not a SID/)
+  expect(() => bootstrap(SETUP_PATH, SETUP_SCRIPT_SHA256, `${SID}'; calc; '`)).toThrow(/not a SID/)
+  expect(() => bootstrap(SETUP_PATH, 'abc', SID)).toThrow(/SHA-256/)
+  expect(() => bootstrap('C:\\a"b\\setup.ps1', SETUP_SCRIPT_SHA256, SID)).toThrow(/not a drive path/)
+  expect(() => bootstrap('C:\\a\\..\\setup.ps1', SETUP_SCRIPT_SHA256, SID)).toThrow(/not a drive path/)
+  expect(() => bootstrap('\\\\server\\share\\setup.ps1', SETUP_SCRIPT_SHA256, SID)).toThrow(/not a drive path/)
+})
+
+test('the setup file goes in the plugin data folder, by any drive path: a name with an accent or a quote is no dead end, for the path travels in base64 of its UTF-8', () => {
+  expect(setupPathIn(DATA)).toBe(SETUP_PATH)
+  expect(setupPathIn(`${DATA}\\`)).toBe(SETUP_PATH)
+  expect(setupPathIn(undefined)).toBeUndefined()
+  expect(setupPathIn('/home/someone/data')).toBeUndefined()
+  expect(setupPathIn('C:\\Users\\José O\'Brien\\data')).toBe("C:\\Users\\José O'Brien\\data\\setup.ps1")
+  expect(setupPathIn('C:\\data\\..\\x')).toBeUndefined()
+  expect(utf8Base64('José')).toBe('Sm9zw6k=')
+  expect(utf8Base64('€𝄞')).toBe('4oKs8J2Eng==')
+  const accented = bootstrap("C:\\Users\\José O'Brien\\data\\setup.ps1", SETUP_SCRIPT_SHA256, SID)
+  expect(accented).toContain(`FromBase64String('${utf8Base64("C:\\Users\\José O'Brien\\data\\setup.ps1")}')`)
+  expect(accented).not.toContain('José')
+})
+
+test('a folder is closed when Administrators or SYSTEM own it and no allow entry gives anyone else a right to write, add, delete, change rights or take ownership', () => {
+  const dir = (owner: string, rules: string[], exists = true) => ({ path: 'C:\\ProgramData\\MachineAdmin', exists, owner, rules })
+  const TI = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+  expect(dirClosed(CLOSED('x'))).toBe(true)
+  expect(dirClosed(dir('S-1-5-18', ['Allow:S-1-5-18:2032127', `Allow:${TI}:2032127`, 'Allow:S-1-5-32-545:1179817']))).toBe(true)
+  expect(dirClosed(dir('S-1-5-32-544', ['Allow:S-1-5-32-545:-2147483648']))).toBe(true)
+  expect(
+    [
+      undefined,
+      dir('S-1-5-32-544', [], false),
+      dir(SID, ['Allow:S-1-5-18:2032127']),
+      dir('S-1-5-32-544', ['Allow:S-1-5-32-545:1179817', 'Allow:S-1-5-32-545:6']),
+      dir('S-1-5-32-544', ['Allow:S-1-5-32-545:2']),
+      dir('S-1-5-32-544', [`Allow:${SID}:262144`]),
+      dir('S-1-5-32-544', ['Allow:S-1-1-0:524288']),
+      dir('S-1-5-32-544', ['Allow:S-1-5-32-545:64']),
+      dir('S-1-5-32-544', ['Allow:S-1-5-32-545:65536']),
+      dir('S-1-5-32-544', ['Allow:S-1-5-32-545:1073741824']),
+      dir('S-1-5-32-544', ['Allow:S-1-3-0:268435456']),
+    ].map(entry => dirClosed(entry)),
+  ).toEqual([false, false, false, false, false, false, false, false, false, false, false])
+  // A deny entry is no right given.
+  expect(dirClosed(dir('S-1-5-32-544', ['Deny:S-1-5-32-545:2', 'Allow:S-1-5-32-545:1179817']))).toBe(true)
+})
+
+// ---------------------------------------------------------------------------------------------
+// What stands, and what the log and the memory say.
+
+test('a descriptor is the one the setup makes: protected, three entries, the person with read and run alone', () => {
+  const ok = [
+    `O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;${SID})`,
+    `O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GXGR;;;${SID})`,
+    `O:BAD:P(A;;0x1f01ff;;;SY)(A;;0x1f01ff;;;BA)(A;;0xa0000000;;;${SID})`,
+    `O:S-1-5-32-544D:P(A;;FA;;;S-1-5-18)(A;;FA;;;S-1-5-32-544)(A;;FRFX;;;${SID})`,
+    // The form Task Scheduler reads back: no protected flag, the person's right as file rights, a read entry for SYSTEM too.
+    `O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;${SID})(A;;FR;;;SY)`,
+  ]
+  const bad = [
+    `D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;${SID})`,
+    `O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)`,
+    `O:BAD:P(A;;FR;;;SY)(A;;FA;;;BA)(A;;GRGX;;;${SID})`,
+    `O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;ID;GRGX;;;${SID})`,
+    `O:${SID}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;${SID})`,
+    `O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;${SID})`,
+    `O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGXGW;;;${SID})`,
+    `O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;${SID})(A;;GRGX;;;WD)`,
+    `O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;S-1-5-21-9-9-9-1002)`,
+    `O:BAD:P(A;;FA;;;SY)(A;;GRGX;;;BA)(A;;GRGX;;;${SID})`,
+    `O:BAD:P(A;;FA;;;SY)(A;;FA;;;SY)(A;;GRGX;;;${SID})`,
+    `O:BAD:P(D;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;${SID})`,
+    '',
+  ]
+  expect(ok.map(sddl => descriptorOk(sddl, SID))).toEqual(ok.map(() => true))
+  expect(bad.map(sddl => descriptorOk(sddl, SID))).toEqual(bad.map(() => false))
+})
+
+test('what stands is none, the same, or another: the action, the principal, the script hash and the descriptor all must match', () => {
+  const same = (check: Check) => kindOf(check, SID, FLUSH_SCRIPT_SHA256)
+  expect(same({ ...INSTALLED, task: false })).toBe('none')
+  expect(same(INSTALLED)).toBe('same')
+  expect(same({ ...INSTALLED, user: 'SYSTEM' })).toBe('same')
+  const open = { ...CLOSED('C:\\ProgramData\\MachineAdmin'), rules: [...CLOSED('x').rules, 'Allow:S-1-5-32-545:6'] }
+  expect(
+    [
+      { ...INSTALLED, command: 'C:\\Windows\\System32\\cmd.exe' },
+      { ...INSTALLED, arguments: `${TASK_ARGUMENTS} -x` },
+      { ...INSTALLED, user: SID },
+      { ...INSTALLED, runLevel: 'LeastPrivilege' },
+      { ...INSTALLED, scriptHash: '' },
+      { ...INSTALLED, sddl: `O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;${SID})` },
+      { ...INSTALLED, sddl: `O:${SID}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;${SID})` },
+      { ...INSTALLED, dirs: [CLOSED('C:\\Program Files\\MachineAdmin'), open] },
+      { ...INSTALLED, dirs: [CLOSED('C:\\Program Files\\MachineAdmin')] },
+      { ...INSTALLED, dirs: [{ ...CLOSED('C:\\Program Files\\MachineAdmin'), owner: SID }, CLOSED('C:\\ProgramData\\MachineAdmin')] },
+      HAND_MADE,
+    ].map(check => same(check)),
+  ).toEqual(['other', 'other', 'other', 'other', 'other', 'other', 'other', 'other', 'other', 'other', 'other'])
+  expect(TASK_ARGUMENTS).toBe('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\\Program Files\\MachineAdmin\\flush-file-cache.ps1"')
+  expect(parseCheck('noise\r\n{"task":false,"command":""}\r\n')?.task).toBe(false)
+  // A check with its folders as the script writes them (a single rule may come as a bare string).
+  expect(parseCheck(JSON.stringify({ ...INSTALLED, dirs: [{ ...CLOSED('C:\\Program Files\\MachineAdmin'), rules: 'Allow:S-1-5-18:2032127' }] }))?.dirs[0]?.rules).toEqual(['Allow:S-1-5-18:2032127'])
+  expect(parseCheck('not json')).toBeUndefined()
+})
+
+test("the SID the elevated setup is given is an account's: a local, domain or Microsoft Entra one, never a well-known one", () => {
+  expect([SID, 'S-1-12-1-1111111111-2222222222-3333333333-4444444444', 'S-1-5-21-1-2-3-500'].map(sid => SID_SHAPE.test(sid))).toEqual([true, true, true])
+  expect(['S-1-1-0', 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-21', 'S-1-5-21-1-2-3', 'S-1-5-21-1-2-3-4-5', 'S-1-12-1-1-2-3', `${SID}x`, ''].map(sid => SID_SHAPE.test(sid))).toEqual([false, false, false, false, false, false, false, false, false])
+})
+
+test('free memory is read from the raw memory counters of WMI, which have no translated name: no performance counter by name', () => {
+  expect(MEMORY_SCRIPT).toContain('Win32_PerfRawData_PerfOS_Memory')
+  expect(MEMORY_SCRIPT).not.toMatch(/Get-Counter|\\Memory\\/)
+})
+
+test('the log line and the memory: parsed as the task writes them, and plenty means 8 GB and a quarter', () => {
+  expect(parseLine('2026-12-21 12:00:01Z flushed; available 6144 MB -> 10650 MB')).toEqual({ ok: true, beforeMb: 6144, afterMb: 10650 })
+  expect(parseLine('2026-12-21 12:00:01Z failed: it broke\r')).toEqual({ ok: false, why: 'it broke' })
+  expect(parseLine('flushed; available 1 MB -> 2 MB')).toBeUndefined()
+  expect(gb(10650)).toBe('10.4')
+  expect(isPlenty({ freeMb: 8192, cacheMb: 0, totalMb: 32768 })).toBe(true)
+  expect(isPlenty({ freeMb: 8191, cacheMb: 0, totalMb: 32768 })).toBe(false)
+  expect(isPlenty({ freeMb: 10000, cacheMb: 0, totalMb: 65536 })).toBe(false)
+})

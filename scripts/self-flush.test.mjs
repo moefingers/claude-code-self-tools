@@ -1,0 +1,280 @@
+// self-flush's two scripts, read as text: what the task runs as SYSTEM (flush-file-cache.ps1) and what the person's setup
+// runs elevated (setup.ps1), held to the six rules of the issue's safety list, narrowed to this one action. A fault planted
+// in a copy of a script must show up in the same checks. The scripts are never run here. Run with
+// `node --test "scripts/*.test.mjs"`.
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { pathToFileURL } from 'node:url'
+import { ROOT } from './sync-shared.mjs'
+
+const PLUGIN = join(ROOT, 'plugins', 'self-flush')
+const read = (...parts) => readFileSync(join(PLUGIN, ...parts))
+const flushBytes = read('script', 'flush-file-cache.ps1')
+const setupBytes = read('script', 'setup.ps1')
+const flush = flushBytes.toString('utf8')
+const setup = setupBytes.toString('utf8')
+// flush-text.ts imports nothing, so plain Node loads it.
+const texts = await import(pathToFileURL(join(PLUGIN, 'hooks', 'flush-text.ts')).href)
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
+const codeOf = text => text.split('\n').filter(line => !line.trimStart().startsWith('#')).join('\n')
+
+test('the embedded texts and their hashes are the scripts, byte for byte, in plain ASCII with LF line ends', () => {
+  assert.equal(texts.FLUSH_SCRIPT_TEXT, flush)
+  assert.equal(texts.SETUP_SCRIPT_TEXT, setup)
+  assert.equal(texts.FLUSH_SCRIPT_SHA256, sha256(flushBytes), 'run node scripts/embed-flush.mjs')
+  assert.equal(texts.SETUP_SCRIPT_SHA256, sha256(setupBytes), 'run node scripts/embed-flush.mjs')
+  for (const [name, bytes] of [['flush-file-cache.ps1', flushBytes], ['setup.ps1', setupBytes]]) {
+    assert.ok(bytes.every(b => b < 128), `${name}: Windows PowerShell 5.1 reads a file without a BOM as ANSI: keep it ASCII`)
+    assert.ok(!bytes.includes(13), `${name}: committed with LF line ends (.gitattributes), so the hash is of that`)
+  }
+})
+
+test('the setup carries the flush script whole: its bytes in base64 and the same SHA-256, which it checks before and after the write', () => {
+  const b64 = /^\$FlushBase64 = '([A-Za-z0-9+/=]+)'$/m.exec(setup)?.[1]
+  const sha = /^\$FlushSha256 = '([0-9a-f]{64})'$/m.exec(setup)?.[1]
+  assert.ok(b64 !== undefined && sha !== undefined, 'both lines hold values')
+  assert.deepEqual(Buffer.from(b64, 'base64'), flushBytes)
+  assert.equal(sha, sha256(flushBytes))
+  assert.equal((codeOf(setup).match(/\$FlushSha256/g) ?? []).length, 3, 'the line, and its two uses: the carried bytes before the write, and the file read back in place')
+})
+
+const WINDOWS_POWERSHELL = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+
+/**
+ * What Windows PowerShell's own parser makes of a script, which it only parses: its errors, its functions, and each command
+ * it would run, with the operator before it (`Ampersand` or `Dot` for a call operator or a dot-sourcing) and its name, null
+ * where the name isn't a plain word. One child, with a timeout; Windows only.
+ */
+function parsed(text) {
+  const script =
+    '$t = [Console]::In.ReadToEnd(); $e = $null; $k = $null; $ast = [System.Management.Automation.Language.Parser]::ParseInput($t, [ref]$k, [ref]$e); ' +
+    '$f = @($ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { $_.Name }); ' +
+    '$c = @($ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { [pscustomobject]@{ name = $_.GetCommandName(); op = $_.InvocationOperator.ToString(); text = $_.Extent.Text } }); ' +
+    'ConvertTo-Json -Compress -Depth 4 ([pscustomobject]@{ errors = @($e).Count; functions = $f; commands = $c })'
+  const done = spawnSync(WINDOWS_POWERSHELL, ['-NoProfile', '-NonInteractive', '-Command', script], { input: text, encoding: 'utf8', timeout: 90_000, windowsHide: true })
+  assert.equal(done.status, 0, `the parse script ended with ${done.status}: ${done.stderr}`)
+  const out = JSON.parse(done.stdout)
+  return { errors: out.errors, functions: [].concat(out.functions ?? []), commands: [].concat(out.commands ?? []) }
+}
+
+/** The only calls the flush script makes on a file or a process: its own log, by its literal path. */
+const ALLOWED_CALLS = ['[IO.FileInfo]::new($LogPath)', '[IO.File]::ReadAllBytes($LogPath)', '[IO.File]::WriteAllBytes($LogPath, $kept)', '[IO.File]::AppendAllText($LogPath, $line + "`r`n")']
+
+/** Every check of the flush script (what the task runs as SYSTEM), each problem found. With `parser`, PowerShell's own parser lists its commands too (Windows only). */
+function flushProblems(text, parser = process.platform === 'win32') {
+  const problems = []
+  const need = (ok, what) => {
+    if (!ok) problems.push(what)
+  }
+  const code = codeOf(text)
+  const statements = code.split('\n').filter(line => line.trim() !== '')
+  // B1: a SYSTEM task gets the machine's PATH, where a user may be able to write, and PowerShell looks a command up on PATH before it loads its module.
+  need(statements[0] === "$env:PATH = 'C:\\Windows\\System32'" && statements[1] === "$env:PSModulePath = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules'", 'rule 1: the first two statements set PATH and the module path to Windows\' own')
+  need((code.match(/\$env:/gi) ?? []).length === 2, 'rule 2: no other environment variable is read or set')
+  need(!/^\s*param\s*\(/im.test(code) && !/\$args\b|\$PSBoundParameters|\$input\b/.test(code), 'rule 2: it takes no input')
+  need(!/\[(System\.)?Environment\]|\$PSScriptRoot|\$MyInvocation|\$PSCommandPath/.test(code), 'rule 2: it reads no other environment, and no path of its own')
+  // It calls no command of PowerShell at all: .NET and Windows calls only, so no name is looked up anywhere.
+  need(!/Import-Module|Add-Type|Invoke-Expression|\biex\b|Get-Content|\bRead-Host\b|Start-Process|Invoke-WebRequest|Invoke-RestMethod|\bcurl\b|\bInvoke-Command\b|\[Reflection\.Assembly\]::Load|LoadFrom|LoadFile|-EncodedCommand|Get-Counter|Get-Date|Start-Sleep|Add-Content|New-Object|Get-CimInstance|Get-Item|Get-ChildItem|Test-Path|Resolve-Path|Set-Content|Out-File|\bNew-Item\b|(^|\s)>{1,2}\s/m.test(code), 'rule 1: it loads no module, compiles nothing, starts nothing, and names no command of PowerShell')
+  // The only calls on a file or a process: its own log.
+  let rest = code
+  for (const call of ALLOWED_CALLS) rest = rest.split(call).join('')
+  need(!/\[(System\.)?(IO|Diagnostics)\./.test(rest) && !/\bProcess\b|ProcessStartInfo|\.Start\(/.test(rest), "rule 1: no call on a file or a process but its log's: one append, and the cut of an old log")
+  need((code.match(/AppendAllText/g) ?? []).length === 1, 'one append to the log')
+  need(text.includes("$LogPath = 'C:\\ProgramData\\MachineAdmin\\flush-file-cache.log'\n"), 'the log, at its own name')
+  need(/\$stamp \+ ' flushed; available ' \+ \$before \+ ' MB -> ' \+ \(Get-AvailableMB \$native\) \+ ' MB'/.test(code) && /\$stamp \+ ' failed: ' \+ \$why/.test(code), "the log's two lines, as the first, hand-made version wrote them")
+  need(text.includes('[Reflection.Emit.AssemblyBuilderAccess]::Run') && text.includes("'GlobalMemoryStatusEx'"), 'its calls, free memory among them, go through a dynamic assembly in memory')
+  need(text.includes("'SeIncreaseQuotaPrivilege'") && text.includes("'SetSystemFileCacheSize'"), 'the privilege and the call that flush the cache')
+  need(code.includes('$LogLimit = 262144') && code.includes('$LogKept = 131072') && /\nLimit-Log\n/.test(code), 'a log past 256 KB is cut to its last 128 KB')
+  need(/function Get-AvailableMB[^]*?catch \{ return 0 \}/.test(code) && code.includes('$before = Get-AvailableMB $native'), "a reading of free memory that fails is 0 and never stops the flush")
+  if (parser) {
+    const p = parsed(text)
+    need(p.errors === 0, 'it parses')
+    for (const c of p.commands) need(c.op === 'Unknown' && c.name !== null && p.functions.includes(c.name), `a command that is no function of the script, or a call operator: ${c.text}`)
+  }
+  return problems
+}
+
+test('the flush script: no command of PowerShell but its own functions, no input, no file but its log (rules 1 and 2, and B1)', () => {
+  assert.deepEqual(flushProblems(flush), [])
+})
+
+test("PowerShell's own parser lists the flush script's commands, and each is a function of the script: none by a call operator, a dot, a path or a name PATH could answer", { skip: process.platform !== 'win32' && 'PowerShell is Windows only' }, () => {
+  const p = parsed(flush)
+  assert.equal(p.errors, 0)
+  assert.deepEqual(p.functions.sort(), ['Add-Call', 'Get-AvailableMB', 'Invoke-Flush', 'Invoke-Native', 'Limit-Log', 'New-Native', 'Stop-Native'])
+  assert.ok(p.commands.length > 10)
+  for (const c of p.commands) assert.ok(c.op === 'Unknown' && p.functions.includes(c.name), `${c.op} ${c.name}: ${c.text}`)
+})
+
+/** Every check of the setup (what runs elevated), each problem found. */
+function setupProblems(text) {
+  const problems = []
+  const need = (ok, what) => {
+    if (!ok) problems.push(what)
+  }
+  const code = codeOf(text)
+  const at = needle => code.indexOf(needle)
+  // 1. Fixed code, in a folder only administrators can write, under Program Files; nothing from the plugin's folder.
+  need(text.includes("$Dir = 'C:\\Program Files\\MachineAdmin'\n") && text.includes("$Script = 'C:\\Program Files\\MachineAdmin\\flush-file-cache.ps1'\n"), 'rule 1: the script goes under Program Files')
+  need(!/\$PSScriptRoot|\$MyInvocation|\$PSCommandPath|\$env:|CLAUDE_PLUGIN|Copy-Item|Get-Content|Invoke-Expression|\biex\b|Invoke-WebRequest|Start-BitsTransfer|WriteAllBytes/.test(code), 'rule 1: it reads nothing from the plugin folder or the environment, fetches nothing, and writes no file in place')
+  need(code.includes('$bytes = [Convert]::FromBase64String($FlushBase64)\n') && code.includes('Write-NewFile $Script $bytes\n'), 'rule 1: what it writes is the bytes it carries, as a new file')
+  need(code.includes('if ([IO.File]::Exists($Script)) { [IO.File]::Delete($Script) }\nWrite-NewFile $Script $bytes\n'), 'an old script is deleted first, never written over')
+  need(code.includes('[IO.FileMode]::CreateNew'), 'a new file is created new, or not at all')
+  need(!/Invoke-Icacls \$(Script|Log|entry)\b/.test(code) && !/setowner|\/reset/.test(code), 'no file that was not made here has its rights changed: only the two folders')
+  // 2. The input is one SID, checked for its shape, and the elevation.
+  need(/^param\(\[Parameter\(Mandatory = \$true\)\]\[string\]\$UserSid\)$/m.test(text) && (code.match(/^\s*param\s*\(/gm) ?? []).length === 1, 'rule 2: its one input is the SID')
+  need(code.includes("if ($UserSid -cnotmatch '^(S-1-5-21(-\\d{1,10}){4}|S-1-12-1(-\\d{1,10}){4})\\z') { Stop-Setup 4"), "rule 2: the SID is checked against an account's SID shape, never a well-known one")
+  need(code.includes("if ([Environment]::GetFolderPath([Environment+SpecialFolder]::Windows) -ine 'C:\\Windows') { Stop-Setup 13"), 'every literal path is under C:\\Windows: refused where Windows is elsewhere')
+  need(code.includes('IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { Stop-Setup 5'), 'it refuses to run without administrator rights')
+  // 3. The task: SYSTEM, Windows PowerShell by its full path, -NoProfile.
+  need(code.includes("$Shell = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'") && code.includes('New-ScheduledTaskAction -Execute $Shell -Argument $TaskArguments'), 'rule 3: Windows PowerShell by its full path')
+  need(code.includes("$TaskArguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"C:\\Program Files\\MachineAdmin\\flush-file-cache.ps1\"'"), 'rule 3: -NoProfile, and that one script, with no other argument')
+  need(code.includes("New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest"), 'rule 3: as SYSTEM, with the highest privileges')
+  need(!/-UserId \$|-User\b|-Password|Interactive -RunLevel/.test(code), 'rule 3: never as the person')
+  // 4. The task's descriptor: owner Administrators, the person may read and start it; read back.
+  need(code.includes("('O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;' + $UserSid + ')'), 0)") && code.includes("('O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;' + $UserSid + ')'), 0)"), "rule 4: the task's and its folder's descriptors, each with its owner")
+  need(/GetFolder\('\\MachineAdmin'\)\.GetTask\('FlushFileCache'\)\.SetSecurityDescriptor/.test(code), 'rule 4: set on this task')
+  need(/\nAssert-Task\nAssert-Descriptor /.test(code) && code.includes("-ceq 'HighestAvailable'") && code.includes('-ceq $TaskArguments') && code.includes("-ieq $Shell"), "rule 3 and 4: the task's action and principal are read back too")
+  need(code.includes("Assert-Descriptor $service.GetFolder('\\MachineAdmin').GetTask('FlushFileCache').GetSecurityDescriptor(5) ") && code.includes("Assert-Descriptor $service.GetFolder('\\MachineAdmin').GetSecurityDescriptor(5) "), "rule 4: owner and rights read back after, for the task and its folder")
+  need(code.includes('elseif ($sid -ceq $UserSid -and ($mask -band $WriteBits) -eq 0) { $personRights = $personRights -bor $mask }') && code.includes('if ($ace.AceType -ne [Security.AccessControl.AceType]::AccessAllowed) { $isOk = $false }') && code.includes('Stop-Setup 12'), "rule 4: the person holds some right and none that writes; no deny; nobody else")
+  need(code.includes("[Activator]::CreateInstance([Type]::GetTypeFromCLSID('0F87369F-A4E5-4CFC-BD3E-73E6154572DD'))") && !/-ComObject/.test(code), 'the scheduler object by its class id, not by name')
+  // The task's own folder and the task: not owned by another account, before anything is changed.
+  need(code.includes('$taskFolder.GetSecurityDescriptor(1)') && code.includes('$task.GetSecurityDescriptor(1)') && code.includes('Stop-Setup 11'), "the task folder's and the task's owner are read before anything is changed")
+  // 5. The folders: made with their final rights in one step and read back exactly; one that is there is closed or refused.
+  need(code.includes('Protect-Folder $LogDir') && code.includes("$LogDir = 'C:\\ProgramData\\MachineAdmin'"), "rule 5: the log's folder is protected like the script's")
+  need(code.includes("$FolderSddl = 'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'"), 'the folders: owner Administrators; SYSTEM and Administrators in full control, Users read and run; protected')
+  const protect = code.slice(at('function Protect-Folder'), at('Protect-Folder $Dir\n'))
+  need(protect.includes('[IO.Directory]::CreateDirectory($folder, $security)\n    Assert-Exact $folder\n    Assert-Plain $folder') && !/CreateDirectory\(\$folder\)/.test(code), 'a folder that is not there is made with its final rights in one step, and read back exactly')
+  need(/Assert-Plain \$folder\n    Assert-Closed \$folder\n    Invoke-Icacls/.test(protect), 'a folder that is there is refused unless it is no link and closed, before any right is changed')
+  need(/\/remove:g[^\n]*\n    Assert-Plain \$folder\n    Assert-Closed \$folder\n/.test(protect), 'and looked at again after')
+  need(code.includes('$security.AreAccessRulesProtected') && code.includes('GetOwner([Security.Principal.SecurityIdentifier]).Value') && code.includes('Stop-Setup 8'), 'exactness: owner, protection and the entries')
+  need(code.includes("-cne 'S-1-5-32-544' -and") === false && code.includes('function Test-Administrators') && code.includes('$WriteBits = 0x530D0156'), 'the owner is Administrators or SYSTEM, and the write rights are counted')
+  need(code.includes("'*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'") && code.includes('/inheritance:r') && code.includes("/remove:g ('*' + $UserSid)"), "rule 5: SYSTEM and Administrators in full control, Users read, the person's own entry removed, nothing inherited")
+  need(/ReparsePoint/.test(code) && /\[IO\.Directory\]::Exists\(\$entry\)/.test(code), 'a link or a folder inside is refused')
+  need(!/\/T\b/.test(code), 'icacls never recurses (/T)')
+  need((code.match(/Invoke-Icacls \$[A-Za-z]+ \/L /g) ?? []).length === (code.match(/Invoke-Icacls \$[A-Za-z]+ /g) ?? []).length, 'icacls always on a link itself (/L), never through it')
+  need(code.includes("$Icacls = 'C:\\Windows\\System32\\icacls.exe'"), 'icacls by its full path')
+  // The log: its last 256 KB, only lines of its own shape, in a new file.
+  need(code.includes('262144') && code.includes('$_ -cmatch $LogLine') && code.includes('Write-NewFile $Log '), "the log's own lines are kept in a new file")
+  // Each refusal has its own exit code, and the plugin has words for each.
+  const codes = [...new Set([...code.matchAll(/Stop-Setup (\d+) /g)].map(m => Number(m[1])))].sort((a, b) => a - b)
+  need(codes.join() === '4,5,6,7,8,9,10,11,12,13', `the refusals' exit codes: ${codes.join()}`)
+  // Order: the task's owner, the folders, the script, its hash again in place, the task, its descriptor, the read back.
+  const order = ['$taskFolder.GetSecurityDescriptor(1)', 'Protect-Folder $Dir\n', 'Write-NewFile $Script $bytes\n', 'ReadAllBytes($Script)', 'Register-ScheduledTask', ".SetSecurityDescriptor(('O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX", "Assert-Descriptor $service"]
+  const places = order.map(needle => code.indexOf(needle))
+  need(places.every(p => p > 0) && places.every((p, i) => i === 0 || p > places[i - 1]), "the task's owner first, then the folders and their rights, then the script, its hash again in place, the task, its descriptor, the read back")
+  need(at('Protect-Folder $Dir\n') > 0 && at('Protect-Folder $Dir\n') < at('Protect-Folder $LogDir\n'), 'the program files folder, then the log folder')
+  return problems
+}
+
+test("the setup: fixed code, one input, SYSTEM by the interpreter's full path with -NoProfile, the descriptors with their owners, the folders made closed or refused, no link followed, no foreign file touched, the order (rules 1 to 5)", () => {
+  assert.deepEqual(setupProblems(setup), [])
+})
+
+test("the plugin has words for every exit code the setup ends with, and for the command line's own (3) and any other error (1)", async () => {
+  const lib = await import(pathToFileURL(join(PLUGIN, 'hooks', 'flush.ts')).href)
+  const codes = [...new Set([...codeOf(setup).matchAll(/Stop-Setup (\d+) /g)].map(m => Number(m[1])))]
+  assert.deepEqual(Object.keys(lib.REFUSALS).map(Number).sort((a, b) => a - b), [1, 3, ...codes].sort((a, b) => a - b))
+  assert.ok(lib.bootstrap('C:\\x\\setup.ps1', 'a'.repeat(64), 'S-1-5-21-1-2-3-1001').includes('exit 3 }'), "the command line's own check ends with exit code 3")
+})
+
+test('a fault planted in a copy of a script shows in the same checks', () => {
+  const faults = [
+    ['setup: the task as the person', 'setup', "-UserId 'SYSTEM'", '-UserId $UserSid'],
+    ['setup: no -NoProfile', 'setup', '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File', '-NonInteractive -ExecutionPolicy Bypass -File'],
+    ['setup: pwsh 7 in place of Windows PowerShell', 'setup', 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'],
+    ['setup: the person may change the task', 'setup', "(A;;GRGX;;;' + $UserSid", "(A;;GA;;;' + $UserSid"],
+    ['setup: a descriptor with no owner', 'setup', "('O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;'", "('D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;'"],
+    ['setup: the descriptor not read back', 'setup', "Assert-Descriptor $service.GetFolder('\\MachineAdmin').GetTask('FlushFileCache').GetSecurityDescriptor(5) 'the task'\n", ''],
+    ['setup: the person may write in the task', 'setup', '($mask -band $WriteBits) -eq 0) { $person', '($mask -band $WriteBits) -ge 0) { $person'],
+    ['setup: the scheduler by name', 'setup', "[Activator]::CreateInstance([Type]::GetTypeFromCLSID('0F87369F-A4E5-4CFC-BD3E-73E6154572DD'))", 'New-Object -ComObject Schedule.Service'],
+    ['setup: the task folder\'s owner not read', 'setup', '$owners = @(Get-SddlOwner $taskFolder.GetSecurityDescriptor(1))', '$owners = @()'],
+    ['setup: icacls through a link (/T)', 'setup', 'Invoke-Icacls $folder /L /remove:g', 'Invoke-Icacls $folder /L /T /remove:g'],
+    ['setup: icacls not on the link itself', 'setup', 'Invoke-Icacls $folder /L /inheritance:r', 'Invoke-Icacls $folder /inheritance:r'],
+    ['setup: rights changed on a file that is not ours', 'setup', 'Write-NewFile $Script $bytes\n', 'Write-NewFile $Script $bytes\nInvoke-Icacls $Script /L /reset /C /Q\n'],
+    ['setup: a folder made with ProgramData\'s own rights', 'setup', '[IO.Directory]::CreateDirectory($folder, $security)', '[IO.Directory]::CreateDirectory($folder)'],
+    ['setup: a new folder not read back', 'setup', '    Assert-Exact $folder\n    Assert-Plain $folder', '    Assert-Plain $folder'],
+    ['setup: a folder that is there not checked as closed', 'setup', '    Assert-Closed $folder\n    # Nobody', '    # Nobody'],
+    ['setup: the script written over the old one', 'setup', 'if ([IO.File]::Exists($Script)) { [IO.File]::Delete($Script) }\n', ''],
+    ['setup: the script written in place', 'setup', 'Write-NewFile $Script $bytes\n', '[IO.File]::WriteAllBytes($Script, $bytes)\n'],
+    ['setup: the task before the script', 'setup', '# 2. The script: new, checked before and after; the log\'s own lines kept in a new file.', 'Register-ScheduledTask -TaskPath x\n# 2. The script'],
+    ['setup: the script copied from the plugin folder', 'setup', 'Write-NewFile $Script $bytes\n', 'Copy-Item "$PSScriptRoot\\flush-file-cache.ps1" $Script\n'],
+    ['setup: the log folder left to its owner', 'setup', 'Protect-Folder $LogDir\n', ''],
+    ['setup: two refusals under one exit code', 'setup', 'Stop-Setup 8 (', 'Stop-Setup 7 ('],
+    ['setup: another input', 'setup', 'param([Parameter(Mandatory = $true)][string]$UserSid)', 'param([Parameter(Mandatory = $true)][string]$UserSid, [string]$Extra)'],
+    ['setup: an SID of any shape', 'setup', "'^(S-1-5-21(-\\d{1,10}){4}|S-1-12-1(-\\d{1,10}){4})\\z'", "'^S-1-\\d{1,2}(-\\d{1,10}){1,15}\\z'"],
+    ['setup: no check that Windows is in C:\\Windows', 'setup', 'if ([Environment]::GetFolderPath([Environment+SpecialFolder]::Windows) -ine \'C:\\Windows\') { Stop-Setup 13', 'if ($false) { Stop-Setup 13'],
+    ['setup: the task\'s action and principal not read back', 'setup', '\nAssert-Task\n', '\n'],
+    // The flush script: B1's first two statements, and the reviewer's five planted faults, each of which must fail a check.
+    ['flush: PATH not set first', 'flush', "$env:PATH = 'C:\\Windows\\System32'\n", ''],
+    ['flush: the module path not set second', 'flush', "$env:PSModulePath = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules'\n", ''],
+    ['flush: another environment variable', 'flush', "$ErrorActionPreference = 'Stop'\n", "$ErrorActionPreference = 'Stop'\n$env:TEMP = 'C:\\x'\n"],
+    ['flush: a script run by a call operator and a path', 'flush', "$ErrorActionPreference = 'Stop'\n", "$ErrorActionPreference = 'Stop'\n& 'C:\\Users\\Public\\x.ps1'\n", true],
+    ['flush: the same, dot-sourced', 'flush', "$ErrorActionPreference = 'Stop'\n", "$ErrorActionPreference = 'Stop'\n. 'C:\\Users\\Public\\x.ps1'\n", true],
+    ['flush: a process started', 'flush', "$ErrorActionPreference = 'Stop'\n", "$ErrorActionPreference = 'Stop'\n[Diagnostics.Process]::Start('C:\\Users\\Public\\x.exe')\n"],
+    ['flush: another file written', 'flush', "$ErrorActionPreference = 'Stop'\n", "$ErrorActionPreference = 'Stop'\n[IO.File]::WriteAllText('C:\\Users\\Public\\x.txt', 'x')\n"],
+    ['flush: a command by a bare name', 'flush', "$ErrorActionPreference = 'Stop'\n", "$ErrorActionPreference = 'Stop'\nGet-Date | Out-Null\n", true],
+    ['flush: a command by a bare name PATH could answer, not on the list of names', 'flush', "$ErrorActionPreference = 'Stop'\n", "$ErrorActionPreference = 'Stop'\nHostname | Out-Null\n", true],
+    ['flush: an argument', 'flush', "$ErrorActionPreference = 'Stop'\n", "param([string]$Log)\n$ErrorActionPreference = 'Stop'\n"],
+    ['flush: compiles', 'flush', 'function New-Native {', 'function New-Native {\n  Add-Type -TypeDefinition $x'],
+    ['flush: reads a file', 'flush', 'function Limit-Log {', 'function Limit-Log {\n  [IO.File]::ReadAllText(\'C:\\x\')'],
+    ['flush: a log that grows for ever', 'flush', '\nLimit-Log\n', '\n'],
+    ['flush: free memory read by a counter', 'flush', "$before = Get-AvailableMB $native", "$before = [int](Get-Counter '\\Memory\\Available MBytes').CounterSamples[0].CookedValue"],
+  ]
+  const baseline = { setup: setupProblems(setup), flush: flushProblems(flush) }
+  for (const [name, which, from, to, needsParser] of faults) {
+    if (needsParser === true && process.platform !== 'win32') continue
+    const text = which === 'setup' ? setup : flush
+    assert.equal(text.split(from).length - 1 >= 1, true, `${name}: the planted text is in the script once at least`)
+    const planted = text.replace(from, () => to)
+    assert.notEqual(planted, text, `${name}: changed nothing`)
+    // Only a problem the unchanged script doesn't have counts: one that is always there would hide a check that caught nothing.
+    const known = which === 'setup' ? baseline.setup : baseline.flush
+    const found = (which === 'setup' ? setupProblems(planted) : flushProblems(planted)).filter(problem => !known.includes(problem))
+    assert.ok(found.length > 0, `${name}: no check of its own failed`)
+  }
+})
+
+test('rule 6: the plugin itself changes nothing the task runs: its code starts the task and reads, and writes only the setup file, which carries a hash', () => {
+  const register = readFileSync(join(PLUGIN, 'hooks', 'register.ts'), 'utf8')
+  const lib = readFileSync(join(PLUGIN, 'hooks', 'flush.ts'), 'utf8')
+  const writes = register.match(/\$\.fs\.(write|remove|rename|copy)\(/g) ?? []
+  assert.deepEqual(writes, ['$.fs.write('], 'one write')
+  assert.ok(register.includes('await $.fs.write(setupPath, SETUP_SCRIPT_TEXT)'), 'the setup file, from the shipped text')
+  assert.ok(!/Register-ScheduledTask|icacls/i.test(register), 'no task is made, and no right is changed, from the plugin')
+  // The undo lines the plugin prints for the person (UNDO) are left out: one of them is a /delete for an administrator's own terminal.
+  const withoutUndo = lib.replace(/export const UNDO = \[[^]*?\] as const/, '')
+  assert.notEqual(withoutUndo, lib, 'the printed undo list was found')
+  assert.ok(!/\/(create|change|delete)\b/i.test(register + withoutUndo), 'schtasks only queries and runs')
+  assert.ok(register.includes("[SCHTASKS, '/query', '/tn', TASK]") && register.includes("[SCHTASKS, '/run', '/tn', TASK]"), 'the task is queried and run by name, alone')
+})
+
+test('Windows only: the platform is asked first, and the commands and the tool are registered after it, only on Windows', () => {
+  const register = readFileSync(join(PLUGIN, 'hooks', 'register.ts'), 'utf8')
+  const start = register.slice(register.indexOf("on('session.start'"))
+  assert.ok(start.indexOf('isWindows($)') > 0 && start.indexOf('isWindows($)') < start.indexOf('$.command.register'), 'the platform before the first command')
+  assert.ok(start.indexOf('isWindows($)') < start.indexOf('$.tool.register'), 'and before the tool')
+  assert.equal((register.match(/\$\.command\.register\(/g) ?? []).length, 2)
+  // Each function that starts a process asks again.
+  for (const name of ['flushCommand', 'setupCommand', 'flushTool']) {
+    const body = register.slice(register.indexOf(`async function ${name}(`))
+    assert.ok(body.slice(0, body.indexOf('\n}')).includes('if (!(await isWindows($)))'), `${name} asks the platform first`)
+  }
+  assert.ok(register.includes("(platform === undefined || platform === 'unknown') && (await env(() => $.env.get('OS'))) === 'Windows_NT'"), 'hosted, WSL and unknown count as not Windows')
+})
+
+test('the words: "Windows only." first in the manifest, the marketplace entry, the root README row and the plugin README', () => {
+  const manifest = JSON.parse(read('.claude-plugin', 'plugin.json').toString('utf8'))
+  assert.ok(manifest.description.startsWith('Windows only. '))
+  const marketplace = JSON.parse(readFileSync(join(ROOT, '.claude-plugin', 'marketplace.json'), 'utf8'))
+  const entry = marketplace.plugins.find(p => p.name === 'self-flush')
+  assert.ok(entry?.description.startsWith('Windows only. '))
+  assert.equal(entry.source, './plugins/self-flush')
+  const row = readFileSync(join(ROOT, 'README.md'), 'utf8').split('\n').find(line => line.startsWith('| [self-flush]'))
+  assert.ok(row?.split('|')[3]?.trim().startsWith('Windows only. '), 'the root README row')
+  assert.ok(read('README.md').toString('utf8').startsWith('Windows only.'), "the plugin's README, first words")
+})

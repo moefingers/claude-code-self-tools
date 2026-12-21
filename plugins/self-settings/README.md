@@ -25,7 +25,7 @@ Claude sees `mcp__self-settings__settings_read`. It takes `plugin` and `marketpl
 Claude sees `mcp__self-settings__settings_set`. It takes `key` and `value`, and changes that one option, only when `key` is on the list exactly:
 
 - `self-compact.compactReminder`;
-- the `updateCheck` of every plugin of this marketplace that declares one, each written out: `self-check`, `self-chrome`, `self-clear`, `self-color`, `self-compact`, `self-context`, `self-desktop`, `self-exit`, `self-mcp`, `self-qr`, `self-reload`, `self-remote-control`, `self-restart`, `self-secret`, `self-settings`, `self-switch`, `self-update` and `self-wake`;
+- the `updateCheck` of every plugin of this marketplace that declares one, each written out: `self-check`, `self-chrome`, `self-clear`, `self-color`, `self-compact`, `self-context`, `self-desktop`, `self-exit`, `self-flush`, `self-mcp`, `self-qr`, `self-reload`, `self-remote-control`, `self-restart`, `self-secret`, `self-settings`, `self-switch`, `self-update` and `self-wake`;
 - `self-switch.skipAccountPrompt`, the accounts whose conversations skip Claude Code's account prompt on a resume, which self-switch keeps in `skip-owners.json`. It takes a text: `*` (every account), or owner hashes separated by commas or spaces; self-switch reads any other text as empty.
 
 Nothing else. Every other option, of any plugin, and every option a plugin adds later, is refused with these words and no others:
