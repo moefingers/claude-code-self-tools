@@ -1,4 +1,4 @@
-# claude-slot version 2
+# claude-slot version 3
 # claude-slot.ps1: a Windows Terminal pane that runs Claude Code, and runs it again here when told to.
 #
 # Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-slot.ps1). Slot runner
@@ -664,6 +664,15 @@ function Get-NewestLauncher {
   return $best
 }
 
+# The tab's title: the session's name, or the tab's own label when no name is given, set before claude starts and again
+# once it has ended, so an idle slot never shows an old status. While claude runs it writes its own status there.
+function Set-SlotTitle($run) {
+  $title = $stampTab
+  if ($run.ContainsKey('Name') -and $run.Name -cmatch $AreaName) { $title = $run.Name }
+  if ($null -eq $title) { return }
+  try { $Host.UI.RawUI.WindowTitle = $title } catch { }
+}
+
 # Runs claude through claude-launch.ps1, the one script that starts it, and the launch environment: the
 # copy at the name $run.Launcher gives, only with that SHA-256, read right before it runs (the threat model
 # is N9's in the plugins' machine code: it stops a stale or an edited copy). The launcher removes
@@ -690,7 +699,7 @@ function Start-Claude($run) {
     if ($run.ContainsKey('Resume')) { Say-ByHand $run.Resume $null $run.Dir } elseif ($run.ContainsKey('Start')) { Say-ByHand $run.Start $run.Name $run.Dir }
     if ($run.ContainsKey('PromptFile')) { Remove-Prompt $run.PromptFile }; return
   }
-  Write-Beacon 'running'
+  Write-Beacon 'running'; Set-SlotTitle $run
   $policy = [Environment]::GetEnvironmentVariable('PSExecutionPolicyPreference', [EnvironmentVariableTarget]::Process)
   $global:LASTEXITCODE = 0 # this run's exit code below, not one an earlier run here left
   $threw = $null; $ranFrom = Get-Date
@@ -710,6 +719,7 @@ function Start-Claude($run) {
   if ($null -ne $heldId -and ($null -ne $threw -or ($code -eq 2 -and ((Get-Date) - $ranFrom).TotalSeconds -lt 60))) { Write-Refused $heldId $held $(if ($run.ContainsKey('Start')) { 'start' } else { 'resume' }) $run.Dir $(if ($null -ne $threw) { 'claude-launch.ps1 stopped on an error: ' + $threw } else { 'claude-launch.ps1 ended within a minute with exit code 2: its last look refused the conversation (open elsewhere, or no way to tell), or Claude Code could not start' }) }
   if ($null -ne $threw) { Write-Host ('claude-launch.ps1 stopped on an error, so Claude Code may not have started here: ' + $threw) }
   if ($gaveBack) { Say-ByHand $heldId $(if ($run.ContainsKey('Start')) { $run.Name } else { $null }) $run.Dir }
+  Set-SlotTitle $run
   Write-Beacon 'idle'
 }
 

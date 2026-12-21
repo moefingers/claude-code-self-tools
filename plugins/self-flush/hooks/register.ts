@@ -1,0 +1,321 @@
+// Windows keeps the files it has read in a system cache that can hold most of the memory; emptying it needs administrator
+// rights. The person sets that up once (/FlushFileCacheSetup: Windows asks for permission, and they press Yes); after that,
+// a scheduled task that runs as SYSTEM empties the cache when started, with no prompt and no elevation, from
+// /FlushFileCache (the person's own) or the flush_file_cache tool (a session's, that skips it while memory is plentiful).
+//
+// Windows only: at session start the plugin asks where the session runs, and registers its two commands and its tool only
+// on Windows. Elsewhere it says one line once per machine, and nothing else. Each hook that would start a process asks
+// again, and refuses with the same words.
+//
+// The elevated side runs fixed text, shipped with the plugin (flush.ts, flush-text.ts): see the README.
+import type { EngineInterface, Register } from 'claude-code'
+import {
+  ASK_OPTIONS,
+  ASK_QUESTION,
+  CHECK_SCRIPT,
+  differences,
+  elevatedArguments,
+  freeLine,
+  type Check,
+  type Flushed,
+  gb,
+  isPlenty,
+  kindOf,
+  launchScript,
+  launchWords,
+  LOG_PATH,
+  linesOf,
+  MEMORY_SCRIPT,
+  type Memory,
+  NOT_SET_UP,
+  parseCheck,
+  parseLine,
+  parseMemory,
+  pasteLine,
+  POLL_MS,
+  POLLS,
+  NOT_STARTED,
+  powershellCall,
+  REPEAT_MS,
+  SCHTASKS,
+  setupPathIn,
+  SID,
+  SID_SCRIPT,
+  TASK,
+  TIMED_OUT,
+  UNDO,
+  UNDO_NOTE,
+  WINDOWS_ONLY,
+} from './flush'
+import { FLUSH_SCRIPT_SHA256, SETUP_SCRIPT_SHA256, SETUP_SCRIPT_TEXT } from './flush-text'
+import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './update-check'
+
+const TOOL = 'mcp__self-flush__flush_file_cache'
+/** The $.store key of the line a machine that isn't Windows is told. */
+const SAID_KEY = 'windowsOnlySaid'
+
+const DESCRIPTION = [
+  'Empties the Windows file cache, which can hold most of the memory, and answers the free memory before and after.',
+  'It needs no input but `force`. With plenty of memory free (at least 8 GB and a quarter of all) it does nothing and says so, unless `force` is true.',
+  'A second call within a minute answers with the last run.',
+  'It works only after the person has typed /FlushFileCacheSetup once; it never sets anything up itself.',
+  'A subagent cannot call it: it asks its session to.',
+].join(' ')
+
+/** What a subagent's call is refused with: the self tools are the session's own. */
+const SUBAGENT = 'flush_file_cache is for the session: a subagent asks its session to call it.'
+
+const why = (err: unknown): string => (err instanceof Error ? err.message : String(err))
+
+/**
+ * A variable of this process's environment, or undefined when unset or unreadable. `read` is the engine's read with the
+ * variable's name written out: the engine lists the variables a module reads by the literal names at its call sites.
+ */
+async function env(read: () => Promise<string | undefined>): Promise<string | undefined> {
+  try {
+    return await read()
+  } catch {
+    return undefined
+  }
+}
+
+/** Whether the session runs on Windows itself: not hosted, not WSL, not a platform Claude Code does not name. */
+async function isWindows($: EngineInterface): Promise<boolean> {
+  let platform: string | undefined
+  let isHosted = false
+  try {
+    const info = await $.session.info()
+    platform = info.platform
+    isHosted = info.isHosted === true
+  } catch {
+    // Read from the environment below.
+  }
+  if (isHosted) return false
+  if (platform === 'windows') return true
+  return (platform === undefined || platform === 'unknown') && (await env(() => $.env.get('OS'))) === 'Windows_NT'
+}
+
+type Ran = { readonly ok: true; readonly out: string } | { readonly ok: false; readonly why: string }
+
+/** An unelevated PowerShell script, run as the person; its output, or why it didn't answer. */
+async function powershell($: EngineInterface, script: string, timeoutMs = 60_000): Promise<Ran> {
+  try {
+    const call = powershellCall(script)
+    const ran = await $.process.run(call.argv, { stdin: call.stdin, timeoutMs })
+    return ran.exitCode === 0 ? { ok: true, out: ran.stdout } : { ok: false, why: `its script ended with exit code ${ran.exitCode}${ran.stderr.trim() === '' ? '' : `: ${ran.stderr.trim().slice(0, 300)}`}` }
+  } catch (err) {
+    return { ok: false, why: why(err) }
+  }
+}
+
+async function readMemory($: EngineInterface): Promise<Memory | undefined> {
+  const ran = await powershell($, MEMORY_SCRIPT)
+  return ran.ok ? parseMemory(ran.out) : undefined
+}
+
+async function readCheck($: EngineInterface): Promise<Check | undefined> {
+  const ran = await powershell($, CHECK_SCRIPT)
+  return ran.ok ? parseCheck(ran.out) : undefined
+}
+
+async function readSid($: EngineInterface): Promise<string | undefined> {
+  const ran = await powershell($, SID_SCRIPT)
+  const sid = ran.ok ? ran.out.trim() : ''
+  return SID.test(sid) ? sid : undefined
+}
+
+async function readLog($: EngineInterface): Promise<string[]> {
+  try {
+    return linesOf(await $.fs.read(LOG_PATH))
+  } catch {
+    return []
+  }
+}
+
+function sleep($: EngineInterface, ms: number): Promise<void> {
+  return new Promise<void>(resolve => {
+    $.clock.after(ms, () => resolve())
+  })
+}
+
+type Outcome = { readonly kind: 'missing' } | { readonly kind: 'failed'; readonly why: string } | { readonly kind: 'timeout' } | { readonly kind: 'done'; readonly result: Flushed }
+
+/** Starts the task and waits (a minute at most) for the log's new line. */
+async function flushNow($: EngineInterface): Promise<Outcome> {
+  try {
+    const query = await $.process.run([SCHTASKS, '/query', '/tn', TASK], { timeoutMs: 30_000 })
+    if (query.exitCode !== 0) return { kind: 'missing' }
+    // The log's last line before, not its length: a flush that cuts the log also shortens it.
+    const lastBefore = (await readLog($)).slice(-1)[0]
+    const started = await $.process.run([SCHTASKS, '/run', '/tn', TASK], { timeoutMs: 30_000 })
+    if (started.exitCode !== 0) return { kind: 'failed', why: `Windows would not start the task (${started.stderr.trim().slice(0, 200) || `exit code ${started.exitCode}`})` }
+    for (let poll = 0; poll < POLLS; poll += 1) {
+      const lines = await readLog($)
+      const last = lines.slice(-1)[0]
+      const added = last !== undefined && last !== lastBefore ? parseLine(last) : undefined
+      if (added !== undefined) return { kind: 'done', result: added }
+      await sleep($, POLL_MS)
+    }
+    return { kind: 'timeout' }
+  } catch (err) {
+    return { kind: 'failed', why: why(err) }
+  }
+}
+
+/** What /FlushFileCache prints. */
+async function flushCommand($: EngineInterface): Promise<{ text: string }> {
+  if (!(await isWindows($))) return { text: WINDOWS_ONLY }
+  const done = await flushNow($)
+  if (done.kind === 'missing') return { text: NOT_SET_UP }
+  if (done.kind === 'failed') return { text: `The flush didn't run: ${done.why}.` }
+  if (done.kind === 'timeout') return { text: TIMED_OUT }
+  return { text: freeLine(done.result) }
+}
+
+const HOW_TO_ADMIN = 'Win+X, then Terminal (Admin)'
+
+/** The words after a setup that didn't finish, with the one line that does the same in a terminal opened as administrator. */
+const notDone = (reason: string, line: string): string =>
+  `${reason} To do the same by hand, open a terminal as administrator (${HOW_TO_ADMIN}) and paste this one line:\n${line}`
+
+/** What /FlushFileCacheSetup prints. */
+async function setupCommand($: EngineInterface, args: string, origin: { readonly kind: string }): Promise<{ text: string }> {
+  if (!(await isWindows($))) return { text: WINDOWS_ONLY }
+  if (origin.kind !== 'composer') return { text: "/FlushFileCacheSetup is for you to type at this PC, in the terminal: Windows asks for permission, and only you can press Yes. It doesn't run for a plugin, a session or a phone." }
+  const word = args.trim()
+  if (word !== '' && word !== 'update') return { text: 'Type /FlushFileCacheSetup alone, or /FlushFileCacheSetup update.' }
+  const sid = await readSid($)
+  if (sid === undefined) return { text: "Couldn't read your account's SID from Windows PowerShell (C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe: this setup needs Windows in C:\\Windows), so nothing was set up." }
+  const check = await readCheck($)
+  if (check === undefined) return { text: "Couldn't read what is set up from Windows PowerShell, so nothing was changed." }
+  const kind = kindOf(check, sid, FLUSH_SCRIPT_SHA256)
+  if (kind === 'same') return { text: `Already set up, and it is this version's: nothing was changed. The task is ${TASK}.` }
+  if (kind === 'other' && word !== 'update') return { text: `Already set up another way (the task ${TASK} exists, and it isn't this plugin's: ${differences(check, sid, FLUSH_SCRIPT_SHA256).join('; ')}): it works as it is. Type /FlushFileCacheSetup update to replace it with this plugin's.` }
+
+  // What is made and with what rights, and which prompt to press Yes to, asked before anything is written or started: a toast
+  // lasts about 4 seconds, and Windows' prompt dims the screen about a second after. Only "Continue" goes on.
+  let answer = ''
+  try {
+    answer = await $.ui.ask(ASK_QUESTION, ASK_OPTIONS)
+  } catch {
+    answer = ''
+  }
+  if (answer !== 'Continue') return { text: NOT_STARTED }
+
+  let data: string | undefined
+  try {
+    data = (await $.process.hookEnv()).CLAUDE_PLUGIN_DATA
+  } catch {
+    data = undefined
+  }
+  const setupPath = setupPathIn(data)
+  if (setupPath === undefined) return { text: "The plugin's data folder isn't a plain Windows path, so there is nowhere safe to put the setup file. Nothing was changed." }
+  try {
+    await $.fs.write(setupPath, SETUP_SCRIPT_TEXT)
+  } catch (err) {
+    return { text: `Couldn't write the setup file (${why(err)}). Nothing was changed.` }
+  }
+  const line = pasteLine(setupPath, SETUP_SCRIPT_SHA256, sid)
+  const ran = await powershell($, launchScript(elevatedArguments(setupPath, SETUP_SCRIPT_SHA256, sid)), 180_000)
+  const after = await readCheck($)
+  if (after !== undefined && kindOf(after, sid, FLUSH_SCRIPT_SHA256) === 'same') {
+    return {
+      text: [
+        `Set up. Made: the task ${TASK}, which runs as SYSTEM and which you start without a prompt; its script ${'C:\\Program Files\\MachineAdmin\\flush-file-cache.ps1'} (SHA-256 ${FLUSH_SCRIPT_SHA256}); and its log ${LOG_PATH}. Only administrators can change the two folders. Type /FlushFileCache to empty the cache.`,
+        `To undo it, run these two lines in a terminal opened as administrator (${HOW_TO_ADMIN}). ${UNDO_NOTE}`,
+        ...UNDO,
+      ].join('\n'),
+    }
+  }
+  const said = ran.ok ? ran.out.trim().split(/\r?\n/).pop() ?? '' : ran.why
+  const words = launchWords(said)
+  if (!ran.ok || words.code === undefined) return { text: notDone(`Not set up: ${words.words}.`, line) }
+  if (words.code === 0) {
+    // After the reason, what differs, so the person can see why.
+    const differs = after === undefined ? '' : ` What differs: ${differences(after, sid, FLUSH_SCRIPT_SHA256).join('; ')}.`
+    return { text: notDone(`The setup ran (exit 0), but what stands is not what it makes${after === undefined ? ", and Windows PowerShell couldn't read it back" : ''}.${differs}`, line) }
+  }
+  // Exit code 12 leaves a registered task that is not what was set: its words point to the undo lines, so they are printed.
+  if (words.code === 12) {
+    return {
+      text: [
+        `Not set up: ${words.words}`,
+        `To undo it, run these two lines in a terminal opened as administrator (${HOW_TO_ADMIN}). ${UNDO_NOTE}`,
+        ...UNDO,
+        `To set it up again by hand instead, paste this one line there:\n${line}`,
+      ].join('\n'),
+    }
+  }
+  return { text: notDone(`Not set up: ${words.words}`, line) }
+}
+
+/** The tool's answer. */
+async function flushTool($: EngineInterface, force: boolean, last: { at: number; text: string } | undefined): Promise<{ text: string; ran: boolean }> {
+  if (!(await isWindows($))) return { text: WINDOWS_ONLY, ran: false }
+  const now = await $.clock.now()
+  if (last !== undefined && now >= last.at && now - last.at < REPEAT_MS) return { text: `Last run, ${Math.round((now - last.at) / 1000)} s ago, within the last minute: ${last.text}`, ran: false }
+  const memory = await readMemory($)
+  if (memory === undefined) return { text: "Couldn't read the free memory from Windows PowerShell, so nothing was done.", ran: false }
+  const cache = `The file cache holds ${gb(memory.cacheMb)} GB.`
+  if (!force && isPlenty(memory)) return { text: `Not run: ${gb(memory.freeMb)} GB of ${gb(memory.totalMb)} GB is free, which is plenty (at least 8 GB and a quarter of all). ${cache} Call with force: true to run it anyway.`, ran: false }
+  const done = await flushNow($)
+  if (done.kind === 'missing') return { text: 'Not set up. Ask the person to type /FlushFileCacheSetup once (Windows asks them for permission). This tool never sets anything up.', ran: false }
+  if (done.kind === 'failed') return { text: `The flush didn't run: ${done.why}.`, ran: false }
+  if (done.kind === 'timeout') return { text: TIMED_OUT, ran: false }
+  if (!done.result.ok) return { text: `The flush failed: ${done.result.why}`, ran: true }
+  return { text: `Free memory before: ${gb(done.result.beforeMb)} GB (read just before: ${gb(memory.freeMb)} GB); after: ${gb(done.result.afterMb)} GB. ${cache}`, ran: true }
+}
+
+/** The line a machine that isn't Windows is told, once per machine: kept in the plugin's own store. */
+async function sayOnce($: EngineInterface): Promise<void> {
+  try {
+    if ((await $.store.get(SAID_KEY)) === true) return
+    await $.store.set(SAID_KEY, true)
+    $.ui.toast(WINDOWS_ONLY)
+  } catch {
+    // Silence: it is only a courtesy.
+  }
+}
+
+export const register: Register = (on, options) => {
+  configureUpdateCheck('self-flush', options)
+  /** The last run the tool made: a second call within a minute answers with it. */
+  let last: { at: number; text: string } | undefined
+
+  on('tool.call', { tool: /^mcp__self-flush__/ }, async ($, e, next) => withUpdateNotice($, e, await next(e))).catch(($, e, next) => next(e))
+
+  on('session.start', async ($, e, next) => {
+    const started = await next(e)
+    if (!(await isWindows($))) {
+      await sayOnce($)
+      return started
+    }
+    await $.command.register({ name: 'FlushFileCache', description: 'Empties the Windows file cache, which can hold most of the memory, and says the free memory before and after.', immediate: true })
+    await $.command.register({ name: 'FlushFileCacheSetup', description: 'Sets up /FlushFileCache once: Windows asks for permission, and you press Yes.', argumentHint: '[update]', isTerminalOnly: true })
+    await $.tool.register({
+      name: 'flush_file_cache',
+      description: DESCRIPTION,
+      inputSchema: {
+        type: 'object',
+        properties: { force: { type: 'boolean', description: 'Run even when plenty of memory is free. Default false.' } },
+        additionalProperties: false,
+      },
+      isDeferred: false,
+    })
+    loadUpdateCheck($)
+    return started
+  })
+
+  on('command.run', { command: 'FlushFileCache' }, $ => flushCommand($)).catch(() => ({ text: "self-flush: the flush didn't run." }))
+
+  on('command.run', { command: 'FlushFileCacheSetup' }, ($, e) => setupCommand($, e.args, e.origin)).catch(() => ({ text: "self-flush: the setup didn't run. Nothing was changed." }))
+
+  on('tool.call', { tool: TOOL }, async ($, e) => {
+    if (e.agentId !== undefined) return { deny: SUBAGENT }
+    const input = e as { force?: unknown }
+    if (input.force !== undefined && typeof input.force !== 'boolean') return { deny: '`force` is true or false.' }
+    const answer = await flushTool($, input.force === true, last)
+    if (answer.ran) last = { at: await $.clock.now(), text: answer.text }
+    return { result: answer.text }
+  }).catch(($, e, next) => (next.called ? next(e) : { deny: 'self-flush: the flush failed.' }))
+}

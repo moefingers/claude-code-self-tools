@@ -672,13 +672,13 @@ export const REGISTRY_VERSION_MARKERS = ['v', 'schema', 'schemaVersion', 'format
 export const LAUNCH_LINE_TRUSTED_AFTER_MS = 60_000
 
 /** The SHA-256 of plugins/self-switch/slot/claude-slot.ps1, as it is committed. */
-export const SLOT_SCRIPT_SHA256 = '6a7c2d62b2573a16b3a3999979b8b7cb844c01ca9dc746fb7661e0182afcec61'
+export const SLOT_SCRIPT_SHA256 = '014a9721c8d51c8f48c7a982a2de63573748cde1ab49212597e33388ed69d00c'
 
 /**
  * The SHA-256 of plugins/self-switch/slot/claude-layout.ps1, as it is committed: a release pin, tested and
  * printed in the README for the person to compare. Nothing runs that script but the person, by hand.
  */
-export const LAYOUT_SCRIPT_SHA256 = '8a05c1a89e4cc643974db261ae6c9b9ef78a58e6ffd986fbef31dc7da37204bf'
+export const LAYOUT_SCRIPT_SHA256 = '1d3a60c159f608dc21df9c3f3fc694637f946b2cda997e8024b984899163af6f'
 
 /**
  * The input check of a launch of another process (PM2), so its new window never opens under someone typing: the whole
@@ -5750,7 +5750,6 @@ export function wtTabParts(input: WtTabInput): { readonly head: string; readonly
     'nt',
     '--title',
     input.title,
-    '--suppressApplicationTitle',
     '-d',
     wtFolder(input.folder),
     '--',

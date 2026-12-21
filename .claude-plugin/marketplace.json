@@ -27,6 +27,11 @@
       "description": "Reconnects an MCP server that broke (one by name, or all) once the turn ends, as /mcp reconnect does, then resumes on its own."
     },
     {
+      "name": "self-flush",
+      "source": "./plugins/self-flush",
+      "description": "Windows only. Empties the Windows file cache, which can hold most of the memory, with no prompt after a one-time setup: /FlushFileCache for you, and a tool for sessions that skips it while plenty of memory is free."
+    },
+    {
       "name": "self-context",
       "source": "./plugins/self-context",
       "description": "Reads how full the context window is, and whether auto-compact is on, to decide whether to compact at a break."

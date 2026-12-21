@@ -12,6 +12,7 @@ Each plugin is separate. Install only the ones you want.
 | [self-reload](plugins/self-reload) | `reload_plugins_after_turn` | Runs `/reload-plugins` once the turn ends, then can resume on its own. | After it has edited a plugin and needs the change live, for example to try a tool it just changed. |
 | [self-mcp](plugins/self-mcp) | `reconnect_mcp_after_turn` | Runs `/mcp reconnect <server>` (or `all`) once the turn ends, then can resume on its own. | When an MCP server's tools stop answering and a reconnect is all it needs, such as a browser extension that dropped. |
 | [self-context](plugins/self-context) | `context_usage` | Reports the tokens used, the window, the percentage and whether auto-compact is on. Read-only. | At a break between pieces of work, to decide whether to compact now. |
+| [self-flush](plugins/self-flush) | `flush_file_cache`; commands `/FlushFileCache`, `/FlushFileCacheSetup` | Windows only. Empties the Windows file cache, which can hold most of the memory, with no prompt each time. You set it up once by typing `/FlushFileCacheSetup`: Windows asks for permission, and you press Yes. After that `/FlushFileCache` (yours) and the tool (a session's) start a scheduled task that runs a fixed script as SYSTEM. The tool does nothing while at least 8 GB and a quarter of the memory is free, unless it is told `force`. Elsewhere it registers nothing and says so once. | When memory runs low and the cache holds it, as after clearing many `node_modules` folders. |
 | [self-check](plugins/self-check) | `tools_check` | Echoes a nonce through the Bash and PowerShell tools as Claude calls them, each within 10 seconds, and lists the MCP servers, exercising one only through a probe you name; on Windows, says how much room the session env leaves a Bash command. Quietly again when the session is resumed, saying only what failed. Dedupes Bash's session env after each session start, against Git Bash's 8,186-character cut. Read-only but for its own record and that dedupe. | When a tool seems dead (an empty result, a call that never answers), before working around it. |
 | [self-wake](plugins/self-wake) | `wake_after`, `cancel_wake` | Some minutes (or, for a short wait, seconds) after the turn ends, sends the session a note that starts a turn of its own. | When it has to wait on something slow (a deploy, a long job) that won't report back by itself. |
 | [self-remote-control](plugins/self-remote-control) | `remote_control` | Reports whether this session's Remote Control is connected, connects it under a title, and renames the session. After a login change it reconnects Remote Control on its own and resumes a turn the change cut off: a short idle turn first, so what was queued for the idle moment runs, then, 100 seconds later, the plugin's own message to resume. | When you ask whether you can reach the session from your phone, to make it reachable before you step away, or to give it a title you'll recognise in the app's session list. |
@@ -47,6 +48,7 @@ Then install each plugin you want by name:
 /plugin install self-reload@claude-code-self-tools
 /plugin install self-mcp@claude-code-self-tools
 /plugin install self-context@claude-code-self-tools
+/plugin install self-flush@claude-code-self-tools
 /plugin install self-check@claude-code-self-tools
 /plugin install self-wake@claude-code-self-tools
 /plugin install self-remote-control@claude-code-self-tools
@@ -74,6 +76,7 @@ claude plugin install self-compact@claude-code-self-tools
 claude plugin install self-reload@claude-code-self-tools
 claude plugin install self-mcp@claude-code-self-tools
 claude plugin install self-context@claude-code-self-tools
+claude plugin install self-flush@claude-code-self-tools
 claude plugin install self-check@claude-code-self-tools
 claude plugin install self-wake@claude-code-self-tools
 claude plugin install self-remote-control@claude-code-self-tools
@@ -305,7 +308,7 @@ self-switch places the slot runner at `%LOCALAPPDATA%\claude-self-tools\claude-s
   4. Give a Windows Terminal profile the line under [Slots v2](#slots-v2), if you want new tabs to be slots too.
   5. Your choice: `firstWindowPreference: "persistedWindowLayout"` keeps the names, places and tabs across a restart of Windows Terminal; without it, run the script again.
 
-  The placed copy's SHA-256 is LAYOUT_SCRIPT_SHA256: `8a05c1a89e4cc643974db261ae6c9b9ef78a58e6ffd986fbef31dc7da37204bf`. self-switch checks it at each start; the script checks nothing when you run it.
+  The placed copy's SHA-256 is LAYOUT_SCRIPT_SHA256: `1d3a60c159f608dc21df9c3f3fc694637f946b2cda997e8024b984899163af6f`. self-switch checks it at each start; the script checks nothing when you run it.
 
 #### A window's place
 

@@ -594,7 +594,7 @@ describe('flush against an edge, and a first tab placing its named window, live 
       'exit 0',
     ]
     writeFileSync(files.script, `\ufeff${lines.join('\r\n')}`)
-    const wtLine = ['-w', name, 'nt', '--title', 'place-test', '--suppressApplicationTitle', '--', WINDOWS_POWERSHELL, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', files.script].map(machine.wtArgument).join(' ')
+    const wtLine = ['-w', name, 'nt', '--title', 'place-test', '--', WINDOWS_POWERSHELL, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', files.script].map(machine.wtArgument).join(' ')
     // The starter: the launch's two events first, as launch() makes them, then wt, then the wait on them, then a bounded look for the result.
     const starter = [
       `Add-Type -ErrorAction Stop -Path ${psq(dll)}`,

@@ -3,7 +3,7 @@
 
 /** claude-slot.ps1 as this release ships it, byte for byte (ASCII, LF line ends): the copy placeShippedScripts places in the state folder at each start, checked against SLOT_SCRIPT_SHA256 (machine.ts). scripts/slot-runner.test.mjs holds it equal to plugins/self-switch/slot/claude-slot.ps1. */
 export const SLOT_SCRIPT_TEXT = [
-  "# claude-slot version 2",
+  "# claude-slot version 3",
   "# claude-slot.ps1: a Windows Terminal pane that runs Claude Code, and runs it again here when told to.",
   "#",
   "# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-slot.ps1). Slot runner",
@@ -669,6 +669,15 @@ export const SLOT_SCRIPT_TEXT = [
   "  return $best",
   "}",
   "",
+  "# The tab's title: the session's name, or the tab's own label when no name is given, set before claude starts and again",
+  "# once it has ended, so an idle slot never shows an old status. While claude runs it writes its own status there.",
+  "function Set-SlotTitle($run) {",
+  "  $title = $stampTab",
+  "  if ($run.ContainsKey('Name') -and $run.Name -cmatch $AreaName) { $title = $run.Name }",
+  "  if ($null -eq $title) { return }",
+  "  try { $Host.UI.RawUI.WindowTitle = $title } catch { }",
+  "}",
+  "",
   "# Runs claude through claude-launch.ps1, the one script that starts it, and the launch environment: the",
   "# copy at the name $run.Launcher gives, only with that SHA-256, read right before it runs (the threat model",
   "# is N9's in the plugins' machine code: it stops a stale or an edited copy). The launcher removes",
@@ -695,7 +704,7 @@ export const SLOT_SCRIPT_TEXT = [
   "    if ($run.ContainsKey('Resume')) { Say-ByHand $run.Resume $null $run.Dir } elseif ($run.ContainsKey('Start')) { Say-ByHand $run.Start $run.Name $run.Dir }",
   "    if ($run.ContainsKey('PromptFile')) { Remove-Prompt $run.PromptFile }; return",
   "  }",
-  "  Write-Beacon 'running'",
+  "  Write-Beacon 'running'; Set-SlotTitle $run",
   "  $policy = [Environment]::GetEnvironmentVariable('PSExecutionPolicyPreference', [EnvironmentVariableTarget]::Process)",
   "  $global:LASTEXITCODE = 0 # this run's exit code below, not one an earlier run here left",
   "  $threw = $null; $ranFrom = Get-Date",
@@ -715,6 +724,7 @@ export const SLOT_SCRIPT_TEXT = [
   "  if ($null -ne $heldId -and ($null -ne $threw -or ($code -eq 2 -and ((Get-Date) - $ranFrom).TotalSeconds -lt 60))) { Write-Refused $heldId $held $(if ($run.ContainsKey('Start')) { 'start' } else { 'resume' }) $run.Dir $(if ($null -ne $threw) { 'claude-launch.ps1 stopped on an error: ' + $threw } else { 'claude-launch.ps1 ended within a minute with exit code 2: its last look refused the conversation (open elsewhere, or no way to tell), or Claude Code could not start' }) }",
   "  if ($null -ne $threw) { Write-Host ('claude-launch.ps1 stopped on an error, so Claude Code may not have started here: ' + $threw) }",
   "  if ($gaveBack) { Say-ByHand $heldId $(if ($run.ContainsKey('Start')) { $run.Name } else { $null }) $run.Dir }",
+  "  Set-SlotTitle $run",
   "  Write-Beacon 'idle'",
   "}",
   "",
@@ -771,7 +781,7 @@ export const SLOT_SCRIPT_TEXT = [
 
 /** claude-layout.ps1 as this release ships it, byte for byte (ASCII, LF line ends): the copy placeShippedScripts places in the state folder at each start, checked against LAYOUT_SCRIPT_SHA256 (machine.ts). scripts/slot-runner.test.mjs holds it equal to plugins/self-switch/slot/claude-layout.ps1. */
 export const LAYOUT_SCRIPT_TEXT = [
-  "# claude-layout version 2",
+  "# claude-layout version 3",
   "# claude-layout.ps1: opens the Windows Terminal windows and tabs placement.json names, each tab an idle",
   "# slot. Nothing runs it but you, by hand, once (or again after Windows Terminal lost its windows).",
   "#",
@@ -830,7 +840,7 @@ export const LAYOUT_SCRIPT_TEXT = [
   "if ($PSVersionTable.PSEdition -ne 'Core') { $env:PSModulePath = @(([Environment]::GetFolderPath(\"MyDocuments\") + \"\\WindowsPowerShell\\Modules\"), ([Environment]::GetFolderPath(\"ProgramFiles\") + \"\\WindowsPowerShell\\Modules\"), ([Environment]::GetFolderPath(\"System\") + \"\\WindowsPowerShell\\v1.0\\Modules\")) -join \";\" }",
   "",
   "# The slot runner this release ships.",
-  "$SlotSha = '6a7c2d62b2573a16b3a3999979b8b7cb844c01ca9dc746fb7661e0182afcec61'",
+  "$SlotSha = '014a9721c8d51c8f48c7a982a2de63573748cde1ab49212597e33388ed69d00c'",
   "# Set by Claude Code in the processes it starts, and NO_COLOR: LAUNCH_ENV_CLEAR in the plugins' machine code.",
   "$Clear = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS', 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', 'NO_COLOR'",
   "foreach ($n in $Clear) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value, [EnvironmentVariableTarget]::Process) }",
@@ -1146,7 +1156,7 @@ export const LAYOUT_SCRIPT_TEXT = [
   "    # Checked whole above, however the JSON wrote them (100.0, 1e2): written to wt as whole numbers, as wtTabLine writes them.",
   "    if ($first -and $null -ne $w.pos) { $elements += @('--pos', ('{0},{1}' -f [long][double]$w.pos[0], [long][double]$w.pos[1])) }",
   "    if ($first -and $null -ne $w.size) { $elements += @('--size', ('{0},{1}' -f [long][double]$w.size[0], [long][double]$w.size[1])) }",
-  "    $elements += @('nt', '--title', $tab, '--suppressApplicationTitle', '-d', $folder, '--', $shell, '-NoExit', '-NoProfile', '-ExecutionPolicy', 'RemoteSigned', '-File', $slotScript, '-Idle')",
+  "    $elements += @('nt', '--title', $tab, '-d', $folder, '--', $shell, '-NoExit', '-NoProfile', '-ExecutionPolicy', 'RemoteSigned', '-File', $slotScript, '-Idle')",
   "    $line = (@($elements | ForEach-Object { ConvertTo-WtArgument $_ }) -join ' ')",
   "    [void]$commands.Add([ordered]@{ window = $w.window; tab = $tab; line = $line })",
   "    $first = $false",

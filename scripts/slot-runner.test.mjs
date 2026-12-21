@@ -102,6 +102,9 @@ function runnerProblems(text) {
   need(has(policy) && text.indexOf(policy) > text.indexOf('try { & $launcherPath @run }'), 'the execution policy put back after each run')
   need(!has('[Environment]::SetEnvironmentVariable($name'), 'clears nothing itself')
 
+  // The tab's title: the session's name (else the tab's label) before claude starts and again once it has ended; Claude Code sets its own status in between.
+  need(has("  Write-Beacon 'running'; Set-SlotTitle $run\n") && has("  Set-SlotTitle $run\n  Write-Beacon 'idle'\n}") && has('  $title = $stampTab\n  if ($run.ContainsKey(\'Name\') -and $run.Name -cmatch $AreaName) { $title = $run.Name }\n') && has('  try { $Host.UI.RawUI.WindowTitle = $title } catch { }\n'), "the tab's title set before claude starts and again once it has ended")
+
   // -Start, -Name, -Resume, each with its checks.
   need(has("if ($null -eq $why -and $id -cnotmatch $SessionId) { $why = 'its id is not a session id (a lowercase UUID)' }"), 'an argument\'s id checked')
   need(has("if ($null -eq $why -and ($Start -or $Name) -and $Name -cnotmatch $AreaName) { $why = '-Name (which -Start takes) is lowercase letters, digits and hyphens' }"), 'the name pattern for -Start, and for -Resume when it names one')
@@ -254,6 +257,7 @@ for (const [name, from, to, expect] of [
   ['F1 4: the cap counting a Claude Code that has exited', " -or (Get-Cli $p) -or (Test-Exited $p)) { continue }", " -or (Get-Cli $p)) { continue }", /has exited/],
   ["S3: a tab's refusal no one hears of", "    if ($id -cmatch $SessionId) { Write-Refused $id $Claim", "    if ($false) { Write-Refused $id $Claim", /refusal recorded/],
   ['F2: a tab that waits saying idle', "Write-Beacon 'running'\n    $asked = Get-Asked", "Write-Beacon 'idle'\n    $asked = Get-Asked", /says running while it waits/],
+  ['the tab title not set again once claude has ended', "  Set-SlotTitle $run\n  Write-Beacon 'idle'\n}", "  Write-Beacon 'idle'\n}", /tab's title set before claude starts and again once it has ended/],
   ['F4: a beacon that says no hash', "$beacon['sha256'] = $ownSha", "$beacon['x'] = $ownSha", /the hash it started from/],
   ['F5: a tab letting typed keys through', "if ($null -eq $why -and (Test-KeyPending)) {", 'if ($false) {', /refuses console input/],
   ['F7: a refusing tab keeping its claim', 'if ($id -cmatch $SessionId -and $Claim -cmatch $LaunchClaim) { Give-Back $id $Claim }', '', /gives its claim back/],
