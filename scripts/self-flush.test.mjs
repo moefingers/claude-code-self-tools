@@ -72,7 +72,7 @@ function flushProblems(text, parser = process.platform === 'win32') {
   }
   const code = codeOf(text)
   const statements = code.split('\n').filter(line => line.trim() !== '')
-  // B1: a SYSTEM task gets the machine's PATH, where a user may be able to write, and PowerShell looks a command up on PATH before it loads its module.
+  // A SYSTEM task gets the machine's PATH, where a user may be able to write, and PowerShell looks a command up on PATH before it loads its module.
   need(statements[0] === "$env:PATH = 'C:\\Windows\\System32'" && statements[1] === "$env:PSModulePath = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules'", 'rule 1: the first two statements set PATH and the module path to Windows\' own')
   need((code.match(/\$env:/gi) ?? []).length === 2, 'rule 2: no other environment variable is read or set')
   need(!/^\s*param\s*\(/im.test(code) && !/\$args\b|\$PSBoundParameters|\$input\b/.test(code), 'rule 2: it takes no input')
@@ -98,7 +98,7 @@ function flushProblems(text, parser = process.platform === 'win32') {
   return problems
 }
 
-test('the flush script: no command of PowerShell but its own functions, no input, no file but its log (rules 1 and 2, and B1)', () => {
+test('the flush script: no command of PowerShell but its own functions, no input, no file but its log (rules 1 and 2, and no command looked up on PATH)', () => {
   assert.deepEqual(flushProblems(flush), [])
 })
 
@@ -209,7 +209,7 @@ test('a fault planted in a copy of a script shows in the same checks', () => {
     ['setup: an SID of any shape', 'setup', "'^(S-1-5-21(-\\d{1,10}){4}|S-1-12-1(-\\d{1,10}){4})\\z'", "'^S-1-\\d{1,2}(-\\d{1,10}){1,15}\\z'"],
     ['setup: no check that Windows is in C:\\Windows', 'setup', 'if ([Environment]::GetFolderPath([Environment+SpecialFolder]::Windows) -ine \'C:\\Windows\') { Stop-Setup 13', 'if ($false) { Stop-Setup 13'],
     ['setup: the task\'s action and principal not read back', 'setup', '\nAssert-Task\n', '\n'],
-    // The flush script: B1's first two statements, and the reviewer's five planted faults, each of which must fail a check.
+    // The flush script: its first two statements (PATH and the module path), and faults planted in it (a call operator on a path, a dot-sourced script, a process started, another file written, a command by a bare name), each of which must fail a check.
     ['flush: PATH not set first', 'flush', "$env:PATH = 'C:\\Windows\\System32'\n", ''],
     ['flush: the module path not set second', 'flush', "$env:PSModulePath = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules'\n", ''],
     ['flush: another environment variable', 'flush', "$ErrorActionPreference = 'Stop'\n", "$ErrorActionPreference = 'Stop'\n$env:TEMP = 'C:\\x'\n"],

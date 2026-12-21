@@ -159,7 +159,7 @@ test('the task started: the log gets its flushed line', options, () => {
   assert.ok(parsed.beforeMb > 0 && parsed.afterMb > 0, line)
 })
 
-test('B1: Get-Date.ps1, Get-Counter.ps1 and others planted in a folder on the machine PATH are never run by the task', options, () => {
+test('a command looked up on the machine PATH: Get-Date.ps1, Get-Counter.ps1 and others planted in a folder on the machine PATH are never run by the task', options, () => {
   const plant = join(work, 'plant')
   mkdirSync(plant)
   const marker = join(plant, 'marker.txt')
