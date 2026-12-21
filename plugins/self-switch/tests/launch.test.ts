@@ -625,7 +625,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
       ['PowerShell 7 started through its Store App Execution Alias', ALIAS, `${parts.head} ${ALIAS} ${parts.tail}`],
     ]
     expect(rows.map(([name, powershell]) => [name, wtTabLine({ ...tab, powershell })])).toEqual(rows.map(([name, , line]) => [name, line]))
-    expect(parts.head).toBe(`-w claude-1 nt --title "tab one" --suppressApplicationTitle -d ${ELSEWHERE} --`)
+    expect(parts.head).toBe(`-w claude-1 nt --title "tab one" -d ${ELSEWHERE} --`)
     expect(parts.tail).toBe(`-NoExit -NoProfile -ExecutionPolicy RemoteSigned -File ${STATE}\\claude-slot.ps1 -Resume ${T} -Claim launch:${T} -Launcher ${LAUNCH_SCRIPT_SHA256}`)
     const refused = [
       ['a pwsh.exe in a Store package folder that is not the Store package', 'C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.6.11.0_x64__8wekyb3d8bbwe\\other.exe'],

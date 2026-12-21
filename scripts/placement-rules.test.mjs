@@ -207,8 +207,8 @@ const CHECKS = {
   launchArguments(m) {
     const s = scriptsOf(m)
     const line = wtLineOf(s.tabStart)
-    assert.equal(line, `-w claude-4 --pos 960,540 --size 160,42 nt --title lane-x --suppressApplicationTitle -d "C:\\work\\my repo" -- ${POWERSHELL} -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File "${STATE}\\claude-slot.ps1" -Start ${FRESH} -Name lane-x -ConfigDirs "${CONFIG}|D:\\other cfg" -Claim launch:${FRESH} -Launcher ${m.LAUNCH_SCRIPT_SHA256}`)
-    assert.equal(wtLineOf(s.tabResume), `-w claude-1 nt --title lane-z --suppressApplicationTitle -d "C:\\work\\my repo" -- ${POWERSHELL} -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File "${STATE}\\claude-slot.ps1" -Resume ${T} -WaitFor 100-134062345688901240 -ConfigDirs "${CONFIG}|D:\\other cfg" -Claim launch:${T} -Launcher ${m.LAUNCH_SCRIPT_SHA256}`)
+    assert.equal(line, `-w claude-4 --pos 960,540 --size 160,42 nt --title lane-x -d "C:\\work\\my repo" -- ${POWERSHELL} -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File "${STATE}\\claude-slot.ps1" -Start ${FRESH} -Name lane-x -ConfigDirs "${CONFIG}|D:\\other cfg" -Claim launch:${FRESH} -Launcher ${m.LAUNCH_SCRIPT_SHA256}`)
+    assert.equal(wtLineOf(s.tabResume), `-w claude-1 nt --title lane-z -d "C:\\work\\my repo" -- ${POWERSHELL} -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File "${STATE}\\claude-slot.ps1" -Resume ${T} -WaitFor 100-134062345688901240 -ConfigDirs "${CONFIG}|D:\\other cfg" -Claim launch:${T} -Launcher ${m.LAUNCH_SCRIPT_SHA256}`)
     for (const script of Object.values(s)) {
       for (const flag of PERMISSION) assert.ok(!script.includes(flag), flag)
       const wt = wtLineOf(script)
@@ -1351,9 +1351,9 @@ const CHECKS = {
     // #91: the first tab of a new grid window places its own window (-Place); a tab joining one places nothing.
     const first = launchInput({ kind: 'start', id: FRESH, name: 'alpha', claim: `launch:${FRESH}`, where: { tab: { window: 'a-1', title: 'alpha', rect: [-7, 0, 494, 523] } }, waitForExit: undefined, checks: { ...FLOOR_CHECKS, fresh: true }, deadline: NOW + 20_000 })
     const s = m.launchScriptText(first)
-    assert.equal(wtLineOf(s), `-w a-1 nt --title alpha --suppressApplicationTitle -d "C:\\work\\my repo" -- ${POWERSHELL} -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File "${STATE}\\claude-slot.ps1" -Start ${FRESH} -Name alpha -ConfigDirs "${CONFIG}|D:\\other cfg" -Claim launch:${FRESH} -Launcher ${m.LAUNCH_SCRIPT_SHA256} -Place r-7,0,494,523`, 'its place for its runner alone: no --pos, --size or -M for wt')
+    assert.equal(wtLineOf(s), `-w a-1 nt --title alpha -d "C:\\work\\my repo" -- ${POWERSHELL} -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File "${STATE}\\claude-slot.ps1" -Start ${FRESH} -Name alpha -ConfigDirs "${CONFIG}|D:\\other cfg" -Claim launch:${FRESH} -Launcher ${m.LAUNCH_SCRIPT_SHA256} -Place r-7,0,494,523`, 'its place for its runner alone: no --pos, --size or -M for wt')
     const join = m.launchScriptText(launchInput({ claim: `launch:${OTHER}`, where: { tab: { window: 'a-1', title: 'beta' } }, waitForExit: undefined, checks: { ...FLOOR_CHECKS, live: true } }))
-    assert.equal(wtLineOf(join), `-w a-1 nt --title beta --suppressApplicationTitle -d "C:\\work\\my repo" -- ${POWERSHELL} -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File "${STATE}\\claude-slot.ps1" -Resume ${T} -ConfigDirs "${CONFIG}|D:\\other cfg" -Claim launch:${OTHER} -Launcher ${m.LAUNCH_SCRIPT_SHA256}`, 'a tab joining a window: no place')
+    assert.equal(wtLineOf(join), `-w a-1 nt --title beta -d "C:\\work\\my repo" -- ${POWERSHELL} -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File "${STATE}\\claude-slot.ps1" -Resume ${T} -ConfigDirs "${CONFIG}|D:\\other cfg" -Claim launch:${OTHER} -Launcher ${m.LAUNCH_SCRIPT_SHA256}`, 'a tab joining a window: no place')
     assert.ok(!join.includes('$placedSignal') && !join.includes('"place " + $placeSaid'), 'a joining tab waits for nothing')
     assert.equal(m.placeArgument([-7, 0, 494, 523]), 'r-7,0,494,523')
     assert.throws(() => m.placeArgument([0, 0, 100, 100]), /not a rect/)
@@ -1503,7 +1503,7 @@ test('a tab runs the slot runner, never claude: no claude flag on its line', () 
 
 /** Each planted fault: the check it must fail, and the text of machine.ts it changes. */
 const FAULTS = [
-  ['a --permission-mode added to the wt string', 'launchArguments', "    '--suppressApplicationTitle',\n", "    '--suppressApplicationTitle',\n    '--permission-mode',\n    'bypassPermissions',\n"],
+  ['a --permission-mode added to the wt string', 'launchArguments', "    input.title,\n    '-d',\n", "    input.title,\n    '--permission-mode',\n    'bypassPermissions',\n    '-d',\n"],
   ['a script back on -EncodedCommand in the wt string', 'launchArguments', '    ...doing,\n', "    '-EncodedCommand',\n    'AAAA',\n    ...doing,\n"],
   ['an array passed to -ArgumentList', 'quoting', '$window = Start-Process $wtExe -ArgumentList $wtLine -PassThru', '$window = Start-Process $wtExe -ArgumentList ($wtLine -split " ") -PassThru'],
   ['the quoting removed', 'quoting', '  return `"${element}"`\n', '  return element\n'],

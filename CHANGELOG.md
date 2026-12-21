@@ -2,6 +2,12 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-21: a launched tab shows Claude Code's status in its title; the slot runner and the layout script carry version 3: self-switch 0.7.6, self-check 0.2.24, self-chrome 0.5.6, self-color 0.1.10, self-exit 0.2.6, self-restart 0.5.6, self-wake 0.5.6
+
+- **No frozen title.** The tab lines (`wtTabParts` in the machine code, and `claude-layout.ps1`) no longer pass `--suppressApplicationTitle`, so Claude Code's status reaches the tab's title. `--title` stays: it names the tab until the program sets one. Nothing finds a tab or a window by its title.
+- **The slot runner** (version 3) sets the window's title to the session's name (else the tab's own label) before it starts claude and again once claude has ended, so an idle slot never shows an old status. The layout script carries version 3 with the slot's new hash.
+- **Versions.** The seven plugins above carry the changed machine code, so each moves its patch version.
+
 ## 2026-12-20: skipAccountPrompt, a text that /config and settings_set can set: self-switch 0.7.5, self-settings 0.1.7
 
 - **A new option, `self-switch.skipAccountPrompt`.** It takes `*` (every account), or owner hashes separated by commas or spaces, under the list's own rule: at most 20 entries, a hash is 10 lowercase hex digits, a `*` anywhere means every account, and any other text is an empty list. `/config` shows no row for a list, so `skipAccountPromptOwners` could not be set there or by `settings_set`.
