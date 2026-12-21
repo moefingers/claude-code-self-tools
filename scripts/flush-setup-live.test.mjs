@@ -4,6 +4,9 @@
 // Anywhere else it skips, saying so, and starts nothing: it makes a scheduled task, rewrites two folders under Program Files
 // and ProgramData, and starts programs as administrator. Each child has a timeout and runs alone, one after another; none is a
 // node process, so nothing can start this test again. At the end it undoes what it made, whatever happened.
+// What it cannot catch: the SYSTEM script's first two statements (PATH and the module path) going missing. The script calls no
+// command that PATH could answer, so a planted script never runs either way; the text test (self-flush.test.mjs) holds those two
+// statements.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'

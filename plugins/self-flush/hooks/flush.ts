@@ -9,7 +9,7 @@ export const POWERSHELL = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\power
 export const CMD = 'C:\\Windows\\System32\\cmd.exe'
 export const SCHTASKS = 'C:\\Windows\\System32\\schtasks.exe'
 
-/** The task, the script it runs, and the log it writes: the names the first, hand-made version of this setup used. */
+/** The task, the script it runs, and the log it writes: the names a task set up by hand, outside this plugin, may already use. */
 export const TASK = '\\MachineAdmin\\FlushFileCache'
 export const SCRIPT_PATH = 'C:\\Program Files\\MachineAdmin\\flush-file-cache.ps1'
 export const LOG_PATH = 'C:\\ProgramData\\MachineAdmin\\flush-file-cache.log'
@@ -316,7 +316,8 @@ export const PROMPT_WORDS = [
 ] as const
 
 /** The question asked just before the launch, which holds both texts; only the answer "Continue" starts the setup. */
-export const ASK_OPTIONS = ['Continue', 'Stop'] as const
+// The first option is the one a dialog that resolves by itself would take: it is the one that changes nothing.
+export const ASK_OPTIONS = ['Stop', 'Continue'] as const
 export const ASK_QUESTION = `${PROMPT_WORDS[0]} ${PROMPT_WORDS[1]} Continue with the setup?`
 /** Said when the answer was anything but "Continue", or the question was dismissed. */
 export const NOT_STARTED = 'The setup was not started, and nothing was changed.'
@@ -446,7 +447,7 @@ export function descriptorOk(sddl: string, sid: string): boolean {
 }
 
 /**
- * What stands: nothing, this setup as it makes it, or another (the hand-made one, or this one with something changed). The
+ * What stands: nothing, this setup as it makes it, or another (a task set up by hand under the same names, or this one with something changed). The
  * same needs the task (its action, its principal, its descriptor with its owner), the script by `flushSha256`, and both
  * folders closed.
  */

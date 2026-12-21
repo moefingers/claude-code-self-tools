@@ -45,7 +45,7 @@ const presentation = { isFullscreen: false, columns: 120 } as const
 const FLUSH_RUN = { command: 'FlushFileCache', args: '', origin: { kind: 'plugin', name: 'test' }, presentation } as const
 const NOW = Date.UTC(2026, 11, 21, 12, 0, 0)
 const SID = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
-const DATA = 'C:\\Users\\someone\\.claude\\plugins\\data\\self-flush'
+const DATA = 'C:\\Users\\u\\.claude\\plugins\\data\\self-flush'
 const SETUP_PATH = `${DATA}\\setup.ps1`
 
 /** The words a machine that isn't Windows is told, spelled out here so that a change to them shows. */
@@ -87,7 +87,7 @@ const INSTALLED: Check = {
   scriptHash: FLUSH_SCRIPT_SHA256,
   dirs: [CLOSED('C:\\Program Files\\MachineAdmin'), CLOSED('C:\\ProgramData\\MachineAdmin')],
 }
-/** The hand-made task this one replaces: pwsh 7, and another script. */
+/** A task set up by hand, outside this plugin, under the same names: pwsh 7, and another script. */
 const HAND_MADE: Check = { ...INSTALLED, command: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe', scriptHash: 'f'.repeat(64) }
 
 type World = {
@@ -294,7 +294,7 @@ test('/FlushFileCacheSetup with the same setup there says so and changes nothing
   expect(runs.some(r => r.stdin?.includes('-Verb RunAs'))).toBe(false)
 })
 
-test('/FlushFileCacheSetup with the hand-made setup there says it works as it is, and that update replaces it; update replaces it', async ($, on) => {
+test('/FlushFileCacheSetup with a task set up by hand there says it works as it is, and that update replaces it; update replaces it', async ($, on) => {
   const { writes, runs } = engine(on, { check: HAND_MADE, afterLaunch: INSTALLED })
   await $.session.start(START)
   expect((await $.command.run(typed())).text).toMatch(/it works as it is\. Type \/FlushFileCacheSetup update to replace it with this plugin's\.$/)
@@ -322,7 +322,8 @@ test('/FlushFileCacheSetup with nothing there writes the setup file, asks Window
   )
   expect(ASK_QUESTION).toContain(PROMPT_WORDS[0])
   expect(ASK_QUESTION).toContain(PROMPT_WORDS[1])
-  expect([...ASK_OPTIONS]).toEqual(['Continue', 'Stop'])
+  // The first option is the one that changes nothing: a dialog that resolves by itself takes it.
+  expect([...ASK_OPTIONS]).toEqual(['Stop', 'Continue'])
   const launch = runs.find(r => r.stdin?.includes('-Verb RunAs'))
   expect(launch?.argv).toEqual(POWERSHELL_ARGV)
   expect(launch?.stdin).toBe(
@@ -583,12 +584,12 @@ test('the setup file goes in the plugin data folder, by any drive path: a name w
   expect(setupPathIn(`${DATA}\\`)).toBe(SETUP_PATH)
   expect(setupPathIn(undefined)).toBeUndefined()
   expect(setupPathIn('/home/someone/data')).toBeUndefined()
-  expect(setupPathIn('C:\\Users\\José O\'Brien\\data')).toBe("C:\\Users\\José O'Brien\\data\\setup.ps1")
+  expect(setupPathIn('D:\\José O\'Brien\\data')).toBe("D:\\José O'Brien\\data\\setup.ps1")
   expect(setupPathIn('C:\\data\\..\\x')).toBeUndefined()
   expect(utf8Base64('José')).toBe('Sm9zw6k=')
   expect(utf8Base64('€𝄞')).toBe('4oKs8J2Eng==')
-  const accented = bootstrap("C:\\Users\\José O'Brien\\data\\setup.ps1", SETUP_SCRIPT_SHA256, SID)
-  expect(accented).toContain(`FromBase64String('${utf8Base64("C:\\Users\\José O'Brien\\data\\setup.ps1")}')`)
+  const accented = bootstrap("D:\\José O'Brien\\data\\setup.ps1", SETUP_SCRIPT_SHA256, SID)
+  expect(accented).toContain(`FromBase64String('${utf8Base64("D:\\José O'Brien\\data\\setup.ps1")}')`)
   expect(accented).not.toContain('José')
 })
 
