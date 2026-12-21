@@ -122,6 +122,7 @@ function engine(on: On, world: World = {}) {
   const writes: { path: string; data: string }[] = []
   const held = new Map<string, unknown>()
   const log = world.log ?? []
+  let runCount = 0
   let check: Check | null = world.check === undefined ? null : world.check
   const out = (stdout: string, exitCode = 0, stderr = '') => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } })
   mock.env(on, world.os === null ? {} : { OS: world.os ?? 'Windows_NT' })
@@ -166,7 +167,9 @@ function engine(on: On, world: World = {}) {
     if (e.argv[0] === SCHTASKS) {
       if (e.argv[1] === '/query') return out('', check === null ? 1 : 0, check === null ? 'ERROR: The system cannot find the file specified.' : '')
       if (world.cutTo !== undefined) log.splice(0, Math.max(0, log.length - world.cutTo))
-      if (world.logged !== undefined && world.logged !== null) log.push(world.logged)
+      // Each run adds a new line, with a later time: the plugin looks for a last line it has not seen.
+      runCount += 1
+      if (world.logged !== undefined && world.logged !== null) log.push(world.logged.replace(/(\d{2}:\d{2}:)\d{2}Z/, (_all, head: string) => `${head}${String(runCount).padStart(2, '0')}Z`))
       return out('SUCCESS: Attempted to run the scheduled task.')
     }
     if (stdin === '[Security.Principal.WindowsIdentity]::GetCurrent().User.Value') return out(`${SID}\r\n`)
@@ -422,7 +425,7 @@ for (const code of CODES.filter(code => code !== 12)) {
 test('the refusals: each exit code has words of its own, each says what to do, and none is a dead end', () => {
   expect(CODES.map(code => REFUSALS[code])).toHaveLength(new Set(CODES.map(code => REFUSALS[code])).size)
   for (const code of CODES) expect(REFUSALS[code]).toMatch(/\.$/)
-  for (const code of CODES) expect(REFUSALS[code]).toMatch(/Type \/FlushFileCacheSetup again|paste the one line|two lines below|uninstall/)
+  for (const code of CODES) expect(REFUSALS[code]).toMatch(/[Tt]ype \/FlushFileCacheSetup again|paste the one line|two lines below|uninstall/)
   expect(launchWords('exit 99')).toEqual({ code: 99, words: 'the setup ended with exit code 99' })
   // A window closed before the setup ended: Windows gives a negative exit code, which is no "you pressed No".
   expect(launchWords('exit -1073741510')).toEqual({ code: -1073741510, words: CLOSED_WORDS })
@@ -471,6 +474,15 @@ test('the tool with no task there says to ask the person to type /FlushFileCache
   expect(done.result).toBe('Not set up. Ask the person to type /FlushFileCacheSetup once (Windows asks them for permission). This tool never sets anything up.')
   expect(writes).toEqual([])
   expect(runs.some(r => r.stdin?.includes('-Verb RunAs'))).toBe(false)
+})
+
+test("a subagent's call is refused, and nothing is read or run: the tool is the session's own", async ($, on) => {
+  const { runs } = engine(on, { check: INSTALLED })
+  await $.session.start(START)
+  const refused = await $.tool.call({ tool: TOOL, agentId: 'a1', force: true })
+  expect(refused.result).toBeUndefined()
+  expect(refused.deny).toBe('flush_file_cache is for the session: a subagent asks its session to call it.')
+  expect(runs).toEqual([])
 })
 
 test('the tool refuses a `force` that is not true or false', async ($, on) => {

@@ -59,7 +59,11 @@ const DESCRIPTION = [
   'It needs no input but `force`. With plenty of memory free (at least 8 GB and a quarter of all) it does nothing and says so, unless `force` is true.',
   'A second call within a minute answers with the last run.',
   'It works only after the person has typed /FlushFileCacheSetup once; it never sets anything up itself.',
+  'A subagent cannot call it: it asks its session to.',
 ].join(' ')
+
+/** What a subagent's call is refused with: the self tools are the session's own. */
+const SUBAGENT = 'flush_file_cache is for the session: a subagent asks its session to call it.'
 
 const why = (err: unknown): string => (err instanceof Error ? err.message : String(err))
 
@@ -307,6 +311,7 @@ export const register: Register = (on, options) => {
   on('command.run', { command: 'FlushFileCacheSetup' }, ($, e) => setupCommand($, e.args, e.origin)).catch(() => ({ text: "self-flush: the setup didn't run. Nothing was changed." }))
 
   on('tool.call', { tool: TOOL }, async ($, e) => {
+    if (e.agentId !== undefined) return { deny: SUBAGENT }
     const input = e as { force?: unknown }
     if (input.force !== undefined && typeof input.force !== 'boolean') return { deny: '`force` is true or false.' }
     const answer = await flushTool($, input.force === true, last)
