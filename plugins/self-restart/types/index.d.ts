@@ -12,8 +12,10 @@ export type Queued = { reason: string; resume?: string; model?: string }
  * (`$.clock.now()` milliseconds), why, the first prompt, and the claim lock's claimant (`slot:...` or
  * `launch:...`), which that copy releases. `stood`: the restart stood down before its exit (the session
  * had its not-done line and went on), so the process that resumes it says the confirmation as a note, not a turn.
+ * `model`: the model the restart named or kept (`--model`), which the restarted session's first message names again as
+ * the model it runs on (absent: none was named or kept, and the message names none).
  */
-export type Restart = { at: number; reason: string; resume?: string; claim?: string; stood?: true }
+export type Restart = { at: number; reason: string; resume?: string; claim?: string; stood?: true; model?: string }
 
 /**
  * The folder the session started in, as the first session.start of this process gave it: where

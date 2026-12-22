@@ -116,6 +116,7 @@ Most of the tools act once the turn ends, and each ends its description with one
 | `wake_after` | A note to itself, some minutes (or seconds) after the turn ends. One at a time. | A slow wait that nothing will announce; never beside a resume that says another plugin keeps the timer. |
 | `reload_plugins_after_turn` | Replaces plugin code. Plugin state stays; plugin timers and variables start over. | A plugin was updated or edited. |
 | `tools_check` | Reads; writes only its own record (and on Windows may dedupe Bash's env files). | A tool seems dead, before you work around it. |
+| `session_check` | Reads only: the model now, the `--model` it started with, the effort of the last request, the working folder, the project root, the repository and the id. | After a restart that names a model, or to confirm which model, effort and folder a session runs on or in. |
 
 - Prefer the cheapest tool that does the job: compact, then restart, then clear.
 - Compact, restart, clear, switch and exit only at a finished break: never mid-merge, mid-push or mid-task.
