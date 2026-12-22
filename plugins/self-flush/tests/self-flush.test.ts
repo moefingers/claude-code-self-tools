@@ -15,11 +15,13 @@ import {
   kindOf,
   launchWords,
   lateWords,
+  LOG_LINE_PATTERN,
   LOG_PATH,
   POLLS,
   POLL_MS,
   START_AND_WAIT_SCRIPT,
   WAIT_TIMEOUT_MS,
+  quietWords,
   parseCheck,
   parseLine,
   pasteLine,
@@ -120,6 +122,8 @@ type World = {
   waitExit?: number
   /** The log can't be read. */
   unreadable?: boolean
+  /** The `schtasks /query` call is rejected, with this reason: the task is never started. */
+  queryRejects?: string
   /** What the person answers the setup's question; "Continue" when left out. `dismissed`: the question is dismissed. */
   answer?: string
   /** Free memory, the cache and all memory, in MB. */
@@ -180,6 +184,7 @@ function engine(on: On, world: World = {}) {
     runs.push({ argv: [...e.argv], stdin, timeoutMs: e.init?.timeoutMs })
     if (e.argv[0] === SCHTASKS) {
       // The query is the only schtasks call of the command: the start is inside the wait's script.
+      if (e.argv[1] === '/query' && world.queryRejects !== undefined) return { deny: world.queryRejects }
       if (e.argv[1] === '/query') return out('', check === null ? 1 : 0, check === null ? 'ERROR: The system cannot find the file specified.' : '')
       return out('', 1, 'the command makes no schtasks call of its own but its query')
     }
@@ -198,8 +203,10 @@ function engine(on: On, world: World = {}) {
         log.push(world.logged.replace(/(\d{2}:\d{2}:)\d{2}Z/, (_all, head: string) => `${head}${String(runCount).padStart(2, '0')}Z`))
       }
       const last = log[log.length - 1]
-      const shaped = last !== undefined && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z (flushed; available \d{1,9} MB -> \d{1,9} MB|failed: .{1,500})$/.test(last)
-      if (last === undefined || last === before || !shaped) return out('', 3)
+      const shaped = last !== undefined && new RegExp(LOG_LINE_PATTERN).test(last)
+      if (last === undefined || last === before) return out('', 3)
+      // A new line that is not the task's shape: the script's exit 4, not "no new line".
+      if (!shaped) return out('', 4, 'a new line the plugin does not read')
       return out(`${last}\r\n`)
     }
     if (stdin === '[Security.Principal.WindowsIdentity]::GetCurrent().User.Value') return out(`${SID}\r\n`)
@@ -359,26 +366,62 @@ test('/FlushFileCache, when the log cannot be read after a wait that gave no ans
   expect((await $.command.run(FLUSH_RUN)).text).toBe("No answer in time; whether it ran can't be read.")
 })
 
-// The harness's $ is its own Engine; the handler takes the hook's EngineInterface, which the engine hands a real hook.
-const asHookEngine = ($: unknown) => $ as Parameters<typeof lateAnswer>[0]
+/**
+ * A stub of the one member the exported catch reads: `fs.read(path)`, answering the log's text for the log's path alone and
+ * throwing for anything else (or when there is no text), as the engine's own read does for a file it can't read.
+ */
+const logEngine = (text?: string) =>
+  ({
+    fs: {
+      read: async (path: string) => {
+        if (path !== LOG_PATH || text === undefined) throw new Error('ENOENT')
+        return text
+      },
+    },
+  }) as unknown as Parameters<typeof lateAnswer>[0]
 
-test('the command\'s .catch, exported: past its budget it reads the log\'s last line through the engine (fs.read)', async ($, on) => {
+test('the command\'s .catch, exported: past its budget it reads the log\'s last line, and says it', async () => {
   const line = '2026-12-21 12:00:01Z flushed; available 6144 MB -> 10650 MB'
-  engine(on, { log: ['older', line] })
-  expect(await lateAnswer(asHookEngine($))).toEqual({ text: `No answer in time; the task's log shows: ${line}` })
+  expect(await lateAnswer(logEngine(`older\r\n${line}\r\n`))).toEqual({ text: `No answer in time; the task's log shows: ${line}` })
 })
 
-test('the command\'s .catch, exported: when the log can\'t be read it says whether it ran can\'t be read', async ($, on) => {
-  engine(on, { unreadable: true })
-  expect(await lateAnswer(asHookEngine($))).toEqual({ text: "No answer in time; whether it ran can't be read." })
+test('the command\'s .catch, exported: when the log can\'t be read it says whether it ran can\'t be read', async () => {
+  expect(await lateAnswer(logEngine())).toEqual({ text: "No answer in time; whether it ran can't be read." })
 })
 
-test('the tool shares the same wait: a wait that gives no answer answers with the log, as the command does, and nothing is said of a run', async ($, on) => {
+test('the no-new-line words: the log\'s last line is said to be from an earlier run, and an empty log says whether it ran can\'t be read', () => {
   const line = '2026-12-20 10:00:00Z flushed; available 100 MB -> 200 MB'
-  engine(on, { check: INSTALLED, log: [line], waitExit: 3, memory: { freeMb: 3072, cacheMb: 20480, totalMb: 32768 } })
+  expect(quietWords([line])).toBe(`No new line came within the wait; the log's last line, from an earlier run, is: ${line}`)
+  expect(quietWords([])).toBe("No answer in time; whether it ran can't be read.")
+})
+
+test('/FlushFileCache whose wait ends with no new line says the log\'s last line is from an earlier run, not this one', async ($, on) => {
+  const line = '2026-12-20 10:00:00Z flushed; available 100 MB -> 200 MB'
+  engine(on, { check: INSTALLED, log: [line], logged: null })
+  await $.session.start(START)
+  expect((await $.command.run(FLUSH_RUN)).text).toBe(`No new line came within the wait; the log's last line, from an earlier run, is: ${line}`)
+})
+
+test('/FlushFileCache whose query is refused says the task did not run: it was never started', async ($, on) => {
+  const { runs } = engine(on, { check: INSTALLED, queryRejects: 'the scheduler refused the query' })
+  await $.session.start(START)
+  expect((await $.command.run(FLUSH_RUN)).text).toMatch(/^The flush didn't run: Windows couldn't be asked about the task \(/)
+  expect(runs.some(r => r.stdin === START_AND_WAIT_SCRIPT)).toBe(false)
+})
+
+test('the tool shares the same wait: a wait with no new line answers as the command does, with the log\'s last line from an earlier run', async ($, on) => {
+  const line = '2026-12-20 10:00:00Z flushed; available 100 MB -> 200 MB'
+  engine(on, { check: INSTALLED, log: [line], logged: null, memory: { freeMb: 3072, cacheMb: 20480, totalMb: 32768 } })
   await $.session.start(START)
   const answer = await $.tool.call({ tool: TOOL })
-  expect(answer.result).toBe(`No answer in time; the task's log shows: ${line}`)
+  expect(answer.result).toBe(`No new line came within the wait; the log's last line, from an earlier run, is: ${line}`)
+})
+
+test('the tool with a wait cut off at its timeout answers with the log\'s last line, as the command does', async ($, on) => {
+  const line = '2026-12-20 10:00:00Z flushed; available 100 MB -> 200 MB'
+  engine(on, { check: INSTALLED, log: [line], waitRejects: 'cut off', memory: { freeMb: 3072, cacheMb: 20480, totalMb: 32768 } })
+  await $.session.start(START)
+  expect((await $.tool.call({ tool: TOOL })).result).toBe(`No answer in time; the task's log shows: ${line}`)
 })
 
 // ---------------------------------------------------------------------------------------------

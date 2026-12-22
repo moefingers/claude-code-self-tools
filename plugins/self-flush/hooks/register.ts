@@ -26,6 +26,7 @@ import {
   LOG_PATH,
   lateWords,
   linesOf,
+  quietWords,
   MEMORY_SCRIPT,
   type Memory,
   NOT_SET_UP,
@@ -133,22 +134,34 @@ async function readLog($: EngineInterface): Promise<string[]> {
 }
 
 /**
- * What a start came to: `missing` (no task), `refused` (Windows would not start it: the script's exit 2, the only answer that
- * says the task did not run), `late` (any other answer: the task may have run, so its log says), or `done` (its new line).
+ * What a start came to: `missing` (no task); `refused` (the task was never started: the query was refused, or the wait's script
+ * exit 2, Windows wouldn't start it: the only answers that say the task didn't run); `quiet` (the wait ended with no new line:
+ * its exit 3); `late` (any other answer, a rejected wait or another code: the task may have run, so its log says); or `done`.
  */
-type Outcome = { readonly kind: 'missing' } | { readonly kind: 'refused'; readonly why: string } | { readonly kind: 'late' } | { readonly kind: 'done'; readonly result: Flushed }
+type Outcome =
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'refused'; readonly why: string }
+  | { readonly kind: 'quiet' }
+  | { readonly kind: 'late' }
+  | { readonly kind: 'done'; readonly result: Flushed }
 
 /**
  * Starts the task and waits (a minute at most) for the log's new line. The whole wait is one unelevated PowerShell
  * (START_AND_WAIT_SCRIPT): a `$.clock` wait would count against the hook's own budget, and this does not.
  */
 async function flushNow($: EngineInterface): Promise<Outcome> {
+  // The query on its own: refused, the task was never started, and that is what "didn't run" says.
+  const query = await $.process.run([SCHTASKS, '/query', '/tn', TASK], { timeoutMs: 30_000 }).then(
+    answer => ({ exitCode: answer.exitCode, refused: undefined as string | undefined }),
+    err => ({ exitCode: 1, refused: `Windows couldn't be asked about the task (${why(err)})` }),
+  )
+  if (query.refused !== undefined) return { kind: 'refused', why: query.refused }
+  if (query.exitCode !== 0) return { kind: 'missing' }
   try {
-    const query = await $.process.run([SCHTASKS, '/query', '/tn', TASK], { timeoutMs: 30_000 })
-    if (query.exitCode !== 0) return { kind: 'missing' }
     const call = powershellCall(START_AND_WAIT_SCRIPT)
     const ran = await $.process.run(call.argv, { stdin: call.stdin, timeoutMs: WAIT_TIMEOUT_MS })
     if (ran.exitCode === 2) return { kind: 'refused', why: `Windows would not start the task (${ran.stderr.trim().slice(0, 200) || 'exit code 2'})` }
+    if (ran.exitCode === 3) return { kind: 'quiet' }
     const added = ran.exitCode === 0 ? parseLine(ran.stdout.trim().split(/\r?\n/).pop() ?? '') : undefined
     return added === undefined ? { kind: 'late' } : { kind: 'done', result: added }
   } catch {
@@ -163,6 +176,7 @@ async function flushCommand($: EngineInterface): Promise<{ text: string }> {
   const done = await flushNow($)
   if (done.kind === 'missing') return { text: NOT_SET_UP }
   if (done.kind === 'refused') return { text: `The flush didn't run: ${done.why}.` }
+  if (done.kind === 'quiet') return { text: quietWords(await readLog($)) }
   if (done.kind === 'late') return { text: lateWords(await readLog($)) }
   return { text: freeLine(done.result) }
 }
@@ -261,6 +275,7 @@ async function flushTool($: EngineInterface, force: boolean, last: { at: number;
   const done = await flushNow($)
   if (done.kind === 'missing') return { text: 'Not set up. Ask the person to type /FlushFileCacheSetup once (Windows asks them for permission). This tool never sets anything up.', ran: false }
   if (done.kind === 'refused') return { text: `The flush didn't run: ${done.why}.`, ran: false }
+  if (done.kind === 'quiet') return { text: quietWords(await readLog($)), ran: false }
   if (done.kind === 'late') return { text: lateWords(await readLog($)), ran: false }
   if (!done.result.ok) return { text: `The flush failed: ${done.result.why}`, ran: true }
   return { text: `Free memory before: ${gb(done.result.beforeMb)} GB (read just before: ${gb(memory.freeMb)} GB); after: ${gb(done.result.afterMb)} GB. ${cache}`, ran: true }
