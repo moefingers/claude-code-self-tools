@@ -34,6 +34,9 @@
  * signal ended it, its
  * output could not be read, or its output could not be shown safely (a hold
  * where that happens, or where masking can't be set up for a command, ends).
+ * Refused before any form, with nothing run: 65 the command's program is a
+ * batch shim or script (on Windows, which spawn without a shell can't start);
+ * 127 the program is not found on PATH.
  */
 
 import { existsSync } from "node:fs";
@@ -77,6 +80,7 @@ import {
   profilesPath,
   resolveProfile,
 } from "./secret-run/profiles.mjs";
+import { ProgramRefusal, assertStartable } from "./secret-run/program.mjs";
 import {
   MASKING_FAILED,
   MASKING_UNREADY,
@@ -471,6 +475,8 @@ async function main(argv) {
   const name = positionals[0];
   if (!command.length) throw new UsageError("give the command after --");
   command[0] = nativePath(command[0]);
+  // Before any form, hold or secret: a program the spawn below can't start is refused here (secret-run/program.mjs).
+  assertStartable(command[0]);
 
   if (flags["use-hold"]) {
     if (flags.hold !== undefined)
@@ -652,6 +658,10 @@ async function main(argv) {
 try {
   await exit(await main(process.argv.slice(2)));
 } catch (err) {
+  if (err instanceof ProgramRefusal) {
+    say(err.message);
+    await exit(err.exitCode);
+  }
   if (!(err instanceof UsageError)) throw err;
   say(err.message);
   say("secret-run --help shows how to call it.");
