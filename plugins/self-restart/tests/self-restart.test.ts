@@ -732,14 +732,16 @@ describe("the plugin's own not-done line takes nothing back", () => {
     expect(commands).toEqual(['exit'])
   })
 
-  // The notice's turn is told by its line: after a prefix another plugin's hook added it is the notice's (it ends the hold);
-  // with a person's message after it, it is that message's turn, and the hold goes on to its deadline.
-  for (const [name, text, endsHold] of [
-    ['after a prefix another plugin\'s prompt.submit hook added: recognised, so its end arms the restart', `[from a hook] ${CANCELLED}`, true],
-    ["merged with a person's message after it: a message of its own, so the hold goes on to its deadline", `${CANCELLED}\n\nactually, do this first`, false],
+  // The notice's turn is told by its line: after a prefix another plugin's hook added it is the notice's (it takes nothing
+  // back, and its end arms the restart); with a person's message after it, it is that message's turn, and a turn that
+  // starts while the restart is held takes it back as it takes an armed one.
+  for (const [name, text, takesBack] of [
+    ["after a prefix another plugin's prompt.submit hook added: recognised, so its end arms the restart", `[from a hook] ${CANCELLED}`, false],
+    ["merged with a person's message after it: a message of its own, which takes the held restart back", `${CANCELLED}\n\nactually, do this first`, true],
+    ['not at all (a separate turn, the notice dropped): takes the held restart back', 'a person typed this', true],
   ] as const) {
     test(`the notice's line ${name}`, async ($, on) => {
-      const { runs, commands, prompts, clock } = engine(on)
+      const { runs, commands, prompts, toasts, clock } = engine(on)
       await $.session.start(start)
       await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
       await $.turn.complete(answered)
@@ -750,14 +752,18 @@ describe("the plugin's own not-done line takes nothing back", () => {
       await clock.advance(1000)
       await $.turn.start({ text, turnId: 't3' })
       await $.turn.complete({ ...answered, turnId: 't3' })
-      await clock.advance(1000)
-      expect(runs).toHaveLength(endsHold ? 1 : 0)
-      if (!endsHold) {
-        await clock.advance(60_000)
+      // Past the old hold's deadline too: its timer stands down when a new notice replaced it, and the restart is gone.
+      await clock.advance(takesBack ? 120_000 : 1000)
+      if (takesBack) {
+        expect(runs).toEqual([])
+        expect(commands).toEqual([])
+        expect(toasts.filter(t => /Restart cancelled: a new turn started/.test(t))).toHaveLength(2)
+        expect(prompts).toEqual([CANCELLED, CANCELLED])
+      } else {
         expect(runs).toHaveLength(1)
+        expect(commands).toEqual(['exit'])
+        expect(prompts).toEqual([CANCELLED])
       }
-      expect(commands).toEqual(['exit'])
-      expect(prompts).toEqual([CANCELLED])
     })
   }
 

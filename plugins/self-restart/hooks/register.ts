@@ -380,8 +380,13 @@ async function noticeLapsed($: EngineInterface, notice: { readonly text: string;
   if (go.running) return
   try {
     const { value } = await $.state.get(queued)
-    if (!value) return
+    // A turn that started during the reads has not seen an armed restart: it stays queued, and that turn's end arms it.
+    if (!value || go.running) return
     await $.state.set(queued, null)
+    if (go.running) {
+      await $.state.set(queued, value)
+      return
+    }
     await armQueued($, value)
   } catch {
     // The next turn's end arms what is still queued.
@@ -1601,8 +1606,17 @@ export const register: Register = (on, options) => {
     } else if (e.agentId === undefined) go.turnStarted()
     // #52, #53: a start whose id never settled (classic.ts): its restart is taken up now, its first prompt after this turn.
     if (e.agentId === undefined) void takeOwedStart($, classicIo($))
-    if (own || e.agentId !== undefined || armed === undefined) return started
-    const value = armed
+    if (own || e.agentId !== undefined) return started
+    // A restart armed, or held for the notice (queued, nothing armed): a turn that is not the notice's takes it back.
+    let value = armed
+    if (value === undefined && ownNotice !== undefined) {
+      const { value: held } = await $.state.get(queued)
+      if (held) {
+        await $.state.set(queued, null)
+        value = held
+      }
+    }
+    if (value === undefined) return started
     armed = undefined
     $.ui.status(undefined)
     $.ui.toast('Restart cancelled: a new turn started before this session exited.')

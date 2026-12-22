@@ -2777,8 +2777,8 @@ const TAKE_CLAIM = [
   '    $e = $null',
   ...readSessionRecord('$file', '    '),
   '    $current = $false',
-  // A sessionId counts only in a session id's shape.
-  String.raw`    try { $current = $e.sessionId -is [string] -and $e.sessionId -match "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z" -and [long]$e.pid -eq [long]$pidValue -and [math]::Abs([double]$proc.CreationDate.ToFileTimeUtc() - [double]$e.procStart) -le ` + `${PROC_START_TOLERANCE} } catch { $current = $false }`,
+  // A sessionId counts only in a session id's shape: lowercase, as SESSION_ID has it.
+  String.raw`    try { $current = $e.sessionId -is [string] -and $e.sessionId -cmatch "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z" -and [long]$e.pid -eq [long]$pidValue -and [math]::Abs([double]$proc.CreationDate.ToFileTimeUtc() - [double]$e.procStart) -le ` + `${PROC_START_TOLERANCE} } catch { $current = $false }`,
   '    if ($current) { return $e.sessionId }',
   '  }',
   '  return $null',

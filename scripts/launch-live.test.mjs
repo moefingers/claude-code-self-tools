@@ -286,7 +286,7 @@ describe('the claim lock a launch takes over (TAKE_CLAIM), run for real under a 
       }
       // A creator with no record to read, one whose procStart is another start, or one whose sessionId is empty or not a
       // session id's shape: nothing says it launched it.
-      for (const record of [undefined, 'off', 'empty', 'malformed']) {
+      for (const record of [undefined, 'off', 'empty', 'malformed', 'uppercase']) {
         const id = randomUUID()
         let held
         const { answer, lock } = await attempt(dirs, id, () => {
@@ -294,6 +294,7 @@ describe('the claim lock a launch takes over (TAKE_CLAIM), run for real under a 
           if (record === 'off') writeRecord(dirs, other.pid, randomUUID(), aSecondOff(other.created))
           if (record === 'empty') writeRecord(dirs, other.pid, '', other.created)
           if (record === 'malformed') writeRecord(dirs, other.pid, 'not a session id', other.created)
+          if (record === 'uppercase') writeRecord(dirs, other.pid, randomUUID().toUpperCase(), other.created)
           held = writeLock(dirs, id, { pid: other.pid, created: other.created, ageMs: 16 * MIN })
         })
         assert.equal(answer.refused?.code, 'claim', `record ${record}`)
