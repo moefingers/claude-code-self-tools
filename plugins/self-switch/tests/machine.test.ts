@@ -215,7 +215,7 @@ describe('liveness', () => {
   test("L6, rule 3: the lock of a conversation this very process holds, taken before it started, is its own to take over; any other process, or one that started first, is refused", () => {
     const SELF = { pid: 100, created: ft(2) }
     // This process (claude.exe 100, whose own entry names W) started at this time: a lock taken before it is the launch that made it.
-    const startedMs = Number(BigInt(ft(2))) / 10_000 - 11_644_473_600_000
+    const startedMs = Math.floor(Number(BigInt(ft(2))) / 10_000 - 11_644_473_600_000)
     const now = startedMs + 120_000
     const lockOf = (change: Record<string, unknown>) => ({ id: W, mtime: now, ok: true, by: LAUNCH, pid: 999, created: ft(5), at: startedMs - 60_000, transport: 'window', ...change })
     const judge = (change: (p: RawProbe) => void, opts?: Parameters<typeof liveness>[3]) => liveness(probeOf(change), W, now, { self: SELF, ...opts })
@@ -240,7 +240,7 @@ describe('liveness', () => {
 
   test("L6: a restart's own claim (its creator is the process that holds the conversation, and started before the lock) stays live while that process runs", () => {
     const SELF = { pid: 100, created: ft(2) }
-    const startedMs = Number(BigInt(ft(2))) / 10_000 - 11_644_473_600_000
+    const startedMs = Math.floor(Number(BigInt(ft(2))) / 10_000 - 11_644_473_600_000)
     const own = { id: W, mtime: NOW, ok: true, by: LAUNCH, pid: 100, created: ft(2), at: startedMs + 60 * 60_000, transport: 'window' }
     const found = liveness(probeOf(p => (p.locks = [own])), W, startedMs + 2 * 60 * 60_000, { self: SELF })
     expect(found.verdict).toBe('live')
