@@ -932,7 +932,9 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
         // L6: two copies written at the same time: the greater id is resumed, whatever the order the files are listed in.
         {
           const dirs = lab()
-          const [a, low, high] = [randomUUID(), '00000000-0000-4000-8000-0000000000aa', 'ffffffff-ffff-4fff-8fff-fffffffffffe']
+          // The two ends of the id order, each with a tail of its own: the launcher refuses an id that any process on the machine names, and
+          // the shells' tests run at once, so one fixed id here would be resumed by two runs at the same time.
+          const [a, low, high] = [randomUUID(), `00000000-0000-4000-8000-${randomUUID().slice(24)}`, `ffffffff-ffff-4fff-8fff-${randomUUID().slice(24)}`]
           transcript(dirs, a, { owner: OA, at: T0 })
           transcript(dirs, low, { owner: OB, from: a, at: T0 + 60_000 })
           transcript(dirs, high, { owner: OC, from: a, at: T0 + 60_000 })
