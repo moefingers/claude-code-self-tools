@@ -7741,7 +7741,12 @@ export function launchScriptText(input: LaunchInput): string {
           // may have given up and withdrawn: the ticket or the record is written over as withdrawn and
           // the claim given back, which turns away a window placed already.
           '$lockNow = $null',
-          'try { $lockNow = [IO.File]::ReadAllText($claimPath) | ConvertFrom-Json } catch { $lockNow = $null }',
+          // A lock another launch holds open for its takeover look can't be read for a moment: it is read again, up to 4 looks
+          // 250 ms apart, before it counts as taken back. A lock that is gone counts at once.
+          'for ($look = 1; $look -le 4 -and $null -eq $lockNow; $look++) {',
+          '  try { $lockNow = [IO.File]::ReadAllText($claimPath) | ConvertFrom-Json } catch { $lockNow = $null }',
+          '  if ($null -eq $lockNow -and $look -lt 4 -and [IO.File]::Exists($claimPath)) { Start-Sleep -Milliseconds 250 }',
+          '}',
           `if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -gt ${v.deadline} -or $null -eq $lockNow -or $lockNow.by -cne $by) {`,
           '  if ($null -ne $final -and $transport -ne "window") { try { [IO.File]::WriteAllText($final, \'{"v":1,"cancelled":true}\') } catch { } }',
           // A window placed already: it would only sit saying it waits, as long as its claim holds, for a launch

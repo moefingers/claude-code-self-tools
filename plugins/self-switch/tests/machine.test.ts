@@ -1046,6 +1046,9 @@ describe('the scripts, as text', () => {
     expect(probe).toContain('$over = $null -ne $callerNames -and $callerNames -eq $claimId -and ([DateTimeOffset]$session.CreationDate.ToUniversalTime()).ToUnixTimeMilliseconds() -gt [double]$old.at')
     expect(probe).toContain('$over = $null -ne $creatorNames -and $creatorNames -ne $claimId')
     expect(probe.indexOf('$callerNames = Get-Named')).toBeGreaterThan(probe.indexOf('$over = ($running'))
+    // A record that isn't there is no proof at once: the file's existence is asked before any read, and the retries sit after it.
+    expect(probe.indexOf('if (-not [IO.File]::Exists($file)) { continue }')).toBeGreaterThan(probe.indexOf('function Get-Named('))
+    expect(probe.indexOf('if (-not [IO.File]::Exists($file)) { continue }')).toBeLessThan(probe.indexOf('Start-Sleep -Milliseconds 250', probe.indexOf('function Get-Named(')))
     // A holder still stops all four: its check comes after them.
     expect(probe.indexOf('$holds = $table[[int]$old.holder.pid]')).toBeGreaterThan(probe.indexOf('$creatorNames = Get-Named'))
     // Command lines are matched inside the script, never printed: only names, classes and ids leave it.
