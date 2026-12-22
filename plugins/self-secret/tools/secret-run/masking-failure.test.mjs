@@ -14,7 +14,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { after, before, test } from "node:test";
@@ -505,15 +505,18 @@ test("a run whose masking fails: nothing more is shown, its command is ended, an
 
 test("a run whose words of its end can't be masked exits 128, whatever its command did", { timeout: 60_000 }, async () => {
   const value = madeUp();
-  // A program that isn't there: what is said of it has TRIP in it, where the stand-in's pattern fails.
-  const run = piped([...GENERIC, "--redact", TRIPS, "--", join(tmp.dir, "TRIP-missing")]);
+  // A program that is there but won't start (not a program): the spawn fails after the paste, and what is said of
+  // it has TRIP in it, where the stand-in's pattern fails. A path that names no file is refused before the paste.
+  const broken = join(tmp.dir, "TRIP-broken.exe");
+  writeFileSync(broken, "not a program\n", { mode: 0o600 });
+  const run = piped([...GENERIC, "--redact", TRIPS, "--", broken]);
   await post(await run.formUrl(), { v: value });
   const { code, stdout, stderr } = await run.done;
   assert.deepEqual(
     {
       code,
       said: stderr.split(/\r?\n/).includes(`secret-run: ${redact.MASKING_FAILED}`),
-      shown: shows(stdout + stderr, value, PLANTED, "TRIP-missing"),
+      shown: shows(stdout + stderr, value, PLANTED, "TRIP-broken"),
     },
     { code: 128, said: true, shown: false },
   );

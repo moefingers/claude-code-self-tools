@@ -2,6 +2,12 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-21: secret-run checks the command's program and a profile's check command before the form: self-secret 0.2.9
+
+- **Refused before any form, with nothing run.** A batch shim (`.cmd`, `.bat`, `.ps1`) that is a command's program, or a profile's check given as `argv`, is refused with exit 65 and the shim's path, since spawn without a shell can't start one. A program that is not found on PATH, or a path that names no file, is refused with exit 127. Paths are read as libuv reads them: an extensionless path is tried only as `.com` and `.exe`, and PATH entries keep their spaces and take quotes as libuv does.
+- **Earlier in this release:** self-secret 0.2.8 added the shim refusal for a command's program; 0.2.9 adds the check, the path rule and these readings.
+- **What ran.** No local test suite, type check or build ran: the Windows check is the gate. What ran locally: `claude plugin validate --strict` for self-secret, and the control-character scan.
+
 ## 2026-12-22: a session reads its own model, effort and folders; a restart names the model it came back on: self-check 0.3.0, self-restart 0.5.8, self-hierarchy 0.1.9, self-chrome 0.5.8, self-color 0.1.12, self-exit 0.2.8, self-switch 0.7.8, self-wake 0.5.8
 
 - **self-check's `session_check`** (no input; reads only, registered read-only, queues nothing; a subagent may call it) says one plain line each: the model now (`$.session.model()`), the `--model` this session's claude.exe was started with and a line when the two differ or may differ, the effort of the last request (kept by a `turn.step` hook; *can't tell* before one is seen), the working folder, the project root, the repository's root and the session id, then a note that the Bash tool's shell may have changed folders (`pwd` shows where). A value that can't be read says *can't tell* and why. The permission mode is left out: no plugin-side source holds it where Claude Code's built-in guard is loaded.

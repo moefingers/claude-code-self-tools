@@ -34,9 +34,10 @@
  * signal ended it, its
  * output could not be read, or its output could not be shown safely (a hold
  * where that happens, or where masking can't be set up for a command, ends).
- * Refused before any form, with nothing run: 65 the command's program is a
- * batch shim or script (on Windows, which spawn without a shell can't start);
- * 127 the program is not found on PATH.
+ * Refused before any form, with nothing run: 65 the command's program, or a
+ * profile's check command (argv), is a batch shim or script (on Windows, which
+ * spawn without a shell can't start); 127 the program is not found on PATH, or
+ * a path names no file (on every platform). A shell check is not checked.
  */
 
 import { existsSync } from "node:fs";

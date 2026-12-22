@@ -1075,17 +1075,12 @@ test("the generic profile needs a prompt and a check, or --no-check", async () =
   );
 });
 
-test("a command that cannot start says so, scrubbed", async () => {
-  const cli = launch(SECRET_RUN, [
-    ...generic(),
-    "--",
-    join(tmp.dir, `no-such-program-${encodeURIComponent(FAKE)}.exe`),
-  ]);
-  await post(await cli.formUrl(), { v: FAKE });
+test("a command whose program names no file is refused before the form opens, and nothing is pasted", async () => {
+  const cli = launch(SECRET_RUN, [...generic(), "--", join(tmp.dir, "no-such-program.exe")]);
   const { code, stderr } = await cli.done;
-  assert.equal(code, 127);
-  assert.match(stderr, /couldn't start .*\[redacted\]/);
-  assertNoLeak(stderr, FAKE);
+  assert.equal(code, 127, stderr);
+  assert.match(stderr, /not found: .*no-such-program\.exe/);
+  assert.deepEqual(cli.formUrls(), []);
 });
 
 // The page's script: it sends the form by fetch and reads the answer, so the
