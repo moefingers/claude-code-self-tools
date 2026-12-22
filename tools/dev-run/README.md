@@ -24,12 +24,14 @@ Everything after `--` is the server's command, run in `--dir` as an argument lis
 | `--dir <folder>` | | The project folder. |
 | `--port <n>` | | The port the server listens on. |
 | `--restart-min <n>` | 10 | Restart every n minutes. At most 10. |
-| `--idle-min <n>` | 20 | Stop for good after n minutes of server time with no request. |
-| `--floor-gb <n>` | 6 | GiB free to start or restart at. |
-| `--compile-floor-gb <n>` | 9 | GiB free before each start's first compile. The larger of the two floors applies before every spawn. |
+| `--idle-min <n>` | 20 | Stop for good after n minutes of server time with no request. At most 1440. |
+| `--floor-gb <n>` | 6 | GiB free to start or restart at. At most 256. |
+| `--compile-floor-gb <n>` | 9 | GiB free before each start's first compile. The larger of the two floors applies before every spawn. At most 256. |
 | `--stop-gb <n>` | 4 | Stop the server when free memory falls under n GiB, then wait for the floor again. |
 | `--slot[=compile\|life\|off]` | `compile` | Claim a heavy-slot slot for each start's first compile, for each whole run, or not at all. See [Heavy slots](#heavy-slots). |
-| `--slot-script <path>` | found | `heavy-slot.sh`, which must exist. By default it is `$HEAVY_SLOT_SCRIPT`, a full path, written either as Windows writes it (`C:\path\to\heavy-slot.sh`) or as Git Bash does (`/c/path/to/heavy-slot.sh`, read as `C:\path\to\heavy-slot.sh`; `--slot-script` takes that form too). Otherwise it is the first one found in a folder above the outermost repository that holds `--dir`, or above `--dir` itself outside any repository. It is never one inside the served repository, which a project could carry or an old worktree keep. A worktree or submodule nested in another repository, as Claude Code's `.claude/worktrees` are, counts as inside that one. |
+| `--slot-script <path>` | `$HEAVY_SLOT_SCRIPT` | The `heavy-slot.sh` to claim slots through. Only a script named here or in `HEAVY_SLOT_SCRIPT` runs; no folder is searched for one. With neither, dev-run claims no slot, as with `--slot=off`, and says so once in its log and on its error output. The path is a full path, written as Windows writes it (`C:\path\to\heavy-slot.sh`) or as Git Bash does (`/c/path/to/heavy-slot.sh`, read as `C:\path\to\heavy-slot.sh`), to an existing file called `heavy-slot.sh`. A relative path, a missing file, another file name, and a path that goes through a symbolic link or junction are refused. The option wins over the variable. |
+
+Every other option is refused, by name, before anything starts. `--stop-only <file>` is the one option left out of the usage text (see [Tests](#tests)).
 | `--hit <regex>` | Next's request line | A server output line that counts as a request: ` GET /path 200 in 12ms`. |
 | `--compiled <regex>` | see below | A line that ends a start's first compile. |
 
@@ -51,6 +53,7 @@ Everything after `--` is the server's command, run in `--dir` as an argument lis
    - **What the guard is told:** the runner tells it the root's id at once, with the time just before the spawn, then the root's real start time once read, and the moment the root ended when it sees that. It sends `done` when it ends by itself. The guard takes an end only for the root it names, since a slow exit of an earlier root can come after a new spawn.
    - **When the pipe ends without `done`:** the guard stops what is left by the same walk as a stop. Its lower bound is the root's start time, or the time before the spawn if the runner died before reading it. Its upper bound is the root's end, since a dead root starts nothing: the moment the runner saw it end, or else the moment the pipe ended, plus 100 ms. The bound is exact even when the root died seconds before the runner.
    - **The status file:** the guard marks it `stopped` with the reason, even when no server was running.
+   - **Only the runner's own guard runs.** `dev-run.mjs --guard <runner pid> <status file> <log file>` refuses, and writes nothing, unless the runner's pid is the guard's real parent, the two files are `<name>.json` and `<name>.log` for one name that passes the `--name` rule, directly in the state folder, and neither they, the state folder nor the folder holding it is a symbolic link or junction.
 
 The server's output goes to a file, never to a pipe to the runner. A Node server whose output pipe breaks dies at once, and its workers would keep the port. dev-run reads the file every 100 ms and copies each line to its own output.
 
@@ -120,6 +123,10 @@ The tests run dev-run against a fake server (`fixtures/fake-server.mjs`, a small
 - the slot taken before the spawn and released at the first compiled line or after 3 minutes;
 - `--slot=life`;
 - the compile floor;
+- no slot script searched for: one planted above or in `--dir` is not used, and the run says it goes without a slot; one named by `--slot-script` or `HEAVY_SLOT_SCRIPT` is used; each refused form of the path;
+- every unknown option refused by name (a name inherited from `Object.prototype` and a stray `--guard` among them), also through the command line, with no state folder made;
+- the caps on `--idle-min`, `--floor-gb` and `--compile-floor-gb`;
+- the `--guard` entry refusing, and writing nothing, for files outside the state folder, a bad name, a runner that isn't its parent, and a link or junction;
 - a claim through the real `heavy-slot.sh`, in a slot folder of its own, so it never takes one of the machine's slots.
 
 Planted faults are each run through the same scenarios, which must fail, each on the check meant for it:
@@ -131,7 +138,10 @@ Planted faults are each run through the same scenarios, which must fail, each on
 - a walk that takes an orphan older than its parent (on the made-up table, and live);
 - a start time kept though it was read after the root ended (in a run, and in a queued claim);
 - a dead root's walk with no bound at its end;
-- a slot-script walk that stops at the innermost repository;
+- an unknown option accepted;
+- no cap on `--idle-min`;
+- a slot script that needn't be called `heavy-slot.sh`, or may be reached through a link;
+- a `--guard` entry that takes files outside the state folder, or any runner pid;
 - a guard that ignores a root whose start time it wasn't told;
 - a guard that ignores the root's end the runner saw, and bounds by the pipe's end alone;
 - a slot never released;

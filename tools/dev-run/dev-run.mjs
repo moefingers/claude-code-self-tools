@@ -10,15 +10,17 @@
 // Windows only. Node's standard library only.
 import { execFile, spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { freemem, homedir } from 'node:os'
-import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path'
+import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { StringDecoder } from 'node:string_decoder'
 import { fileURLToPath } from 'node:url'
 
 export const NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/
 export const MAX_RESTART_MIN = 10
+export const MAX_IDLE_MIN = 24 * 60
+export const MAX_FLOOR_GB = 256
 export const SLOT_COMPILE_MS = 3 * 60_000
 const METHODS = 'GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS'
 // A request line as Next prints it: " GET /path 200 in 12ms".
@@ -45,14 +47,14 @@ export const USAGE = `usage: node dev-run.mjs --name <label> --dir <folder> --po
   --dir <folder>            the project folder the command runs in
   --port <n>                the port the command's server listens on (the command must use it)
   --restart-min <n>         restart the server every n minutes (default 10, at most 10)
-  --idle-min <n>            stop for good after n minutes of server time without a request (default 20)
-  --floor-gb <n>            GiB of free memory to start or restart at (default 6)
-  --compile-floor-gb <n>    GiB free before each start's first compile (default 9); the larger floor applies
+  --idle-min <n>            stop for good after n minutes of server time without a request (default 20, at most ${MAX_IDLE_MIN})
+  --floor-gb <n>            GiB of free memory to start or restart at (default 6, at most ${MAX_FLOOR_GB})
+  --compile-floor-gb <n>    GiB free before each start's first compile (default 9, at most ${MAX_FLOOR_GB}); the larger floor applies
   --stop-gb <n>             stop the server under n GiB free, then wait for the floor again (default 4)
   --slot[=compile|life|off] claim a heavy-slot slot for each start's first compile (the default), for
                             each whole run, or not at all
-  --slot-script <path>      heavy-slot.sh (default: $HEAVY_SLOT_SCRIPT, else the first found in a
-                            folder above the repository that holds --dir)
+  --slot-script <path>      the full path of heavy-slot.sh, a file by that name, reached through no link
+                            (default: $HEAVY_SLOT_SCRIPT; with neither, no slot is claimed, and it says so)
   --hit <regex>             an output line that counts as a request (default: " GET /path 200 in 12ms")
   --compiled <regex>        an output line that ends the first compile (default: a 2xx/3xx request
                             line, or a "Compiled" line other than middleware's)`
@@ -61,11 +63,12 @@ export class UsageError extends Error {}
 
 const NUMBERS = { port: 'port', 'restart-min': 'restartMin', 'idle-min': 'idleMin', 'floor-gb': 'floorGb', 'compile-floor-gb': 'compileFloorGb', 'stop-gb': 'stopGb' }
 // --stop-only <file> is for tests, and so not in USAGE: it confines every stop, the runner's and its
-// guard's, to the processes the file lists (see readStopOnly). It can only narrow what is stopped.
+// guard's, to the processes the file lists (see readStopOnly). It can only narrow what is stopped, and
+// the file is only read, never run, so it is the one undocumented option parseArgs accepts.
 const STRINGS = { name: 'name', dir: 'dir', hit: 'hit', compiled: 'compiled', 'slot-script': 'slotScript', 'stop-only': 'stopOnly' }
 
 export function parseArgs(argv, env = process.env) {
-  const o = { restartMin: 10, idleMin: 20, floorGb: 6, compileFloorGb: 9, stopGb: 4, hit: HIT_RE, compiled: COMPILED_RE, slot: 'compile', slotScript: null, stopOnly: null }
+  const o = { restartMin: 10, idleMin: 20, floorGb: 6, compileFloorGb: 9, stopGb: 4, hit: HIT_RE, compiled: COMPILED_RE, slot: 'compile', slotScript: null, slotNote: null, stopOnly: null }
   const sep = argv.indexOf('--')
   if (sep < 0 || sep === argv.length - 1) throw new UsageError('give the server command after --')
   ;[o.command, ...o.args] = argv.slice(sep + 1)
@@ -77,10 +80,11 @@ export function parseArgs(argv, env = process.env) {
       o.slot = value ?? 'compile'
       continue
     }
-    if (!(key in NUMBERS) && !(key in STRINGS)) throw new UsageError(`unknown option ${flags[i]}`)
+    // Own keys only: a name inherited from Object.prototype (constructor, __proto__) is no option.
+    if (!Object.hasOwn(NUMBERS, key) && !Object.hasOwn(STRINGS, key)) throw new UsageError(`unknown option ${flags[i]}`)
     if (value === undefined) value = flags[++i]
     if (value === undefined) throw new UsageError(`--${key} needs a value`)
-    if (key in STRINGS) o[STRINGS[key]] = value
+    if (Object.hasOwn(STRINGS, key)) o[STRINGS[key]] = value
     else if (value.trim() === '' || !Number.isFinite(Number(value))) throw new UsageError(`--${key} takes a number, not ${value}`)
     else o[NUMBERS[key]] = Number(value)
   }
@@ -91,8 +95,10 @@ export function parseArgs(argv, env = process.env) {
   if (!statSync(o.dir, { throwIfNoEntry: false })?.isDirectory()) throw new UsageError(`--dir ${o.dir} is not a folder`)
   if (!Number.isInteger(o.port) || o.port < 1 || o.port > 65535) throw new UsageError('--port must be a whole number from 1 to 65535')
   if (!(o.restartMin > 0 && o.restartMin <= MAX_RESTART_MIN)) throw new UsageError(`--restart-min must be over 0 and at most ${MAX_RESTART_MIN}`)
-  if (!(o.idleMin > 0)) throw new UsageError('--idle-min must be over 0')
+  if (!(o.idleMin > 0 && o.idleMin <= MAX_IDLE_MIN)) throw new UsageError(`--idle-min must be over 0 and at most ${MAX_IDLE_MIN}`)
   if (!(o.stopGb >= 0 && o.floorGb >= o.stopGb && o.compileFloorGb >= 0)) throw new UsageError('the floors must be 0 or more, and --floor-gb at least --stop-gb')
+  for (const [flag, value] of [['--floor-gb', o.floorGb], ['--compile-floor-gb', o.compileFloorGb]])
+    if (value > MAX_FLOOR_GB) throw new UsageError(`${flag} must be at most ${MAX_FLOOR_GB}`)
   for (const key of ['hit', 'compiled']) {
     try {
       new RegExp(o[key], 'i')
@@ -102,18 +108,17 @@ export function parseArgs(argv, env = process.env) {
   }
   if (!SLOT_MODES.includes(o.slot)) throw new UsageError(`--slot takes ${SLOT_MODES.join(', ')}`)
   if (o.slot !== 'off') {
-    let source = ''
-    if (o.slotScript !== null) o.slotScript = resolve(fromBashPath(o.slotScript))
-    else if (env.HEAVY_SLOT_SCRIPT) {
-      source = ' (HEAVY_SLOT_SCRIPT)'
-      o.slotScript = fromBashPath(env.HEAVY_SLOT_SCRIPT)
-      if (!FULL_PATH.test(o.slotScript))
-        throw new UsageError(`HEAVY_SLOT_SCRIPT must be a full path, as Windows (C:\\path\\to\\heavy-slot.sh) or Git Bash (/c/path/to/heavy-slot.sh) writes it, not ${env.HEAVY_SLOT_SCRIPT}`)
-    } else o.slotScript = findSlotScript(o.dir, env)
-    if (!o.slotScript) throw new UsageError('no heavy-slot.sh: set HEAVY_SLOT_SCRIPT, pass --slot-script <path>, or --slot=off')
-    if (!statSync(o.slotScript, { throwIfNoEntry: false })?.isFile()) throw new UsageError(`no heavy-slot.sh at ${o.slotScript}${source}`)
-    o.bash = findBash(env)
-    if (!o.bash) throw new UsageError('no Git Bash to run heavy-slot.sh: install Git for Windows, or pass --slot=off')
+    // Only a script named by the caller runs: no folder is searched for one.
+    const named = o.slotScript !== null ? ['--slot-script', o.slotScript] : env.HEAVY_SLOT_SCRIPT ? ['HEAVY_SLOT_SCRIPT', env.HEAVY_SLOT_SCRIPT] : null
+    if (named === null) {
+      o.slot = 'off'
+      o.slotScript = null
+      o.slotNote = 'no heavy-slot.sh named (--slot-script or HEAVY_SLOT_SCRIPT): running without a heavy slot'
+    } else {
+      o.slotScript = checkSlotScript(...named)
+      o.bash = findBash(env)
+      if (!o.bash) throw new UsageError('no Git Bash to run heavy-slot.sh: install Git for Windows, or pass --slot=off')
+    }
   }
   Object.assign(o, resolveCommand(o.command, o.args, o.dir, env))
   return o
@@ -144,23 +149,40 @@ export function resolveCommand(command, args, cwd, env = process.env) {
 }
 
 /**
- * heavy-slot.sh: $HEAVY_SLOT_SCRIPT, else the first one in a folder above the outermost repository
- * that holds `dir` (or above `dir`, outside any repository). Never one inside the served repository,
- * which a project could carry, or an old worktree keep: a worktree or submodule nested in another
- * repository (as Claude Code's .claude/worktrees are) is inside that one too.
+ * The first link or junction on a path, itself or any folder above it, or null. A path that can't be
+ * read counts as one.
  */
-export function findSlotScript(dir, env = process.env) {
-  if (env.HEAVY_SLOT_SCRIPT) return fromBashPath(env.HEAVY_SLOT_SCRIPT)
-  let top = null
-  for (let d = resolve(dir); ; d = dirname(d)) {
-    if (existsSync(join(d, '.git'))) top = d
-    if (dirname(d) === d) break
+export function linkIn(path) {
+  for (let p = resolve(path); ; p = dirname(p)) {
+    if (isLink(p)) return p
+    if (dirname(p) === p) return null
   }
-  if (top !== null && dirname(top) === top) return null
-  for (let d = top === null ? resolve(dir) : dirname(top); ; d = dirname(d)) {
-    if (existsSync(join(d, 'heavy-slot.sh'))) return join(d, 'heavy-slot.sh')
-    if (dirname(d) === d) return null
+}
+
+/** Whether a path is itself a symbolic link or junction (Node's lstat reports both as links); unreadable counts as one. */
+function isLink(path) {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() === true
+  } catch {
+    return true
   }
+}
+
+/**
+ * The heavy-slot.sh a caller named, with `from` (`--slot-script` or `HEAVY_SLOT_SCRIPT`) saying where:
+ * a full path (Windows' or Git Bash's spelling) to an existing file called heavy-slot.sh, reached
+ * through no symbolic link or junction. Anything else is refused. Returns the path, as Windows writes it.
+ */
+export function checkSlotScript(raw, from) {
+  const path = fromBashPath(raw)
+  if (!FULL_PATH.test(path))
+    throw new UsageError(`${from} must be a full path, as Windows (C:\\path\\to\\heavy-slot.sh) or Git Bash (/c/path/to/heavy-slot.sh) writes it, not ${raw}`)
+  const file = resolve(path)
+  if (!statSync(file, { throwIfNoEntry: false })?.isFile()) throw new UsageError(`no heavy-slot.sh at ${file}${from === 'HEAVY_SLOT_SCRIPT' ? ' (HEAVY_SLOT_SCRIPT)' : ''}`)
+  if (basename(file).toLowerCase() !== 'heavy-slot.sh') throw new UsageError(`${from} must name a file called heavy-slot.sh, not ${basename(file)}`)
+  const link = linkIn(file)
+  if (link !== null) throw new UsageError(`${from} reaches heavy-slot.sh through a link or junction (${link}); give the path of the real file`)
+  return file
 }
 
 /**
@@ -445,6 +467,7 @@ export class DevRun {
     const prev = readJson(this.statusPath)
     if (prev?.state && prev.state !== 'stopped' && prev.runnerPid !== process.pid && alive(prev.runnerPid))
       throw new UsageError(`a runner named ${o.name} already runs (pid ${prev.runnerPid}); pick another --name`)
+    if (o.slotNote) this.log(o.slotNote)
     this.log(`runner ${process.pid}: ${o.command} ${o.args.join(' ')} in ${o.dir}, port ${o.port}; restart every ${o.restartMin} min; ` +
       `idle exit after ${o.idleMin} min; start at ${this.startFloor()} GiB free (floor ${o.floorGb}, compile floor ${o.compileFloorGb}); ` +
       `stop under ${o.stopGb} GiB; heavy slot: ${o.slot}${o.slot === 'off' ? '' : ` through ${o.slotScript}`}`)
@@ -757,7 +780,7 @@ export class DevRun {
 
   // The guard: a detached copy of this script that holds a pipe from the runner. When the runner
   // dies without stopping its server (killed outright, so no signal handler ran), the pipe ends and
-  // the guard stops what is left of the server's tree (see guardMain).
+  // the guard stops what is left of the server's tree (see guard). The entry runs only for a runner's own files (see checkGuardArgs).
   startGuard() {
     if (!this.d.guard) return
     const confined = this.o.stopOnly === null ? [] : [this.o.stopOnly]
@@ -837,12 +860,48 @@ export async function guard(lines, { runner, statusPath, logPath, stopOnly = nul
   }
 }
 
-function guardMain([runner, statusPath, logPath, stopOnly]) {
-  return guard(createInterface({ input: process.stdin, crlfDelay: Infinity }), { runner, statusPath, logPath, stopOnly: stopOnly ?? null })
+/**
+ * Why `--guard <runner pid> <status file> <log file> [stop-only file]` is refused, or null to run it.
+ * The entry exists for a runner's own guard and touches only that runner's files, so it needs:
+ * the runner's pid to be its real parent's; the two files to be `<name>.json` and `<name>.log`, one
+ * valid --name, directly in the state folder (never elsewhere, never another file name); and no
+ * link or junction on the files, the state folder or the folder that holds it. Checked before anything
+ * is opened, written or read from stdin.
+ */
+export function checkGuardArgs(args, { home = homeDir(), ppid = process.ppid } = {}) {
+  const [runner, statusPath, logPath, stopOnly, ...more] = args
+  if (more.length || ![runner, statusPath, logPath].every(a => typeof a === 'string') || (stopOnly !== undefined && typeof stopOnly !== 'string'))
+    return 'it takes a runner pid, a status file, a log file and at most a stop-only file'
+  if (!/^[1-9]\d{0,9}$/.test(runner) || Number(runner) !== ppid) return "it runs only as a runner's own guard: the runner's pid must be its parent's"
+  const stems = [[statusPath, '.json'], [logPath, '.log']].map(([p, ext]) => (basename(p).endsWith(ext) ? basename(p).slice(0, -ext.length) : null))
+  if (stems[0] === null || stems[0] !== stems[1] || !NAME_RE.test(stems[0])) return 'its files must be <name>.json and <name>.log, with one name that passes the --name rule'
+  const folder = resolve(home)
+  for (const p of [statusPath, logPath]) {
+    const file = resolve(p)
+    if (dirname(file).toLowerCase() !== folder.toLowerCase()) return `${p} is not directly in the state folder`
+    let st
+    try {
+      st = lstatSync(file, { throwIfNoEntry: false })
+    } catch {
+      return `${p} can't be read`
+    }
+    if (st && !st.isFile()) return `${p} is not a plain file`
+  }
+  for (const p of [resolve(statusPath), resolve(logPath), folder, dirname(folder)]) if (isLink(p)) return `${p} is a link or junction`
+  return null
+}
+
+/** The `--guard` entry: refused (2, a line on stderr, nothing opened) unless checkGuardArgs allows it. */
+export async function guardEntry(args, { home, ppid, lines, run = exec, err = line => console.error(line) } = {}) {
+  const why = checkGuardArgs(args, { home, ppid })
+  if (why !== null) return (err(`dev-run: --guard refused: ${why}`), 2)
+  const [runner, statusPath, logPath, stopOnly] = args
+  await guard(lines ?? createInterface({ input: process.stdin, crlfDelay: Infinity }), { runner, statusPath, logPath, stopOnly: stopOnly ?? null, run })
+  return 0
 }
 
 async function main(argv) {
-  if (argv[0] === '--guard') return guardMain(argv.slice(1))
+  if (argv[0] === '--guard') return guardEntry(argv.slice(1))
   if (argv[0] === '--help' || argv[0] === '-h') return void console.log(USAGE)
   if (process.platform !== 'win32') return (console.error('dev-run: Windows only for now'), 2)
   let runner

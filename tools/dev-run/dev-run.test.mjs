@@ -5,9 +5,9 @@
 // Each planted fault is a copy of dev-run.mjs with one line changed, run through the same scenario,
 // which must fail. Run with `node --test tools/dev-run/dev-run.test.mjs`.
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -172,10 +172,10 @@ function guardedExec(mod, owned, rec) {
 // One runner (from `mod`: dev-run.mjs or a planted fault) on a fake server, with everything recorded.
 // `lateCreated`: the root's start time is answered only once the root has ended, with a made-up time,
 // as if its id had been taken meanwhile.
-async function harness(mod, { name, flags = [], mem = 10, limitMin = 90, linger = 0, command = port => [process.execPath, FAKE, String(port), '--grandchild'], lateCreated = false }) {
+async function harness(mod, { name, flags = [], mem = 10, limitMin = 90, linger = 0, command = port => [process.execPath, FAKE, String(port), '--grandchild'], lateCreated = false, env = process.env }) {
   const port = await freePort()
   const home = mkdtempSync(join(TMP, `${name}-`))
-  const o = mod.parseArgs(['--name', name, '--dir', FIXTURES, '--port', String(port), ...flags, '--', ...command(port)])
+  const o = mod.parseArgs(['--name', name, '--dir', FIXTURES, '--port', String(port), ...flags, '--', ...command(port)], env)
   const clk = clock()
   const h = { port, home, o, mem, clock: clk, portBusy: 0, children: [], order: [], lines: [], states: [], stops: [], stopRuns: [], calls: [], claims: [], logs: [], done: false }
   const owned = new Map()
@@ -391,35 +391,88 @@ test('every command resolves to a full path: a bare name from PATH only, never -
   assert.throws(() => real.resolveCommand('.\\missing.cmd', [], project, env), /no program at/)
 })
 
-test('heavy-slot.sh: $HEAVY_SLOT_SCRIPT first, else the first above the served repository, never one inside it', { skip }, () => {
+// parseArgs for the slot tests: --slot-script and HEAVY_SLOT_SCRIPT come only from the call, never from this machine.
+const parseSlot = (mod, flags, env = {}, dir = FIXTURES) =>
+  mod.parseArgs(['--name', 'web', '--dir', dir, '--port', '3999', ...flags, '--', process.execPath], { ...process.env, HEAVY_SLOT_SCRIPT: '', ...env })
+const bashStyleOf = path => `/${path[0].toLowerCase()}/${path.slice(3).replace(/\\/g, '/')}`
+
+test('no heavy-slot.sh is searched for: one planted above or in --dir is not used, and a run without a named one claims no slot and says so once', { skip }, async () => {
   const top = mkdtempSync(join(TMP, 'slots-top-'))
   const repo = join(top, 'repo')
   const app = join(repo, 'apps', 'web')
   mkdirSync(app, { recursive: true })
   mkdirSync(join(repo, '.git'))
-  writeFileSync(join(top, 'heavy-slot.sh'), '')
-  writeFileSync(join(repo, 'heavy-slot.sh'), '') // the project's own: never taken
-  writeFileSync(join(app, 'heavy-slot.sh'), '')
-  assert.equal(real.findSlotScript(app, {}), join(top, 'heavy-slot.sh'))
-  // A worktree's .git is a file; outside any repository the walk starts at --dir.
-  rmSync(join(repo, '.git'), { recursive: true })
-  writeFileSync(join(repo, '.git'), 'gitdir: elsewhere\n')
-  assert.equal(real.findSlotScript(app, {}), join(top, 'heavy-slot.sh'))
-  rmSync(join(repo, '.git'))
-  assert.equal(real.findSlotScript(app, {}), join(app, 'heavy-slot.sh'))
-  // HEAVY_SLOT_SCRIPT wins, as a full Windows path to a file that exists; anything else is refused.
-  const parse = env => real.parseArgs(['--name', 'web', '--dir', app, '--port', '3999', '--', process.execPath], { ...process.env, ...env })
-  assert.equal(parse({ HEAVY_SLOT_SCRIPT: DUMMY_SLOT }).slotScript, DUMMY_SLOT)
-  // As Git Bash writes it (/c/path/to/heavy-slot.sh), as sessions do: the same file.
-  const bashStyle = `/${DUMMY_SLOT[0].toLowerCase()}/${DUMMY_SLOT.slice(3).replace(/\\/g, '/')}`
-  assert.equal(parse({ HEAVY_SLOT_SCRIPT: bashStyle }).slotScript.toLowerCase(), DUMMY_SLOT.toLowerCase())
-  assert.equal(real.parseArgs(['--name', 'web', '--dir', app, '--port', '3999', '--slot-script', bashStyle, '--', process.execPath]).slotScript.toLowerCase(), DUMMY_SLOT.toLowerCase())
-  assert.equal(real.fromBashPath('/c/path/to/heavy-slot.sh'), 'C:\\path\\to\\heavy-slot.sh')
-  for (const bad of ['heavy-slot.sh', '/usr/bin/heavy-slot.sh', '.\\heavy-slot.sh']) assert.throws(() => parse({ HEAVY_SLOT_SCRIPT: bad }), /HEAVY_SLOT_SCRIPT must be a full path/, bad)
-  assert.throws(() => parse({ HEAVY_SLOT_SCRIPT: join(top, 'missing.sh') }), /no heavy-slot.sh at .*missing\.sh \(HEAVY_SLOT_SCRIPT\)/)
-  assert.throws(() => parse({ HEAVY_SLOT_SCRIPT: '/q/no/such/heavy-slot.sh' }), /no heavy-slot.sh at Q:\\no\\such\\heavy-slot\.sh \(HEAVY_SLOT_SCRIPT\)/)
-  assert.throws(() => real.parseArgs(['--name', 'web', '--dir', app, '--port', '3999', '--slot-script', join(top, 'nope.sh'), '--', process.execPath]), /no heavy-slot.sh at/)
+  for (const d of [top, repo, app]) writeFileSync(join(d, 'heavy-slot.sh'), '')
+  for (const flags of [[], ['--slot'], ['--slot=compile'], ['--slot=life']]) {
+    const o = parseSlot(real, flags, {}, app)
+    assert.deepEqual([o.slot, o.slotScript, o.bash], ['off', null, undefined], flags.join(' '))
+    assert.match(o.slotNote, /^no heavy-slot\.sh named \(--slot-script or HEAVY_SLOT_SCRIPT\): running without a heavy slot$/)
+  }
+  assert.equal(parseSlot(real, ['--slot=off'], {}, app).slotNote, null)
+  assert.equal(real.findSlotScript, undefined, 'the discovery is gone')
+  const h = await harness(real, { name: 'no-slot', limitMin: 5, env: { ...process.env, HEAVY_SLOT_SCRIPT: '' } })
+  try {
+    await h.ready(1)
+    assert.equal(h.logs.filter(l => /running without a heavy slot/.test(l)).length, 1, 'said once')
+    assert.deepEqual([h.o.slot, h.claims.length, h.order[0]], ['off', 0, 'spawn'], 'no claim')
+  } finally {
+    await h.stop()
+  }
 })
+
+test('a heavy-slot.sh named by --slot-script or HEAVY_SLOT_SCRIPT is used: the option first, either spelling of the path', { skip }, () => {
+  const other = join(mkdtempSync(join(TMP, 'slots-other-')), 'heavy-slot.sh')
+  writeFileSync(other, '')
+  const parse = (flags, env) => parseSlot(real, flags, env)
+  assert.deepEqual([parse(['--slot-script', DUMMY_SLOT]).slot, parse(['--slot-script', DUMMY_SLOT]).slotScript, parse(['--slot-script', DUMMY_SLOT]).slotNote], ['compile', DUMMY_SLOT, null])
+  assert.equal(parse([], { HEAVY_SLOT_SCRIPT: DUMMY_SLOT }).slotScript, DUMMY_SLOT)
+  assert.equal(parse(['--slot=life'], { HEAVY_SLOT_SCRIPT: DUMMY_SLOT }).slot, 'life')
+  assert.equal(parse(['--slot-script', DUMMY_SLOT], { HEAVY_SLOT_SCRIPT: other }).slotScript, DUMMY_SLOT, 'the option wins over the variable')
+  // As Git Bash writes it (/c/path/to/heavy-slot.sh), as sessions do: the same file.
+  assert.equal(parse([], { HEAVY_SLOT_SCRIPT: bashStyleOf(DUMMY_SLOT) }).slotScript.toLowerCase(), DUMMY_SLOT.toLowerCase())
+  assert.equal(parse(['--slot-script', bashStyleOf(DUMMY_SLOT)]).slotScript.toLowerCase(), DUMMY_SLOT.toLowerCase())
+  assert.equal(real.fromBashPath('/c/path/to/heavy-slot.sh'), 'C:\\path\\to\\heavy-slot.sh')
+})
+
+// A slot script is refused unless it is a full path to an existing file called heavy-slot.sh, reached through no link.
+function slotScriptScenario(mod) {
+  const dir = mkdtempSync(join(TMP, 'slots-bad-'))
+  const good = join(dir, 'real', 'heavy-slot.sh')
+  mkdirSync(join(dir, 'real', 'folder', 'heavy-slot.sh'), { recursive: true })
+  for (const name of ['heavy-slot.sh', 'other.sh', 'heavy-slot.sh.bak', 'my-heavy-slot.sh']) writeFileSync(join(dir, 'real', name), '')
+  const refused = (path, re, what) => {
+    for (const [flags, env, who] of [[['--slot-script', path], {}, '--slot-script'], [[], { HEAVY_SLOT_SCRIPT: path }, 'HEAVY_SLOT_SCRIPT']]) {
+      let err
+      try {
+        parseSlot(mod, flags, env)
+      } catch (e) {
+        err = e
+      }
+      assert.ok(err instanceof mod.UsageError && re.test(err.message), `${what}: ${who} ${path} is refused (${err?.message})`)
+    }
+  }
+  const control = () => assert.equal(parseSlot(mod, ['--slot-script', good]).slotScript, good, 'the real file is accepted')
+  control()
+  for (const path of ['heavy-slot.sh', '.\\heavy-slot.sh', '..\\heavy-slot.sh', 'real\\heavy-slot.sh', '/usr/bin/heavy-slot.sh']) refused(path, /must be a full path/, 'a relative path')
+  refused(join(dir, 'real', 'missing', 'heavy-slot.sh'), /no heavy-slot\.sh at/, 'a missing file')
+  refused('/q/no/such/heavy-slot.sh', /no heavy-slot\.sh at Q:\\no\\such\\heavy-slot\.sh/, 'a missing file')
+  refused(join(dir, 'real', 'folder', 'heavy-slot.sh'), /no heavy-slot\.sh at/, 'a folder')
+  for (const name of ['other.sh', 'heavy-slot.sh.bak', 'my-heavy-slot.sh']) refused(join(dir, 'real', name), /must name a file called heavy-slot\.sh/, 'another name')
+  // A junction in the path (they need no privilege), and a file symbolic link where the machine allows one.
+  const junction = join(dir, 'junction')
+  symlinkSync(join(dir, 'real'), junction, 'junction')
+  refused(join(junction, 'heavy-slot.sh'), /through a link or junction/, 'a junction above the file')
+  const fileLink = join(dir, 'linked-slot', 'heavy-slot.sh')
+  mkdirSync(join(dir, 'linked-slot'))
+  try {
+    symlinkSync(good, fileLink, 'file')
+    refused(fileLink, /through a link or junction/, 'a symbolic link to the file')
+  } catch (e) {
+    if (e instanceof assert.AssertionError) throw e // creating a file link needs a privilege some machines don't give
+  }
+  control()
+}
+test('a slot script is refused unless a full path to an existing file called heavy-slot.sh, reached through no link or junction', { skip }, () => slotScriptScenario(real))
 
 test('Git bash and cmd.exe by full paths only: a relative PATH entry is skipped, and ComSpec is used only when it is a full path', { skip }, () => {
   const here = mkdtempSync(join(TMP, 'bash-here-'))
@@ -441,20 +494,139 @@ test('Git bash and cmd.exe by full paths only: a relative PATH entry is skipped,
   assert.equal(cmdOf('C:\\Windows\\System32\\cmd.exe'), 'C:\\Windows\\System32\\cmd.exe')
 })
 
-// DR-6: a worktree or submodule nested inside another repository, as Claude Code's .claude/worktrees
-// are: the walk starts above the outermost repository, so the main checkout's copies never shadow.
-async function nestedRepoScenario(mod) {
-  const top = mkdtempSync(join(TMP, 'slots-nested-'))
-  const main = join(top, 'main')
-  const tree = join(main, '.claude', 'worktrees', 'feature')
-  const app = join(tree, 'apps', 'web')
-  mkdirSync(app, { recursive: true })
-  mkdirSync(join(main, '.git'))
-  writeFileSync(join(tree, '.git'), 'gitdir: ../../../.git/worktrees/feature\n')
-  for (const d of [top, main, join(main, '.claude')]) writeFileSync(join(d, 'heavy-slot.sh'), '')
-  assert.equal(mod.findSlotScript(app, {}), join(top, 'heavy-slot.sh'), "above the outermost repository, not the main checkout's copy")
+// Every option is one of the documented ones, or --stop-only: anything else is refused, naming it,
+// before a state folder is made or anything starts.
+function unknownOptionScenario(mod) {
+  const parse = flags => mod.parseArgs(['--name', 'web', '--dir', FIXTURES, '--port', '3999', '--slot=off', ...flags, '--', process.execPath])
+  const refused = (flags, re, what) => {
+    let err
+    try {
+      parse(flags)
+    } catch (e) {
+      err = e
+    }
+    assert.ok(err instanceof mod.UsageError && re.test(err.message), `${what} is refused (${err?.message})`)
+  }
+  for (const key of ['bogus', 'constructor', '__proto__', 'toString', 'valueOf', 'hasOwnProperty', 'guard', 'help', 'slot-scripts', 'slots', 'stop', 'idle', 'Name', 'dry-run']) {
+    refused([`--${key}`], new RegExp(`unknown option --${key}$`), `--${key}`)
+    refused([`--${key}=1`], new RegExp(`unknown option --${key}=1$`), `--${key}=1`)
+    refused([`--${key}`, '1'], new RegExp(`unknown option --${key}$`), `--${key} 1`)
+  }
+  refused(['--guard', '1', 'a.json', 'a.log'], /unknown option --guard/, '--guard beyond the first argument')
+  refused(['-p', '3999'], /unexpected -p/, 'a short option')
+  for (const known of [['--restart-min', '5'], ['--idle-min=30'], ['--floor-gb', '8'], ['--compile-floor-gb=9'], ['--stop-gb', '2'], ['--hit', 'x'], ['--compiled=x']])
+    assert.doesNotThrow(() => parse(known), known.join(' '))
 }
-test('DR-6: a nested worktree or submodule never takes the enclosing repository\'s heavy-slot.sh', { skip }, () => nestedRepoScenario(real))
+test('an unknown option is refused, by its name, with nothing started: a name inherited from Object.prototype and --guard among them', { skip }, () => unknownOptionScenario(real))
+
+test('the command line refuses an unknown option or a stray --guard before anything is made or started', { skip }, () => {
+  const local = mkdtempSync(join(TMP, 'cli-refuse-'))
+  const run = args => spawnSync(process.execPath, [DEV_RUN, ...args], { env: { ...process.env, LOCALAPPDATA: local }, input: '', encoding: 'utf8', timeout: 30_000, windowsHide: true })
+  for (const flag of ['--bogus', '--constructor=1', '--__proto__']) {
+    const r = run(['--name', 'refuse', '--dir', FIXTURES, '--port', '3999', '--slot=off', flag, '--', process.execPath, '-e', ''])
+    assert.equal(r.status, 2, flag)
+    assert.ok(r.stderr.includes(`unknown option ${flag}`), r.stderr)
+  }
+  // A guard entry on files outside the state folder, by a caller that names itself as the runner.
+  const elsewhere = join(local, 'elsewhere')
+  mkdirSync(elsewhere)
+  writeFileSync(join(elsewhere, 'settings.json'), '{"keep":true}')
+  const g = run(['--guard', String(process.pid), join(elsewhere, 'settings.json'), join(elsewhere, 'settings.log')])
+  assert.equal(g.status, 2)
+  assert.ok(g.stderr.includes('--guard refused'), g.stderr)
+  assert.deepEqual(readdirSync(elsewhere), ['settings.json'], 'no log written')
+  assert.equal(readFileSync(join(elsewhere, 'settings.json'), 'utf8'), '{"keep":true}')
+  assert.deepEqual(readdirSync(local), ['elsewhere'], 'no state folder made')
+})
+
+// --idle-min and --floor-gb (and --compile-floor-gb) have an upper bound: a value over it is refused, not clamped.
+function capScenario(mod) {
+  const parse = flags => mod.parseArgs(['--name', 'web', '--dir', FIXTURES, '--port', '3999', '--slot=off', ...flags, '--', process.execPath])
+  for (const [flag, top, over] of [['--idle-min', 1440, 1441], ['--floor-gb', 256, 257], ['--compile-floor-gb', 256, 257]]) {
+    assert.doesNotThrow(() => parse([flag, String(top)]), `${flag} ${top} is allowed`)
+    for (const value of [String(over), '1e9', '100000']) {
+      let err
+      try {
+        parse([`${flag}=${value}`])
+      } catch (e) {
+        err = e
+      }
+      assert.ok(err instanceof mod.UsageError && new RegExp(`${flag} must be .*${top}`).test(err.message), `${flag}=${value} is refused over its cap (${err?.message})`)
+    }
+  }
+  assert.deepEqual([mod.MAX_IDLE_MIN, mod.MAX_FLOOR_GB], [1440, 256])
+  assert.equal(parse(['--idle-min', '1440']).idleMin, 1440, 'a value at the cap is kept as it is')
+  assert.equal(parse(['--floor-gb', '256']).floorGb, 256)
+}
+test('--idle-min is at most 1440 and --floor-gb and --compile-floor-gb at most 256: over the cap is refused, not clamped', { skip }, () => capScenario(real))
+
+// The `--guard` entry runs only for a runner's own files, and refuses, writing nothing, in every other case.
+async function guardEntryScenario(mod) {
+  const home = mkdtempSync(join(TMP, 'guard-home-'))
+  const elsewhere = mkdtempSync(join(TMP, 'guard-else-'))
+  const links = mkdtempSync(join(TMP, 'guard-links-'))
+  const status = join(home, 'g.json')
+  const log = join(home, 'g.log')
+  const content = { [status]: JSON.stringify({ v: 1, state: 'running' }) }
+  for (const [file, text] of [[status, content[status]], [join(elsewhere, 'g.json'), '{"keep":1}'], [join(elsewhere, 'settings.json'), '{"keep":2}'], [join(home, 'Bad.json'), '{"keep":3}'], [join(home, 'g.txt'), 'keep 4']])
+    writeFileSync(file, text)
+  mkdirSync(join(home, 'sub'))
+  mkdirSync(join(home, 'dir.json'))
+  const tree = (...dirs) => Object.fromEntries(dirs.flatMap(d => readdirSync(d, { withFileTypes: true }).map(e => [join(d, e.name), e.isFile() ? readFileSync(join(d, e.name), 'utf8') : '<folder>'])))
+  const lines = ['spawned 100 133000000000000000', 'none'] // what a runner killed with no server up sends: it appends to the log and rewrites the status
+  const attempt = async (args, opts = {}) => {
+    const errs = []
+    const code = await mod.guardEntry(args, { home, ppid: 4242, lines, err: l => errs.push(l), ...opts })
+    return { code, errs }
+  }
+  const before = tree(home, elsewhere)
+  const refuse = async (args, re, what, opts) => {
+    const { code, errs } = await attempt(args, opts)
+    assert.ok(code === 2 && errs.length === 1 && re.test(errs[0]), `${what} is refused (${code}: ${errs.join(' ')})`)
+  }
+  const pid = '4242'
+  await refuse([pid, join(elsewhere, 'g.json'), join(elsewhere, 'g.log')], /not directly in the state folder/, 'files outside the state folder')
+  await refuse([pid, join(elsewhere, 'settings.json'), join(elsewhere, 'settings.log')], /not directly in the state folder/, 'another json file outside the state folder')
+  await refuse([pid, status, join(elsewhere, 'g.log')], /not directly in the state folder/, 'a log outside the state folder')
+  await refuse([pid, join(elsewhere, 'g.json'), log], /not directly in the state folder/, 'a status file outside the state folder')
+  await refuse([pid, join(home, 'sub', 'g.json'), join(home, 'sub', 'g.log')], /not directly in the state folder/, 'a folder below the state folder')
+  await refuse([pid, join(home, 'Bad.json'), join(home, 'Bad.log')], /must be <name>\.json and <name>\.log/, 'a name the --name rule refuses')
+  await refuse([pid, join(home, 'g.txt'), join(home, 'g.log')], /must be <name>\.json and <name>\.log/, 'another file type')
+  await refuse([pid, status, join(home, 'h.log')], /one name/, 'two names')
+  await refuse([pid, join(home, 'a.b.json'), join(home, 'a.b.log')], /one name/, 'a dotted name')
+  await refuse([pid, join(home, `${'a'.repeat(41)}.json`), join(home, `${'a'.repeat(41)}.log`)], /one name/, 'a name over 40 characters')
+  await refuse([pid, join(home, 'dir.json'), join(home, 'dir.log')], /not a plain file/, 'a folder named like a status file')
+  for (const bad of ['4243', '0', 'abc', '4242 ', '04242', '']) await refuse([bad, status, log], /runner's own guard/, `runner pid ${JSON.stringify(bad)}`)
+  await refuse([pid, status, log, join(elsewhere, 'x'), 'extra'], /takes a runner pid/, 'an extra argument')
+  await refuse([pid, status], /takes a runner pid/, 'a missing argument')
+  await refuse([], /takes a runner pid/, 'no arguments')
+  // A junction as the state folder, or as the folder that holds it; and a file link where the machine allows one.
+  const junction = join(links, 'junction')
+  symlinkSync(home, junction, 'junction')
+  await refuse([pid, join(junction, 'g.json'), join(junction, 'g.log')], /link or junction/, 'the state folder as a junction', { home: junction })
+  const parentReal = join(links, 'parent-real')
+  mkdirSync(join(parentReal, 'dev-run'), { recursive: true })
+  writeFileSync(join(parentReal, 'dev-run', 'g.json'), '{"keep":5}')
+  const parentJunction = join(links, 'parent-junction')
+  symlinkSync(parentReal, parentJunction, 'junction')
+  await refuse([pid, join(parentJunction, 'dev-run', 'g.json'), join(parentJunction, 'dev-run', 'g.log')], /link or junction/, 'a junction above the state folder', { home: join(parentJunction, 'dev-run') })
+  try {
+    symlinkSync(join(elsewhere, 'settings.json'), join(home, 'link.json'), 'file')
+    await refuse([pid, join(home, 'link.json'), join(home, 'link.log')], /link or junction/, 'a symbolic link as the status file')
+  } catch (e) {
+    if (e instanceof assert.AssertionError) throw e // creating a file link needs a privilege some machines don't give
+  }
+  assert.deepEqual(tree(home, elsewhere), { ...before, ...(existsSync(join(home, 'link.json')) ? { [join(home, 'link.json')]: '{"keep":2}' } : {}) }, 'nothing was written')
+  assert.equal(readFileSync(join(parentReal, 'dev-run', 'g.json'), 'utf8'), '{"keep":5}')
+  assert.equal(existsSync(log), false, 'no log was started')
+  // The runner's own files, with its pid as the guard's parent: it runs.
+  const ok = await attempt([pid, status, log, join(elsewhere, 'stop-only.txt')])
+  assert.deepEqual([ok.code, ok.errs], [0, []])
+  assert.equal(JSON.parse(readFileSync(status, 'utf8')).state, 'stopped')
+  assert.match(readFileSync(log, 'utf8'), /guard: runner 4242 ended; no server was running/)
+  assert.equal(mod.checkGuardArgs([String(process.ppid), status, log], { home }), null, "the real parent's pid is the default")
+}
+test('--guard runs only on a runner\'s own <name>.json and <name>.log in the state folder, and otherwise refuses and writes nothing', { skip }, () => guardEntryScenario(real))
 
 test('the request and first-compile patterns read Next lines', { skip }, () => {
   const hit = new RegExp(real.HIT_RE, 'i')
@@ -598,8 +770,8 @@ test('a runner killed outright leaves no server, even behind a .cmd shim: its gu
   }
 })
 
-const SLOT_SCRIPT = process.env.HEAVY_SLOT_SCRIPT || real.findSlotScript(HERE)
-test("a claim through the real heavy-slot.sh, in a slot folder of its own: held, given back, and dropped while queued", { skip: skip || (!SLOT_SCRIPT && 'no heavy-slot.sh above this folder; set HEAVY_SLOT_SCRIPT') }, async () => {
+const SLOT_SCRIPT = process.env.HEAVY_SLOT_SCRIPT
+test("a claim through the real heavy-slot.sh, in a slot folder of its own: held, given back, and dropped while queued", { skip: skip || (!SLOT_SCRIPT && 'no heavy-slot.sh named; set HEAVY_SLOT_SCRIPT') }, async () => {
   const root = mkdtempSync(join(TMP, 'slots-'))
   const env = { ...process.env, HEAVY_SLOT_ROOT: root.replace(/\\/g, '/'), HEAVY_SLOT_MIN_FREE_GB: '0' }
   const notes = []
@@ -865,7 +1037,12 @@ const FAULTS = [
   ['DR-4: a queued claim keeps a start time read after it ended', 'if (child.exitCode !== null || child.signalCode !== null) created = null', '', earlyDropScenario, /no process table read/],
   ['DR-5: a dead root takes children started after its end', 'alive ? null : endedAt]', 'null]', deadRootTableScenario, /nothing started after the root ended/],
   ["DR-5b: the guard ignores the root's end the runner saw", 'if (ended !== null && ended < endedAt) endedAt = ended', '', rootDiedFirstScenario, /only what the root started before it ended/],
-  ['DR-6: the slot-script walk stops at the innermost repository', "if (existsSync(join(d, '.git'))) top = d", "if (top === null && existsSync(join(d, '.git'))) top = d", nestedRepoScenario, /not the main checkout's copy/],
+  ['an unknown option is accepted', 'if (!Object.hasOwn(NUMBERS, key) && !Object.hasOwn(STRINGS, key)) throw', 'if (false) throw', unknownOptionScenario, /--bogus is refused/],
+  ['--idle-min has no cap', 'if (!(o.idleMin > 0 && o.idleMin <= MAX_IDLE_MIN))', 'if (!(o.idleMin > 0))', capScenario, /--idle-min=1441 is refused over its cap/],
+  ['a slot script need not be called heavy-slot.sh', "if (basename(file).toLowerCase() !== 'heavy-slot.sh') throw", 'if (false) throw', slotScriptScenario, /another name: .* is refused/],
+  ['a slot script may be reached through a link', 'if (link !== null) throw', 'if (false) throw', slotScriptScenario, /a junction above the file: .* is refused/],
+  ['the --guard entry takes files outside the state folder', 'if (dirname(file).toLowerCase() !== folder.toLowerCase()) return', 'if (false) return', guardEntryScenario, /files outside the state folder is refused/],
+  ['the --guard entry takes any runner pid', 'Number(runner) !== ppid) return', 'false) return', guardEntryScenario, /runner pid "4243" is refused/],
   ["DR-7: the guard ignores a root whose start time it wasn't told", 'const from = child ?? spawned', 'const from = child', guardScenario, /deep-equal|the guard to stop the server/],
   ['the heavy slot is never released', 'if (!claim) return', 'return', slotCompileScenario, /ended \(test deadline\) before the slot to be released/],
   ['the heavy slot is released before the compile', ' && this.compiledRe.test(line)', '', slotCompileScenario, /still held once the server is ready/],
