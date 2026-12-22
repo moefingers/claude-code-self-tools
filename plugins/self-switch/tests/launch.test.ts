@@ -22,6 +22,7 @@ import {
   launchScriptPath,
   LAUNCH_SCRIPT_VERSION,
   PANE_LOOKS_VERSION,
+  PANE_REMOTE_VERSION,
   PANE_VERSION,
   FIND_CLAUDE,
   PROMPT_CHECK,
@@ -789,8 +790,9 @@ describe('the checks, the claim and the place, in one run, in that order', () =>
   })
 
   test('a ticket carrying Remote Control\'s name needs pane file version 4, which passes it beside its resume: read by the launch itself before the claim, whatever its caller judged', () => {
-    expect(PANE_VERSION).toBe(4)
-    const versionRead = `if ($null -eq $paneV -or $paneV -lt ${PANE_VERSION}) { Refuse 'pane' ($tool + ': this tab' + [char]39 + 's claude wrapper is not of pane file version 4, which passes the Remote Control name beside its resume, and this move turns Remote Control on under one: copy the current claude-wrapper.ps1 into place') }`
+    expect(PANE_REMOTE_VERSION).toBe(4)
+    expect(PANE_VERSION).toBe(5)
+    const versionRead = `if ($null -eq $paneV -or $paneV -lt ${PANE_REMOTE_VERSION}) { Refuse 'pane' ($tool + ': this tab' + [char]39 + 's claude wrapper is not of pane file version 4, which passes the Remote Control name beside its resume, and this move turns Remote Control on under one: copy the current claude-wrapper.ps1 into place') }`
     // One config folder and no left record: the name alone asks for the read.
     for (const configDirs of [[CONFIG], [CONFIG, OTHER_CONFIG]]) {
       const script = launchScriptText(input({ where: { pane: { token: TOKEN } }, now: NOW, configDirs, remoteControl: 'lane-x' }))
@@ -942,6 +944,18 @@ describe('pickLaunchTransport: the coordinating note\'s order, for a launch that
     expect(pickLaunchTransport(probeOf(), null, { replacing: true, pane: PANE, configCount: 1, needsLeft: false, remoteControl: true })).toEqual({ where: { window: true } })
     expect(pickLaunchTransport(probeOf(), null, { replacing: true, pane: PANE, configCount: 1, needsLeft: false })).toEqual({ where: { pane: { token: TOKEN } } })
     expect(pickLaunchTransport(probeOf(p => inSlot(p)), null, { replacing: true, pane: PANE, configCount: 1, needsLeft: false, remoteControl: true })).toEqual({ where: { slot: SLOT } })
+  })
+
+  test("a launch that names a model: a tab of pane file version 5, whose wrapper passes it, or this pane's slot; a version 4 pane is passed over for a window", () => {
+    const five = { token: TOKEN, pane: { pid: 20, started: ft(1), v: 5 as const } }
+    const four = { token: TOKEN, pane: { pid: 20, started: ft(1), v: 4 as const } }
+    expect(pickLaunchTransport(probeOf(), null, { replacing: true, pane: five, configCount: 1, needsLeft: false, model: true })).toEqual({ where: { pane: { token: TOKEN } } })
+    expect(pickLaunchTransport(probeOf(), null, { replacing: true, pane: four, configCount: 1, needsLeft: false, model: true })).toEqual({ where: { window: true } })
+    // Without a model, a version 4 pane keeps its tab; with Remote Control alone, so does it.
+    expect(pickLaunchTransport(probeOf(), null, { replacing: true, pane: four, configCount: 1, needsLeft: false })).toEqual({ where: { pane: { token: TOKEN } } })
+    expect(pickLaunchTransport(probeOf(), null, { replacing: true, pane: four, configCount: 1, needsLeft: false, remoteControl: true })).toEqual({ where: { pane: { token: TOKEN } } })
+    // A slot comes before the tab whatever the wrapper: its runner passes the model.
+    expect(pickLaunchTransport(probeOf(p => inSlot(p)), null, { replacing: true, pane: four, configCount: 1, needsLeft: false, model: true })).toEqual({ where: { slot: SLOT } })
   })
 
   test("a window a launch opened (its wrapper hosted): placement.json's places first when it names any, then this window; with none, this window; a tab typed in keeps its session", () => {

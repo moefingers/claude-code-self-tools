@@ -5237,7 +5237,7 @@ export type LaunchInput = {
    * Remote Control at launch, under a name from its first connect: a session name (AREA_NAME), or `true` for the
    * launch's own `name` (`true` without one throws). At every place: the window passes claude-launch.ps1 -RemoteControl
    * <name>; a slot's record carries `rc` and a tab's line -RemoteControl <name>, for the slot runner to pass on;
-   * the claude wrapper's ticket carries `rc`, which a wrapper of pane file version PANE_VERSION passes as
+   * the claude wrapper's ticket carries `rc`, which a wrapper of pane file version PANE_REMOTE_VERSION or later passes as
    * --remote-control <name> (the launch refuses `pane` for an older one).
    */
   readonly remoteControl?: true | string
@@ -5413,15 +5413,66 @@ export function modelAsked(raw: unknown): { readonly model: string | undefined }
 }
 
 /**
- * The model a claude.exe was started with, from its command line: the last `--model <x>` or `--model=<x>` before a
- * lone `--` (what follows is the first prompt, never read), when <x> has MODEL_NAME's shape (a double quote around it
- * is taken off); undefined when there is none or it isn't of that shape.
+ * The model a claude.exe was started with, from its command line split into arguments (commandLineArguments): the value
+ * of the last argument that is exactly `--model` (the next argument) or begins `--model=`, before an argument that is
+ * exactly `--` (what follows is the first prompt, never read), when it has MODEL_NAME's shape; undefined when there is
+ * none or it isn't of that shape. A `--model` inside a quoted argument is text, not a flag.
  */
 export function modelOfCommandLine(commandLine: string): string | undefined {
-  const args = commandLine.split(/\s--(?:\s|$)/)[0] ?? ''
-  const found = [...args.matchAll(/(?:^|\s)--model(?:=|\s+)"?([^\s"]+)"?(?=\s|$)/g)]
-  const last = found.at(-1)?.[1]
-  return last !== undefined && MODEL_NAME.test(last) ? last : undefined
+  const args = commandLineArguments(commandLine)
+  let model: string | undefined
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string
+    if (arg === '--') break
+    if (arg === '--model') model = args[i + 1] === '--' ? undefined : args[i + 1]
+    else if (arg.startsWith('--model=')) model = arg.slice('--model='.length)
+  }
+  return model !== undefined && MODEL_NAME.test(model) ? model : undefined
+}
+
+/**
+ * A command line's arguments after the program, split as Windows' C runtime does: whitespace separates outside double
+ * quotes; a `"` toggles quoting; 2n backslashes before a `"` give n backslashes and the quote toggles, 2n+1 give n
+ * backslashes and a literal `"`; other backslashes are literal. The program ends at its closing quote when it starts with
+ * one, else at the first whitespace, and is left out.
+ */
+export function commandLineArguments(commandLine: string): string[] {
+  let i = 0
+  const text = commandLine
+  if (text.startsWith('"')) {
+    const close = text.indexOf('"', 1)
+    i = close === -1 ? text.length : close + 1
+  } else {
+    while (i < text.length && !/\s/.test(text.charAt(i))) i++
+  }
+  const args: string[] = []
+  while (i < text.length) {
+    while (i < text.length && /\s/.test(text.charAt(i))) i++
+    if (i >= text.length) break
+    let arg = ''
+    let quoted = false
+    while (i < text.length && (quoted || !/\s/.test(text.charAt(i)))) {
+      let slashes = 0
+      while (text.charAt(i) === '\\') {
+        slashes++
+        i++
+      }
+      if (text.charAt(i) === '"') {
+        arg += '\\'.repeat(Math.floor(slashes / 2))
+        if (slashes % 2 === 1) arg += '"'
+        else quoted = !quoted
+        i++
+      } else {
+        arg += '\\'.repeat(slashes)
+        if (i < text.length && (quoted || !/\s/.test(text.charAt(i)))) {
+          arg += text.charAt(i)
+          i++
+        }
+      }
+    }
+    args.push(arg)
+  }
+  return args
 }
 
 /**
@@ -5953,7 +6004,7 @@ function checkLaunch(input: LaunchInput) {
     if (typeof input.now !== 'number') throw new Error("the pane's ticket needs the time")
     // The ticket names every config folder this launch reads, and the left record's stat when there is
     // one: the wrapper's last look (pane file version 3 and later) reads them all, and checks the transcript.
-    // And Remote Control's name, which the wrapper of pane file version PANE_VERSION passes beside --resume; and the
+    // And Remote Control's name, which the wrapper of pane file version PANE_REMOTE_VERSION or later passes beside --resume; and the
     // session's name, which the current wrapper passes as --name (an older one resumes without it).
     ticket = paneTicket({ token: where.pane.token, resume: id, by: input.claim, dir: folder, at: input.now, configDirs, ...(input.left === undefined ? {} : { left: input.left }), ...(rcName === undefined ? {} : { rc: rcName }), ...(input.name === undefined ? {} : { name: input.name }), ...(model === undefined ? {} : { model }) })
     label = where.pane.token
@@ -7416,7 +7467,7 @@ export function launchScriptText(input: LaunchInput): string {
     ...wtCheck,
     // A tab whose ticket names more than one config folder, or carries a left record's stat, needs the
     // wrapper of pane file version PANE_LOOKS_VERSION or later, whose last look reads them; one whose ticket
-    // carries Remote Control's name, the wrapper of version PANE_VERSION, which passes it beside its resume:
+    // carries Remote Control's name, the wrapper of version PANE_REMOTE_VERSION, which passes it beside its resume:
     // read here, whatever the caller judged (a wrapper of version 2 reads its own config folder alone and
     // checks no left record; one of version 3 passes no Remote Control name); one that carries a model, the wrapper
     // of version PANE_VERSION, which passes it beside its resume (one of version 4 passes none).
@@ -7952,7 +8003,7 @@ export type PickOptions = {
   readonly configCount: number
   /** Whether the verdict rests on a left record (it waived L3 and L5). */
   readonly needsLeft: boolean
-  /** Whether the launch turns Remote Control on under a name: a tab whose claude wrapper is older than pane file version PANE_VERSION passes none on its resume (paneRemote). */
+  /** Whether the launch turns Remote Control on under a name: a tab whose claude wrapper is older than pane file version PANE_REMOTE_VERSION passes none on its resume (paneRemote). */
   readonly remoteControl?: boolean
   /** Whether the launch names a model: a tab whose claude wrapper is older than pane file version PANE_VERSION passes none on its resume (paneModel). */
   readonly model?: boolean
@@ -8509,7 +8560,7 @@ export function parsePane(text: string): Pane | { readonly why: string } {
 
 /**
  * Why the claude wrapper's tab can't take a move that turns Remote Control on under a name, or undefined
- * when it can: the wrapper of pane file version PANE_VERSION passes the ticket's `rc` as --remote-control
+ * when it can: the wrapper of pane file version PANE_REMOTE_VERSION or later passes the ticket's `rc` as --remote-control
  * <name> beside its --resume; an older one resumes with --resume alone, and Remote Control would come
  * back under whatever title Claude Code gives it.
  */
@@ -8601,7 +8652,7 @@ export type PaneTicket = {
   /** A left record's stat, when the switch rests on one: the wrapper's last look checks the transcript against it (LEFT_RECHECK). */
   readonly left?: LeftStat
   /**
-   * Remote Control's name (AREA_NAME), when the move turns it on: the wrapper of pane file version PANE_VERSION
+   * Remote Control's name (AREA_NAME), when the move turns it on: the wrapper of pane file version PANE_REMOTE_VERSION or later
    * passes it as --remote-control <name> beside its --resume, so the session connects under it from its first connect.
    */
   readonly rc?: string

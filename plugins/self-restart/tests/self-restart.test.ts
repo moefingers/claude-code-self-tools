@@ -3,7 +3,7 @@ import type { AgentInfo, AgentStatus, On } from 'claude-code'
 import { GO_IDLE, idleWords } from '../hooks/at-idle'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { encodeCommand, launchScriptText, SESSION_MARKERS } from '../hooks/launcher'
-import { ACCOUNT_CHECK, ACCOUNT_COPY_RESOLVE, checkPaneTicket, cmdWindowParts, LAUNCH_ENV_CLEAR, LAUNCH_ENV_DROP, LAUNCH_ENV_SET, LAUNCH_SCRIPT_SHA256, type LaunchInput, MODEL_NAME, modelAsked, modelOfCommandLine, modelOfRead, modelReadScript, paneModel, paneTicket, SLOT_SCRIPT_SHA256, STDIN_BOOTSTRAP, wtTabParts } from '../hooks/machine'
+import { ACCOUNT_CHECK, ACCOUNT_COPY_RESOLVE, checkPaneTicket, cmdWindowParts, commandLineArguments, LAUNCH_ENV_CLEAR, LAUNCH_ENV_DROP, LAUNCH_ENV_SET, LAUNCH_SCRIPT_SHA256, type LaunchInput, MODEL_NAME, modelAsked, modelOfCommandLine, modelOfRead, modelReadScript, paneModel, paneTicket, SLOT_SCRIPT_SHA256, STDIN_BOOTSTRAP, wtTabParts } from '../hooks/machine'
 
 const TOOL = 'mcp__self-restart__restart_after_turn'
 /** The confirmation the session waits for after the call, word for word. */
@@ -884,6 +884,23 @@ describe("the restarted claude's model: the call's, else the one this process wa
     expect(modelOfCommandLine('claude.exe --model x;y')).toBeUndefined()
     expect(modelOfCommandLine('claude.exe -- --model opus')).toBeUndefined()
     expect(modelOfCommandLine('')).toBeUndefined()
+  })
+
+  test('the command line is split into arguments as the C runtime does: a --model inside a quoted argument is text, never a flag', () => {
+    expect(modelOfCommandLine('claude.exe --model opus "why does --model haiku fail"')).toBe('opus')
+    expect(modelOfCommandLine('claude.exe "rename the --model flag"')).toBeUndefined()
+    expect(modelOfCommandLine('claude.exe --append-system-prompt "never pass --model x"')).toBeUndefined()
+    expect(modelOfCommandLine('claude.exe --model "opus"')).toBe('opus')
+    expect(modelOfCommandLine('"C:\\Program Files\\claude\\claude.exe" --model sonnet')).toBe('sonnet')
+    expect(modelOfCommandLine('claude.exe --model=haiku')).toBe('haiku')
+    expect(modelOfCommandLine('claude.exe -- --model opus')).toBeUndefined()
+    expect(modelOfCommandLine('claude.exe --resume x --model')).toBeUndefined()
+    expect(modelOfCommandLine('claude.exe --model opus --model haiku')).toBe('haiku')
+    // Backslash and quote: 2n+1 backslashes before a quote give a literal quote, so the argument stays one.
+    expect(modelOfCommandLine('claude.exe "a\\"--model x"')).toBeUndefined()
+    expect(modelOfCommandLine('claude.exe "a\\\\" --model opus')).toBe('opus')
+    expect(commandLineArguments('claude.exe "a\\"--model x" b\\c')).toEqual(['a"--model x', 'b\\c'])
+    expect(commandLineArguments('"C:\\Program Files\\claude\\claude.exe" one  "two words"')).toEqual(['one', 'two words'])
   })
 
   test('the read script: a pid and a start as numbers, nothing else; its answer is read as hex, so no command line is printed as it is', () => {
