@@ -111,12 +111,11 @@ function engine(on: On, { model = 'claude-opus-5-5', env = WINDOWS, probe = prob
 
 const start = { cwd: 'C:\\work\\repo', surface: 'terminal', isInteractive: true } as const
 
-/** One request of a loop (the main one unless `agentId` says), through the hook; what the hook returned. */
-async function request($: Engine, e: { model: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | number; agentId?: string }): Promise<unknown> {
+/** One request of a loop (the main one unless `agentId` says), sent through the hook and read to its end. */
+async function request($: Engine, e: { model: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | number; agentId?: string }): Promise<void> {
   const stream = $.turn.step({ turnId: 't1', index: 0, messageCount: 3, ...e } as never)
-  let chunks = 0
-  for await (const chunk of stream) chunks += chunk === undefined ? 0 : 1
-  return stream.result
+  let step = await stream.next()
+  while (step.done !== true) step = await stream.next()
 }
 
 async function ask($: Engine, agentId?: string): Promise<string> {
@@ -148,14 +147,27 @@ test('every line known: the model, what it was started with, the effort of the l
   expect(prompts).toEqual([])
 })
 
-test('the hook passes each request on unchanged: the bottom receives what was sent, and the result comes back as it was', async ($, on) => {
+// The kit's layering: a test's own `on('turn.step', ...)` is the bottom of the chain, beneath the plugin's hook (as its
+// `tool.call` hooks are beneath the plugin's: the plugin's hook sees the request first and the test's hook receives what
+// the plugin's `next(e)` passed down). A call's stream gives the bottom's return value through the iterator's final
+// `{ done: true, value }` and through `stream.result`; CI showed `stream.result` read only after a finished `for await`
+// settling to `undefined`, so `result` is taken before the loop starts, and the row asks for the value on either
+// channel (a value on neither fails it).
+test('the hook passes each request on unchanged: the bottom receives what was sent, and the result comes back as the bottom returned it', async ($, on) => {
   const { reached } = engine(on)
   await $.session.start(start)
   const sent = { turnId: 't1', index: 0, messageCount: 3, model: 'claude-opus-5-5', effort: 'low' }
   const stream = $.turn.step(sent as never)
-  for await (const chunk of stream) expect(chunk).toBeUndefined()
-  expect(await stream.result).toEqual({ turnId: 't1', index: 0, answer: '', toolUses: [], stopReason: null, usage: null })
+  const settled = stream.result
+  let step = await stream.next()
+  while (step.done !== true) step = await stream.next()
+  const bottom = { turnId: 't1', index: 0, answer: '', toolUses: [], stopReason: null, usage: null }
+  // The request reached the bottom as it was sent: no field changed, none added.
   expect(reached).toEqual([sent])
+  // And the plugin's hook was on the path: it kept the request's effort.
+  expect(await ask($)).toContain('Effort: low (as of the last request)')
+  // The result is the bottom's, on the iterator's return or on `result`.
+  expect([step.value, await settled]).toContainEqual(bottom)
 })
 
 test('the tool is registered read-only', async ($, on) => {
