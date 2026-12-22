@@ -59,6 +59,8 @@ type Options = {
   store?: Record<string, unknown>
   /** How long the launcher takes to open the window, in milliseconds. */
   launchMs?: number
+  /** How long reading this session's own command line (the model read) takes, in milliseconds. */
+  readMs?: number
   /** This session's own claude.exe command line, as the model read finds it; absent: none. */
   commandLine?: string
 }
@@ -119,7 +121,7 @@ const listed = (a: { description: string; status: AgentStatus }, i: number): Age
 })
 
 /** The engine beneath the plugin: its environment, session id, store and agents; and what it was asked to run. */
-function engine(on: On, { env = WINDOWS, id = ID, launcher = 'opens', exit = 'exits', agents = [], store = {}, launchMs = 0, commandLine }: Options = {}) {
+function engine(on: On, { env = WINDOWS, id = ID, launcher = 'opens', exit = 'exits', agents = [], store = {}, launchMs = 0, readMs = 0, commandLine }: Options = {}) {
   const runs: Run[] = []
   /** The scripts that read this session's own command line. */
   const reads: string[] = []
@@ -183,6 +185,7 @@ function engine(on: On, { env = WINDOWS, id = ID, launcher = 'opens', exit = 'ex
     // This session's own command line, read for the model it was started with (modelReadScript): answered apart, kept out of `runs`.
     if (String(e.init?.stdin ?? '').includes('-Property ProcessId, CreationDate, CommandLine')) {
       reads.push(String(e.init?.stdin ?? ''))
+      if (readMs > 0) await clock.sleep(readMs)
       const hex = commandLine === undefined ? undefined : [...new TextEncoder().encode(commandLine)].map(b => b.toString(16).padStart(2, '0')).join('')
       return { value: { exitCode: 0, stdout: hex === undefined ? 'none\r\n' : `commandline ${hex}\r\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
@@ -644,6 +647,165 @@ test('input already waiting at the turn\'s end: its turn starts after a step at 
   expect(toasts.some(t => /Restart cancelled: a new turn started/.test(t))).toBe(true)
   expect(prompts).toEqual([CANCELLED])
   expect(held.get('restarts')).toBeUndefined()
+})
+
+// The not-done line the plugin sends while a turn runs waits as input, and its own turn starts after that turn.
+describe("the plugin's own not-done line takes nothing back", () => {
+  const QUEUED_AGAIN = /queued and runs at the end of the next turn/
+
+  test('T1 queues, a peer message cancels it, T2 queues again: the notice N1 starts its turn with no cancel and no second notice, and the restart arms at its end', async ($, on) => {
+    const { runs, commands, toasts, prompts, clock } = engine(on)
+    await $.session.start(start)
+
+    await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+    await $.turn.complete(answered)
+    await $.turn.start({ text: 'a peer message', turnId: 't2' })
+    await clock.advance(100)
+    expect(prompts).toEqual([CANCELLED])
+    // T2 queues again while N1 waits: the answer says it runs at the end of the next turn, and T2's end arms nothing.
+    const again = await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+    expect(String(again.result)).toMatch(QUEUED_AGAIN)
+    await $.turn.complete({ ...answered, turnId: 't2' })
+    await clock.advance(5000)
+    expect(runs).toEqual([])
+    expect(commands).toEqual([])
+    // N1's own turn: no cancel, no second notice, no toast about a cancel.
+    await $.turn.start({ text: CANCELLED, turnId: 't3' })
+    await clock.advance(100)
+    expect(prompts).toEqual([CANCELLED])
+    expect(toasts.filter(t => /Restart cancelled/.test(t))).toHaveLength(1)
+    // N1's turn queues it once more (the notice no longer waits: no note in the answer), and its end arms: one run.
+    const third = await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+    expect(String(third.result)).not.toMatch(QUEUED_AGAIN)
+    await $.turn.complete({ ...answered, turnId: 't3' })
+    await clock.advance(1000)
+    expect(runs).toHaveLength(1)
+    expect(commands).toEqual(['exit'])
+    expect(prompts).toEqual([CANCELLED])
+  })
+
+  test('a cancelling turn that runs 61 seconds: the hold starts at its end, not at the send, so the notice is one and the restart runs once', async ($, on) => {
+    const { runs, commands, toasts, prompts, clock } = engine(on)
+    await $.session.start(start)
+
+    await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+    await $.turn.complete(answered)
+    await $.turn.start({ text: 'a peer message that starts real work', turnId: 't2' })
+    await clock.advance(100)
+    expect(prompts).toEqual([CANCELLED])
+    // The notice runs once the session is idle: T2 works on for a minute and more, then queues again and ends.
+    await clock.advance(61_000)
+    expect(String((await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })).result)).toMatch(QUEUED_AGAIN)
+    await $.turn.complete({ ...answered, turnId: 't2' })
+    await clock.advance(5000)
+    expect(runs).toEqual([])
+    // The notice's own turn: no cancel, no second notice.
+    await $.turn.start({ text: CANCELLED, turnId: 't3' })
+    await clock.advance(100)
+    expect(prompts).toEqual([CANCELLED])
+    expect(toasts.filter(t => /Restart cancelled/.test(t))).toHaveLength(1)
+    await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+    await $.turn.complete({ ...answered, turnId: 't3' })
+    await clock.advance(1000)
+    expect(runs).toHaveLength(1)
+    expect(commands).toEqual(['exit'])
+    expect(prompts).toEqual([CANCELLED])
+  })
+
+  test("a notice's turn that never comes (or is not recognised): a timer arms the restart 60 seconds after the end of the turn it waited behind", async ($, on) => {
+    const { runs, commands, prompts, clock } = engine(on)
+    await $.session.start(start)
+
+    await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+    await $.turn.complete(answered)
+    await $.turn.start({ text: 'a peer message', turnId: 't2' })
+    await clock.advance(100)
+    expect(prompts).toEqual([CANCELLED])
+    await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+    // Within the minute the turn's end leaves it queued.
+    await $.turn.complete({ ...answered, turnId: 't2' })
+    await clock.advance(30_000)
+    expect(runs).toEqual([])
+    // At the deadline, with no turn running, the timer arms it, with no turn end to do it.
+    await clock.advance(31_000)
+    expect(runs).toHaveLength(1)
+    expect(commands).toEqual(['exit'])
+  })
+
+  // The notice's turn is told by its line: after a prefix another plugin's hook added it is the notice's (it takes nothing
+  // back, and its end arms the restart); with a person's message after it, it is that message's turn, and a turn that
+  // starts while the restart is held takes it back as it takes an armed one.
+  for (const [name, text, takesBack] of [
+    ["after a prefix another plugin's prompt.submit hook added: recognised, so its end arms the restart", `[from a hook] ${CANCELLED}`, false],
+    ["merged with a person's message after it: a message of its own, which takes the held restart back", `${CANCELLED}\n\nactually, do this first`, true],
+    ['not at all (a separate turn, the notice dropped): takes the held restart back', 'a person typed this', true],
+  ] as const) {
+    test(`the notice's line ${name}`, async ($, on) => {
+      const { runs, commands, prompts, toasts, clock } = engine(on)
+      await $.session.start(start)
+      await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+      await $.turn.complete(answered)
+      await $.turn.start({ text: 'a peer message', turnId: 't2' })
+      await clock.advance(100)
+      await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+      await $.turn.complete({ ...answered, turnId: 't2' })
+      await clock.advance(1000)
+      await $.turn.start({ text, turnId: 't3' })
+      await $.turn.complete({ ...answered, turnId: 't3' })
+      // Past the old hold's deadline too: its timer stands down when a new notice replaced it, and the restart is gone.
+      await clock.advance(takesBack ? 120_000 : 1000)
+      if (takesBack) {
+        expect(runs).toEqual([])
+        expect(commands).toEqual([])
+        expect(toasts.filter(t => /Restart cancelled: a new turn started/.test(t))).toHaveLength(2)
+        expect(prompts).toEqual([CANCELLED, CANCELLED])
+      } else {
+        expect(runs).toHaveLength(1)
+        expect(commands).toEqual(['exit'])
+        expect(prompts).toEqual([CANCELLED])
+      }
+    })
+  }
+
+  test('the cancel count is the real interrupts alone: three of them in a row still say busy, with the notices between them counting for nothing', async ($, on) => {
+    const { runs, prompts, clock } = engine(on)
+    await $.session.start(start)
+
+    await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+    await $.turn.complete(answered)
+    await $.turn.start({ text: 'peer 1', turnId: 'p1' })
+    await clock.advance(100)
+    for (const n of [2, 3]) {
+      // The interrupting turn queues again and ends; the notice's turn runs, queues and ends; a new message cancels it.
+      await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+      await $.turn.complete({ ...answered, turnId: `p${n - 1}` })
+      await $.turn.start({ text: prompts.at(-1) ?? '', turnId: `n${n}` })
+      await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+      await $.turn.complete({ ...answered, turnId: `n${n}` })
+      await $.turn.start({ text: `peer ${n}`, turnId: `p${n}` })
+      await clock.advance(100)
+    }
+    expect(runs).toEqual([])
+    expect(prompts).toHaveLength(3)
+    expect(prompts[0]).toBe(CANCELLED)
+    expect(prompts[1]).toBe(CANCELLED)
+    expect(prompts[2]).toBe(`${CANCELLED} That is 3 in a row: this session is busy. Queue it again when it's idle, or ask the merger or the owner.`)
+  })
+
+  test("a message that starts a turn while the model's command line is read takes the restart back: no launcher run, no claim, no record that stands", async ($, on) => {
+    const { runs, commands, held, prompts, clock } = engine(on, { readMs: 3000 })
+    await $.session.start(start)
+
+    await $.tool.call({ tool: TOOL, reason: 'Switched accounts.', resume: 'Go on.' })
+    await $.turn.complete(answered)
+    await clock.advance(1000)
+    await $.turn.start({ text: 'one more thing', turnId: 't2' })
+    await clock.advance(60_000)
+    expect(runs).toEqual([])
+    expect(commands).toEqual([])
+    expect(held.get('restarts')).toBeUndefined()
+    expect(prompts).toEqual([CANCELLED])
+  })
 })
 
 test('the description ends with the one instruction: go idle and end every turn until the confirmation, named exactly', async ($, on) => {

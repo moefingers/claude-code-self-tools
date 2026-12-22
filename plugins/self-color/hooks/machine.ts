@@ -2724,17 +2724,39 @@ const FIND_SLOT = [
   String.raw`} elseif ($null -ne $session -and $null -ne $up -and ($up.Name -eq "powershell.exe" -or $up.Name -eq "pwsh.exe") -and "$($up.CommandLine)" -match "claude-slot\.ps1") { $slotSeen = $true }`,
 ]
 
+/**
+ * Reads a registry file (`$path` is the PowerShell expression naming it) into `$e`, as the last-moment re-check reads one
+ * (RECHECK): Claude Code may be rewriting it, so up to three tries 250 ms apart, and `$e` stays $null unless it parsed
+ * with a string sessionId and a procStart. Each line begins with `indent`. Needs `$e = $null` before.
+ */
+function readSessionRecord(path: string, indent: string): string[] {
+  return [
+    `${indent}for ($try = 1; $try -le 3 -and $null -eq $e; $try++) {`,
+    `${indent}  try { $e = Get-Content -LiteralPath ${path} -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $e = $null }`,
+    `${indent}  if ($null -ne $e -and ($e.sessionId -isnot [string] -or $null -eq $e.procStart)) { $e = $null }`,
+    `${indent}  if ($null -eq $e -and $try -lt 3) { Start-Sleep -Milliseconds 250 }`,
+    `${indent}}`,
+  ]
+}
+
 /** Whether the error in a catch block is a sharing violation, a file already there, or another plain I/O failure. */
 const IS_IO = '($_.Exception -is [IO.IOException] -or $_.Exception.InnerException -is [IO.IOException])'
 
 /**
  * Takes the claim lock `$claimPath` for `$by`, with CreateNew, so of two that race one wins. A lock
- * already there is taken over only when it is this session's own (its creator is this claude.exe) or
- * stale (its creator isn't running and it is older than 15 minutes; one that can't be read, by its
- * file's age). The takeover is one exclusive handle, never a delete and a create: it opens the lock
+ * already there, with no running `holder`, is taken over only when one of these holds (the lock's `at` is
+ * when it was taken; a process is named by its pid and its start time, never its pid alone):
+ * 1. its creator is this claude.exe;
+ * 2. its creator isn't running and it is older than 15 minutes (a lock that can't be read: by its file's age);
+ * 3. this claude.exe holds the conversation now: its own session record (`sessions\<pid>.json`) names it, and
+ *    this claude.exe started after `at`;
+ * 4. its creator runs, but its own session record names another conversation (it launched this one rather
+ *    than restarting itself), and it is older than 15 minutes: a launch that never arrived.
+ * The takeover is one exclusive handle, never a delete and a create: it opens the lock
  * for writing with no one else allowed to write it, reads and judges it through that handle, and
  * writes the new claim over it in place. A second taker can't open it meanwhile, and reports it held.
- * Needs `$table`, `$session`, `$by`, `$transport`, `$claimPath`; sets `$taken`.
+ * Needs `$table`, `$session`, `$configDirs`, `$by`, `$transport`, `$claimPath` (named for the conversation's id); sets `$taken`.
+ * liveness (isStale, and the caller's own reading in L6) holds the same rule.
  */
 const TAKE_CLAIM = [
   'function New-Claim($path, $text) {',
@@ -2743,6 +2765,23 @@ const TAKE_CLAIM = [
   `  catch { if ${IS_IO} { return $false } throw }`,
   '  try { $bytes = [Text.Encoding]::UTF8.GetBytes($text); $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }',
   '  return $true',
+  '}',
+  // The conversation a running claude.exe's own session record names: the record `sessions\<pid>.json` of a config folder
+  // that holds that pid, whose procStart is the process's start (a reused pid reads as nothing). $null when it can't be proved.
+  'function Get-Named($pidValue, $createdValue) {',
+  '  $proc = $table[[int]$pidValue]',
+  `  if ($null -eq $proc -or $proc.Name -ne "claude.exe" -or $null -eq $proc.CreationDate -or [math]::Abs([long]$proc.CreationDate.ToFileTimeUtc() - [long]"$createdValue") -gt ${PROC_START_TOLERANCE}) { return $null }`,
+  '  foreach ($dir in @($configDirs)) {',
+  '    $file = Join-Path $dir ("sessions\\" + [int]$pidValue + ".json")',
+  '    if (-not [IO.File]::Exists($file)) { continue }',
+  '    $e = $null',
+  ...readSessionRecord('$file', '    '),
+  '    $current = $false',
+  // A sessionId counts only in a session id's shape: lowercase, as SESSION_ID has it.
+  String.raw`    try { $current = $e.sessionId -is [string] -and $e.sessionId -cmatch "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z" -and [long]$e.pid -eq [long]$pidValue -and [math]::Abs([double]$proc.CreationDate.ToFileTimeUtc() - [double]$e.procStart) -le ` + `${PROC_START_TOLERANCE} } catch { $current = $false }`,
+  '    if ($current) { return $e.sessionId }',
+  '  }',
+  '  return $null',
   '}',
   'function Set-Claim($path, $text) {',
   '  try { $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read) }',
@@ -2759,10 +2798,23 @@ const TAKE_CLAIM = [
   '    try { $old = $oldText | ConvertFrom-Json } catch { $old = $null }',
   '    $age = $nowMs - ([DateTimeOffset]([IO.File]::GetLastWriteTimeUtc($path))).ToUnixTimeMilliseconds()',
   '    $over = $false',
+  '    $claimId = [IO.Path]::GetFileNameWithoutExtension($path)',
   '    if ($null -ne $old -and $old.pid -is [ValueType] -and "$($old.created)" -match "^\\d{1,20}\\z" -and $old.at -is [ValueType]) {',
   '      $creator = $table[[int]$old.pid]',
   `      $running = $null -ne $creator -and $null -ne $creator.CreationDate -and [math]::Abs([long]$creator.CreationDate.ToFileTimeUtc() - [long]"$($old.created)") -le ${PROC_START_TOLERANCE}`,
-  `      $over = ($running -and [long]$old.pid -eq [long]$session.ProcessId) -or ((-not $running) -and ($nowMs - [double]$old.at) -gt ${CLAIM_STALE_MS})`,
+  `      $aged = ($nowMs - [double]$old.at) -gt ${CLAIM_STALE_MS}`,
+  // 1: its creator is the caller's own claude.exe. 2: its creator is gone and it is old.
+  '      $over = ($running -and [long]$old.pid -eq [long]$session.ProcessId) -or ((-not $running) -and $aged)',
+  // 3: the caller holds the conversation now: its own claude.exe, by pid and start, whose session record names it, started after the lock.
+  '      if (-not $over -and $null -ne $session -and $null -ne $session.CreationDate) {',
+  '        $callerNames = Get-Named $session.ProcessId (Get-Created $session)',
+  '        $over = $null -ne $callerNames -and $callerNames -eq $claimId -and ([DateTimeOffset]$session.CreationDate.ToUniversalTime()).ToUnixTimeMilliseconds() -gt [double]$old.at',
+  '      }',
+  // 4: a launch that never arrived: its creator runs, its own session record names another conversation, and the lock is old.
+  '      if (-not $over -and $running -and $aged) {',
+  '        $creatorNames = Get-Named $old.pid $old.created',
+  '        $over = $null -ne $creatorNames -and $creatorNames -ne $claimId',
+  '      }',
   `    } else { $over = $age -gt ${CLAIM_STALE_MS} }`,
   // A process the lock was re-owned to (relockScript): the lock stands while it runs, whoever made it.
   '    if ($null -ne $old -and $null -ne $old.holder -and $old.holder.pid -is [ValueType] -and "$($old.holder.created)" -match "^\\d{1,20}\\z") {',
@@ -2781,6 +2833,24 @@ const TAKE_CLAIM = [
   '$claimText = [ordered]@{ v = 1; by = $by; pid = [long]$session.ProcessId; created = (Get-Created $session); at = $nowMs; transport = $transport } | ConvertTo-Json -Compress',
   '$taken = New-Claim $claimPath $claimText',
   'if (-not $taken) { $taken = Set-Claim $claimPath $claimText }',
+]
+
+/**
+ * What a refusal for a held claim adds: `Get-ClaimHolder $path` answers who holds the lock (the pid of the
+ * claude.exe that took it), since when (its `at`, UTC), and when it frees: no sooner than 15 minutes after `at`, and
+ * then when that process has exited or its own session record names another conversation. An empty string when the
+ * lock can't be read. No account and no command line.
+ */
+const CLAIM_HOLDER = [
+  'function Get-ClaimHolder($path) {',
+  '  try {',
+  '    $lock = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json',
+  '    if ($lock.pid -isnot [ValueType] -or $lock.at -isnot [ValueType]) { return "" }',
+  '    $since = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$lock.at).UtcDateTime',
+  `    $frees = $since.AddMilliseconds(${CLAIM_STALE_MS})`,
+  `    return " (claude.exe " + [long]$lock.pid + " took it at " + $since.ToString("u") + " (UTC); it frees no sooner than " + $frees.ToString("u") + " (UTC), 15 minutes after that, and then when that process has exited or its own session record names another conversation)"`,
+  '  } catch { return "" }',
+  '}',
 ]
 
 /**
@@ -2831,11 +2901,7 @@ export const RECHECK = [
   '    if ($null -eq $p -or $p.Name -ne "claude.exe") { continue }',
   '    if (Test-Exited $p) { continue }',
   '    $e = $null',
-  '    for ($try = 1; $try -le 3 -and $null -eq $e; $try++) {',
-  '      try { $e = Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $e = $null }',
-  '      if ($null -ne $e -and ($e.sessionId -isnot [string] -or $null -eq $e.procStart)) { $e = $null }',
-  '      if ($null -eq $e -and $try -lt 3) { Start-Sleep -Milliseconds 250 }',
-  '    }',
+  ...readSessionRecord('$f.FullName', '    '),
   '    if ($null -eq $e) { $live = "whether it is open elsewhere is unknown: the registry file of Claude Code $($f.BaseName) could not be read, three times, or has another shape"; break }',
   // A running claude.exe whose file names the id holds it, whatever its procStart: the start time only
   // words the line (a unit or a field that moved, procStartFt, must never read as free).
@@ -4228,8 +4294,12 @@ export type LaneEvidence = { readonly isLive: boolean; readonly why?: string } |
  */
 export type Liveness = { readonly verdict: 'live' | 'not-live' | 'unknown'; readonly evidence: readonly string[]; readonly waived?: LeftStat }
 
-/** Whether a claim lock no longer counts: its creator isn't running and it is older than 15 minutes. */
-function isStale(lock: LockEntry, table: Map<number, ProcessEntry>, now: number): boolean {
+/**
+ * Whether a claim lock no longer counts (rules 2 and 4 of TAKE_CLAIM; rule 3 is the caller's own, in liveness): it is
+ * older than 15 minutes, and its creator isn't running, or runs and its own current registry entry names another
+ * conversation than the lock's (a launch that never arrived: it launched that conversation rather than restarting itself).
+ */
+function isStale(lock: LockEntry, table: Map<number, ProcessEntry>, now: number, registry: readonly RegistryEntry[]): boolean {
   if (!lock.ok) return now - lock.mtime > CLAIM_STALE_MS
   const runs = (ref: ProcessRef): boolean => {
     const p = table.get(ref.pid)
@@ -4237,7 +4307,12 @@ function isStale(lock: LockEntry, table: Map<number, ProcessEntry>, now: number)
   }
   // A lock re-owned to a process stands while that process runs, however old it is (review gap 7).
   if (lock.holder !== undefined && runs(lock.holder)) return false
-  return !runs({ pid: lock.pid, created: lock.created }) && now - lock.at > CLAIM_STALE_MS
+  if (now - lock.at <= CLAIM_STALE_MS) return false
+  if (!runs({ pid: lock.pid, created: lock.created })) return true
+  // The creator runs, by its pid and its start: stale only when it has a current registry entry and none of its entries names this conversation.
+  const creator = table.get(lock.pid)
+  const named = registry.flatMap(entry => (entry.shape === 'ok' && entry.file === lock.pid && entry.pid === lock.pid && creator !== undefined && isClaude(creator) && near(creator.created, entry.procStart) ? [entry.sessionId] : []))
+  return named.length > 0 && named.every(sessionId => sessionId.toLowerCase() !== lock.id.toLowerCase())
 }
 
 /** The claude.exe a claim lock names as its holder, running with that start: each holds that lock's id, and only that. */
@@ -4269,7 +4344,8 @@ export function newRegistryKeys(probe: Probe, seen: Set<string>): string[] {
  * - L3: its transcript was written less than 10 minutes ago;
  * - L4: the coordinator says its lane is live, or a claim of its names another (coordinated mode);
  * - L5: its heartbeat is younger than 5 minutes;
- * - L6: a claim lock on it that isn't `mine` and isn't stale.
+ * - L6: a claim lock on it that isn't `mine`, isn't stale (isStale) and isn't one this very process takes over
+ *   (rule 3 of TAKE_CLAIM: it holds the conversation and started after the lock was taken).
  * Unknown, which refuses too: a source the probe couldn't read; a registry file of a running
  * claude.exe that can't be parsed, whose REGISTRY_FIELDS are missing or of another type, or that
  * marks a new format (registryShape), or that names `id` anywhere but its sessionId; a claude.exe
@@ -4467,8 +4543,13 @@ export function liveness(probe: Probe, id: string, now: number, opts: LivenessOp
   if (opts.lane === 'unreachable') unknown.push("unknown: the coordinator can't be reached")
   else if (opts.lane?.isLive === true) live.push(`L4: ${opts.lane.why ?? 'the coordinator has its lane live'}`)
   if (readsL3L5 && opts.heartbeat !== undefined && now - opts.heartbeat.at < HEARTBEAT_LIVE_MS) live.push(`L5: its heartbeat is ${ago(now - opts.heartbeat.at)} old`)
+  // Rule 3 of TAKE_CLAIM: the lock of a conversation this very process holds, taken before it started, is its own to take over.
+  const selfStarted = opts.self === undefined ? undefined : Number(ticks(opts.self.created)) / 10_000 - 11_644_473_600_000
   for (const lock of probe.locks) {
-    if (lock.id !== id || (lock.ok && opts.mine !== undefined && lock.by === opts.mine) || isStale(lock, table, now)) continue
+    const holder = lock.ok && lock.holder !== undefined ? table.get(lock.holder.pid) : undefined
+    const holderRuns = holder !== undefined && lock.ok && lock.holder !== undefined && near(holder.created, lock.holder.created)
+    const heldBySelf = lock.ok && !holderRuns && selfHolds && selfStarted !== undefined && selfStarted > lock.at
+    if (lock.id !== id || (lock.ok && opts.mine !== undefined && lock.by === opts.mine) || heldBySelf || isStale(lock, table, now, probe.registry)) continue
     live.push(lock.ok ? `L6: a claim lock on it names ${lock.by} (taken ${ago(now - lock.at)} ago)` : "L6: a claim lock on it can't be read and is less than 15 minutes old")
   }
   const verdict = live.length > 0 ? 'live' : unknown.length > 0 ? 'unknown' : 'not-live'
@@ -7628,8 +7709,9 @@ export function launchScriptText(input: LaunchInput): string {
     // Past the deadline the caller has given up on this run: nothing is taken or placed.
     ...(v.deadline === undefined ? [] : [`if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -gt ${v.deadline}) { Refuse 'late' ($tool + ': the launch came past its deadline, so nothing is placed') }`]),
     // The claim, taken in this run, after every check: of two launches that race, one wins.
+    ...CLAIM_HOLDER,
     ...TAKE_CLAIM,
-    "if (-not $taken) { Refuse 'claim' ($tool + ': another switch, restart or launch holds the claim on this conversation') }",
+    "if (-not $taken) { Refuse 'claim' ($tool + ': another switch, restart or launch holds the claim on this conversation' + (Get-ClaimHolder $claimPath)) }",
     say('"claim " + $by'),
     // The session's prompt bar color, left by its id for self-color to set at its start (colorPath): written whole, and
     // never a reason to refuse the launch.
@@ -7659,7 +7741,12 @@ export function launchScriptText(input: LaunchInput): string {
           // may have given up and withdrawn: the ticket or the record is written over as withdrawn and
           // the claim given back, which turns away a window placed already.
           '$lockNow = $null',
-          'try { $lockNow = [IO.File]::ReadAllText($claimPath) | ConvertFrom-Json } catch { $lockNow = $null }',
+          // A lock another launch holds open for its takeover look can't be read for a moment: it is read again, up to 4 looks
+          // 250 ms apart, before it counts as taken back. A lock that is gone counts at once.
+          'for ($look = 1; $look -le 4 -and $null -eq $lockNow; $look++) {',
+          '  try { $lockNow = [IO.File]::ReadAllText($claimPath) | ConvertFrom-Json } catch { $lockNow = $null }',
+          '  if ($null -eq $lockNow -and $look -lt 4 -and [IO.File]::Exists($claimPath)) { Start-Sleep -Milliseconds 250 }',
+          '}',
           `if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -gt ${v.deadline} -or $null -eq $lockNow -or $lockNow.by -cne $by) {`,
           '  if ($null -ne $final -and $transport -ne "window") { try { [IO.File]::WriteAllText($final, \'{"v":1,"cancelled":true}\') } catch { } }',
           // A window placed already: it would only sit saying it waits, as long as its claim holds, for a launch
@@ -8874,6 +8961,8 @@ export function paneScript(input: { readonly stateDir: string; readonly ticket: 
     input.claim === true
       ? [
           `$id = '${resume}'`,
+          // The config folders whose session records the claim's takeover reads (TAKE_CLAIM).
+          `$configDirs = @(${(input.ticket.configDirs ?? []).map(literal).join(', ')})`,
           // The session's claude.exe, as the launcher finds it: the nearest above this script, then the
           // top of its unbroken run of claude.exe parents.
           '$table = @{}',
@@ -8895,8 +8984,9 @@ export function paneScript(input: { readonly stateDir: string; readonly ticket: 
           `$by = '${by}'`,
           "$transport = 'pane'",
           '$claimPath = Join-Path $state ("claims\\" + $id + ".lock")',
+          ...CLAIM_HOLDER,
           ...TAKE_CLAIM,
-          'if (-not $taken) { "self-restart: another switch or restart holds the claim on this conversation ($claimPath), so it is not resumed"; exit 5 }',
+          'if (-not $taken) { "self-restart: another switch or restart holds the claim on this conversation ($claimPath)$(Get-ClaimHolder $claimPath), so it is not resumed"; exit 5 }',
           '"claim $by"',
         ]
       : []
