@@ -2,11 +2,11 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
-## 2026-12-21: secret-run checks the command's program and a profile's check command before the form: self-secret 0.2.9
+## 2026-12-22: secret-run checks the command's program and a profile's check command before the form; /FlushFileCache no longer overruns its hook's budget: self-secret 0.2.9, self-flush 0.1.1
 
-- **Refused before any form, with nothing run.** A batch shim (`.cmd`, `.bat`, `.ps1`) that is a command's program, or a profile's check given as `argv`, is refused with exit 65 and the shim's path, since spawn without a shell can't start one. A program that is not found on PATH, or a path that names no file, is refused with exit 127. Paths are read as libuv reads them: an extensionless path is tried only as `.com` and `.exe`, and PATH entries keep their spaces and take quotes as libuv does.
-- **Earlier in this release:** self-secret 0.2.8 added the shim refusal for a command's program; 0.2.9 adds the check, the path rule and these readings.
-- **What ran.** No local test suite, type check or build ran: the Windows check is the gate. What ran locally: `claude plugin validate --strict` for self-secret, and the control-character scan.
+- **self-secret: refused before any form, with nothing run.** A batch shim (`.cmd`, `.bat`, `.ps1`) that is a command's program, or a profile's check given as `argv`, is refused with exit 65 and the shim's path, since spawn without a shell can't start one. A program that is not found on PATH, or a path that names no file, is refused with exit 127. Paths are read as libuv reads them: an extensionless path is tried only as `.com` and `.exe`, and PATH entries keep their spaces and take quotes as libuv does.
+- **self-flush: /FlushFileCache waits in one process.** Its wait for the task's log line was a `$.clock` sleep, which counts against the hook's own budget, so a slow task dropped the hook and the command printed "didn't run" though the task ran. The start and the poll are now one unelevated PowerShell (`$.process.run`), whose time in flight doesn't count, with its own timeout. The `.catch` reads the log's last line: "No answer in time; the task's log shows: <line>", or "whether it ran can't be read". Its text no longer repeats the plugin's name.
+- **What ran.** No local test suite, type check or build ran: the Windows check is the gate. What ran locally: `claude plugin validate --strict` for self-secret and self-flush, and the control-character scan.
 
 ## 2026-12-22: a session reads its own model, effort and folders; a restart names the model it came back on: self-check 0.3.0, self-restart 0.5.8, self-hierarchy 0.1.9, self-chrome 0.5.8, self-color 0.1.12, self-exit 0.2.8, self-switch 0.7.8, self-wake 0.5.8
 

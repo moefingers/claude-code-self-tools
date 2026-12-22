@@ -24,6 +24,7 @@ import {
   launchScript,
   launchWords,
   LOG_PATH,
+  lateWords,
   linesOf,
   MEMORY_SCRIPT,
   type Memory,
@@ -32,8 +33,6 @@ import {
   parseLine,
   parseMemory,
   pasteLine,
-  POLL_MS,
-  POLLS,
   NOT_STARTED,
   powershellCall,
   REPEAT_MS,
@@ -41,10 +40,12 @@ import {
   setupPathIn,
   SID,
   SID_SCRIPT,
+  START_AND_WAIT_SCRIPT,
   TASK,
   TIMED_OUT,
   UNDO,
   UNDO_NOTE,
+  WAIT_TIMEOUT_MS,
   WINDOWS_ONLY,
 } from './flush'
 import { FLUSH_SCRIPT_SHA256, SETUP_SCRIPT_SHA256, SETUP_SCRIPT_TEXT } from './flush-text'
@@ -132,31 +133,23 @@ async function readLog($: EngineInterface): Promise<string[]> {
   }
 }
 
-function sleep($: EngineInterface, ms: number): Promise<void> {
-  return new Promise<void>(resolve => {
-    $.clock.after(ms, () => resolve())
-  })
-}
-
 type Outcome = { readonly kind: 'missing' } | { readonly kind: 'failed'; readonly why: string } | { readonly kind: 'timeout' } | { readonly kind: 'done'; readonly result: Flushed }
 
-/** Starts the task and waits (a minute at most) for the log's new line. */
+/**
+ * Starts the task and waits (a minute at most) for the log's new line. The whole wait is one unelevated PowerShell
+ * (START_AND_WAIT_SCRIPT): a `$.clock` wait would count against the hook's own budget, and this does not.
+ */
 async function flushNow($: EngineInterface): Promise<Outcome> {
   try {
     const query = await $.process.run([SCHTASKS, '/query', '/tn', TASK], { timeoutMs: 30_000 })
     if (query.exitCode !== 0) return { kind: 'missing' }
-    // The log's last line before, not its length: a flush that cuts the log also shortens it.
-    const lastBefore = (await readLog($)).slice(-1)[0]
-    const started = await $.process.run([SCHTASKS, '/run', '/tn', TASK], { timeoutMs: 30_000 })
-    if (started.exitCode !== 0) return { kind: 'failed', why: `Windows would not start the task (${started.stderr.trim().slice(0, 200) || `exit code ${started.exitCode}`})` }
-    for (let poll = 0; poll < POLLS; poll += 1) {
-      const lines = await readLog($)
-      const last = lines.slice(-1)[0]
-      const added = last !== undefined && last !== lastBefore ? parseLine(last) : undefined
-      if (added !== undefined) return { kind: 'done', result: added }
-      await sleep($, POLL_MS)
-    }
-    return { kind: 'timeout' }
+    const call = powershellCall(START_AND_WAIT_SCRIPT)
+    const ran = await $.process.run(call.argv, { stdin: call.stdin, timeoutMs: WAIT_TIMEOUT_MS })
+    if (ran.exitCode === 3) return { kind: 'timeout' }
+    if (ran.exitCode !== 0) return { kind: 'failed', why: `Windows would not start the task (${ran.stderr.trim().slice(0, 200) || `exit code ${ran.exitCode}`})` }
+    const line = ran.stdout.trim().split(/\r?\n/).pop() ?? ''
+    const added = parseLine(line)
+    return added === undefined ? { kind: 'failed', why: `the task's log line is not one this plugin reads (${line.slice(0, 200)})` } : { kind: 'done', result: added }
   } catch (err) {
     return { kind: 'failed', why: why(err) }
   }
@@ -306,9 +299,10 @@ export const register: Register = (on, options) => {
     return started
   })
 
-  on('command.run', { command: 'FlushFileCache' }, $ => flushCommand($)).catch(() => ({ text: "self-flush: the flush didn't run." }))
+  // Past the hook's budget: its .catch has a grace of its own, where its $ calls are free, so it reads the log's last line.
+  on('command.run', { command: 'FlushFileCache' }, $ => flushCommand($)).catch(async $ => ({ text: lateWords(await readLog($)) }))
 
-  on('command.run', { command: 'FlushFileCacheSetup' }, ($, e) => setupCommand($, e.args, e.origin)).catch(() => ({ text: "self-flush: the setup didn't run. Nothing was changed." }))
+  on('command.run', { command: 'FlushFileCacheSetup' }, ($, e) => setupCommand($, e.args, e.origin)).catch(() => ({ text: "The setup didn't run. Nothing was changed." }))
 
   on('tool.call', { tool: TOOL }, async ($, e) => {
     if (e.agentId !== undefined) return { deny: SUBAGENT }

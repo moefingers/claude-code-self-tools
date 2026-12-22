@@ -14,7 +14,12 @@ import {
   isPlenty,
   kindOf,
   launchWords,
+  lateWords,
   LOG_PATH,
+  POLLS,
+  POLL_MS,
+  START_AND_WAIT_SCRIPT,
+  WAIT_TIMEOUT_MS,
   parseCheck,
   parseLine,
   pasteLine,
@@ -106,6 +111,8 @@ type World = {
   logged?: string | null
   /** A flush that also cuts the log: the lines kept of it before the new line goes on. */
   cutTo?: number
+  /** What Windows says when it won't start the task (the start is inside the wait's script: exit 2). */
+  startFails?: string
   /** What the person answers the setup's question; "Continue" when left out. `dismissed`: the question is dismissed. */
   answer?: string
   /** Free memory, the cache and all memory, in MB. */
@@ -114,7 +121,7 @@ type World = {
 
 /** The engine beneath the plugin, and everything the plugin ran, wrote, registered and toasted. */
 function engine(on: On, world: World = {}) {
-  const runs: { argv: string[]; stdin: string | undefined }[] = []
+  const runs: { argv: string[]; stdin: string | undefined; timeoutMs: unknown }[] = []
   const toasts: string[] = []
   const asks: string[] = []
   const commands: { name: string; immediate: unknown; isTerminalOnly: unknown }[] = []
@@ -163,14 +170,25 @@ function engine(on: On, world: World = {}) {
   })
   on('process.run', (_, e) => {
     const stdin = e.init?.stdin === undefined ? undefined : String(e.init.stdin)
-    runs.push({ argv: [...e.argv], stdin })
+    runs.push({ argv: [...e.argv], stdin, timeoutMs: e.init?.timeoutMs })
     if (e.argv[0] === SCHTASKS) {
+      // The query is the only schtasks call of the command: the start is inside the wait's script.
       if (e.argv[1] === '/query') return out('', check === null ? 1 : 0, check === null ? 'ERROR: The system cannot find the file specified.' : '')
+      return out('', 1, 'the command makes no schtasks call of its own but its query')
+    }
+    if (stdin === START_AND_WAIT_SCRIPT) {
+      // The script: the last line before, the start (or its refusal, exit 2), then the poll for a last line that differs.
+      if (world.startFails !== undefined) return out('', 2, world.startFails)
+      const before = log[log.length - 1]
       if (world.cutTo !== undefined) log.splice(0, Math.max(0, log.length - world.cutTo))
-      // Each run adds a new line, with a later time: the plugin looks for a last line it has not seen.
-      runCount += 1
-      if (world.logged !== undefined && world.logged !== null) log.push(world.logged.replace(/(\d{2}:\d{2}:)\d{2}Z/, (_all, head: string) => `${head}${String(runCount).padStart(2, '0')}Z`))
-      return out('SUCCESS: Attempted to run the scheduled task.')
+      // Each start adds a new line, with a later time: the script looks for a last line it has not seen.
+      if (world.logged !== undefined && world.logged !== null) {
+        runCount += 1
+        log.push(world.logged.replace(/(\d{2}:\d{2}:)\d{2}Z/, (_all, head: string) => `${head}${String(runCount).padStart(2, '0')}Z`))
+      }
+      const last = log[log.length - 1]
+      if (last === undefined || last === before) return out('', 3)
+      return out(`${last}\r\n`)
     }
     if (stdin === '[Security.Principal.WindowsIdentity]::GetCurrent().User.Value') return out(`${SID}\r\n`)
     if (stdin?.includes("'{\"freeMb\":'")) return out(`${JSON.stringify(world.memory ?? { freeMb: 6144, cacheMb: 12288, totalMb: 32768 })}\r\n`)
@@ -245,10 +263,40 @@ test('/FlushFileCache starts the task, reads the log for its new line and prints
   await $.session.start(START)
   const done = await $.command.run(FLUSH_RUN)
   expect(done.text).toBe('Free memory: 6.0 GB → 10.4 GB.')
-  expect(argvsOf(runs)).toEqual([
-    [SCHTASKS, '/query', '/tn', '\\MachineAdmin\\FlushFileCache'],
-    [SCHTASKS, '/run', '/tn', '\\MachineAdmin\\FlushFileCache'],
-  ])
+  // The query, then the one process that starts the task and waits for its line: its own timeout, not the hook's clock.
+  expect(argvsOf(runs)).toEqual([[SCHTASKS, '/query', '/tn', '\\MachineAdmin\\FlushFileCache'], POWERSHELL_ARGV])
+  expect(runs[1]?.stdin).toBe(START_AND_WAIT_SCRIPT)
+  expect(runs[1]?.timeoutMs).toBe(WAIT_TIMEOUT_MS)
+})
+
+test('a slow task: its line comes after many polls, and the wait is one PowerShell process whose own timeout covers them, so the result is still reported', async ($, on) => {
+  engine(on, { check: INSTALLED, log: ['2026-12-20 10:00:00Z flushed; available 100 MB -> 200 MB'], logged: '2026-12-21 12:00:01Z flushed; available 6144 MB -> 10650 MB' })
+  await $.session.start(START)
+  expect((await $.command.run(FLUSH_RUN)).text).toBe('Free memory: 6.0 GB → 10.4 GB.')
+  // The poll loop lives in the script: POLLS polls POLL_MS apart, which is more than 10 s, and the process has more time than that.
+  expect(START_AND_WAIT_SCRIPT).toContain(`$poll -lt ${POLLS}`)
+  expect(START_AND_WAIT_SCRIPT).toContain(`Start-Sleep -Milliseconds ${POLL_MS}`)
+  expect(POLLS * POLL_MS).toBeGreaterThan(10_000)
+  expect(WAIT_TIMEOUT_MS).toBeGreaterThan(POLLS * POLL_MS)
+  // No `$.clock` sleep in the command: the script's own loop is the only wait.
+  expect(START_AND_WAIT_SCRIPT).not.toMatch(/clock/i)
+})
+
+test('/FlushFileCache when Windows will not start the task says why, from the script\'s own answer', async ($, on) => {
+  engine(on, { check: INSTALLED, startFails: 'ERROR: Access is denied.' })
+  await $.session.start(START)
+  expect((await $.command.run(FLUSH_RUN)).text).toBe('The flush didn\'t run: Windows would not start the task (ERROR: Access is denied.).')
+})
+
+test('the words past the budget: the log\'s last line when there is one, else that whether it ran can\'t be read; never "didn\'t run", and no doubled plugin name', () => {
+  const line = '2026-12-21 12:00:01Z flushed; available 6144 MB -> 10650 MB'
+  expect(lateWords(['older', line])).toBe(`No answer in time; the task's log shows: ${line}`)
+  expect(lateWords([])).toBe("No answer in time; whether it ran can't be read.")
+  expect(lateWords(['   '])).toBe("No answer in time; whether it ran can't be read.")
+  for (const text of [lateWords([]), lateWords([line])]) {
+    expect(text).not.toMatch(/didn't run/)
+    expect(text).not.toMatch(/self-flush/)
+  }
 })
 
 test('/FlushFileCache when the flush also cuts the log: the new last line is found though the log is shorter than before', async ($, on) => {
@@ -265,13 +313,10 @@ test('/FlushFileCache says why a failed flush failed, in the log own words', asy
 })
 
 test('/FlushFileCache waits a minute at most for the log, then says it does not know', async ($, on) => {
-  const { clock } = engine(on, { check: INSTALLED, logged: null })
+  engine(on, { check: INSTALLED, logged: null })
   await $.session.start(START)
-  const running = $.command.run(FLUSH_RUN)
-  await clock.settle()
-  await clock.advance(60_000)
-  await clock.settle()
-  expect((await running).text).toMatch(/^Windows didn't write the log's new line within 60 seconds/)
+  // The script's loop ends with exit 3: no new line within POLLS polls.
+  expect((await $.command.run(FLUSH_RUN)).text).toMatch(/^Windows didn't write the log's new line within 60 seconds/)
 })
 
 // ---------------------------------------------------------------------------------------------

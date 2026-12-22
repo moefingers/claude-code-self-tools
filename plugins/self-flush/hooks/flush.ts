@@ -103,6 +103,38 @@ export const MEMORY_SCRIPT = [
   `'{"freeMb":' + $free + ',"cacheMb":' + $cache + ',"totalMb":' + $total + '}'`,
 ].join('\n')
 
+/**
+ * The longest the command waits for the log's new line: the script below polls POLLS times, POLL_MS apart, and its process
+ * has this much time, which is past that. The wait is inside one process, so it is not the hook's own time (types: HookBudget).
+ */
+export const WAIT_TIMEOUT_MS = 90_000
+
+/**
+ * Starts the task and waits for the log's new line, all in one unelevated PowerShell: the log's last line before, then
+ * `schtasks /run`, then a poll every POLL_MS for a last line that differs. Exit 0 with that line on standard output; exit 2
+ * when Windows wouldn't start the task (its words on standard error); exit 3 when no new line came within POLLS polls.
+ */
+export const START_AND_WAIT_SCRIPT = [
+  "$ErrorActionPreference = 'Continue'",
+  `$log = '${LOG_PATH}'`,
+  'function Last-Line {',
+  '  if (-not (Test-Path -LiteralPath $log)) { return \'\' }',
+  '  $lines = @(Get-Content -LiteralPath $log -Encoding UTF8 -Tail 1)',
+  "  if ($lines.Count -eq 0) { return '' }",
+  '  return [string]$lines[0]',
+  '}',
+  // The log's last line before, not its length: a flush that cuts the log also shortens it.
+  '$before = Last-Line',
+  `$started = & '${SCHTASKS}' /run /tn '${TASK}' 2>&1`,
+  'if ($LASTEXITCODE -ne 0) { [Console]::Error.WriteLine((@($started) -join \' \').Trim()); exit 2 }',
+  `for ($poll = 0; $poll -lt ${POLLS}; $poll++) {`,
+  `  Start-Sleep -Milliseconds ${POLL_MS}`,
+  '  $last = Last-Line',
+  "  if ($last -ne '' -and $last -ne $before) { [Console]::Out.WriteLine($last); exit 0 }",
+  '}',
+  'exit 3',
+].join('\n')
+
 /** What is set up, read from outside: the task's action, its principal and its descriptor, and the installed script's SHA-256. */
 export const CHECK_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
@@ -528,3 +560,12 @@ export const linesOf = (log: string): string[] => log.split('\n').filter(line =>
 export const freeLine = (f: Flushed): string => (f.ok ? `Free memory: ${gb(f.beforeMb)} GB → ${gb(f.afterMb)} GB.` : `The flush failed: ${f.why}`)
 
 export const TIMED_OUT = "Windows didn't write the log's new line within 60 seconds, so whether the flush ran isn't known. Look at C:\\ProgramData\\MachineAdmin\\flush-file-cache.log."
+
+/**
+ * What /FlushFileCache says when its hook ran past its budget, so that no answer came in time: the log's last line, which
+ * shows what the task last wrote, or that whether it ran can't be read. Never "didn't run": this can't know that. Pure.
+ */
+export function lateWords(lines: readonly string[]): string {
+  const last = (lines.slice(-1)[0] ?? '').trim()
+  return last === '' ? "No answer in time; whether it ran can't be read." : `No answer in time; the task's log shows: ${last.slice(0, 300)}`
+}
