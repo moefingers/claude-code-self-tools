@@ -529,6 +529,15 @@ async function main(argv) {
     throw new UsageError(
       `the ${name} profile's check isn't made while ${routed} is set: it can send the check's request, the key in it, through another machine, or have it trust another's certificate. Run secret-run without it, or use --no-check.`,
     );
+  // A check's command is started by its own spawn after the paste: its program is checked here, before the form.
+  if (profile.check?.type === "command" && Array.isArray(profile.check.argv)) {
+    try {
+      assertStartable(profile.check.argv[0]);
+    } catch (err) {
+      if (!(err instanceof ProgramRefusal)) throw err;
+      throw new ProgramRefusal(`the ${name} profile's check: ${err.message}`, err.exitCode);
+    }
+  }
   const valueVars = runValueVars(profilesFile);
   const timeoutSec = flags.timeout === undefined ? 300 : Number(flags.timeout);
   if (!(timeoutSec > 0))

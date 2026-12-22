@@ -6,7 +6,8 @@
 // batch shim (.cmd, .bat) or a PowerShell script is never such a program, so spawn can't start it
 // without a shell, and a shell would re-read the arguments (secret-run keeps none). So a program that
 // only a shim is found for is refused here, before the form opens, naming the shim and the program
-// to pass instead. A name that nothing is found for is refused the same way. Off Windows nothing is.
+// to pass instead. A name that nothing is found for is refused the same way, and so is a path that is no
+// file (on every platform). Off Windows the shim rules do not apply.
 
 import { statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -112,6 +113,13 @@ function shimRefusal(shim, isFile) {
  * are injectable for tests. Returns nothing when it can.
  */
 export function assertStartable(program, { env = process.env, platform = process.platform, isFile = isFileHere } = {}) {
+  // A program given by its path that is no file is refused up front, on every platform. On Windows the
+  // spawn also appends .com and .exe to a path that has none, so those are looked for too.
+  if (HAS_SEPARATOR.test(program)) {
+    const forms = platform === "win32" && !hasExtension(program) ? [program, `${program}.com`, `${program}.exe`] : [program];
+    if (!forms.some((path) => isFile(path)))
+      throw new ProgramRefusal(`not found: ${program}; nothing was run, and no form was opened.`, EXIT_NOT_FOUND);
+  }
   if (platform !== "win32") return;
   // A program given by its path: its shim's extension is refused; any other path is the spawn's to try.
   if (HAS_SEPARATOR.test(program)) {
