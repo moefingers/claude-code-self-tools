@@ -74,7 +74,7 @@ function engine(on: On, { model = 'claude-opus-5-5', env = WINDOWS, probe = prob
   on('session.cwd', (): never => (refused.includes('cwd') ? refusal('cwd') : ({ value: 'C:\\work\\repo\\sub' } as never)))
   on('session.root', (): never => (refused.includes('root') ? refusal('root') : ({ value: 'C:\\work\\repo' } as never)))
   on('session.repo', (): never => ({ value: repo === null ? null : { root: repo, remote: null, isKnown: false } } as never))
-  on('agent.list', () => ({ value: agents.map(a => ({ ...a, type: 'general-purpose', status: 'running', kind: 'local_agent', taskStatus: 'running', label: '', startTime: 0, tokenCount: 0, tokenSamples: [0], hasRow: false })) as never }))
+  on('agent.list', (): never => (refused.includes('agents') ? refusal('agents') : ({ value: agents.map(a => ({ ...a, type: 'general-purpose', status: 'running', kind: 'local_agent', taskStatus: 'running', label: '', startTime: 0, tokenCount: 0, tokenSamples: [0], hasRow: false })) } as never)))
   on('tool.register', (_, e) => {
     registered.push({ name: String(e.name), isReadOnly: (e as { isReadOnly?: boolean }).isReadOnly })
     return { value: { tool: TOOL } }
@@ -184,6 +184,34 @@ for (const flag of ['--model claude-opus-4-1@20250805', '--model Opus', '--model
     expect(said).not.toContain('no --model')
   })
 }
+
+test('a secret-shaped --model is off-shape: told from none, and no part of it is in the answer', async ($, on) => {
+  engine(on, { read: readOf('"C:\\claude.exe" --resume x --model sk-ant-api03-AbC_dEf-0123456789') })
+  await $.session.start(start)
+  const said = await ask($)
+  expect(said).toContain('Started with: a --model of another shape (not shown)')
+  for (const part of ['sk-ant', 'api03', 'AbC', 'dEf', '0123456789']) expect(said).not.toContain(part)
+})
+
+test("a valid --model is named, and no other flag or its secret-shaped value reaches the answer", async ($, on) => {
+  engine(on, { read: readOf('"C:\\claude.exe" --resume x --model sonnet --append-system-prompt "token=ghp_AbCdEf0123456789" --name ANTHROPIC_API_KEY') })
+  await $.session.start(start)
+  const said = await ask($)
+  expect(said).toContain('Started with: --model sonnet')
+  for (const part of ['ghp_', 'AbCdEf', '0123456789', 'token=', 'append-system-prompt', '--resume', '--name', 'ANTHROPIC_API_KEY']) expect(said).not.toContain(part)
+})
+
+test("a model read or an agent list that fails leaves the call answering: can't tell, with the rest standing", async ($, on) => {
+  engine(on, { refused: ['model', 'agents'], agents: [{ id: 'a1', cwd: 'C:\\work\\wt' }] })
+  await $.session.start(start)
+  const main = await ask($)
+  expect(main).toMatch(/^Model: can't tell \(/)
+  expect(main).toContain(`Session id: ${ID}`)
+  const sub = await ask($, 'a1')
+  expect(sub).toContain("Model (this subagent's): can't tell (the engine names none for it)")
+  expect(sub).toMatch(/\nEffort: can't tell \(/)
+  expect(sub).toContain(`Session id: ${ID}`)
+})
 
 test('a --model after the first prompt separator is no flag: none', async ($, on) => {
   engine(on, { read: readOf('claude.exe --resume x -- please --model Opus') })
