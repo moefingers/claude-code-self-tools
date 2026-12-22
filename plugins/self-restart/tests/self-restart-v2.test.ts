@@ -203,7 +203,7 @@ test("the launch for this session's own id: the claim, the re-check after the wa
   expect(script).toContain('[IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)')
   expect(script).toContain('if (-not $taken) { $taken = Set-Claim $claimPath $claimText }')
   expect(script).toContain(`$claimPath = 'C:\\Users\\u\\AppData\\Local\\claude-self-tools\\claims\\${ID}.lock'`)
-  expect(script).toContain("if (-not $taken) { Refuse 'claim' ($tool + ': another switch, restart or launch holds the claim on this conversation') }")
+  expect(script).toContain("if (-not $taken) { Refuse 'claim' ($tool + ': another switch, restart or launch holds the claim on this conversation' + (Get-ClaimHolder $claimPath)) }")
   // The process it waits for is this session's own claude.exe, by its id and its start.
   expect(script).toContain("if ([long]$session.ProcessId -ne 100 -or [math]::Abs([long](Get-Created $session) - [long]'134062345688901240') -gt 10000) { Refuse 'wait'")
   // The window re-reads the registry and the process table after the wait, and checks the claim, before claude.
@@ -427,7 +427,7 @@ test('the pending marker: written at the call and at the arm, done right before 
 })
 
 test('the pending marker says done when the restart is cancelled: a new turn, an interrupted turn, a launcher that fails', async ($, on) => {
-  const { writes, clock } = engine(on, { answer: { exitCode: 3, stdout: 'self-restart: no claude.exe above this launcher\r\n' } })
+  const { writes, prompts, clock } = engine(on, { answer: { exitCode: 3, stdout: 'self-restart: no claude.exe above this launcher\r\n' } })
   await $.session.start(start)
   const kinds = () => writes.map(w => (w.text.includes('"done":true') ? 'done' : 'restart'))
 
@@ -436,6 +436,8 @@ test('the pending marker says done when the restart is cancelled: a new turn, an
   await $.turn.start({ text: 'a message', turnId: 't2' })
   await clock.advance(1000)
   expect(kinds()).toEqual(['restart', 'restart', 'done'])
+  // The not-done line sent as a message starts its own turn, which takes nothing back.
+  await $.turn.start({ text: prompts.at(-1) ?? '', turnId: 't2b' })
 
   await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
   await $.turn.complete({ ...answered, turnId: 't3', isAborted: true, reason: 'aborted' })
@@ -455,6 +457,8 @@ test('a queued restart a new turn cancels sends its not-done line as a message; 
     await $.turn.complete(answered)
     await $.turn.start({ text: 'a message', turnId })
     await clock.advance(1000)
+    // The not-done line sent as a message starts its own turn, which takes nothing back.
+    await $.turn.start({ text: prompts.at(-1) ?? '', turnId: `${turnId}b` })
   }
   expect(scripts).toEqual([])
   expect(commands).toEqual([])

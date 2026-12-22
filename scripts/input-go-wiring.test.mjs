@@ -66,7 +66,7 @@ const OFFER = 'await $.state.set(inputGoKey, go)'
 const WAIVER = 'input: go === undefined ? true : { waivedBy: waiverLabel(go) }'
 const HOOK = 'if (done.drop === undefined && GO_ORIGINS.has(e.origin.kind)) await takeGo($, { origin: e.origin.kind, isMeta: e.isMeta === true, text: e.text })'
 const SPEND_CALL = 'const go = held === undefined || plan.steps.length === 0 ? undefined : await spendGo($, held, plan.steps.map(s => s.session))'
-const LAUNCH_CALL = 'await launchStep($, at, dirs.configDirs, heavySlotRoot, maxSessions, run, go)'
+const LAUNCH_CALL = 'await launchStep($, at, dirs.configDirs, heavySlotRoot, maxSessions, run, go, own)'
 
 /** How many times `pattern` (global) matches `text`. */
 const count = (text, pattern) => (text.match(pattern) ?? []).length
@@ -218,7 +218,7 @@ for (const [name, from, to, expect] of [
   ['a take that writes whatever stands', TAKE, 'await $.state.set(inputGoKey, given)', /the take writes only while/],
   ['a second call that spends the go', SPEND_CALL, `${SPEND_CALL}\n  await spendGo($, held, [])`, /spendGo is declared once and called once/],
   ['a second call that takes the go', HOOK, `${HOOK}\n    await takeGo($, { origin: 'composer', isMeta: false, text: '' })`, /takeGo is declared once and called once/],
-  ['a second launch with the go unspent', LAUNCH_CALL, `${LAUNCH_CALL}\n      if (outcome.refused === 'input' && held !== undefined) await launchStep($, at, dirs.configDirs, heavySlotRoot, maxSessions, run, held.go)`, /launchStep, where the waiver is built, is declared once and called once/],
+  ['a second launch with the go unspent', LAUNCH_CALL, `${LAUNCH_CALL}\n      if (outcome.refused === 'input' && held !== undefined) await launchStep($, at, dirs.configDirs, heavySlotRoot, maxSessions, run, held.go, own)`, /launchStep, where the waiver is built, is declared once and called once/],
   ['a second waiver', WAIVER, `${WAIVER}, also: { waivedBy: 'x' }`, /one waiver across every plugin/],
   ['a waiver with no go', WAIVER, "input: { waivedBy: 'prompt:composer:aaaaaa' }", /one waiver across every plugin/],
   ['the go spent with no launch in the plan', SPEND_CALL, 'const go = held === undefined ? undefined : await spendGo($, held, plan.steps.map(s => s.session))', /spent only when the plan has a launch/],

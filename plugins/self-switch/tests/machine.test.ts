@@ -195,14 +195,56 @@ describe('liveness', () => {
     })
     expect(held.verdict).toBe('live')
     expect(held.evidence).toContain('L6: a claim lock on it names launch:0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d (taken 1 min ago)')
-    // Its creator (claude.exe 200) still runs: not stale, however old.
-    expect(live(p => (p.locks = [{ ...other, at: NOW - 60 * 60_000 }])).verdict).toBe('live')
+    // Its creator (claude.exe 200) still runs, and its own entry names another conversation (it launched this one): a launch
+    // that never arrived, held for 15 minutes and free after.
+    expect(live(p => (p.locks = [{ ...other, at: NOW - 14 * 60_000 }])).verdict).toBe('live')
+    expect(live(p => (p.locks = [{ ...other, at: NOW - 16 * 60_000 }])).verdict).toBe('not-live')
+    expect(live(p => (p.locks = [{ ...other, at: NOW - 60 * 60_000 }])).verdict).toBe('not-live')
+    // Its creator runs, but the pid is another process's now (the entry's procStart is off by a second): no proof it named another.
+    expect(live(p => ((p.locks = [{ ...other, at: NOW - 60 * 60_000 }]), (p.registry = p.registry.map(r => (r.file === 200 ? entry(200, OTHER, ft(4)) : r))))).verdict).toBe('live')
+    // Its creator runs with no entry of its own: nothing says it launched this one, so it holds however old.
+    expect(live(p => ((p.locks = [{ ...other, at: NOW - 60 * 60_000 }]), (p.registry = p.registry.filter(r => r.file !== 200)))).verdict).toBe('live')
     // Its creator gone and 16 minutes old: stale.
     expect(live(p => (p.locks = [{ ...other, pid: 999, at: NOW - 16 * 60_000 }])).verdict).toBe('not-live')
     // Its creator gone but only 10 minutes old: not yet.
     expect(live(p => (p.locks = [{ ...other, pid: 999, at: NOW - 10 * 60_000 }])).verdict).toBe('live')
     // The lock this run took is its own.
     expect(live().verdict).toBe('not-live')
+  })
+
+  test("L6, rule 3: the lock of a conversation this very process holds, taken before it started, is its own to take over; any other process, or one that started first, is refused", () => {
+    const SELF = { pid: 100, created: ft(2) }
+    // This process (claude.exe 100, whose own entry names W) started at this time: a lock taken before it is the launch that made it.
+    const startedMs = Math.floor(Number(BigInt(ft(2))) / 10_000 - 11_644_473_600_000)
+    const now = startedMs + 120_000
+    const lockOf = (change: Record<string, unknown>) => ({ id: W, mtime: now, ok: true, by: LAUNCH, pid: 999, created: ft(5), at: startedMs - 60_000, transport: 'window', ...change })
+    const judge = (change: (p: RawProbe) => void, opts?: Parameters<typeof liveness>[3]) => liveness(probeOf(change), W, now, { self: SELF, ...opts })
+    const l6 = (found: ReturnType<typeof liveness>): boolean => found.evidence.some(line => line.startsWith('L6: a claim lock on it names'))
+    // A creator that is gone (a launch that was never given back), the lock 3 minutes old by this clock: stale by no rule but the third.
+    const taken = judge(p => (p.locks = [lockOf({})]))
+    expect(taken.verdict).toBe('not-live')
+    expect(l6(taken)).toBe(false)
+    // The same lock, taken after this process started: not its own to take.
+    const later = judge(p => (p.locks = [lockOf({ at: startedMs + 60_000 })]))
+    expect(later.verdict).toBe('live')
+    expect(l6(later)).toBe(true)
+    // Its own entry names another conversation: it holds nothing, and the lock stands.
+    expect(l6(judge(p => ((p.locks = [lockOf({})]), (p.registry = p.registry.map(r => (r.file === 100 ? entry(100, OTHER, ft(2)) : r))))))).toBe(true)
+    // The pid is another process's now (the entry's procStart is a second off): it is no proof.
+    expect(l6(judge(p => ((p.locks = [lockOf({})]), (p.registry = p.registry.map(r => (r.file === 100 ? entry(100, W, ft(3)) : r))))))).toBe(true)
+    // A process that holds the lock (relocked to it) and runs keeps it.
+    expect(l6(judge(p => (p.locks = [lockOf({ holder: { pid: 200, created: ft(3) } })])))).toBe(true)
+    // Another process than the one named by `self` gets no such pass.
+    expect(l6(liveness(probeOf(p => (p.locks = [lockOf({})])), W, now, {}))).toBe(true)
+  })
+
+  test("L6: a restart's own claim (its creator is the process that holds the conversation, and started before the lock) stays live while that process runs", () => {
+    const SELF = { pid: 100, created: ft(2) }
+    const startedMs = Math.floor(Number(BigInt(ft(2))) / 10_000 - 11_644_473_600_000)
+    const own = { id: W, mtime: NOW, ok: true, by: LAUNCH, pid: 100, created: ft(2), at: startedMs + 60 * 60_000, transport: 'window' }
+    const found = liveness(probeOf(p => (p.locks = [own])), W, startedMs + 2 * 60 * 60_000, { self: SELF })
+    expect(found.verdict).toBe('live')
+    expect(found.evidence.some(line => line.startsWith('L6: a claim lock on it names'))).toBe(true)
   })
 
   test('a registry file of a running claude.exe that does not parse is unknown', () => {
@@ -997,6 +1039,18 @@ describe('the scripts, as text', () => {
     expect(probe).toContain('$stream.SetLength(0)')
     expect(probe).toContain('if (-not $taken) { $taken = Set-Claim $claimPath $claimText }')
     expect(probe).not.toContain('[IO.File]::Delete($claimPath)')
+    // The four rules of a takeover, judged through that one handle: the caller's own claude.exe made it, its creator is gone and it
+    // is old, the caller holds the conversation now (its own session record, started after the lock), a launch that never arrived.
+    expect(probe).toContain('function Get-Named($pidValue, $createdValue) {')
+    expect(probe).toContain("$over = ($running -and [long]$old.pid -eq [long]$session.ProcessId) -or ((-not $running) -and $aged)")
+    expect(probe).toContain('$over = $null -ne $callerNames -and $callerNames -eq $claimId -and ([DateTimeOffset]$session.CreationDate.ToUniversalTime()).ToUnixTimeMilliseconds() -gt [double]$old.at')
+    expect(probe).toContain('$over = $null -ne $creatorNames -and $creatorNames -ne $claimId')
+    expect(probe.indexOf('$callerNames = Get-Named')).toBeGreaterThan(probe.indexOf('$over = ($running'))
+    // A record that isn't there is no proof at once: the file's existence is asked before any read, and the retries sit after it.
+    expect(probe.indexOf('if (-not [IO.File]::Exists($file)) { continue }')).toBeGreaterThan(probe.indexOf('function Get-Named('))
+    expect(probe.indexOf('if (-not [IO.File]::Exists($file)) { continue }')).toBeLessThan(probe.indexOf('Start-Sleep -Milliseconds 250', probe.indexOf('function Get-Named(')))
+    // A holder still stops all four: its check comes after them.
+    expect(probe.indexOf('$holds = $table[[int]$old.holder.pid]')).toBeGreaterThan(probe.indexOf('$creatorNames = Get-Named'))
     // Command lines are matched inside the script, never printed: only names, classes and ids leave it.
     expect(probe).toContain('$o = [ordered]@{ pid = [long]$p.ProcessId; ppid = [long]$p.ParentProcessId; created = (Get-Created $p); name = "$($p.Name)" }')
     expect(probe).not.toMatch(/commandLine\s*=|cwd\s*=|\$o\["(cwd|name|messagingSocketPath)"\]/)
@@ -1107,7 +1161,7 @@ describe('the scripts, as text', () => {
     // Both take the claim in their own run, with CreateNew (the switch's again: the probe's, its own session's).
     expect(restart).toContain('[IO.FileMode]::CreateNew')
     expect(window).toContain('[IO.FileMode]::CreateNew')
-    expect(window).toContain("if (-not $taken) { Refuse 'claim' ($tool + ': another switch, restart or launch holds the claim on this conversation') }")
+    expect(window).toContain("if (-not $taken) { Refuse 'claim' ($tool + ': another switch, restart or launch holds the claim on this conversation' + (Get-ClaimHolder $claimPath)) }")
   })
 
   test('the last-moment re-check reads the registry as the probe does: sessionId without regard to case, named in another key, and L2 past a process that moved on', () => {

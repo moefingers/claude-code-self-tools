@@ -875,6 +875,11 @@ describe('a deadline: a run its caller gave up on places nothing, and takes back
     for (const script of [late({ window: true }), late({ pane: { token: TOKEN } }), late({ slot: SLOT }, `slot:${SLOT}`), late('auto')]) {
       const after = script.indexOf(`if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -gt ${DEADLINE} -or $null -eq $lockNow -or $lockNow.by -cne $by) {`)
       expect(after).toBeGreaterThan(script.indexOf("} catch { Refuse 'place'"))
+      // A lock another launch holds open for a moment (its takeover look) is read again before it counts as taken back; one gone counts at once.
+      const read = script.indexOf('for ($look = 1; $look -le 4 -and $null -eq $lockNow; $look++) {')
+      expect(read).toBeGreaterThan(script.indexOf("} catch { Refuse 'place'"))
+      expect(read).toBeLessThan(after)
+      expect(script).toContain('  if ($null -eq $lockNow -and $look -lt 4 -and [IO.File]::Exists($claimPath)) { Start-Sleep -Milliseconds 250 }')
       expect(after).toBeLessThan(script.indexOf('[Console]::Out.WriteLine("launched " + $placed)'))
       expect(script).toContain('  if ($null -ne $final -and $transport -ne "window") { try { [IO.File]::WriteAllText($final, \'{"v":1,"cancelled":true}\') } catch { } }')
       // Refuse gives the claim back, this run's having been taken.

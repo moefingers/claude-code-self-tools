@@ -787,7 +787,7 @@ async function loop($: EngineInterface, at: number): Promise<string> {
 /** A stored ticket, checked; undefined when it isn't one. */
 function ticketOf(value: unknown): Ticket | undefined {
   if (!isRecord(value)) return undefined
-  const { at, from, by, transport, reason, notes, resume, fallback } = value
+  const { at, from, by, transport, reason, notes, resume, fallback, launched } = value
   if (typeof at !== 'number' || typeof from !== 'string' || !SESSION_ID.test(from) || typeof by !== 'string') return undefined
   if (transport !== 'in-place' && transport !== 'slot' && transport !== 'pane' && transport !== 'window') return undefined
   if (typeof reason !== 'string' || typeof notes !== 'string') return undefined
@@ -801,6 +801,7 @@ function ticketOf(value: unknown): Ticket | undefined {
     notes: oneLine(notes),
     ...(typeof resume === 'string' ? { resume: oneLine(resume) } : {}),
     ...(typeof fallback === 'string' ? { fallback: oneLine(fallback, 300) } : {}),
+    ...(launched === true ? { launched: true as const } : {}),
   }
 }
 
@@ -1460,6 +1461,11 @@ async function arrive($: EngineInterface, id: string): Promise<void> {
     const free = async (): Promise<void> => {
       if (!('refusal' in where)) await release($, where.powershell, where.state, id, found.by)
     }
+    // A session launch_sessions opened: its claim back, and nothing else said.
+    if (found.launched === true) {
+      await free()
+      return
+    }
     if (now - found.at > TICKET_MS || now < found.at) {
       await free()
       $.ui.toast("A switch's arrival note was dropped: the conversation came back more than 15 minutes after the switch.")
@@ -2112,7 +2118,7 @@ function whereWords(run: RunStep, place: PlaceSaid | undefined): string {
  * self-color. Its outcome, as one line (its tab stays as an idle slot when the session ends), whether it answered
  * `launched`, and the launcher's refusal code when it refused.
  */
-async function launchStep($: EngineInterface, at: { readonly powershell: string; readonly state: string }, configDirs: readonly string[], heavySlotRoot: string | null, maxSessions: number, run: RunStep, go: InputGo | undefined): Promise<StepOutcome & { readonly refused?: string }> {
+async function launchStep($: EngineInterface, at: { readonly powershell: string; readonly state: string }, configDirs: readonly string[], heavySlotRoot: string | null, maxSessions: number, run: RunStep, go: InputGo | undefined, own: string): Promise<StepOutcome & { readonly refused?: string }> {
   const s = run.step.session
   const claim = `launch:${crypto.randomUUID()}`
   const id = s.id ?? crypto.randomUUID()
@@ -2139,7 +2145,27 @@ async function launchStep($: EngineInterface, at: { readonly powershell: string;
     ...(s.remoteControl === false ? {} : { remoteControl: true as const }),
     ...(s.color === undefined ? {} : { color: s.color }),
   }
+  // The arrival ticket, kept before the launch runs: the session it opens gives the claim back when it arrives (arrive).
+  // Another ticket for the conversation (a switch under way) is never overwritten.
+  const ticket: Ticket = { at: await $.clock.now(), from: own, by: claim, transport: 'window', reason: '', notes: '', launched: true }
+  let ticketKept = false
+  try {
+    if (!(id in (await tickets($)))) {
+      await keepTicket($, id, ticket)
+      ticketKept = true
+    }
+  } catch (err) {
+    $.ui.log(`the arrival ticket of the session launched at ${id} couldn't be kept (${why(err)}): its claim goes when its creator exits, when the session holds it, or 15 minutes after the launch if it never arrives.`)
+  }
   const tried = await placeLaunch($, input, s.folder)
+  // A launch that didn't place gives its claim back (the launcher does, on a refusal), so no ticket stays for it.
+  if (ticketKept && !('placed' in tried)) {
+    try {
+      if ((await tickets($))[id]?.by === claim) await keepTicket($, id, null)
+    } catch {
+      // The ticket runs out in 15 minutes (pruneTickets) and releases nothing that isn't this launch's claim.
+    }
+  }
   if ('placed' in tried) {
     const waived = go === undefined ? '' : ` (${goUsedWords(go)})`
     return { line: `${s.name}: ${whereWords(run, tried.place)}; its tab ${s.name} ${s.id === undefined ? `starts new session ${id}` : `resumes ${id}`}, after its own last look${waived}; the tab stays as an idle slot when the session ends.`, launched: true }
@@ -2243,7 +2269,7 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
     ...(signal === undefined ? {} : { signal }),
     pause: stop => $.clock.sleep(LAUNCH_PAUSE_MS, stop === undefined ? undefined : { signal: stop }),
     launch: async run => {
-      const outcome = await launchStep($, at, dirs.configDirs, heavySlotRoot, maxSessions, run, go)
+      const outcome = await launchStep($, at, dirs.configDirs, heavySlotRoot, maxSessions, run, go, own)
       if (outcome.refused === 'input') refusedForInput.push(run.step.session)
       return outcome
     },

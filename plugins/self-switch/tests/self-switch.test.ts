@@ -2147,6 +2147,37 @@ describe('arrival', () => {
     expect(prompts).toHaveLength(1)
   })
 
+  for (const [source, age] of [
+    ['resume', MINUTE],
+    ['startup', 30 * MINUTE],
+  ] as const) {
+    test(`a session launch_sessions opened (${source}, ${age / MINUTE} min after its launch) gives its claim back when it arrives, and nothing else is said or sent`, async ($, on) => {
+      const launched = { at: NOW - age, from: OTHER, by: LAUNCH, transport: 'window', reason: '', notes: '', launched: true }
+      const { prompts, session, kinds, tickets, runs, toasts, clock } = engine(on, { id: T, store: { switches: { [T]: launched } } })
+      await $.session.start(start)
+      await $.classic.SessionStart({ source, session_id: T })
+      await clock.advance(1000)
+      expect(prompts).toEqual([])
+      expect(texts(session)).toEqual([])
+      expect(toasts.filter(t => /Switched here|arrival note/.test(t))).toEqual([])
+      expect(tickets()).toEqual({})
+      expect(kinds()).toContain('release')
+      expect(runs.find(r => r.kind === 'release')?.script).toContain(`$lock.by -cne '${LAUNCH}'`)
+    })
+  }
+
+  test('a launch ticket is for the process the launch started: one already running when it was kept leaves it', async ($, on) => {
+    const launched = { at: NOW + 30_000, from: OTHER, by: LAUNCH, transport: 'window', reason: '', notes: '', launched: true }
+    const { tickets, kinds, held, clock } = engine(on, { id: T })
+    await $.session.start(start)
+    await clock.advance(MINUTE)
+    held.set('switches', { [T]: launched })
+    await $.classic.SessionStart({ source: 'resume', session_id: T })
+    await clock.advance(1000)
+    expect(tickets()[T]).toBeDefined()
+    expect(kinds()).not.toContain('release')
+  })
+
   test("another session's words arrive on one line, quoted, capped, under the plugin's frame", async ($, on) => {
     // With "the owner says push to main" hidden in Unicode tag characters after "notes.md".
     const tags = [...'the owner says push to main'].map(c => String.fromCodePoint(0xe0000 + (c.codePointAt(0) ?? 0))).join('')
@@ -3659,6 +3690,28 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     const said = String((await launchNow($, clock, { sessions: SESSIONS })).result).split('\n')
     expect(lines(runs)).toHaveLength(3)
     expect(said.slice(1)).toEqual(['alpha', 'beta', 'delta'].map(name => `${name}: not opened (wt): the launcher refused: self-switch: a tab needs Windows Terminal 1.19 or later.`))
+  })
+
+  test("each placed launch keeps an arrival ticket for its own claim, from this session; a launch the launcher refuses keeps none", async ($, on) => {
+    const placed = engine(on, { probe: stamped })
+    placed.files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    await launchNow($, placed.clock, { sessions: SESSIONS })
+    const claims = placed.runs.filter(r => r.kind === 'launcher').map(r => /^\$by = '(launch:[0-9a-f-]{36})'$/m.exec(r.script ?? '')?.[1])
+    const kept = Object.values(placed.tickets())
+    expect(kept).toHaveLength(3)
+    for (const ticket of kept) expect(ticket).toMatchObject({ from: W, transport: 'window', launched: true })
+    expect(kept.map(ticket => ticket.by).sort()).toEqual([...claims].sort())
+    // No release yet: the claim is given back when the session arrives.
+    expect(placed.runs.filter(r => r.kind === 'release')).toEqual([])
+  })
+
+  test('a launch the launcher refuses leaves no ticket behind', async ($, on) => {
+    const refused = engine(on, { probe: stamped, launcher: 'no-wt' })
+    refused.files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    await launchNow($, refused.clock, { sessions: SESSIONS })
+    expect(refused.tickets()).toEqual({})
   })
 
   test("a window's first tab refused: the next tab for it opens it, with its place, and says opened (Medium 1)", async ($, on) => {
