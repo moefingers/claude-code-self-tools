@@ -1581,7 +1581,8 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           const result = await run(shell, lab(), args)
           assert.equal(result.runs.length, 0, `${JSON.stringify(args)}: nothing started (${result.stdout})`)
           assert.notEqual(result.code, 0, `${JSON.stringify(args)}: refused (${result.stdout})`)
-          assert.match(result.stdout, /Missing an argument for parameter 'Model'/, JSON.stringify(args))
+          // Windows PowerShell 5.1 wraps the binder's line at the console's width, so a break may fall inside the words.
+          assert.match(result.stdout, /Missing an argument\s+for\s+parameter\s+'Model'/, JSON.stringify(args))
         }
       })
 
