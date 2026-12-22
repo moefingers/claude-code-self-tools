@@ -2,9 +2,19 @@
 
 Lets a session check that its own tools answer, instead of asking you whether Bash is broken. It runs a harmless echo through the Bash and PowerShell tools exactly as Claude calls them, says on Windows how much room the session env leaves a Bash command, lists the MCP servers that are connected, and exercises a server only through a probe you name. Quietly again when the session is resumed, saying only what failed. And it guards Bash against the commonest way it dies on Windows: a session env that grows at every start until Git Bash cuts the command off (below). Part of [claude-code-self-tools](../../README.md).
 
-## Tool
+## Tools
 
 `tools_check` (Claude sees `mcp__self-check__tools_check`), no arguments. Claude calls it when a tool seems dead (an empty result where there should be output, a call that never answers), before working around it.
+
+`session_check` (`mcp__self-check__session_check`), no arguments. Claude calls it after a restart that names a model, or to confirm which model, effort and folder a session runs on or in. It only reads: it writes nothing, queues nothing and answers at once, so a subagent may call it (its lines are then its own where the engine has them). It answers one plain line each, and a value it can't read says `can't tell (<why>)`; it never guesses:
+
+- **Model:** `$.session.model()`, as `/model` shows it. In a subagent's call: *Model (this subagent's):* the model the engine lists for it, else the one of its last request, and *Main loop's model:* beside it.
+- **Started with:** the `--model` this session's own claude.exe was started with, read off its command line on Windows (the process found by the probe's pid and start time, as self-restart finds it; only the model is taken off the line, never a first prompt): `--model <m>`, or `no --model (the settings' default)`, or `can't tell (<why>)` (not Windows, the process not found, the read failing or timing out).
+- **A difference line** when both are known and name other models: *The model now differs from the one this session started with*, or *may differ* when one side is an alias such as `opus` that the other doesn't plainly contain.
+- **Effort:** the effort level of the model's last request (`low` to `max`, or a number), kept by a `turn.step` hook per loop, since only a request carries it: *as of the last request*. *none was sent* when the request carried none; *can't tell* when no request has been seen since the plugin loaded.
+- **Working folder** (`$.session.cwd()`; a subagent's own folder in its call), **Project root** (`$.session.root()`), **Repository** (the root of `$.session.repo()`, or `none`) and **Session id**, then a note that the Bash tool's shell may have changed folders since: `pwd` there shows where.
+
+The permission mode is not reported: only a classic hook's input carries it, and none reaches a process where Claude Code's built-in guard passes over the plugin's classic hooks. No account, email or user name is read.
 
 ## How it behaves
 

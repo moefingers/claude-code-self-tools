@@ -104,6 +104,12 @@ Claude sees each tool as `mcp__<plugin>__<tool>`.
 - Its answer ends with the repair for what failed: most often a restart for a dead tool, or a reconnect for a failed MCP server.
 - It writes a small record of which tools failed. A coordinator plugin can read it to see a lane whose tools died.
 
+### `session_check` (self-check)
+
+- No inputs. Only reads: it writes nothing, queues nothing and answers at once. A subagent may call it; its lines are then its own where the engine has them.
+- One plain line each: the model now (as `/model` shows it), the `--model` the session's claude.exe was started with (Windows) and whether they differ, the effort of the last request, the working folder, the project root, the repository's root and the session id. A value it can't read says `can't tell (<why>)`.
+- The Bash tool's shell may have changed folders since: `pwd` there shows where. After a restart that names a model, the restarted session's first message also carries `Model now: <model>` after the confirmation.
+
 ### `remote_control` (self-remote-control)
 
 - Inputs: `action` (`status`, `connect`, `reconnect` or `rename`), `name` (the title; required for `rename`, and for `reconnect` as a session name: lowercase letters, digits and hyphens), `resume` (optional).

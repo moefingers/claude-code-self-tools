@@ -68,7 +68,9 @@
 // is sent once.
 //
 // The confirmation: the session goes idle after the call until it reads «self-restart: restarted. You may continue.»
-// (at-idle.ts). The first prompt opens with it, the resume after it, and is sent always, resume or not; a record found
+// (at-idle.ts). The first prompt opens with it, the resume after it, and is sent always, resume or not; when the restart
+// named or kept a model (the launch carried `--model`), a line `Model now: <$.session.model() here>` comes between them
+// (left out where the model can't be read); a record found
 // stale says it as a note instead, since the session was resumed by hand. Every path where the restart doesn't go ahead
 // sends the not-done line, «self-restart: not restarted (<why>). You may continue.», as a message of its own, so the
 // session never waits forever; an interrupted turn's goes as a note, since the interrupt is the person's stop.
@@ -672,6 +674,7 @@ async function restarts($: EngineInterface, now: number): Promise<Record<string,
       ...(typeof value.resume === 'string' ? { resume: value.resume } : {}),
       ...(typeof value.claim === 'string' ? { claim: value.claim } : {}),
       ...(value.stood === true ? { stood: true as const } : {}),
+      ...(typeof value.model === 'string' && MODEL_NAME.test(value.model) ? { model: value.model } : {}),
     }
   }
   return kept
@@ -881,7 +884,7 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
   const tabFallback = pane !== undefined && 'fallback' in pane ? oneLine(pane.fallback, 300) : undefined
   // Kept before the window opens: the process it starts reads it once this one has exited. This process has taken its
   // own start up: a reload of the plugin here never takes the record for a restart that arrived (#53, classic.ts).
-  const kept: Restart = { at: await $.clock.now(), reason: value.reason, ...(value.resume === undefined ? {} : { resume: value.resume }) }
+  const kept: Restart = { at: await $.clock.now(), reason: value.reason, ...(value.resume === undefined ? {} : { resume: value.resume }), ...(model === undefined ? {} : { model }) }
   await startTaken(classicIo($), launch.id)
   await keep($, launch.id, kept)
   let opened: string | undefined
@@ -1195,6 +1198,31 @@ async function release($: EngineInterface, id: string, claim: string): Promise<v
   }
 }
 
+/** The model this restarted session runs on, as /model shows it, or undefined when it can't be read. Never throws. */
+async function modelNow($: EngineInterface): Promise<string | undefined> {
+  try {
+    const model = await $.session.model()
+    const said = typeof model === 'string' ? oneLine(model, 100) : ''
+    return said === '' ? undefined : said
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * The restart's first prompt, sent: the confirmation word for word, then, when the restart named or kept a model
+ * (`named`) and this session's model reads, `Model now: <model>` on a line of its own, then the resume text.
+ */
+async function sendFirst($: EngineInterface, resume: string | undefined, named: boolean): Promise<void> {
+  const model = named ? await modelNow($) : undefined
+  if (model === undefined) {
+    await sendLine($, followedBy(CONFIRMED, 'Resume', resume))
+    return
+  }
+  const head = `${CONFIRMED}\nModel now: ${model}`
+  await sendLine($, resume === undefined ? head : `${head}\nResume: ${resume}`)
+}
+
 /** In the process that resumed a session: the restart's first prompt, if one waits for this session. */
 async function welcome($: EngineInterface, id: unknown): Promise<void> {
   if (typeof id !== 'string' || !SESSION_ID.test(id)) return
@@ -1230,8 +1258,7 @@ async function welcome($: EngineInterface, id: unknown): Promise<void> {
     }
     // The confirmation, always, the resume after it. Later, not awaited: a prompt submitted from the start's hook would
     // wait on that hook.
-    const first = followedBy(CONFIRMED, 'Resume', found.resume)
-    $.clock.after(SETTLE_MS, () => void sendLine($, first))
+    $.clock.after(SETTLE_MS, () => void sendFirst($, found.resume, found.model !== undefined))
   } finally {
     welcoming.delete(id)
   }

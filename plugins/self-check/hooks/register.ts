@@ -17,6 +17,15 @@
 // is at fault, the dedupe and a move of the PowerShell tool's directory and back, never a fresh
 // process alone (a resume reads the same files); for any other dead tool, a fresh process.
 //
+// session_check says what the session runs on and in, one line each, and only reads: the model now (`$.session.model()`,
+// as /model shows it; a subagent's own, from the engine's agent list or its last request), the `--model` this session's
+// claude.exe was started with (Windows: the process the probe finds, its command line read by the shared machine code,
+// startedWith, and only the model taken off it) and, when they plainly differ, a line saying so; the effort of the last
+// request (the turn.step hook keeps each loop's last: no other plugin-side source holds it; none seen: can't tell); the
+// working folder, the project root, the repository's root and the session id. A value that can't be read says so, and why.
+// The permission mode is left out: only a classic hook's input carries it, and none reaches a process where Claude
+// Code's built-in guard passes over the plugin's classic hooks.
+//
 // At resume, quietly: on the classic SessionStart with `source: "resume"`, 10 s later and once no
 // turn is running, the same check runs, and only a failure is said: a toast, and one row the model
 // reads with the next message (it never starts a turn). Under the load of a resume a tool can be slow
@@ -56,7 +65,7 @@ import { configureCloudStart, isCloudStart } from './cloud-start'
 import { dedupeFolder, envFolder, isDedupeDue, outcomeLine, readEnv, refusedFiles, rewritten } from './env-guard'
 import type { DedupeOutcome, EnvReading } from './env-guard'
 import { DEDUPE_OVER, dedupe, GIT_BASH_LIMIT, grouped, roomPhrase, verdictOf } from './env-rules'
-import { isSafeFolder, oneLine, quoted, selfcheckPath, selfcheckRecord, stateFolder, within } from './machine'
+import { isSafeFolder, oneLine, powershellPath, quoted, selfcheckPath, selfcheckRecord, SESSION_ID, startedWith, stateFolder, SYSTEM_ROOT, within } from './machine'
 import { type ClassicIo, classicSeen, configureClassic, keepClassic, type Move, moveBegins, startPartner, type StartSource, takeOwedStart } from './classic'
 import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './update-check'
 
@@ -114,6 +123,137 @@ const DESCRIPTION = [
 
 const SUBAGENT =
   "A subagent can't run the session's tool check. Finish your piece and return its result, saying which tool seemed dead: the main session can check."
+
+const SESSION_TOOL = 'mcp__self-check__session_check'
+
+const SESSION_DESCRIPTION = [
+  "Reports what this session runs on and in, one plain line each: the model now (as /model shows it; in a subagent's call, that subagent's own), the --model this session's claude.exe was started with (read off its command line, on Windows) and whether the two differ, the effort level of the last request, the working folder, the project root, the repository's root and the session id.",
+  'Call it after a restart that names a model, or to confirm which model, effort and folder a session runs on or in.',
+  "It only reads: it writes nothing, queues nothing and answers at once, so a subagent may call it. A value it can't read says can't tell, and why; it never guesses.",
+  "The Bash tool's shell may have changed folders: `pwd` there shows where it is.",
+].join(' ')
+
+/** What a request of the model's loop carried: the model it named and the effort it asked for (none: the model takes none, or none is set). */
+type Step = { readonly model: string; readonly effort: string | number | undefined }
+
+/** The last request of each loop, by agent id (the main loop's under ''), kept by the turn.step hook: the only plugin-side source of the effort in force. */
+const steps = new Map<string, Step>()
+/** How many loops' last requests are kept: the oldest go first. */
+const MAX_STEPS = 64
+
+/** Keeps the request `e` as its loop's last. Never throws. */
+function stepSeen(e: { readonly agentId?: string; readonly model: string; readonly effort?: string | number }): void {
+  try {
+    const key = e.agentId ?? ''
+    steps.delete(key)
+    steps.set(key, { model: e.model, effort: e.effort })
+    for (const old of [...steps.keys()]) {
+      if (steps.size <= MAX_STEPS) break
+      steps.delete(old)
+    }
+  } catch {
+    // The effort line then says it can't tell.
+  }
+}
+
+/** A model as compared: lowercase, without a [1m] suffix. */
+const baseModel = (model: string): string => model.trim().toLowerCase().replace(/\[1m\]$/, '')
+
+/**
+ * How the model a session was started with (`--model`) and the one it runs now relate: `same`, `differ` (two ids that
+ * name other models), or `may differ` (one side is an alias such as `opus`, which the other doesn't plainly contain).
+ */
+function modelRelation(started: string, now: string): 'same' | 'differ' | 'may differ' {
+  const a = baseModel(started)
+  const b = baseModel(now)
+  if (a === b) return 'same'
+  if (!a.startsWith('claude-') || !b.startsWith('claude-')) return a.includes(b) || b.includes(a) ? 'same' : 'may differ'
+  return 'differ'
+}
+
+/** A value read from the engine as a line's text, or `can't tell (<why>)`. */
+async function told($: EngineInterface, work: () => Promise<string | null | undefined>, none = "can't tell (no value)"): Promise<string> {
+  try {
+    const read = await within($, CALL_MS, work())
+    if (read === undefined) return `can't tell (not answered within ${CALL_MS / 1000} s)`
+    const text = typeof read.value === 'string' ? oneLine(read.value, 300) : ''
+    return text === '' ? none : text
+  } catch (err) {
+    return `can't tell (${quoted(why(err))})`
+  }
+}
+
+/** Where the process read runs from: Windows PowerShell by its known path, and this session's id; a string says why not. */
+async function startedTarget($: EngineInterface): Promise<{ readonly powershell: string; readonly id: string } | string> {
+  try {
+    if ((await $.env.get('OS')) !== 'Windows_NT') return 'not Windows'
+    const root = await $.env.get('SystemRoot')
+    if (root === undefined || !SYSTEM_ROOT.test(root)) return "the Windows folder (SystemRoot) isn't a plain one"
+    const id = await $.session.id()
+    if (!SESSION_ID.test(id)) return "the session's id isn't a session id"
+    return { powershell: powershellPath(root), id }
+  } catch (err) {
+    return `its inputs can't be read (${quoted(why(err))})`
+  }
+}
+
+/** The `Started with:` line, and the `--model` it names when it names one. */
+async function startedLine($: EngineInterface): Promise<{ readonly line: string; readonly model?: string }> {
+  const target = await startedTarget($)
+  if (typeof target === 'string') return { line: `Started with: can't tell (${target})` }
+  const read = await startedWith($, target)
+  if ('why' in read) return { line: `Started with: can't tell (${oneLine(read.why, 200)})` }
+  if (read.model === undefined) return { line: "Started with: no --model (the settings' default)" }
+  return { line: `Started with: --model ${read.model}`, model: read.model }
+}
+
+/** The effort line for a loop's last request, or for an agent's own setting where no request was seen. */
+function effortLine(step: Step | undefined, set: string | number | undefined): string {
+  if (step !== undefined) return step.effort === undefined ? 'Effort: none was sent with the last request (the model takes none, or none is set)' : `Effort: ${step.effort} (as of the last request)`
+  if (set !== undefined) return `Effort: ${set} (as set for this subagent; no request of its was seen)`
+  return "Effort: can't tell (it is known only from a request of the model's loop, and none has been seen since this plugin loaded)"
+}
+
+/** The subagent `id` as the engine lists it: its model, its folder and the effort set for it; undefined when it isn't listed or the list can't be read. */
+async function agentOf($: EngineInterface, id: string): Promise<{ readonly model?: string; readonly cwd?: string; readonly effort?: string | number } | undefined> {
+  try {
+    const read = await within($, CALL_MS, $.agent.list())
+    const found = read?.value.find(a => a.id === id)
+    if (found === undefined) return undefined
+    return { ...(found.model === undefined ? {} : { model: found.model }), ...(found.cwd === undefined ? {} : { cwd: found.cwd }), ...(found.effort === undefined ? {} : { effort: found.effort }) }
+  } catch {
+    return undefined
+  }
+}
+
+/** The answer of session_check for the main loop, or for subagent `agentId`. */
+async function sessionAnswer($: EngineInterface, agentId: string | undefined): Promise<string> {
+  const agent = agentId === undefined ? undefined : await agentOf($, agentId)
+  const step = steps.get(agentId ?? '')
+  const main = await told($, () => $.session.model())
+  const started = await startedLine($)
+  const lines: string[] = []
+  if (agentId === undefined) {
+    lines.push(`Model: ${main}`)
+  } else {
+    const own = agent?.model ?? step?.model
+    lines.push(`Model (this subagent's): ${own === undefined ? "can't tell (the engine names none for it)" : own}`)
+    lines.push(`Main loop's model: ${main}`)
+  }
+  lines.push(started.line)
+  if (agentId === undefined && started.model !== undefined && !main.startsWith("can't tell")) {
+    const relation = modelRelation(started.model, main)
+    if (relation !== 'same') lines.push(`The model now ${relation === 'differ' ? 'differs from' : 'may differ from'} the one this session started with (--model ${started.model}): a /model switch or a fallback may have changed it.`)
+  }
+  lines.push(effortLine(step, agent?.effort))
+  const cwd = agentId !== undefined && typeof agent?.cwd === 'string' && agent.cwd !== '' ? oneLine(agent.cwd, 300) : await told($, () => $.session.cwd())
+  lines.push(`${agentId === undefined ? 'Working folder' : "Working folder (this subagent's)"}: ${cwd}`)
+  lines.push(`Project root: ${await told($, () => $.session.root())}`)
+  lines.push(`Repository: ${await told($, async () => ((await $.session.repo())?.root ?? 'none'))}`)
+  lines.push(`Session id: ${await told($, () => $.session.id())}`)
+  lines.push("The Bash tool's shell may have changed folders since: `pwd` there shows where it is.")
+  return lines.join('\n')
+}
 
 /** The plugin's settings, read at load. */
 let checkAtResume = true
@@ -571,6 +711,7 @@ export const register: Register = (on, options) => {
   checkAtResume = options.checkAtResume !== 'off'
   envDedupe = options.envDedupe !== 'off'
   damaged.clear()
+  steps.clear()
   probes = Array.isArray(options.probes) ? options.probes.filter((p): p is string => typeof p === 'string') : []
 
   // First, so it is outermost on this plugin's tools: it sees each answer, and adds the update
@@ -582,6 +723,12 @@ export const register: Register = (on, options) => {
     await $.tool.register({
       name: 'tools_check',
       description: DESCRIPTION,
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      isDeferred: false,
+    })
+    await $.tool.register({
+      name: 'session_check',
+      description: SESSION_DESCRIPTION,
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       isDeferred: false,
     })
@@ -609,6 +756,15 @@ export const register: Register = (on, options) => {
     await record($, id, checked.lines)
     return { result: answer(checked) }
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'self-check: the check failed to run.' }))
+
+  // A subagent may call it: it only reads, and its lines are the subagent's own where the engine has them.
+  on('tool.call', { tool: SESSION_TOOL }, async ($, e) => ({ result: await sessionAnswer($, e.agentId) })).catch(($, e, next) => (next.called ? next(e) : { deny: 'self-check: session_check failed to run.' }))
+
+  // The effort in force is known only from the model's requests: each loop's last is kept, and passed on untouched.
+  on('turn.step', async function* ($, e, next) {
+    stepSeen(e)
+    return yield* next(e)
+  })
 
   // After the SessionStart hooks beneath have run, of every source: the env guard, awaited, so the
   // session's first Bash call reads what it leaves; then, at a resume, the quiet check 10 s later. It
