@@ -3,7 +3,7 @@ import type { AgentInfo, AgentStatus, On } from 'claude-code'
 import { GO_IDLE, idleWords } from '../hooks/at-idle'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { encodeCommand, launchScriptText, SESSION_MARKERS } from '../hooks/launcher'
-import { ACCOUNT_CHECK, ACCOUNT_COPY_RESOLVE, cmdWindowParts, LAUNCH_ENV_CLEAR, LAUNCH_ENV_DROP, LAUNCH_ENV_SET, LAUNCH_SCRIPT_SHA256, type LaunchInput, SLOT_SCRIPT_SHA256, STDIN_BOOTSTRAP } from '../hooks/machine'
+import { ACCOUNT_CHECK, ACCOUNT_COPY_RESOLVE, checkPaneTicket, cmdWindowParts, commandLineArguments, LAUNCH_ENV_CLEAR, LAUNCH_ENV_DROP, LAUNCH_ENV_SET, LAUNCH_SCRIPT_SHA256, type LaunchInput, MODEL_NAME, modelAsked, modelOfCommandLine, modelOfRead, modelReadScript, paneModel, paneTicket, SLOT_SCRIPT_SHA256, STDIN_BOOTSTRAP, wtTabParts } from '../hooks/machine'
 
 const TOOL = 'mcp__self-restart__restart_after_turn'
 /** The confirmation the session waits for after the call, word for word. */
@@ -59,6 +59,8 @@ type Options = {
   store?: Record<string, unknown>
   /** How long the launcher takes to open the window, in milliseconds. */
   launchMs?: number
+  /** This session's own claude.exe command line, as the model read finds it; absent: none. */
+  commandLine?: string
 }
 
 /** Base64 back to text, as PowerShell reads an -EncodedCommand: UTF-16LE. */
@@ -117,8 +119,10 @@ const listed = (a: { description: string; status: AgentStatus }, i: number): Age
 })
 
 /** The engine beneath the plugin: its environment, session id, store and agents; and what it was asked to run. */
-function engine(on: On, { env = WINDOWS, id = ID, launcher = 'opens', exit = 'exits', agents = [], store = {}, launchMs = 0 }: Options = {}) {
+function engine(on: On, { env = WINDOWS, id = ID, launcher = 'opens', exit = 'exits', agents = [], store = {}, launchMs = 0, commandLine }: Options = {}) {
   const runs: Run[] = []
+  /** The scripts that read this session's own command line. */
+  const reads: string[] = []
   const commands: string[] = []
   const prompts: string[] = []
   const toasts: string[] = []
@@ -176,6 +180,12 @@ function engine(on: On, { env = WINDOWS, id = ID, launcher = 'opens', exit = 'ex
     // which are the launcher's: git finds no repository, and the probe finds nothing under the session.
     if (e.argv[0] === 'git') return { value: { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository (or any of the parent directories): .git', isStdoutTruncated: false, isStderrTruncated: false } }
     if (String(e.init?.stdin ?? '').includes('$ids = @(')) return { value: { exitCode: 0, stdout: AT_REST, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    // This session's own command line, read for the model it was started with (modelReadScript): answered apart, kept out of `runs`.
+    if (String(e.init?.stdin ?? '').includes('-Property ProcessId, CreationDate, CommandLine')) {
+      reads.push(String(e.init?.stdin ?? ''))
+      const hex = commandLine === undefined ? undefined : [...new TextEncoder().encode(commandLine)].map(b => b.toString(16).padStart(2, '0')).join('')
+      return { value: { exitCode: 0, stdout: hex === undefined ? 'none\r\n' : `commandline ${hex}\r\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     // #126: the `claude --cloud` start check (cloud-start.ts), answered apart and kept out of `runs`: an ordinary session.
     if (e.init?.stdin === CLOUD_START_SCRIPT) return { value: { exitCode: 0, stdout: 'session\r\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     runs.push({ argv: [...e.argv], init: e.init === undefined ? undefined : { ...e.init } })
@@ -192,7 +202,7 @@ function engine(on: On, { env = WINDOWS, id = ID, launcher = 'opens', exit = 'ex
     if (exit === 'exits') await clock.sleep(HOUR)
     return {}
   })
-  return { runs, commands, prompts, toasts, logs, described, clock, session, world, held }
+  return { runs, reads, commands, prompts, toasts, logs, described, clock, session, world, held }
 }
 
 const start = { cwd: 'C:\\work\\repo', surface: 'terminal', isInteractive: true } as const
@@ -761,4 +771,200 @@ test('a subagent is refused, and nothing is queued', async ($, on) => {
   await $.turn.complete(answered)
   await clock.advance(1000)
   expect(runs).toEqual([])
+})
+
+describe('`model`: a model alias or id of one strict shape, or "default"; anything else is refused before anything is queued, saying the shape', () => {
+  const SHAPE = /a model alias or id: lowercase letters, digits, dots and hyphens, the first a letter, at most 63 characters, optionally followed by \[1m\]/
+  const GOOD = ['opus', 'sonnet', 'haiku', 'opusplan', 'claude-opus-5-6', 'claude-sonnet-5-5[1m]', 'a'.repeat(63), 'default']
+  const BAD: readonly unknown[] = ['', '--model', 'a b', 'x;y', 'x"y', '$x', 'a'.repeat(64), 'Opus', 'OPUS', '1opus', '-opus', 'opus[1m', 'opus[2m]', 'opus\n', 7, true, {}]
+
+  test('the shape, as a pure check: the good names, and every refusal', () => {
+    for (const good of GOOD) expect([good, modelAsked(good)]).toEqual([good, { model: good }])
+    for (const bad of BAD) expect([bad, 'refusal' in modelAsked(bad)]).toEqual([bad, true])
+    for (const good of GOOD.filter(g => g !== 'default')) expect(MODEL_NAME.test(good)).toBe(true)
+    for (const bad of BAD) expect(typeof bad === 'string' && MODEL_NAME.test(bad)).toBe(false)
+    expect(modelAsked(undefined)).toEqual({ model: undefined })
+  })
+
+  for (const good of GOOD) {
+    test(`${good.length > 20 ? `${good.slice(0, 20)}...` : good} is queued`, async ($, on) => {
+      engine(on)
+      await $.session.start(start)
+      const queued = await $.tool.call({ tool: TOOL, reason: 'Switch the model.', model: good })
+      expect(queued.deny).toBeUndefined()
+      expect(queued.result).toBe(`Queued: restart after this turn. Go idle until «${CONFIRMED}».`)
+    })
+  }
+
+  test('each refusal says the shape, queues nothing, and nothing runs after the turn', async ($, on) => {
+    const { runs, commands, clock, toasts, held } = engine(on)
+    await $.session.start(start)
+    for (const bad of BAD) {
+      const refused = await $.tool.call({ tool: TOOL, reason: 'Switch the model.', model: bad })
+      expect([bad, /^Not queued: `model` is /.test(String(refused.deny))]).toEqual([bad, true])
+      expect([bad, SHAPE.test(String(refused.deny))]).toEqual([bad, true])
+      expect(refused.result).toBeUndefined()
+    }
+    await $.turn.complete(answered)
+    await clock.advance(1000)
+    expect(runs).toEqual([])
+    expect(commands).toEqual([])
+    expect(toasts).toEqual([])
+    expect(held.get('restarts')).toBeUndefined()
+  })
+
+  test('the tool takes `model` in its schema and says when to switch', async ($, on) => {
+    const { described } = engine(on)
+    await $.session.start(start)
+    const said = described.join(' ')
+    expect(said).toContain('`model`')
+    expect(said).toContain('Switch only when the person asks, or a brief names the model')
+    expect(said).toContain('reads the whole context once on its first turn, at its own price')
+  })
+})
+
+describe("the restarted claude's model: the call's, else the one this process was started with, read off its own command line; `default` drops it", () => {
+  const CLAUDE = '"C:\\Users\\u\\.local\\bin\\claude.exe"'
+  // [name, this process's command line, the call's `model`, the model the restart's launch carries]
+  const rows: [string, string | undefined, string | undefined, string | undefined][] = [
+    ['named in the call', undefined, 'opus', 'opus'],
+    ['named in the call, over the one this process was started with', `${CLAUDE} --model sonnet`, 'haiku', 'haiku'],
+    ['kept from `--model <x>`', `${CLAUDE} --resume ${ID} --model sonnet --name lane-x`, undefined, 'sonnet'],
+    ['kept from `--model=<x>`', `${CLAUDE} --model=claude-opus-5-6`, undefined, 'claude-opus-5-6'],
+    ['kept with its [1m]', `${CLAUDE} --model claude-sonnet-5-5[1m]`, undefined, 'claude-sonnet-5-5[1m]'],
+    ['kept from a quoted value', `${CLAUDE} --model "opus"`, undefined, 'opus'],
+    ['none: started with none', `${CLAUDE} --resume ${ID}`, undefined, undefined],
+    ['none: its command line cannot be read', undefined, undefined, undefined],
+    ['none: a --model that is not of the shape is never passed on', `${CLAUDE} --model Opus`, undefined, undefined],
+    ['none: a --model in the first prompt (after a lone --) is not a flag', `${CLAUDE} --resume ${ID} -- please explain --model opus`, undefined, undefined],
+    ['`default` drops the one it was started with', `${CLAUDE} --model opus`, 'default', undefined],
+  ]
+  for (const [name, commandLine, asked, want] of rows) {
+    test(name, async ($, on) => {
+      const { runs, reads, clock } = engine(on, { ...(commandLine === undefined ? {} : { commandLine }) })
+      await $.session.start(start)
+      const queued = await $.tool.call({ tool: TOOL, reason: 'Switch the model.', ...(asked === undefined ? {} : { model: asked }) })
+      expect(queued.deny).toBeUndefined()
+      await $.turn.complete(answered)
+      await clock.advance(1000)
+      expect(runs).toHaveLength(1)
+      const script = String(runs[0]?.init?.stdin)
+      // The launch is the shared launcher's, for this session, carrying the model (or none) as data it checked.
+      expect(script).toBe(launchScriptText({ ...restartInput(claimOf(script)), ...(want === undefined ? {} : { model: want }) }))
+      if (want === undefined) {
+        expect(script).not.toContain('-Model $model')
+        expect(script).not.toContain("model = '")
+      } else {
+        // At every place this launch can go: a window's script passes -Model, and 'auto' leaves a slot a record with `model`.
+        expect(script).toContain('-Model $model')
+        expect(script).toContain(`model = '${want}'; `)
+      }
+      // Its own command line is read only when the call names no model.
+      expect(reads).toHaveLength(asked === undefined ? 1 : 0)
+      // Only the process's pid and start in a fixed script; never text of the input.
+      for (const read of reads) expect(read).toContain('Win32_Process -Filter "ProcessId = 100"')
+    })
+  }
+
+  test('a model of the shape only: the launch refuses anything else, whatever reaches it', () => {
+    for (const model of ['', 'Opus', 'x y', "x'; calc; '", 'x"y', 'a'.repeat(64)]) {
+      expect(() => launchScriptText({ ...restartInput('launch:00000000-0000-4000-a000-000000000004'), model })).toThrow(/model/)
+    }
+  })
+
+  test('the command line read: both forms, the last one wins, a lone -- ends the flags, and only the shape passes', () => {
+    expect(modelOfCommandLine('claude.exe --model opus')).toBe('opus')
+    expect(modelOfCommandLine('claude.exe --model=opus')).toBe('opus')
+    expect(modelOfCommandLine('claude.exe --model opus --model sonnet')).toBe('sonnet')
+    expect(modelOfCommandLine('claude.exe --model claude-sonnet-5-5[1m] --resume x')).toBe('claude-sonnet-5-5[1m]')
+    expect(modelOfCommandLine('claude.exe --resume x')).toBeUndefined()
+    expect(modelOfCommandLine('claude.exe --model')).toBeUndefined()
+    expect(modelOfCommandLine('claude.exe --modelx opus')).toBeUndefined()
+    expect(modelOfCommandLine('claude.exe --model Opus')).toBeUndefined()
+    expect(modelOfCommandLine('claude.exe --model x;y')).toBeUndefined()
+    expect(modelOfCommandLine('claude.exe -- --model opus')).toBeUndefined()
+    expect(modelOfCommandLine('')).toBeUndefined()
+  })
+
+  test('the command line is split into arguments as the C runtime does: a --model inside a quoted argument is text, never a flag', () => {
+    expect(modelOfCommandLine('claude.exe --model opus "why does --model haiku fail"')).toBe('opus')
+    expect(modelOfCommandLine('claude.exe "rename the --model flag"')).toBeUndefined()
+    expect(modelOfCommandLine('claude.exe --append-system-prompt "never pass --model x"')).toBeUndefined()
+    expect(modelOfCommandLine('claude.exe --model "opus"')).toBe('opus')
+    expect(modelOfCommandLine('"C:\\Program Files\\claude\\claude.exe" --model sonnet')).toBe('sonnet')
+    expect(modelOfCommandLine('claude.exe --model=haiku')).toBe('haiku')
+    expect(modelOfCommandLine('claude.exe -- --model opus')).toBeUndefined()
+    expect(modelOfCommandLine('claude.exe --resume x --model')).toBeUndefined()
+    expect(modelOfCommandLine('claude.exe --model opus --model haiku')).toBe('haiku')
+    // Backslash and quote: 2n+1 backslashes before a quote give a literal quote, so the argument stays one.
+    expect(modelOfCommandLine('claude.exe "a\\"--model x"')).toBeUndefined()
+    expect(modelOfCommandLine('claude.exe "a\\\\" --model opus')).toBe('opus')
+    expect(commandLineArguments('claude.exe "a\\"--model x" b\\c')).toEqual(['a"--model x', 'b\\c'])
+    expect(commandLineArguments('"C:\\Program Files\\claude\\claude.exe" one  "two words"')).toEqual(['one', 'two words'])
+  })
+
+  test('the read script: a pid and a start as numbers, nothing else; its answer is read as hex, so no command line is printed as it is', () => {
+    const script = modelReadScript(100, '134062345688901240')
+    expect(script).toContain('Win32_Process -Filter "ProcessId = 100"')
+    expect(script).toContain("[double]'134062345688901240'")
+    expect(() => modelReadScript(-1, '134062345688901240')).toThrow()
+    expect(() => modelReadScript(100, "1'; calc; '")).toThrow()
+    const hex = [...new TextEncoder().encode('claude.exe --model opus')].map(b => b.toString(16).padStart(2, '0')).join('')
+    expect(modelOfRead(`commandline ${hex}\r\n`)).toBe('opus')
+    expect(modelOfRead('none\r\n')).toBeUndefined()
+    expect(modelOfRead('gone\r\n')).toBeUndefined()
+    expect(modelOfRead('commandline zz')).toBeUndefined()
+    expect(modelOfRead('')).toBeUndefined()
+  })
+})
+
+describe('every path hands claude --model <model> beside --resume <id>, the value as data', () => {
+  const MODEL = 'claude-sonnet-5-5[1m]'
+  const CLAIM = 'launch:00000000-0000-4000-a000-000000000004'
+  const own = restartInput(CLAIM)
+
+  test("the claude wrapper's ticket carries `model`, checked as the wrapper checks it", () => {
+    const token = '00000000-0000-4000-8000-0000000000aa'
+    const text = paneTicket({ token, resume: ID, by: CLAIM, dir: own.folder, at: 1_000_000, configDirs: own.configDirs, model: MODEL })
+    const written = JSON.parse(text) as Record<string, unknown>
+    expect([written.v, written.resume, written.model]).toEqual([1, ID, MODEL])
+    const checked = checkPaneTicket(text, token, 1_000_000)
+    expect('ticket' in checked ? checked.ticket.model : checked.why).toBe(MODEL)
+    // None: no field. One that is no model: refused, as the wrapper would.
+    expect('model' in (JSON.parse(paneTicket({ token, resume: ID, by: CLAIM, dir: own.folder, at: 1_000_000 })) as Record<string, unknown>)).toBe(false)
+    for (const model of ['Opus', 'x;y', '', 5, { a: 1 }]) {
+      const raw = JSON.stringify({ ...written, model })
+      const refused = checkPaneTicket(raw, token, 1_000_000)
+      expect('why' in refused ? refused.why : 'taken').toBe('its model is not a model alias or id')
+    }
+    expect(() => paneTicket({ token, resume: ID, by: CLAIM, dir: own.folder, at: 1_000_000, model: 'Opus; calc' })).toThrow()
+  })
+
+  test("a tab's wrapper of an older pane file version is passed over for a launch that names a model", () => {
+    expect(paneModel({ pid: 20, started: '134062345678901240', v: 5 })).toBeUndefined()
+    expect(paneModel({ pid: 20, started: '134062345678901240', v: 4 })).toMatch(/pane file is version 4\), which passes no model on its resume/)
+  })
+
+  test("a slot's record carries `model`, and a tab's line -Model <model>, each beside the resume", () => {
+    const script = launchScriptText({ ...own, model: MODEL })
+    expect(script).toContain(`resume = $id; folder = $folder; at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); model = '${MODEL}'; configDirs`)
+    const tab = wtTabParts({ stateDir: own.stateDir, window: 'claude-1', title: 'resume-0f8fad5b', folder: own.folder, run: { resume: ID, claim: CLAIM, configDirs: own.configDirs, model: MODEL } })
+    expect(tab.tail).toContain(`-Resume ${ID}`)
+    expect(tab.tail).toContain(`-Model ${MODEL}`)
+    expect(() => wtTabParts({ stateDir: own.stateDir, window: 'claude-1', title: 'resume-0f8fad5b', folder: own.folder, run: { resume: ID, claim: CLAIM, configDirs: own.configDirs, model: 'Opus' } })).toThrow(/model/)
+  })
+
+  test("a window's script passes claude-launch.ps1 -Model $model, the value a literal of its own", () => {
+    const script = launchScriptText({ ...own, where: { window: true }, model: MODEL })
+    expect(script).toContain('-Wrapper -Hosted -Model $model')
+    // Inside the window script, which the launch script carries as one quoted literal (its quotes doubled).
+    expect(script).toContain(`$model = ''${MODEL}''`)
+  })
+
+  test("a cmd window's batch file: --model <model> right after --resume <id>", () => {
+    const batch = cmdWindowParts({ id: ID, kind: 'resume', folder: own.folder, state: own.stateDir, by: own.claim, launch: own.claim.slice('launch:'.length), system: 'C:\\Windows\\System32', model: MODEL, name: 'lane-x' })
+    expect(batch.tail).toContain(` --resume ${ID} --model ${MODEL} --name lane-x\r\n`)
+    expect(cmdWindowParts({ id: ID, kind: 'resume', folder: own.folder, state: own.stateDir, by: own.claim, launch: own.claim.slice('launch:'.length), system: 'C:\\Windows\\System32' }).tail).toContain(` --resume ${ID}\r\n`)
+    expect(() => cmdWindowParts({ id: ID, kind: 'resume', folder: own.folder, state: own.stateDir, by: own.claim, launch: own.claim.slice('launch:'.length), system: 'C:\\Windows\\System32', model: 'x & calc' })).toThrow(/model/)
+  })
 })

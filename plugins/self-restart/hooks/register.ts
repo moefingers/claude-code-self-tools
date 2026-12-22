@@ -40,6 +40,12 @@
 // tab whose wrapper passes no name on its resume (pane file version 3) is passed over for it (remoteOf, paneOf).
 // Never --name beside --resume.
 //
+// The model: `--model <model>` goes right after `--resume <id>` at every place (the wrapper's ticket, the slot's record, a
+// window's script; MODEL_NAME's shape, checked at the call and again by each script). The call's `model` names it; with none,
+// the model this process was started with, read off its own command line (modelOf: `--model <x>` or `--model=<x>`; none when
+// it has none); `default` drops it, so the session comes back on the settings' default. A tab whose claude wrapper passes no
+// model (pane file version 4 or older) is passed over when one is named (paneOf), as for Remote Control.
+//
 // The placement: where no tab and no slot takes the restart, it follows placement.json's `restart.prefer`
 // when the file reads: a tab in this tab's own window (`same`, from the stamp CLAUDE_SELF_TOOLS_WT_WINDOW
 // in this process's environment; a hand-started tab has none, and falls through), or the placement's
@@ -119,7 +125,7 @@ import { configureCloudStart, isCloudStart } from './cloud-start'
 import { go } from './go'
 import { launch as buildLaunch, parseLaunch, powershellPath, RELEASED, releaseScript, SESSION_ID, stateFolder, SYSTEM_ROOT } from './launcher'
 import type { AgentLike, LaunchInput, LaunchWhere, Pane, PendingKind, Placement, Probe } from './machine'
-import { goAnswer, goRun, agentsHeld, agentsWayOut, blockersText, claimOf, exitBlockers, idLag, isBusyAgent, isSafeFolder, isWindowName, LAUNCH_DEADLINE_MS, LAUNCH_RETRY_MS, LAUNCH_RUN_MS, launchFolderFault, launchFolderSaid, loadPlacement, markPending, movesConversation, oneLine, paneAfter, paneFallback, paneRemote, placeAfter, paneTicketPath, pickLaunchTransport, plainOutput, powershellCall, quoted, readExit, readGit, readPane, readRemoteControl, remoteAtMove, remoteTitle, resumeTitle, runProbe, safePoint, SLOT_SCRIPT_SHA256, idPathOrNone, TAB_LABEL } from './machine'
+import { goAnswer, goRun, MODEL_DEFAULT, MODEL_NAME, modelAsked, modelOfRead, modelReadScript, paneModel, agentsHeld, agentsWayOut, blockersText, claimOf, exitBlockers, idLag, isBusyAgent, isSafeFolder, isWindowName, LAUNCH_DEADLINE_MS, LAUNCH_RETRY_MS, LAUNCH_RUN_MS, launchFolderFault, launchFolderSaid, loadPlacement, markPending, movesConversation, oneLine, paneAfter, paneFallback, paneRemote, placeAfter, paneTicketPath, pickLaunchTransport, plainOutput, powershellCall, quoted, readExit, readGit, readPane, readRemoteControl, remoteAtMove, remoteTitle, resumeTitle, runProbe, safePoint, SLOT_SCRIPT_SHA256, idPathOrNone, TAB_LABEL } from './machine'
 import { checkTranscript, findTranscript, isProjectOf, type Transcript, transcriptFolder } from './start-folder'
 import { type ClassicIo, classicSeen, configureClassic, keepClassic, type Move, moveBegins, moveLook, movePending, startPartner, startTaken, takeOwedStart } from './classic'
 import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './update-check'
@@ -173,6 +179,7 @@ const DESCRIPTION = [
   "Restarts this session once the current turn ends: when Claude Code was started through the claude wrapper (the `claude` function from claude-code-self-tools in the person's PowerShell profile), it restarts in this same terminal tab; otherwise it opens a new terminal window in the folder this session started in. This session exits, and the tab or the window resumes this same conversation (claude --resume <this session's id>) once this process has gone.",
   "Call it when a restart is the fix: the person switched accounts, changed a setting that takes effect at startup, or a plugin won't reload (try reload_plugins_after_turn first, if it is available). Only at a finished break: never mid-merge, mid-push or mid-task. Windows only, in a session run in a terminal.",
   '`reason` (required) is recorded in the transcript. `resume` follows the confirmation in the restarted session\'s first message: what to check or do next.',
+  "`model` (optional) switches the session's model by restarting, with no /model confirmation prompt: a model alias (opus, sonnet, haiku, opusplan) or an id (claude-opus-5-6), optionally followed by [1m]; \"default\" drops the model the session was started with, so it comes back on the settings' default. Left out, the restarted session keeps the model this one was started with. Switch only when the person asks, or a brief names the model: the new model reads the whole context once on its first turn, at its own price.",
   'It refuses unless the session is at a safe point, naming each blocker with how to stop it: a session cron (CronDelete), a subagent still running, a pending wake_after (cancel_wake), anything running under this session (a background job, git, a build, a dev server, a heavy-slot job), a git operation in flight, or any of that unreadable. It refuses a second restart within 2 minutes of the last.',
   "Remote Control ends with this process; when it is on, the resumed session connects it again under the session's own title, when that title is a session name.",
   'It runs only once the session is idle, and a turn that starts first cancels it.',
@@ -241,8 +248,31 @@ function why(err: unknown): string {
   return said === '' ? 'no reason given' : said
 }
 
-/** What is queued: `resume` only when there is one, since stored state holds no undefined. */
-const entry = (reason: string, resume: string | undefined): Queued => (resume === undefined ? { reason } : { reason, resume })
+/** What is queued: `resume` and `model` only when there are some, since stored state holds no undefined. */
+const entry = (reason: string, resume: string | undefined, model?: string): Queued => ({ reason, ...(resume === undefined ? {} : { resume }), ...(model === undefined ? {} : { model }) })
+
+/** How long reading this session's own command line may take. */
+const MODEL_READ_MS = 15_000
+
+/**
+ * The model the restarted claude starts with, or undefined for none (the settings' default): the one the call named
+ * (`asked`, checked again here); `default` drops it; with none named, the one this process was started with, read off
+ * its own command line (`--model <x>` or `--model=<x>`, MODEL_NAME's shape), and none when it was started with none or
+ * the line can't be read. Never throws.
+ */
+async function modelOf($: EngineInterface, powershell: string, probe: Probe, asked: string | undefined): Promise<string | undefined> {
+  if (asked === MODEL_DEFAULT) return undefined
+  if (asked !== undefined) return MODEL_NAME.test(asked) ? asked : undefined
+  const own = probe.session
+  if (own === null) return undefined
+  try {
+    const call = powershellCall(powershell, modelReadScript(own.pid, own.created))
+    const run = await $.process.run(call.argv, { stdin: call.stdin, timeoutMs: MODEL_READ_MS })
+    return run.exitCode === 0 ? modelOfRead(run.stdout) : undefined
+  } catch {
+    return undefined
+  }
+}
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 
@@ -368,7 +398,7 @@ async function notSafe($: EngineInterface, launch: { powershell: string; id: str
  * on under `rcName`, the wrapper passes that name on its resume (paneRemote). `fallback` says why a session
  * with a token can't use its tab; undefined when it has none (it wasn't started through the wrapper).
  */
-async function paneOf($: EngineInterface, launch: { id: string; cwd: string }, probe: Probe, rcName: string | undefined): Promise<{ readonly token: string; readonly state: string; readonly pane: Pane } | { readonly fallback: string } | undefined> {
+async function paneOf($: EngineInterface, launch: { id: string; cwd: string }, probe: Probe, rcName: string | undefined, model: string | undefined): Promise<{ readonly token: string; readonly state: string; readonly pane: Pane } | { readonly fallback: string } | undefined> {
   const token = await env($, () => $.env.get('CLAUDE_PANE_TOKEN'))
   if (token === undefined || token === '') return undefined
   const local = await env($, () => $.env.get('LOCALAPPDATA'))
@@ -385,7 +415,9 @@ async function paneOf($: EngineInterface, launch: { id: string; cwd: string }, p
   const passed = paneFallback(probe, pane)
   if (passed !== undefined) return { fallback: passed }
   const unnamed = rcName === undefined ? undefined : paneRemote(pane)
-  return unnamed === undefined ? { token, state, pane } : { fallback: unnamed }
+  if (unnamed !== undefined) return { fallback: unnamed }
+  const unmodeled = model === undefined ? undefined : paneModel(pane)
+  return unmodeled === undefined ? { token, state, pane } : { fallback: unmodeled }
 }
 
 /**
@@ -841,12 +873,15 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
   const remote = await remoteOf($)
   const rcName = 'name' in remote ? remote.name : undefined
   if ('none' in remote) $.ui.log(`the restart turns no Remote Control on under a name: ${remote.none}.`, { to: 'debug' })
+  // The model the restarted claude starts with: the one the call named, none for `default`, else the one this process
+  // was started with. A tab whose wrapper passes no model on its resume is passed over when one is named (paneOf).
+  const model = await modelOf($, launch.powershell, judged.probe, value.model)
   // This tab's claude wrapper, tried first; without a token, or with one it can't use, the launcher.
-  const pane = await paneOf($, launch, judged.probe, rcName)
+  const pane = await paneOf($, launch, judged.probe, rcName, model)
   const tabFallback = pane !== undefined && 'fallback' in pane ? oneLine(pane.fallback, 300) : undefined
   // Kept before the window opens: the process it starts reads it once this one has exited. This process has taken its
   // own start up: a reload of the plugin here never takes the record for a restart that arrived (#53, classic.ts).
-  const kept: Restart = { at: await $.clock.now(), ...value }
+  const kept: Restart = { at: await $.clock.now(), reason: value.reason, ...(value.resume === undefined ? {} : { resume: value.resume }) }
   await startTaken(classicIo($), launch.id)
   await keep($, launch.id, kept)
   let opened: string | undefined
@@ -881,7 +916,7 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
     // placement.json's tab and window, then 'auto'. The next only when one is refused for want of Windows
     // Terminal or the slot runner; past `policy` (no shell of the launch order can host that place), this tab's
     // ticket, or a later plain window or 'auto', which may still go to cmd.exe (placeAfter).
-    const legs = await restartLegs($, site.state, judged.probe, launch, pane, rcName !== undefined)
+    const legs = await restartLegs($, site.state, judged.probe, launch, pane, rcName !== undefined, model !== undefined)
     /** The place tried next (placeAfter): the ones before it are passed over. */
     let from = 0
     for (const [n, where] of legs.entries()) {
@@ -911,6 +946,8 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
           ...(paneAfter(legs, n) ? { noPlainFallback: true } : {}),
           // Remote Control under the session's own name from its first connect, at whichever place it goes.
           ...(rcName === undefined ? {} : { remoteControl: rcName }),
+          // The model, as --model <model> right after --resume <id>, at whichever place it goes.
+          ...(model === undefined ? {} : { model }),
         }
         let call: ReturnType<typeof buildLaunch>
         try {
@@ -1121,14 +1158,14 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
  * wrapper hosted), placement.json's places come first when it names any, then that window again
  * (pickLaunchTransport): a session there only because its tab was refused goes back to it.
  */
-async function restartLegs($: EngineInterface, state: string, probe: Probe, launch: { readonly id: string; readonly cwd: string }, pane: { readonly token: string; readonly pane: Pane } | { readonly fallback: string } | undefined, remoteControl: boolean): Promise<readonly LaunchWhere[]> {
+async function restartLegs($: EngineInterface, state: string, probe: Probe, launch: { readonly id: string; readonly cwd: string }, pane: { readonly token: string; readonly pane: Pane } | { readonly fallback: string } | undefined, remoteControl: boolean, model: boolean): Promise<readonly LaunchWhere[]> {
   if (pane !== undefined && 'token' in pane) {
     const here: LaunchWhere = { pane: { token: pane.token } }
     if (pane.pane.hosted !== true) return [here]
     const placement = await placementOf($, state)
     if (placement === null) return [here]
     const stamp = await stampOf($)
-    const placed = pickLaunchTransport(probe, placement, { replacing: true, using: 'restart', configCount: 1, needsLeft: false, remoteControl, stamp, title: stamp.tab ?? resumeTitle(launch.id), folder: launch.cwd, pane: { token: pane.token, pane: pane.pane } })
+    const placed = pickLaunchTransport(probe, placement, { replacing: true, using: 'restart', configCount: 1, needsLeft: false, remoteControl, model, stamp, title: stamp.tab ?? resumeTitle(launch.id), folder: launch.cwd, pane: { token: pane.token, pane: pane.pane } })
     return 'wait' in placed ? [here] : [placed.where, ...(placed.then ?? [])]
   }
   if (probe.slot !== null && probe.slot.sha256 === SLOT_SCRIPT_SHA256) return ['auto']
@@ -1307,6 +1344,11 @@ export const register: Register = (on, options) => {
             description:
               'The message that starts your first turn in the restarted session: what to check or do next. Leave it out only when the next step waits on someone else.',
           },
+          model: {
+            type: 'string',
+            description:
+              'The model the restarted session runs on: an alias (opus, sonnet, haiku, opusplan) or an id (claude-opus-5-6), lowercase letters, digits, dots and hyphens, the first a letter, at most 63 characters, optionally followed by [1m]; "default" drops the session\'s model for the settings\' default. Leave it out to keep the current model. Switch only when the person asks, or a brief names the model: the new model reads the whole context once on its first turn, at its own price.',
+          },
         },
         required: ['reason'],
         additionalProperties: false,
@@ -1374,9 +1416,12 @@ export const register: Register = (on, options) => {
 
   on('tool.call', { tool: 'mcp__self-restart__restart_after_turn' }, async ($, e) => {
     if (e.agentId !== undefined) return { deny: SUBAGENT }
-    const input = e as { reason?: unknown; resume?: unknown }
+    const input = e as { reason?: unknown; resume?: unknown; model?: unknown }
     const reason = text(input.reason)
     if (reason === undefined) return { deny: 'Say why the session restarts (`reason`); it is recorded in the transcript.' }
+    // The model's shape, before anything is queued: anything else is refused, saying the shape.
+    const asked = modelAsked(input.model)
+    if ('refusal' in asked) return { deny: `Not queued: ${asked.refusal}.` }
     if (!isTerminal) {
       return { deny: 'A restart opens a terminal window for a session run in a terminal with a person at its prompt; this one is not (a -p run, an SDK host, or an app).' }
     }
@@ -1393,7 +1438,7 @@ export const register: Register = (on, options) => {
       return { deny: `Not queued: ${stop}. Each would make the restart's exit stop at its confirmation, or end with this process: stop them, then call again.` }
     }
     const resume = text(input.resume)
-    await $.state.set(queued, entry(reason, resume))
+    await $.state.set(queued, entry(reason, resume, asked.model))
     await mark($, 'restart')
     $.ui.status('restart queued for when this turn ends')
     // #130: the account prompt the launch skips for the restarted session, when this session's account and the login differ.

@@ -1,4 +1,4 @@
-# claude-slot version 3
+# claude-slot version 4
 # claude-slot.ps1: a Windows Terminal pane that runs Claude Code, and runs it again here when told to.
 #
 # Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-slot.ps1). Slot runner
@@ -59,6 +59,8 @@
 #   never read off the command line.
 # - With -RemoteControl <name> as well: Remote Control on, under that name (a session name: lowercase letters,
 #   digits and hyphens), from the first connect; it hands claude-launch.ps1 -RemoteControl <name>.
+# - With -Model <model> as well: claude --model <model> beside --resume or --session-id (a model alias or id, as
+#   claude-launch.ps1's -Model takes one); it hands claude-launch.ps1 -Model <model>.
 # - When Claude Code exits, it looks for the record a switch, a restart or a launch left for this pane:
 #   slots\<pid>-<created>.next.json, where <pid> is this script's process id and <created> its creation
 #   time (a FILETIME), so a record names one run of one pane. It deletes the record before anything else,
@@ -72,7 +74,8 @@
 #   when the record names one (a session name). A `start`
 #   record names a name too, and its id must be new on this machine; then
 #   claude --session-id <id> --name <name> in that folder. A record's `rc`, when it has one, is a session
-#   name, and Remote Control comes on under it from the first connect (claude-launch.ps1 -RemoteControl <name>).
+#   name, and Remote Control comes on under it from the first connect (claude-launch.ps1 -RemoteControl <name>). A record's
+#   `model`, when it has one, is a model alias or id, and claude gets --model <model> (claude-launch.ps1 -Model <model>).
 # - Its own floor and cap, whatever a record or an argument says: before a start, or a -Resume, free
 #   memory of at least limits.minFreeGb (default 5) and fewer Claude Codes running than
 #   limits.maxSessions (default 12), from placement.json beside this script; before a `resume` record
@@ -85,10 +88,10 @@
 # - With no record it waits: Enter starts a new Claude Code here, and a record that arrives meanwhile is
 #   honoured (it looks every 200 ms). Ctrl+C leaves the slot, at a PowerShell prompt.
 #
-# It passes claude no other argument but --name <name> and --remote-control <name>, when a record or its own
+# It passes claude no other argument but --name <name>, --remote-control <name> and --model <model>, when a record or its own
 # arguments name them: no permission flag of any kind. A resumed session starts in the mode a new session would.
 
-param([switch]$Idle, [string]$Start, [string]$Name, [string]$Resume, [string]$WaitFor, [string]$ConfigDirs, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [string]$Launcher, [string]$Claim, [string]$Place, [switch]$Prompt, [string]$RemoteControl)
+param([switch]$Idle, [string]$Start, [string]$Name, [string]$Resume, [string]$WaitFor, [string]$ConfigDirs, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [string]$Launcher, [string]$Claim, [string]$Place, [switch]$Prompt, [string]$RemoteControl, [string]$Model)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -99,6 +102,7 @@ if ($PSVersionTable.PSEdition -ne 'Core') { $env:PSModulePath = @(([Environment]
 
 $SessionId = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z'
 $AreaName = '^[a-z0-9][a-z0-9-]{0,39}\z'
+$ModelName = '^[a-z][a-z0-9.-]{0,62}(\[1m\])?\z'
 $ProcessRef = '^\d{1,10}-\d{1,20}\z'
 $Whole = '^\d{1,16}\z'
 $Sha256 = '^[0-9a-f]{64}\z'
@@ -495,6 +499,8 @@ function Get-Next($keyed) {
   }
   # Remote Control under a session name, when the move turns it on: the record's `rc`, handed to the launcher alone.
   if ($null -eq $why -and $null -ne $record.rc -and ($record.rc -isnot [string] -or $record.rc -cnotmatch $AreaName)) { $why = 'its Remote Control name is not a session name' }
+  # The model, when the move names one: the record's `model`, a model alias or id, handed to the launcher alone.
+  if ($null -eq $why -and $null -ne $record.model -and ($record.model -isnot [string] -or $record.model -cnotmatch $ModelName)) { $why = 'its model is not a model alias or id' }
   # Its own floor and cap: a start adds a process; a resume record replaces one.
   if ($null -eq $why) { $why = Get-FloorWhy $isStart }
   $dirs = Join-Dirs $(if ($null -ne $record) { @($record.configDirs) } else { @() })
@@ -517,6 +523,7 @@ function Get-Next($keyed) {
   if ($dirs.Count -gt 1) { $run.ConfigDir = @($dirs[1..($dirs.Count - 1)]) }
   if ($isStart) { $run.Start = $id; $run.Name = $record.name } else { $run.Resume = $id; if ($null -ne $record.name) { $run.Name = $record.name }; foreach ($k in $leftArgs.Keys) { $run[$k] = $leftArgs[$k] } }
   if ($null -ne $record.rc) { $run.RemoteControl = $true; $run.RemoteControlName = $record.rc }
+  if ($null -ne $record.model) { $run.Model = $record.model }
   return $run
 }
 
@@ -568,6 +575,8 @@ function Get-Asked {
   if ($null -eq $why -and $Claim -cnotmatch $LaunchClaim) { $why = 'it names no claim of its own (-Claim), so a plugin older than this slot runner opened it: update the plugins, then launch it again' }
   # Remote Control under a session name (-RemoteControl), handed to the launcher alone.
   if ($null -eq $why -and $RemoteControl -and $RemoteControl -cnotmatch $AreaName) { $why = '-RemoteControl takes a session name: lowercase letters, digits and hyphens' }
+  # The model (-Model), handed to the launcher alone.
+  if ($null -eq $why -and $Model -and $Model -cnotmatch $ModelName) { $why = '-Model takes a model alias or id: lowercase letters, digits, dots and hyphens, the first a letter, optionally followed by [1m]' }
   # A first prompt (#91): its launch's own file, by this tab's -Claim, never a path off the command line; claude-launch.ps1
   # reads and checks it. Built whenever -Claim is a launch's, so a refusal below deletes it too.
   $promptPath = $null
@@ -642,6 +651,7 @@ function Get-Asked {
   if ($Start) { $run.Start = $id; $run.Name = $Name } else { $run.Resume = $id; if ($Name) { $run.Name = $Name }; foreach ($k in $leftArgs.Keys) { $run[$k] = $leftArgs[$k] } }
   if ($null -ne $promptPath) { $run.PromptFile = $promptPath }
   if ($RemoteControl) { $run.RemoteControl = $true; $run.RemoteControlName = $RemoteControl }
+  if ($Model) { $run.Model = $Model }
   return $run
 }
 

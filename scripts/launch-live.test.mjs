@@ -752,7 +752,7 @@ describe("a window's launch, end to end: the interpreter it chose, the wrapper's
     assert.equal(first.parent?.path?.toLowerCase(), shell.toLowerCase())
     assert.ok(first.token !== null && first.token !== '00000000-0000-4000-a000-0000000000ff', `a fresh CLAUDE_PANE_TOKEN (${first.token})`)
     const pane = machine.parsePane(first.pane ?? '')
-    assert.ok(!('why' in pane) && pane.v === 4 && pane.pid === opened.pid && pane.hosted === true, `the pane file names the window, hosted (${first.pane})`)
+    assert.ok(!('why' in pane) && pane.v === 5 && pane.pid === opened.pid && pane.hosted === true, `the pane file names the window, hosted (${first.pane})`)
     assert.ok(nearTicks(pane.started, first.parent.created), 'by its start too')
     // (d) The launch environment, NO_COLOR and the rest cleared; the token the wrapper's own.
     for (const name of [...machine.LAUNCH_ENV_CLEAR, 'PSExecutionPolicyPreference']) assert.ok(!first.env.includes(name), `${name} is cleared`)

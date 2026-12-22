@@ -125,6 +125,7 @@ test('claude is %USERPROFILE%\\.local\\bin\\claude.exe when it is there, else th
   assert.deepEqual(adds, [
     '$claudeArgs = @()',
     "if ($Resume) { $claudeArgs += '--resume', $Resume } elseif ($Start) { $claudeArgs += '--session-id', $Start }",
+    "if ($Model) { $claudeArgs += '--model', $Model }",
     "if ($Name) { $claudeArgs += '--name', $Name }",
     "$claudeArgs += '--remote-control'",
     'if ($RemoteControlName) { $claudeArgs += $RemoteControlName } elseif ($Name) { $claudeArgs += $Name }',
@@ -210,9 +211,11 @@ test("the claude wrapper's copy (WRAPPER_SCRIPT_TEXT) is tools/claude-wrapper/cl
   const code = script.split('\n').filter(line => !line.trimStart().startsWith('#')).join('\n')
   assert.ok(!code.includes('claude-wrapper.ps1'), "the person's own copy is never named in code")
   assert.throws(() => machine.wrapperScriptPath(state, 'not-a-sha'), /not a SHA-256/)
-  // The formats a window's copy and a profile's copy share: it writes the pane file of PANE_VERSION (4), and
-  // reads the ticket of version 1 the plugins write (paneTicket), with its config folders, left record and Remote Control name.
-  assert.equal(machine.PANE_VERSION, 4)
+  // The formats a window's copy and a profile's copy share: it writes the pane file of PANE_VERSION (5), and
+  // reads the ticket of version 1 the plugins write (paneTicket), with its config folders, left record, Remote Control name and model.
+  assert.equal(machine.PANE_VERSION, 5)
+  assert.ok(machine.WRAPPER_SCRIPT_TEXT.includes("        elseif ($null -ne $t.model -and ($t.model -isnot [string] -or $t.model -cnotmatch $modelName)) { 'its model is not a model alias or id' }\n"))
+  assert.ok(machine.WRAPPER_SCRIPT_TEXT.includes("  $modelName = '^[a-z][a-z0-9.-]{0,62}(\\[1m\\])?\\z'\n"))
   assert.ok(machine.WRAPPER_SCRIPT_TEXT.includes("        elseif ($null -ne $t.rc -and ($t.rc -isnot [string] -or $t.rc -cnotmatch $areaName)) { 'its Remote Control name is not a session name' }\n"))
   assert.ok(machine.WRAPPER_SCRIPT_TEXT.includes("  $areaName = '^[a-z0-9][a-z0-9-]{0,39}\\z'\n"))
   assert.ok(machine.WRAPPER_SCRIPT_TEXT.includes(`[ordered]@{ v = ${machine.PANE_VERSION}; pid = $PID; started = $started }`))
@@ -254,7 +257,7 @@ test("-Wrapper: the copy's bytes read once, their SHA-256 checked, the function 
   assert.deepEqual(code.filter(line => /(^|[{;]\s*)claude( |\s*\}|$)/.test(line.trim())), [], 'claude is never called by its name')
   // Hosted when -Hosted says so (a launch's window, alone): the wrapper reads $ClaudeWrapperHosted in this
   // script's scope, set right before the call; what it leaves goes to the window.
-  assert.match(script, /^param\(.*\[switch\]\$Wrapper, \[switch\]\$Hosted, \[switch\]\$RemoteControl, \[string\]\$PromptFile, \[string\]\$Color\)$/m)
+  assert.match(script, /^param\(.*\[switch\]\$Wrapper, \[switch\]\$Hosted, \[switch\]\$RemoteControl, \[string\]\$PromptFile, \[string\]\$Color, \[string\]\$Model\)$/m)
   const host = script.indexOf('  $script:ClaudeWrapperHosted = [bool]$Hosted\n')
   assert.ok(host > via && host < script.indexOf('    & $wrapperClaude @claudeArgs\n'))
   assert.ok(script.includes('  $global:ClaudeLaunchLast = $script:ClaudeWrapperLast\n  $global:ClaudeLaunchUnused = $script:ClaudeWrapperUnused\n'))
@@ -527,7 +530,7 @@ function throughWrapper(result, args, cwd, shell, { hosted = false } = {}) {
   check(only.parent?.path?.toLowerCase() === shell.toLowerCase(), `that PowerShell is ${shell} (${only.parent?.path})`)
   check(only.env.includes('CLAUDE_PANE_TOKEN') && typeof only.token === 'string' && only.token !== '00000000-0000-4000-a000-0000000000ff', `claude carries a fresh CLAUDE_PANE_TOKEN (${only.token})`)
   const pane = only.pane === null ? undefined : machine.parsePane(only.pane)
-  check(pane !== undefined && !('why' in pane) && pane.v === 4 && pane.hosted === (hosted ? true : undefined), `the pane file is written, version 4, ${hosted ? 'hosted' : 'not hosted'} (${only.pane})`)
+  check(pane !== undefined && !('why' in pane) && pane.v === 5 && pane.hosted === (hosted ? true : undefined), `the pane file is written, version 5, ${hosted ? 'hosted' : 'not hosted'} (${only.pane})`)
   if (pane !== undefined && !('why' in pane) && only.parent) {
     check(pane.pid === only.parent.pid, `the pane file names claude.exe's parent (${pane.pid})`)
     check(near(pane.started, only.parent.created), `the pane file's start is that process's (${pane.started}, ${only.parent.created})`)
@@ -725,6 +728,16 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
         assert.deepEqual(launched(await run(shell, dirs, ['-Resume', id, '-Name', 'lane-r', '-Dir', dirs.work]), ['--resume', id, '--name', 'lane-r'], dirs.work), [])
         const rc = lab()
         assert.deepEqual(launched(await run(shell, rc, ['-Resume', id, '-Name', 'lane-r', '-Dir', rc.work, '-RemoteControl']), ['--resume', id, '--name', 'lane-r', '--remote-control', 'lane-r'], rc.work), [])
+      })
+
+      test('-Model <model>: claude --model <model> right after --resume <id> or --session-id <id>, before --name and --remote-control', async () => {
+        const id = randomUUID()
+        for (const model of ['opus', 'claude-opus-5-6', 'claude-sonnet-5-5[1m]']) {
+          const resume = lab()
+          assert.deepEqual(launched(await run(shell, resume, ['-Resume', id, '-Model', model, '-Name', 'lane-r', '-Dir', resume.work, '-RemoteControl']), ['--resume', id, '--model', model, '--name', 'lane-r', '--remote-control', 'lane-r'], resume.work), [])
+          const started = lab()
+          assert.deepEqual(launched(await run(shell, started, ['-Start', id, '-Name', 'lane-x', '-Model', model, '-Dir', started.work]), ['--session-id', id, '--model', model, '--name', 'lane-x'], started.work), [])
+        }
       })
 
       test("the account look: CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 for this claude and what it starts only when the prompt would show AND both accounts' owner hashes are in the person's own list; never otherwise, whatever the launching session's environment held", async () => {
@@ -1295,6 +1308,7 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           ['-Start', '', '-Name', 'x'],
           ['-Lane', ''],
           ['-Dir', ''],
+          ['-Resume', id, '-Model', ''],
           ['-Resume', id, '-LeftExitAt', 'soon'],
           ['-Resume', id, '-LeftSize', '5'],
           ['-Resume', id, '-ConfigDir', 'relative'],
@@ -1544,6 +1558,9 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           [['-PromptFile', promptIn(hand, 'update', 'update.txt')], /update\.txt is one bare word, which claude runs as one of its own commands when it names one \(claude update, claude help\): add a second word or a full stop\./],
           [['-PromptFile', promptIn(hand, 'help', 'help.txt')], /help\.txt is one bare word/],
           [['-RemoteControl', 'Bad_Name'], /^claude-launch: -RemoteControl takes a name of lowercase letters, digits and hyphens\. Nothing was started\./m],
+          // -Model: MODEL_NAME's shape, in the machine code's words; and only with -Resume, -Start or -Lane.
+          ...['Opus', 'x;y', '$x', '1opus', 'a'.repeat(64), 'x"y', 'a b'].map(model =>[['-Resume', randomUUID(), '-Model', model], /^claude-launch: -Model takes a model alias or id: lowercase letters, digits, dots and hyphens, the first a letter, at most 63 characters, optionally followed by \[1m\]\. Nothing was started\./m]),
+          [['-Model', 'opus'], /^claude-launch: -Model goes with -Start, -Resume or -Lane\. Nothing was started\./m],
           [['-Resume', randomUUID(), 'stray'], /^claude-launch: a word on its own \(stray\) is a Remote Control name, and goes after -RemoteControl\. Nothing was started\./m],
           // Misspelt (a prefix, such as -PromptFil, is PowerShell's own shorthand for -PromptFile, and binds).
           [['-Resume', randomUUID(), '-PromtFile', promptIn(hand, BRIEF, 'typo.txt')], /^claude-launch: it takes no argument -PromtFile\. Nothing was started\./m],
@@ -1556,6 +1573,16 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           assert.equal(result.code, code, `${JSON.stringify(args)}: exit ${code} (${result.stdout})`)
           assert.match(result.stdout, why, JSON.stringify(args))
           assert.match(result.stdout, /Nothing was started\./)
+        }
+        // A -Model value that starts with a dash (`--model`): PowerShell's binder reads it as a parameter, so -Model has
+        // no argument, and the binder refuses before the script runs (exit 1): nothing starts either way.
+        {
+          const args = ['-Resume', randomUUID(), '-Model', '--model']
+          const result = await run(shell, lab(), args)
+          assert.equal(result.runs.length, 0, `${JSON.stringify(args)}: nothing started (${result.stdout})`)
+          assert.notEqual(result.code, 0, `${JSON.stringify(args)}: refused (${result.stdout})`)
+          // Windows PowerShell 5.1 wraps the binder's line at the console's width, so a break may fall inside the words.
+          assert.match(result.stdout, /Missing an argument\s+for\s+parameter\s+'Model'/, JSON.stringify(args))
         }
       })
 

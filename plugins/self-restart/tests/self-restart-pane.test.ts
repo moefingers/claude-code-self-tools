@@ -85,6 +85,8 @@ type Options = {
   titleFails?: string
   /** This session's Remote Control, by the remote-control command's description, and the setting for all sessions; left out, neither is listed here. */
   rc?: { readonly state: 'connected' | 'not connected'; readonly forAll?: boolean }
+  /** This session's own claude.exe command line, as the model read finds it; absent: none. */
+  commandLine?: string
 }
 
 /** The engine's own row owner, as the /config list names it. */
@@ -114,7 +116,7 @@ const listed = (a: { description: string; status: AgentStatus }, i: number): Age
 })
 
 /** The engine beneath the plugin; and what it was asked to run and say. */
-function engine(on: On, { token = TOKEN, pane = PANE, probe = probeOf(), paneScript: answer = 'writes', crons = [], exit = 'exits', launcher = 'window', agentDuring = false, title, titleFails, rc }: Options = {}) {
+function engine(on: On, { token = TOKEN, pane = PANE, probe = probeOf(), paneScript: answer = 'writes', crons = [], exit = 'exits', launcher = 'window', agentDuring = false, title, titleFails, rc, commandLine }: Options = {}) {
   const prompts: string[] = []
   const agents: AgentInfo[] = []
   const scripts: string[] = []
@@ -204,6 +206,8 @@ function engine(on: On, { token = TOKEN, pane = PANE, probe = probeOf(), paneScr
     const script = String(e.init?.stdin ?? '')
     // #126: the `claude --cloud` start check (cloud-start.ts), answered apart: an ordinary session.
     if (script === CLOUD_START_SCRIPT) return ok('session\r\n')
+    // This session's own command line, read for its model (modelReadScript): started with none.
+    if (script.includes('-Property ProcessId, CreationDate, CommandLine')) return ok(commandLine === undefined ? 'none\r\n' : `commandline ${[...new TextEncoder().encode(commandLine)].map(b => b.toString(16).padStart(2, '0')).join('')}\r\n`)
     if (script.includes('$ids = @(')) return ok(world.probe)
     // The shared launcher's script: for this tab when it places a ticket ({ pane }), else 'auto'.
     const kind = script.includes("$placed = 'pane ") ? 'pane' : script.includes("'not-ours'") ? 'release' : 'launcher'
@@ -417,6 +421,70 @@ test("Remote Control connected, a wrapper of pane file version 3, which passes n
   expect(rows().at(-1)).toContain(`It restarted in a new window, not in its tab through the claude wrapper: ${quoted(why)}.`)
 })
 
+/** A pane file of the wrapper that passes a ticket's model beside its resume (version 5). */
+const PANE_5 = JSON.stringify({ v: 5, pid: 20, started: SHELL_STARTED })
+const MODEL_WHY = "this tab's claude wrapper is an older one (its pane file is version 4), which passes no model on its resume, and this move names one: copy the current claude-wrapper.ps1 into place"
+
+test("a named model, a wrapper of pane file version 4, which passes no model: the tab is passed over, and the slot's record carries it; the log and the row say why", async ($, on) => {
+  const { scripts, kinds, logs, rows, clock } = engine(on, { pane: PANE_4 })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, reason: 'Switch the model.', model: 'opus' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(kinds).toEqual(['launcher'])
+  expect(scripts).toEqual([launchScriptText({ ...launchFor(claimOf(scripts[0]), 'auto'), model: 'opus' })])
+  expect(scripts[0]).toContain("model = 'opus'; configDirs = [object[]]$configDirs;")
+  expect(scripts[0]).toContain('-Wrapper -Hosted -Model $model')
+  expect(logs).toContain(`this tab's claude wrapper isn't used: ${MODEL_WHY}. A new window resumes the session.`)
+  expect(rows().at(-1)).toContain(`It restarted in a new window, not in its tab through the claude wrapper: ${quoted(MODEL_WHY)}.`)
+})
+
+test("a named model, a wrapper of pane file version 5: the tab's ticket carries it, and the launch reads the version itself", async ($, on) => {
+  const { scripts, kinds, clock } = engine(on, { pane: PANE_5 })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, reason: 'Switch the model.', model: 'claude-sonnet-5-5[1m]' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(kinds).toEqual(['pane'])
+  const by = claimOf(scripts[0])
+  expect(scripts).toEqual([launchScriptText({ ...launchFor(by, { pane: { token: TOKEN } }), model: 'claude-sonnet-5-5[1m]' })])
+  const written = /^\s*\$text = '(\{.+\})'$/m.exec(scripts[0] ?? '')?.[1] ?? ''
+  expect(JSON.parse(written)).toEqual({ v: 1, token: TOKEN, resume: ID, by, dir: REPO, at: AT, configDirs: ['C:\\Users\\u\\.claude'], model: 'claude-sonnet-5-5[1m]' })
+  expect(scripts[0]).toContain('which passes the model beside its resume')
+})
+
+test('a model kept from the session\'s own command line does what a named one does: the tab of version 5 carries it', async ($, on) => {
+  const commandLine = '"C:\\Users\\u\\.local\\bin\\claude.exe" --model sonnet --name lane-x'
+  const five = engine(on, { pane: PANE_5, commandLine })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, reason: 'Plugins reload.' })
+  await $.turn.complete(answered)
+  await five.clock.advance(1000)
+  expect(five.kinds).toEqual(['pane'])
+  expect(five.scripts).toEqual([launchScriptText({ ...launchFor(claimOf(five.scripts[0]), { pane: { token: TOKEN } }), model: 'sonnet' })])
+})
+
+test('a model kept from the command line, a wrapper of pane file version 4: the window carries it', async ($, on) => {
+  const { scripts, kinds, logs, clock } = engine(on, { pane: PANE_4, commandLine: '"C:\\Users\\u\\.local\\bin\\claude.exe" --model=haiku' })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, reason: 'Plugins reload.' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(kinds).toEqual(['launcher'])
+  expect(scripts).toEqual([launchScriptText({ ...launchFor(claimOf(scripts[0]), 'auto'), model: 'haiku' })])
+  expect(logs).toContain(`this tab's claude wrapper isn't used: ${MODEL_WHY}. A new window resumes the session.`)
+})
+
+test('`default` in a wrapper tab of version 4: no model is named or kept, so the tab keeps the session', async ($, on) => {
+  const { scripts, kinds, clock } = engine(on, { pane: PANE_4, commandLine: '"C:\\claude.exe" --model opus' })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, reason: 'Back to the default.', model: 'default' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(kinds).toEqual(['pane'])
+  expect(scripts).toEqual([launchScriptText(launchFor(claimOf(scripts[0]), { pane: { token: TOKEN } }))])
+})
+
 test('Remote Control on for all sessions, though not connected now: the name goes all the same', async ($, on) => {
   const { scripts, kinds, clock } = engine(on, { pane: PANE_4, title: 'lane-x', rc: { state: 'not connected', forAll: true } })
   await $.session.start(start)
@@ -466,7 +534,7 @@ for (const [name, options, why] of [
   ['a pane file naming another PowerShell than claude.exe\'s parent', { pane: SHELL_21 }, "the tab's claude wrapper (PowerShell 21) is not the parent of claude.exe 100; pwsh.exe 20 is"],
   ['a pane file whose process started at another time', { pane: JSON.stringify({ v: 2, pid: 20, started: '134062345698901240' }) }, "the tab's pane file names process 20, but that process started at another time (another process took its id)"],
   ['no pane file', { pane: null }, `this tab's pane file (${STATE}\\panes\\${TOKEN}.json) can't be read`],
-  ['a pane file of another shape', { pane: '{"v":2}' }, "this tab's pane file is not { v: 4, pid, started }"],
+  ['a pane file of another shape', { pane: '{"v":2}' }, "this tab's pane file is not { v: 5, pid, started }"],
   [
     'a version 1 pane file (an older wrapper, without the claim check and the last look), though its PowerShell is the parent',
     { pane: JSON.stringify({ v: 1, pid: 20, started: SHELL_STARTED }) },

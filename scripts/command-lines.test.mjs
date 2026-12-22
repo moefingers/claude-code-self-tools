@@ -63,6 +63,8 @@ const scripts = [
   ["the launch 'auto' (self-restart's): this pane's slot or a window", restart],
   ['the launch of a start: its id checked new in 8 config folders', start],
   ['the launch to a window with Remote Control and a first prompt: the longest name and prompt path', prompted],
+  ['the launch to a window with the longest model: 63 characters and [1m]', launchFor({ model: `${'a'.repeat(63)}[1m]` })],
+  ["the launch 'auto' with the longest model", launchFor({ where: 'auto', left: undefined, model: `${'a'.repeat(63)}[1m]` })],
   ["the launch to this tab: a ticket naming 8 config folders", launchFor({ where: { pane: { token: TOKEN } }, now: Date.now(), left: undefined })],
   ["the launch to this pane's slot", launchFor({ where: { slot: '4294967295-99999999999999999999' }, claim: 'slot:4294967295-99999999999999999999', left: undefined })],
   ['the in-place check with a left record', machine.claimCheckScript({ stateDir: state, id: T, by: BY, configDirs, left: { size: 9007199254740991, mtime: 9007199254740991 } })],

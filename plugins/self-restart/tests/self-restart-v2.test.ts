@@ -174,6 +174,8 @@ function engine(
     const script = String(e.init?.stdin ?? '')
     // #126: the `claude --cloud` start check (cloud-start.ts), answered apart and kept out of `scripts`: an ordinary session.
     if (script === CLOUD_START_SCRIPT) return { value: { exitCode: 0, stdout: 'session\r\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    // This session's own command line, read for its model (modelReadScript): started with none.
+    if (script.includes('-Property ProcessId, CreationDate, CommandLine')) return { value: { exitCode: 0, stdout: 'none\r\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     if (script.includes('$ids = @(')) {
       probes.push(script)
       return world.probe === 'fails'

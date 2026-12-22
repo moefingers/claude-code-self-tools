@@ -1,7 +1,7 @@
 # claude-launch.ps1: starts Claude Code as a top-level session. The one script in
 # claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the
 # coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.
-# claude-launch version 18
+# claude-launch version 19
 #
 # Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody
 # copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\claude-self-tools,
@@ -19,7 +19,10 @@
 #                                                                            conversation, by its name
 #   claude-launch.ps1 [-Dir <folder>]                                        start a new session
 # Each of them takes -RemoteControl [<name>] and -PromptFile <file>, alone or together; each but the last
-# takes -Color <color>.
+# takes -Color <color> and -Model <model>.
+# -Model <model> starts claude with --model <model>, beside --resume or --session-id: a model alias (opus,
+# sonnet, haiku, opusplan) or an id (claude-opus-5-6), lowercase letters, digits, dots and hyphens, the first a
+# letter, at most 63 characters, optionally followed by [1m]. Anything else refuses, starting nothing.
 # -Name is the session's name: claude --name, which sets its prompt box and terminal title (a resume's
 # too, over the title its conversation carries). -Lane gives the lane's name, unless -Name gives another.
 # -RemoteControl [<name>] starts the session with Remote Control on (claude --remote-control): under
@@ -144,7 +147,7 @@
 # the pins stop a stale or edited copy, not that user. The wrapper's copy runs at this process's own
 # level, as claude.exe does; it adds a function, not a power.
 
-param([string]$RemoteControlName, [string]$Resume, [string]$Start, [string]$Name, [string]$Dir, [string]$Lane, [string[]]$ConfigDir, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [switch]$Wrapper, [switch]$Hosted, [switch]$RemoteControl, [string]$PromptFile, [string]$Color)
+param([string]$RemoteControlName, [string]$Resume, [string]$Start, [string]$Name, [string]$Dir, [string]$Lane, [string[]]$ConfigDir, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [switch]$Wrapper, [switch]$Hosted, [switch]$RemoteControl, [string]$PromptFile, [string]$Color, [string]$Model)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -154,6 +157,8 @@ $PSNativeCommandUseErrorActionPreference = $false
 
 $SessionId = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z'
 $AreaName = '^[a-z0-9][a-z0-9-]{0,39}\z'
+# A model alias or id: MODEL_NAME in the plugins' machine code.
+$ModelName = '^[a-z][a-z0-9.-]{0,62}(\[1m\])?\z'
 $Whole = '^\d{1,16}\z'
 # The launch environment: LAUNCH_ENV_CLEAR, LAUNCH_ENV_DROP and LAUNCH_ENV_SET in the plugins' machine code.
 $Clear = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS', 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', 'NO_COLOR'
@@ -163,7 +168,7 @@ $Set = [ordered]@{ CLAUDE_CODE_FORCE_SESSION_PERSISTENCE = '1'; CLAUDE_CODE_DISA
 $Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'
 $AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'
 # The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.
-$WrapperSha256 = '8e89e152578eb92ba0e9522d57a4ce4834e5154aa2d844f523d2f74ba482129c'
+$WrapperSha256 = 'af8f5a24d359e7ee44c808e0ea6bafd8899ee555b64cedd45d1c8dcc6cc199ba'
 
 function Stop-Launch($why) {
   Write-Host ('claude-launch: ' + $why + ' Nothing was started.')
@@ -538,7 +543,7 @@ function Get-ShapeFault($path) {
 }
 
 # 1. The arguments, each checked before anything changes.
-foreach ($k in 'Resume', 'Start', 'Name', 'Dir', 'Lane', 'LeftSize', 'LeftMtime', 'LeftExitAt', 'RemoteControlName', 'PromptFile', 'Color') {
+foreach ($k in 'Resume', 'Start', 'Name', 'Dir', 'Lane', 'LeftSize', 'LeftMtime', 'LeftExitAt', 'RemoteControlName', 'PromptFile', 'Color', 'Model') {
   if ($PSBoundParameters.ContainsKey($k) -and [string]::IsNullOrEmpty($PSBoundParameters[$k])) { Stop-Launch ('-' + $k + ' was given empty.') }
 }
 # An argument it doesn't take (a parameter misspelt, say) refuses: never a launch without what was meant.
@@ -556,6 +561,10 @@ if ($Name -and $Name -cnotmatch $AreaName) { Stop-Launch '-Name takes lowercase 
 if ($Color) {
   if ($Colors -cnotcontains $Color) { Stop-Launch ('-Color takes one of: ' + ($Colors -join ', ') + '.') }
   if ($modes -eq 0) { Stop-Launch '-Color goes with -Start, -Resume or -Lane: the color is left for the session by its id.' }
+}
+if ($Model) {
+  if ($Model -cnotmatch $ModelName) { Stop-Launch '-Model takes a model alias or id: lowercase letters, digits, dots and hyphens, the first a letter, at most 63 characters, optionally followed by [1m].' }
+  if ($modes -eq 0) { Stop-Launch '-Model goes with -Start, -Resume or -Lane.' }
 }
 if ($PSBoundParameters.ContainsKey('ConfigDir')) {
   if ($modes -eq 0) { Stop-Launch '-ConfigDir goes with -Resume, -Start or -Lane.' }
@@ -610,6 +619,7 @@ if ($PromptFile) {
 # own, and a function never gets it), and the prompt.
 $claudeArgs = @()
 if ($Resume) { $claudeArgs += '--resume', $Resume } elseif ($Start) { $claudeArgs += '--session-id', $Start }
+if ($Model) { $claudeArgs += '--model', $Model }
 if ($Name) { $claudeArgs += '--name', $Name }
 if ($RemoteControl) {
   $claudeArgs += '--remote-control'

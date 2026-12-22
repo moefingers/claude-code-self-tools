@@ -146,6 +146,8 @@ function engine(on: On, { root = REPO, cwd = REPO, disk = [TRANSCRIPT], projects
     // #126: the `claude --cloud` start check (cloud-start.ts), answered apart: an ordinary session.
     if (e.init?.stdin === CLOUD_START_SCRIPT) return { value: { exitCode: 0, stdout: 'session\r\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     if (String(e.init?.stdin ?? '').includes('$ids = @(')) return { value: { exitCode: 0, stdout: AT_REST, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    // This session's own command line, read for its model (modelReadScript): started with none.
+    if (String(e.init?.stdin ?? '').includes('-Property ProcessId, CreationDate, CommandLine')) return { value: { exitCode: 0, stdout: 'none\r\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     launched.push(String(e.init?.cwd ?? ''))
     const by = /^\$by = '(launch:[0-9a-f-]{36})'$/m.exec(String(e.init?.stdin ?? ''))?.[1] ?? 'none'
     return { value: { exitCode: 0, stdout: `claim ${by}\r\nlaunched window - 17716\r\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
