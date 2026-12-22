@@ -250,7 +250,9 @@ test('rule 6: the plugin itself changes nothing the task runs: its code starts t
   const withoutUndo = lib.replace(/export const UNDO = \[[^]*?\] as const/, '')
   assert.notEqual(withoutUndo, lib, 'the printed undo list was found')
   assert.ok(!/\/(create|change|delete)\b/i.test(register + withoutUndo), 'schtasks only queries and runs')
-  assert.ok(register.includes("[SCHTASKS, '/query', '/tn', TASK]") && register.includes("[SCHTASKS, '/run', '/tn', TASK]"), 'the task is queried and run by name, alone')
+  // The query is the command's own; the start is inside the wait's one script (flush.ts START_AND_WAIT_SCRIPT). Both by name, alone.
+  assert.ok(register.includes("[SCHTASKS, '/query', '/tn', TASK]"), 'the task is queried by name, alone')
+  assert.ok(lib.includes("$started = & '${SCHTASKS}' /run /tn '${TASK}' 2>&1"), 'the task is started by name, alone, in the wait\'s script')
 })
 
 test('Windows only: the platform is asked first, and the commands and the tool are registered after it, only on Windows', () => {

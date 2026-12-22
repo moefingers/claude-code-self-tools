@@ -43,6 +43,7 @@ import {
   type Check,
 } from '../hooks/flush'
 import { FLUSH_SCRIPT_SHA256, SETUP_SCRIPT_SHA256, SETUP_SCRIPT_TEXT } from '../hooks/flush-text'
+import { lateAnswer } from '../hooks/register'
 
 const TOOL = 'mcp__self-flush__flush_file_cache'
 const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
@@ -113,6 +114,12 @@ type World = {
   cutTo?: number
   /** What Windows says when it won't start the task (the start is inside the wait's script: exit 2). */
   startFails?: string
+  /** The wait's $ call is rejected (cut off at its timeout, say), with this reason. */
+  waitRejects?: string
+  /** The wait ends with this exit code, and words of its own. */
+  waitExit?: number
+  /** The log can't be read. */
+  unreadable?: boolean
   /** What the person answers the setup's question; "Continue" when left out. `dismissed`: the question is dismissed. */
   answer?: string
   /** Free memory, the cache and all memory, in MB. */
@@ -163,7 +170,7 @@ function engine(on: On, world: World = {}) {
     return { value: undefined }
   })
   on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_DATA: DATA } }))
-  on('fs.read', (_, e) => (e.path === LOG_PATH ? { value: log.map(line => `${line}\r\n`).join('') } : { deny: `ENOENT: ${e.path}` }))
+  on('fs.read', (_, e) => (e.path === LOG_PATH && world.unreadable !== true ? { value: log.map(line => `${line}\r\n`).join('') } : { deny: `ENOENT: ${e.path}` }))
   on('fs.write', (_, e) => {
     writes.push({ path: e.path, data: e.text })
     return { value: undefined }
@@ -177,7 +184,11 @@ function engine(on: On, world: World = {}) {
       return out('', 1, 'the command makes no schtasks call of its own but its query')
     }
     if (stdin === START_AND_WAIT_SCRIPT) {
-      // The script: the last line before, the start (or its refusal, exit 2), then the poll for a last line that differs.
+      // The wait is cut off (a rejection of the $ call), or it answers with an exit code of its own.
+      if (world.waitRejects !== undefined) return { deny: world.waitRejects }
+      if (world.waitExit !== undefined) return out('', world.waitExit, 'the wait ended with words of its own')
+      // The script: the last line before, the start (or its refusal, exit 2), then the poll for a last line that differs
+      // and has the task's shape (LOG_LINE_PATTERN, which parseLine also reads).
       if (world.startFails !== undefined) return out('', 2, world.startFails)
       const before = log[log.length - 1]
       if (world.cutTo !== undefined) log.splice(0, Math.max(0, log.length - world.cutTo))
@@ -187,7 +198,8 @@ function engine(on: On, world: World = {}) {
         log.push(world.logged.replace(/(\d{2}:\d{2}:)\d{2}Z/, (_all, head: string) => `${head}${String(runCount).padStart(2, '0')}Z`))
       }
       const last = log[log.length - 1]
-      if (last === undefined || last === before) return out('', 3)
+      const shaped = last !== undefined && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z (flushed; available \d{1,9} MB -> \d{1,9} MB|failed: .{1,500})$/.test(last)
+      if (last === undefined || last === before || !shaped) return out('', 3)
       return out(`${last}\r\n`)
     }
     if (stdin === '[Security.Principal.WindowsIdentity]::GetCurrent().User.Value') return out(`${SID}\r\n`)
@@ -269,7 +281,7 @@ test('/FlushFileCache starts the task, reads the log for its new line and prints
   expect(runs[1]?.timeoutMs).toBe(WAIT_TIMEOUT_MS)
 })
 
-test('a slow task: its line comes after many polls, and the wait is one PowerShell process whose own timeout covers them, so the result is still reported', async ($, on) => {
+test('a slow task: the poll loop is inside the wait\'s one process, whose timeout covers it; the mock answers at once, so this checks that shape, not a slow run', async ($, on) => {
   engine(on, { check: INSTALLED, log: ['2026-12-20 10:00:00Z flushed; available 100 MB -> 200 MB'], logged: '2026-12-21 12:00:01Z flushed; available 6144 MB -> 10650 MB' })
   await $.session.start(START)
   expect((await $.command.run(FLUSH_RUN)).text).toBe('Free memory: 6.0 GB → 10.4 GB.')
@@ -312,11 +324,61 @@ test('/FlushFileCache says why a failed flush failed, in the log own words', asy
   expect((await $.command.run(FLUSH_RUN)).text).toBe('The flush failed: SetSystemFileCacheSize failed with Windows error 1314')
 })
 
-test('/FlushFileCache waits a minute at most for the log, then says it does not know', async ($, on) => {
+test('/FlushFileCache waits a minute at most for the log; when no new line came, it says so with the log (never "didn\'t run")', async ($, on) => {
   engine(on, { check: INSTALLED, logged: null })
   await $.session.start(START)
-  // The script's loop ends with exit 3: no new line within POLLS polls.
-  expect((await $.command.run(FLUSH_RUN)).text).toMatch(/^Windows didn't write the log's new line within 60 seconds/)
+  // The script's loop ends with exit 3: no new line within POLLS polls, and the log has none to show.
+  expect((await $.command.run(FLUSH_RUN)).text).toBe("No answer in time; whether it ran can't be read.")
+})
+
+test('/FlushFileCache whose wait is rejected (cut off at its timeout) answers with the log\'s last line, not "didn\'t run"', async ($, on) => {
+  const line = '2026-12-20 10:00:00Z flushed; available 100 MB -> 200 MB'
+  engine(on, { check: INSTALLED, log: [line], waitRejects: 'the process was cut off at its timeout' })
+  await $.session.start(START)
+  expect((await $.command.run(FLUSH_RUN)).text).toBe(`No answer in time; the task's log shows: ${line}`)
+})
+
+test('/FlushFileCache whose wait ends with another exit code answers with the log, not "didn\'t run"', async ($, on) => {
+  const line = '2026-12-20 10:00:00Z flushed; available 100 MB -> 200 MB'
+  engine(on, { check: INSTALLED, log: [line], waitExit: 5 })
+  await $.session.start(START)
+  expect((await $.command.run(FLUSH_RUN)).text).toBe(`No answer in time; the task's log shows: ${line}`)
+})
+
+test('/FlushFileCache whose new log line the plugin does not read answers with the log, since the task may have written it', async ($, on) => {
+  engine(on, { check: INSTALLED, logged: 'a line the task does not write' })
+  await $.session.start(START)
+  const text = (await $.command.run(FLUSH_RUN)).text
+  expect(text).toBe("No answer in time; the task's log shows: a line the task does not write")
+  expect(text).not.toMatch(/didn't run/)
+})
+
+test('/FlushFileCache, when the log cannot be read after a wait that gave no answer, says whether it ran can\'t be read', async ($, on) => {
+  engine(on, { check: INSTALLED, waitRejects: 'cut off', unreadable: true })
+  await $.session.start(START)
+  expect((await $.command.run(FLUSH_RUN)).text).toBe("No answer in time; whether it ran can't be read.")
+})
+
+// The harness's $ is its own Engine; the handler takes the hook's EngineInterface, which the engine hands a real hook.
+const asHookEngine = ($: unknown) => $ as Parameters<typeof lateAnswer>[0]
+
+test('the command\'s .catch, exported: past its budget it reads the log\'s last line through the engine (fs.read)', async ($, on) => {
+  const line = '2026-12-21 12:00:01Z flushed; available 6144 MB -> 10650 MB'
+  engine(on, { log: ['older', line] })
+  expect(await lateAnswer(asHookEngine($))).toEqual({ text: `No answer in time; the task's log shows: ${line}` })
+})
+
+test('the command\'s .catch, exported: when the log can\'t be read it says whether it ran can\'t be read', async ($, on) => {
+  engine(on, { unreadable: true })
+  expect(await lateAnswer(asHookEngine($))).toEqual({ text: "No answer in time; whether it ran can't be read." })
+})
+
+test('the tool shares the same wait: a wait that gives no answer answers with the log, as the command does, and nothing is said of a run', async ($, on) => {
+  const line = '2026-12-20 10:00:00Z flushed; available 100 MB -> 200 MB'
+  engine(on, { check: INSTALLED, log: [line], waitExit: 3, memory: { freeMb: 3072, cacheMb: 20480, totalMb: 32768 } })
+  await $.session.start(START)
+  const answer = await $.tool.call({ tool: TOOL })
+  expect(answer.result).toBe(`No answer in time; the task's log shows: ${line}`)
 })
 
 // ---------------------------------------------------------------------------------------------

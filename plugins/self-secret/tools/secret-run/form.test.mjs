@@ -13,7 +13,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect } from "node:net";
 import { networkInterfaces } from "node:os";
@@ -1081,6 +1081,18 @@ test("a command whose program names no file is refused before the form opens, an
   assert.equal(code, 127, stderr);
   assert.match(stderr, /not found: .*no-such-program\.exe/);
   assert.deepEqual(cli.formUrls(), []);
+});
+
+test("a command that cannot start says so, scrubbed: a file that is there but is no program, named with the value, fails after the paste", async () => {
+  // Exists, so the check before the form passes; the spawn fails after the paste (EACCES on Linux, a bad-format error on Windows).
+  const program = join(tmp.dir, `not-a-program-${encodeURIComponent(FAKE)}.exe`);
+  writeFileSync(program, "not a program\n", { mode: 0o600 });
+  const cli = launch(SECRET_RUN, [...generic(), "--", program]);
+  await post(await cli.formUrl(), { v: FAKE });
+  const { code, stderr } = await cli.done;
+  assert.equal(code, 127);
+  assert.match(stderr, /couldn't start .*\[redacted\]/);
+  assertNoLeak(stderr, FAKE);
 });
 
 // The page's script: it sends the form by fetch and reads the answer, so the

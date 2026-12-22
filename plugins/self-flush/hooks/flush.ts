@@ -103,6 +103,9 @@ export const MEMORY_SCRIPT = [
   `'{"freeMb":' + $free + ',"cacheMb":' + $cache + ',"totalMb":' + $total + '}'`,
 ].join('\n')
 
+/** A line the task writes, as a regular expression both PowerShell and parseLine read: the time, then a flush's or a failure's words. */
+const LOG_LINE_PATTERN = '^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}Z (flushed; available \\d{1,9} MB -> \\d{1,9} MB|failed: .{1,500})$'
+
 /**
  * The longest the command waits for the log's new line: the script below polls POLLS times, POLL_MS apart, and its process
  * has this much time, which is past that. The wait is inside one process, so it is not the hook's own time (types: HookBudget).
@@ -111,8 +114,9 @@ export const WAIT_TIMEOUT_MS = 90_000
 
 /**
  * Starts the task and waits for the log's new line, all in one unelevated PowerShell: the log's last line before, then
- * `schtasks /run`, then a poll every POLL_MS for a last line that differs. Exit 0 with that line on standard output; exit 2
- * when Windows wouldn't start the task (its words on standard error); exit 3 when no new line came within POLLS polls.
+ * `schtasks /run`, then a poll every POLL_MS for a last line that differs and has the shape the task writes (LOG_LINE).
+ * Exit 0 with that line on standard output; exit 2 when Windows wouldn't start the task (its words on standard error);
+ * exit 3 when no such line came within POLLS polls. The shape is the one parseLine reads.
  */
 export const START_AND_WAIT_SCRIPT = [
   "$ErrorActionPreference = 'Continue'",
@@ -130,7 +134,7 @@ export const START_AND_WAIT_SCRIPT = [
   `for ($poll = 0; $poll -lt ${POLLS}; $poll++) {`,
   `  Start-Sleep -Milliseconds ${POLL_MS}`,
   '  $last = Last-Line',
-  "  if ($last -ne '' -and $last -ne $before) { [Console]::Out.WriteLine($last); exit 0 }",
+  `  if ($last -ne $before -and $last -match '${LOG_LINE_PATTERN}') { [Console]::Out.WriteLine($last); exit 0 }`,
   '}',
   'exit 3',
 ].join('\n')
@@ -558,8 +562,6 @@ export const linesOf = (log: string): string[] => log.split('\n').filter(line =>
 
 /** The one line the command prints. */
 export const freeLine = (f: Flushed): string => (f.ok ? `Free memory: ${gb(f.beforeMb)} GB → ${gb(f.afterMb)} GB.` : `The flush failed: ${f.why}`)
-
-export const TIMED_OUT = "Windows didn't write the log's new line within 60 seconds, so whether the flush ran isn't known. Look at C:\\ProgramData\\MachineAdmin\\flush-file-cache.log."
 
 /**
  * What /FlushFileCache says when its hook ran past its budget, so that no answer came in time: the log's last line, which
