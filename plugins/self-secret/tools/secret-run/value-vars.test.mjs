@@ -1179,7 +1179,8 @@ Object.defineProperty(process, "versions", { value: { ...process.versions, uv: $
     assert.match(r.stdout, says);
   }
   // The stand-in with a libuv that heeds it gets past the refusal, so it is the version that was refused.
-  const later = await started("1.48.0", runs[3]);
+  // Its program is a .exe, which the stand-in's Windows search finds on any host; no hold, so it never runs.
+  const later = await started("1.48.0", ["nowhere", "--use-hold", "--", tmp.file("stand-in.exe", "")]);
   assert.equal(later.code, 1, later.stderr);
   assert.match(later.stderr, /no active hold for nowhere/);
 });

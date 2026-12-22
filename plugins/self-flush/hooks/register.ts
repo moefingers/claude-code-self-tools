@@ -24,7 +24,9 @@ import {
   launchScript,
   launchWords,
   LOG_PATH,
+  lateWords,
   linesOf,
+  quietWords,
   MEMORY_SCRIPT,
   type Memory,
   NOT_SET_UP,
@@ -32,8 +34,6 @@ import {
   parseLine,
   parseMemory,
   pasteLine,
-  POLL_MS,
-  POLLS,
   NOT_STARTED,
   powershellCall,
   REPEAT_MS,
@@ -41,10 +41,11 @@ import {
   setupPathIn,
   SID,
   SID_SCRIPT,
+  START_AND_WAIT_SCRIPT,
   TASK,
-  TIMED_OUT,
   UNDO,
   UNDO_NOTE,
+  WAIT_TIMEOUT_MS,
   WINDOWS_ONLY,
 } from './flush'
 import { FLUSH_SCRIPT_SHA256, SETUP_SCRIPT_SHA256, SETUP_SCRIPT_TEXT } from './flush-text'
@@ -132,33 +133,40 @@ async function readLog($: EngineInterface): Promise<string[]> {
   }
 }
 
-function sleep($: EngineInterface, ms: number): Promise<void> {
-  return new Promise<void>(resolve => {
-    $.clock.after(ms, () => resolve())
-  })
-}
+/**
+ * What a start came to: `missing` (no task); `refused` (the task was never started: the query was refused, or the wait's script
+ * exit 2, Windows wouldn't start it: the only answers that say the task didn't run); `quiet` (the wait ended with no new line:
+ * its exit 3); `late` (any other answer, a rejected wait or another code: the task may have run, so its log says); or `done`.
+ */
+type Outcome =
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'refused'; readonly why: string }
+  | { readonly kind: 'quiet' }
+  | { readonly kind: 'late' }
+  | { readonly kind: 'done'; readonly result: Flushed }
 
-type Outcome = { readonly kind: 'missing' } | { readonly kind: 'failed'; readonly why: string } | { readonly kind: 'timeout' } | { readonly kind: 'done'; readonly result: Flushed }
-
-/** Starts the task and waits (a minute at most) for the log's new line. */
+/**
+ * Starts the task and waits (a minute at most) for the log's new line. The whole wait is one unelevated PowerShell
+ * (START_AND_WAIT_SCRIPT): a `$.clock` wait would count against the hook's own budget, and this does not.
+ */
 async function flushNow($: EngineInterface): Promise<Outcome> {
+  // The query on its own: refused, the task was never started, and that is what "didn't run" says.
+  const query = await $.process.run([SCHTASKS, '/query', '/tn', TASK], { timeoutMs: 30_000 }).then(
+    answer => ({ exitCode: answer.exitCode, refused: undefined as string | undefined }),
+    err => ({ exitCode: 1, refused: `Windows couldn't be asked about the task (${why(err)})` }),
+  )
+  if (query.refused !== undefined) return { kind: 'refused', why: query.refused }
+  if (query.exitCode !== 0) return { kind: 'missing' }
   try {
-    const query = await $.process.run([SCHTASKS, '/query', '/tn', TASK], { timeoutMs: 30_000 })
-    if (query.exitCode !== 0) return { kind: 'missing' }
-    // The log's last line before, not its length: a flush that cuts the log also shortens it.
-    const lastBefore = (await readLog($)).slice(-1)[0]
-    const started = await $.process.run([SCHTASKS, '/run', '/tn', TASK], { timeoutMs: 30_000 })
-    if (started.exitCode !== 0) return { kind: 'failed', why: `Windows would not start the task (${started.stderr.trim().slice(0, 200) || `exit code ${started.exitCode}`})` }
-    for (let poll = 0; poll < POLLS; poll += 1) {
-      const lines = await readLog($)
-      const last = lines.slice(-1)[0]
-      const added = last !== undefined && last !== lastBefore ? parseLine(last) : undefined
-      if (added !== undefined) return { kind: 'done', result: added }
-      await sleep($, POLL_MS)
-    }
-    return { kind: 'timeout' }
-  } catch (err) {
-    return { kind: 'failed', why: why(err) }
+    const call = powershellCall(START_AND_WAIT_SCRIPT)
+    const ran = await $.process.run(call.argv, { stdin: call.stdin, timeoutMs: WAIT_TIMEOUT_MS })
+    if (ran.exitCode === 2) return { kind: 'refused', why: `Windows would not start the task (${ran.stderr.trim().slice(0, 200) || 'exit code 2'})` }
+    if (ran.exitCode === 3) return { kind: 'quiet' }
+    const added = ran.exitCode === 0 ? parseLine(ran.stdout.trim().split(/\r?\n/).pop() ?? '') : undefined
+    return added === undefined ? { kind: 'late' } : { kind: 'done', result: added }
+  } catch {
+    // A rejected wait (the process cut off at its timeout, say) doesn't say the task didn't run.
+    return { kind: 'late' }
   }
 }
 
@@ -167,9 +175,15 @@ async function flushCommand($: EngineInterface): Promise<{ text: string }> {
   if (!(await isWindows($))) return { text: WINDOWS_ONLY }
   const done = await flushNow($)
   if (done.kind === 'missing') return { text: NOT_SET_UP }
-  if (done.kind === 'failed') return { text: `The flush didn't run: ${done.why}.` }
-  if (done.kind === 'timeout') return { text: TIMED_OUT }
+  if (done.kind === 'refused') return { text: `The flush didn't run: ${done.why}.` }
+  if (done.kind === 'quiet') return { text: quietWords(await readLog($)) }
+  if (done.kind === 'late') return { text: lateWords(await readLog($)) }
   return { text: freeLine(done.result) }
+}
+
+/** The command's `.catch`: past its budget, no answer came in time, so the words come from the log's last line. */
+export async function lateAnswer($: EngineInterface): Promise<{ text: string }> {
+  return { text: lateWords(await readLog($)) }
 }
 
 const HOW_TO_ADMIN = 'Win+X, then Terminal (Admin)'
@@ -260,8 +274,9 @@ async function flushTool($: EngineInterface, force: boolean, last: { at: number;
   if (!force && isPlenty(memory)) return { text: `Not run: ${gb(memory.freeMb)} GB of ${gb(memory.totalMb)} GB is free, which is plenty (at least 8 GB and a quarter of all). ${cache} Call with force: true to run it anyway.`, ran: false }
   const done = await flushNow($)
   if (done.kind === 'missing') return { text: 'Not set up. Ask the person to type /FlushFileCacheSetup once (Windows asks them for permission). This tool never sets anything up.', ran: false }
-  if (done.kind === 'failed') return { text: `The flush didn't run: ${done.why}.`, ran: false }
-  if (done.kind === 'timeout') return { text: TIMED_OUT, ran: false }
+  if (done.kind === 'refused') return { text: `The flush didn't run: ${done.why}.`, ran: false }
+  if (done.kind === 'quiet') return { text: quietWords(await readLog($)), ran: false }
+  if (done.kind === 'late') return { text: lateWords(await readLog($)), ran: false }
   if (!done.result.ok) return { text: `The flush failed: ${done.result.why}`, ran: true }
   return { text: `Free memory before: ${gb(done.result.beforeMb)} GB (read just before: ${gb(memory.freeMb)} GB); after: ${gb(done.result.afterMb)} GB. ${cache}`, ran: true }
 }
@@ -306,9 +321,10 @@ export const register: Register = (on, options) => {
     return started
   })
 
-  on('command.run', { command: 'FlushFileCache' }, $ => flushCommand($)).catch(() => ({ text: "self-flush: the flush didn't run." }))
+  // Past the hook's budget: its .catch has a grace of its own, where its $ calls are free, so it reads the log's last line.
+  on('command.run', { command: 'FlushFileCache' }, $ => flushCommand($)).catch(lateAnswer)
 
-  on('command.run', { command: 'FlushFileCacheSetup' }, ($, e) => setupCommand($, e.args, e.origin)).catch(() => ({ text: "self-flush: the setup didn't run. Nothing was changed." }))
+  on('command.run', { command: 'FlushFileCacheSetup' }, ($, e) => setupCommand($, e.args, e.origin)).catch(() => ({ text: "The setup didn't run. Nothing was changed." }))
 
   on('tool.call', { tool: TOOL }, async ($, e) => {
     if (e.agentId !== undefined) return { deny: SUBAGENT }

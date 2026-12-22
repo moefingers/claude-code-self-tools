@@ -14,7 +14,14 @@ import {
   isPlenty,
   kindOf,
   launchWords,
+  lateWords,
+  LOG_LINE_PATTERN,
   LOG_PATH,
+  POLLS,
+  POLL_MS,
+  START_AND_WAIT_SCRIPT,
+  WAIT_TIMEOUT_MS,
+  quietWords,
   parseCheck,
   parseLine,
   pasteLine,
@@ -38,6 +45,7 @@ import {
   type Check,
 } from '../hooks/flush'
 import { FLUSH_SCRIPT_SHA256, SETUP_SCRIPT_SHA256, SETUP_SCRIPT_TEXT } from '../hooks/flush-text'
+import { lateAnswer } from '../hooks/register'
 
 const TOOL = 'mcp__self-flush__flush_file_cache'
 const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
@@ -106,6 +114,16 @@ type World = {
   logged?: string | null
   /** A flush that also cuts the log: the lines kept of it before the new line goes on. */
   cutTo?: number
+  /** What Windows says when it won't start the task (the start is inside the wait's script: exit 2). */
+  startFails?: string
+  /** The wait's $ call is rejected (cut off at its timeout, say), with this reason. */
+  waitRejects?: string
+  /** The wait ends with this exit code, and words of its own. */
+  waitExit?: number
+  /** The log can't be read. */
+  unreadable?: boolean
+  /** The `schtasks /query` call is rejected, with this reason: the task is never started. */
+  queryRejects?: string
   /** What the person answers the setup's question; "Continue" when left out. `dismissed`: the question is dismissed. */
   answer?: string
   /** Free memory, the cache and all memory, in MB. */
@@ -114,7 +132,7 @@ type World = {
 
 /** The engine beneath the plugin, and everything the plugin ran, wrote, registered and toasted. */
 function engine(on: On, world: World = {}) {
-  const runs: { argv: string[]; stdin: string | undefined }[] = []
+  const runs: { argv: string[]; stdin: string | undefined; timeoutMs: unknown }[] = []
   const toasts: string[] = []
   const asks: string[] = []
   const commands: { name: string; immediate: unknown; isTerminalOnly: unknown }[] = []
@@ -156,21 +174,40 @@ function engine(on: On, world: World = {}) {
     return { value: undefined }
   })
   on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_DATA: DATA } }))
-  on('fs.read', (_, e) => (e.path === LOG_PATH ? { value: log.map(line => `${line}\r\n`).join('') } : { deny: `ENOENT: ${e.path}` }))
+  on('fs.read', (_, e) => (e.path === LOG_PATH && world.unreadable !== true ? { value: log.map(line => `${line}\r\n`).join('') } : { deny: `ENOENT: ${e.path}` }))
   on('fs.write', (_, e) => {
     writes.push({ path: e.path, data: e.text })
     return { value: undefined }
   })
   on('process.run', (_, e) => {
     const stdin = e.init?.stdin === undefined ? undefined : String(e.init.stdin)
-    runs.push({ argv: [...e.argv], stdin })
+    runs.push({ argv: [...e.argv], stdin, timeoutMs: e.init?.timeoutMs })
     if (e.argv[0] === SCHTASKS) {
+      // The query is the only schtasks call of the command: the start is inside the wait's script.
+      if (e.argv[1] === '/query' && world.queryRejects !== undefined) return { deny: world.queryRejects }
       if (e.argv[1] === '/query') return out('', check === null ? 1 : 0, check === null ? 'ERROR: The system cannot find the file specified.' : '')
+      return out('', 1, 'the command makes no schtasks call of its own but its query')
+    }
+    if (stdin === START_AND_WAIT_SCRIPT) {
+      // The wait is cut off (a rejection of the $ call), or it answers with an exit code of its own.
+      if (world.waitRejects !== undefined) return { deny: world.waitRejects }
+      if (world.waitExit !== undefined) return out('', world.waitExit, 'the wait ended with words of its own')
+      // The script: the last line before, the start (or its refusal, exit 2), then the poll for a last line that differs
+      // and has the task's shape (LOG_LINE_PATTERN, which parseLine also reads).
+      if (world.startFails !== undefined) return out('', 2, world.startFails)
+      const before = log[log.length - 1]
       if (world.cutTo !== undefined) log.splice(0, Math.max(0, log.length - world.cutTo))
-      // Each run adds a new line, with a later time: the plugin looks for a last line it has not seen.
-      runCount += 1
-      if (world.logged !== undefined && world.logged !== null) log.push(world.logged.replace(/(\d{2}:\d{2}:)\d{2}Z/, (_all, head: string) => `${head}${String(runCount).padStart(2, '0')}Z`))
-      return out('SUCCESS: Attempted to run the scheduled task.')
+      // Each start adds a new line, with a later time: the script looks for a last line it has not seen.
+      if (world.logged !== undefined && world.logged !== null) {
+        runCount += 1
+        log.push(world.logged.replace(/(\d{2}:\d{2}:)\d{2}Z/, (_all, head: string) => `${head}${String(runCount).padStart(2, '0')}Z`))
+      }
+      const last = log[log.length - 1]
+      const shaped = last !== undefined && new RegExp(LOG_LINE_PATTERN).test(last)
+      if (last === undefined || last === before) return out('', 3)
+      // A new line that is not the task's shape: the script's exit 4, not "no new line".
+      if (!shaped) return out('', 4, 'a new line the plugin does not read')
+      return out(`${last}\r\n`)
     }
     if (stdin === '[Security.Principal.WindowsIdentity]::GetCurrent().User.Value') return out(`${SID}\r\n`)
     if (stdin?.includes("'{\"freeMb\":'")) return out(`${JSON.stringify(world.memory ?? { freeMb: 6144, cacheMb: 12288, totalMb: 32768 })}\r\n`)
@@ -245,10 +282,40 @@ test('/FlushFileCache starts the task, reads the log for its new line and prints
   await $.session.start(START)
   const done = await $.command.run(FLUSH_RUN)
   expect(done.text).toBe('Free memory: 6.0 GB → 10.4 GB.')
-  expect(argvsOf(runs)).toEqual([
-    [SCHTASKS, '/query', '/tn', '\\MachineAdmin\\FlushFileCache'],
-    [SCHTASKS, '/run', '/tn', '\\MachineAdmin\\FlushFileCache'],
-  ])
+  // The query, then the one process that starts the task and waits for its line: its own timeout, not the hook's clock.
+  expect(argvsOf(runs)).toEqual([[SCHTASKS, '/query', '/tn', '\\MachineAdmin\\FlushFileCache'], POWERSHELL_ARGV])
+  expect(runs[1]?.stdin).toBe(START_AND_WAIT_SCRIPT)
+  expect(runs[1]?.timeoutMs).toBe(WAIT_TIMEOUT_MS)
+})
+
+test('a slow task: the poll loop is inside the wait\'s one process, whose timeout covers it; the mock answers at once, so this checks that shape, not a slow run', async ($, on) => {
+  engine(on, { check: INSTALLED, log: ['2026-12-20 10:00:00Z flushed; available 100 MB -> 200 MB'], logged: '2026-12-21 12:00:01Z flushed; available 6144 MB -> 10650 MB' })
+  await $.session.start(START)
+  expect((await $.command.run(FLUSH_RUN)).text).toBe('Free memory: 6.0 GB → 10.4 GB.')
+  // The poll loop lives in the script: POLLS polls POLL_MS apart, which is more than 10 s, and the process has more time than that.
+  expect(START_AND_WAIT_SCRIPT).toContain(`$poll -lt ${POLLS}`)
+  expect(START_AND_WAIT_SCRIPT).toContain(`Start-Sleep -Milliseconds ${POLL_MS}`)
+  expect(POLLS * POLL_MS).toBeGreaterThan(10_000)
+  expect(WAIT_TIMEOUT_MS).toBeGreaterThan(POLLS * POLL_MS)
+  // No `$.clock` sleep in the command: the script's own loop is the only wait.
+  expect(START_AND_WAIT_SCRIPT).not.toMatch(/clock/i)
+})
+
+test('/FlushFileCache when Windows will not start the task says why, from the script\'s own answer', async ($, on) => {
+  engine(on, { check: INSTALLED, startFails: 'ERROR: Access is denied.' })
+  await $.session.start(START)
+  expect((await $.command.run(FLUSH_RUN)).text).toBe('The flush didn\'t run: Windows would not start the task (ERROR: Access is denied.).')
+})
+
+test('the words past the budget: the log\'s last line when there is one, else that whether it ran can\'t be read; never "didn\'t run", and no doubled plugin name', () => {
+  const line = '2026-12-21 12:00:01Z flushed; available 6144 MB -> 10650 MB'
+  expect(lateWords(['older', line])).toBe(`No answer in time; the task's log shows: ${line}`)
+  expect(lateWords([])).toBe("No answer in time; whether it ran can't be read.")
+  expect(lateWords(['   '])).toBe("No answer in time; whether it ran can't be read.")
+  for (const text of [lateWords([]), lateWords([line])]) {
+    expect(text).not.toMatch(/didn't run/)
+    expect(text).not.toMatch(/self-flush/)
+  }
 })
 
 test('/FlushFileCache when the flush also cuts the log: the new last line is found though the log is shorter than before', async ($, on) => {
@@ -264,14 +331,97 @@ test('/FlushFileCache says why a failed flush failed, in the log own words', asy
   expect((await $.command.run(FLUSH_RUN)).text).toBe('The flush failed: SetSystemFileCacheSize failed with Windows error 1314')
 })
 
-test('/FlushFileCache waits a minute at most for the log, then says it does not know', async ($, on) => {
-  const { clock } = engine(on, { check: INSTALLED, logged: null })
+test('/FlushFileCache waits a minute at most for the log; when no new line came, it says so with the log (never "didn\'t run")', async ($, on) => {
+  engine(on, { check: INSTALLED, logged: null })
   await $.session.start(START)
-  const running = $.command.run(FLUSH_RUN)
-  await clock.settle()
-  await clock.advance(60_000)
-  await clock.settle()
-  expect((await running).text).toMatch(/^Windows didn't write the log's new line within 60 seconds/)
+  // The script's loop ends with exit 3: no new line within POLLS polls, and the log has none to show.
+  expect((await $.command.run(FLUSH_RUN)).text).toBe("No answer in time; whether it ran can't be read.")
+})
+
+test('/FlushFileCache whose wait is rejected (cut off at its timeout) answers with the log\'s last line, not "didn\'t run"', async ($, on) => {
+  const line = '2026-12-20 10:00:00Z flushed; available 100 MB -> 200 MB'
+  engine(on, { check: INSTALLED, log: [line], waitRejects: 'the process was cut off at its timeout' })
+  await $.session.start(START)
+  expect((await $.command.run(FLUSH_RUN)).text).toBe(`No answer in time; the task's log shows: ${line}`)
+})
+
+test('/FlushFileCache whose wait ends with another exit code answers with the log, not "didn\'t run"', async ($, on) => {
+  const line = '2026-12-20 10:00:00Z flushed; available 100 MB -> 200 MB'
+  engine(on, { check: INSTALLED, log: [line], waitExit: 5 })
+  await $.session.start(START)
+  expect((await $.command.run(FLUSH_RUN)).text).toBe(`No answer in time; the task's log shows: ${line}`)
+})
+
+test('/FlushFileCache whose new log line the plugin does not read answers with the log, since the task may have written it', async ($, on) => {
+  engine(on, { check: INSTALLED, logged: 'a line the task does not write' })
+  await $.session.start(START)
+  const text = (await $.command.run(FLUSH_RUN)).text
+  expect(text).toBe("No answer in time; the task's log shows: a line the task does not write")
+  expect(text).not.toMatch(/didn't run/)
+})
+
+test('/FlushFileCache, when the log cannot be read after a wait that gave no answer, says whether it ran can\'t be read', async ($, on) => {
+  engine(on, { check: INSTALLED, waitRejects: 'cut off', unreadable: true })
+  await $.session.start(START)
+  expect((await $.command.run(FLUSH_RUN)).text).toBe("No answer in time; whether it ran can't be read.")
+})
+
+/**
+ * A stub of the one member the exported catch reads: `fs.read(path)`, answering the log's text for the log's path alone and
+ * throwing for anything else (or when there is no text), as the engine's own read does for a file it can't read.
+ */
+const logEngine = (text?: string) =>
+  ({
+    fs: {
+      read: async (path: string) => {
+        if (path !== LOG_PATH || text === undefined) throw new Error('ENOENT')
+        return text
+      },
+    },
+  }) as unknown as Parameters<typeof lateAnswer>[0]
+
+test('the command\'s .catch, exported: past its budget it reads the log\'s last line, and says it', async () => {
+  const line = '2026-12-21 12:00:01Z flushed; available 6144 MB -> 10650 MB'
+  expect(await lateAnswer(logEngine(`older\r\n${line}\r\n`))).toEqual({ text: `No answer in time; the task's log shows: ${line}` })
+})
+
+test('the command\'s .catch, exported: when the log can\'t be read it says whether it ran can\'t be read', async () => {
+  expect(await lateAnswer(logEngine())).toEqual({ text: "No answer in time; whether it ran can't be read." })
+})
+
+test('the no-new-line words: the log\'s last line is said to be from an earlier run, and an empty log says whether it ran can\'t be read', () => {
+  const line = '2026-12-20 10:00:00Z flushed; available 100 MB -> 200 MB'
+  expect(quietWords([line])).toBe(`No new line came within the wait; the log's last line, from an earlier run, is: ${line}`)
+  expect(quietWords([])).toBe("No answer in time; whether it ran can't be read.")
+})
+
+test('/FlushFileCache whose wait ends with no new line says the log\'s last line is from an earlier run, not this one', async ($, on) => {
+  const line = '2026-12-20 10:00:00Z flushed; available 100 MB -> 200 MB'
+  engine(on, { check: INSTALLED, log: [line], logged: null })
+  await $.session.start(START)
+  expect((await $.command.run(FLUSH_RUN)).text).toBe(`No new line came within the wait; the log's last line, from an earlier run, is: ${line}`)
+})
+
+test('/FlushFileCache whose query is refused says the task did not run: it was never started', async ($, on) => {
+  const { runs } = engine(on, { check: INSTALLED, queryRejects: 'the scheduler refused the query' })
+  await $.session.start(START)
+  expect((await $.command.run(FLUSH_RUN)).text).toMatch(/^The flush didn't run: Windows couldn't be asked about the task \(/)
+  expect(runs.some(r => r.stdin === START_AND_WAIT_SCRIPT)).toBe(false)
+})
+
+test('the tool shares the same wait: a wait with no new line answers as the command does, with the log\'s last line from an earlier run', async ($, on) => {
+  const line = '2026-12-20 10:00:00Z flushed; available 100 MB -> 200 MB'
+  engine(on, { check: INSTALLED, log: [line], logged: null, memory: { freeMb: 3072, cacheMb: 20480, totalMb: 32768 } })
+  await $.session.start(START)
+  const answer = await $.tool.call({ tool: TOOL })
+  expect(answer.result).toBe(`No new line came within the wait; the log's last line, from an earlier run, is: ${line}`)
+})
+
+test('the tool with a wait cut off at its timeout answers with the log\'s last line, as the command does', async ($, on) => {
+  const line = '2026-12-20 10:00:00Z flushed; available 100 MB -> 200 MB'
+  engine(on, { check: INSTALLED, log: [line], waitRejects: 'cut off', memory: { freeMb: 3072, cacheMb: 20480, totalMb: 32768 } })
+  await $.session.start(START)
+  expect((await $.tool.call({ tool: TOOL })).result).toBe(`No answer in time; the task's log shows: ${line}`)
 })
 
 // ---------------------------------------------------------------------------------------------

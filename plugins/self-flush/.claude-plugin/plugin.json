@@ -1,6 +1,6 @@
 {
   "name": "self-flush",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Windows only. Empties the Windows file cache, which can hold most of the memory, without a prompt each time: you set it up once (/FlushFileCacheSetup: Windows asks for permission, and you press Yes), then /FlushFileCache and a tool for sessions start a scheduled task that runs as SYSTEM. The tool skips the flush while plenty of memory is free.",
   "author": { "name": "moefingers", "url": "https://github.com/moefingers" },
   "homepage": "https://github.com/moefingers/claude-code-self-tools/tree/main/plugins/self-flush#readme",

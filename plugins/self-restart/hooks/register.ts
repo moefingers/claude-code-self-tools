@@ -329,6 +329,8 @@ async function sendLine($: EngineInterface, line: string): Promise<boolean> {
  * (turn.start), and a restart queued meanwhile waits for it (noticeWaits).
  */
 let ownNotice: { readonly text: string; readonly at: number; readonly over?: number } | undefined
+/** The number of held restarts a turn has taken back from the store: a notice's timer checks it, to see one was taken during its reads. */
+let takeBacks = 0
 
 /** How long a restart waits, from the end of the turn the notice waited behind, for the notice to start its turn. */
 const NOTICE_MS = 60_000
@@ -375,19 +377,34 @@ async function armQueued($: EngineInterface, value: Queued): Promise<void> {
  * the notice's turn was not recognised, merged with another message, or never came.
  */
 async function noticeLapsed($: EngineInterface, notice: { readonly text: string; readonly at: number }): Promise<void> {
-  if (ownNotice === undefined || ownNotice.text !== notice.text || ownNotice.at !== notice.at) return
-  ownNotice = undefined
-  if (go.running) return
+  const held = (): boolean => ownNotice !== undefined && ownNotice.text === notice.text && ownNotice.at === notice.at
+  if (!held()) return
+  if (go.running) {
+    ownNotice = undefined
+    return
+  }
+  const taken = takeBacks
   try {
     const { value } = await $.state.get(queued)
-    // A turn that started during the reads has not seen an armed restart: it stays queued, and that turn's end arms it.
-    if (!value || go.running) return
-    await $.state.set(queued, null)
-    if (go.running) {
-      await $.state.set(queued, value)
+    // A turn that started during the read took the held restart back (its turn.start clears the notice): nothing is left to arm.
+    if (!held() || takeBacks !== taken) return
+    if (!value || go.running) {
+      ownNotice = undefined
       return
     }
-    await armQueued($, value)
+    await $.state.set(queued, null)
+    if (takeBacks !== taken) return
+    if (go.running) {
+      // A turn came while the value was cleared: it stays queued, and that turn's end arms it.
+      await $.state.set(queued, value)
+      ownNotice = undefined
+      return
+    }
+    // Armed first (armed is set before its first await), and only then is the notice let go: a turn that starts from here
+    // finds the restart armed, or finds nothing held, never a notice that is still waiting to arm.
+    const arming = armQueued($, value)
+    ownNotice = undefined
+    await arming
   } catch {
     // The next turn's end arms what is still queued.
   }
@@ -1610,10 +1627,29 @@ export const register: Register = (on, options) => {
     // A restart armed, or held for the notice (queued, nothing armed): a turn that is not the notice's takes it back.
     let value = armed
     if (value === undefined && ownNotice !== undefined) {
-      const { value: held } = await $.state.get(queued)
-      if (held) {
-        await $.state.set(queued, null)
-        value = held
+      try {
+        const { value: held } = await $.state.get(queued)
+        if (held) {
+          // Counted and the notice cleared before the write: a notice's timer that reads meanwhile stands down.
+          takeBacks += 1
+          ownNotice = undefined
+          await $.state.set(queued, null)
+          value = held
+        }
+      } catch {
+        // The store can't be read or written: the notice is dropped, so its timer stands down, the restart's marker is
+        // cleared, and the person is told. What is still queued in the store is cleared where it can be.
+        takeBacks += 1
+        ownNotice = undefined
+        $.ui.status(undefined)
+        $.ui.toast('Restart cancelled: a new turn started before this session exited.')
+        void mark($, null)
+        try {
+          await $.state.set(queued, null)
+        } catch {
+          // Nothing more can be cleared here; the notice is gone, so nothing arms it.
+        }
+        return started
       }
     }
     if (value === undefined) return started
