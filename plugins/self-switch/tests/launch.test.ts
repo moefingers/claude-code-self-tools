@@ -954,7 +954,7 @@ describe('pickLaunchTransport: the coordinating note\'s order, for a launch that
     // Without a model, a version 4 pane keeps its tab; with Remote Control alone, so does it.
     expect(pickLaunchTransport(probeOf(), null, { replacing: true, pane: four, configCount: 1, needsLeft: false })).toEqual({ where: { pane: { token: TOKEN } } })
     expect(pickLaunchTransport(probeOf(), null, { replacing: true, pane: four, configCount: 1, needsLeft: false, remoteControl: true })).toEqual({ where: { pane: { token: TOKEN } } })
-    // A slot comes before the tab whatever the wrapper: its runner passes the model.
+    // A slot comes before a version 4 tab, which can't pass the model: the slot's runner passes it.
     expect(pickLaunchTransport(probeOf(p => inSlot(p)), null, { replacing: true, pane: four, configCount: 1, needsLeft: false, model: true })).toEqual({ where: { slot: SLOT } })
   })
 

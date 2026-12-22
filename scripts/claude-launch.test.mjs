@@ -1557,9 +1557,7 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           [['-PromptFile', promptIn(hand, 'help', 'help.txt')], /help\.txt is one bare word/],
           [['-RemoteControl', 'Bad_Name'], /^claude-launch: -RemoteControl takes a name of lowercase letters, digits and hyphens\. Nothing was started\./m],
           // -Model: MODEL_NAME's shape, in the machine code's words; and only with -Resume, -Start or -Lane.
-          ...['Opus', 'x;y', '$x', '1opus', 'a'.repeat(64), '--model', 'x"y'].map(model => [['-Resume', randomUUID(), '-Model', model], /^claude-launch: -Model takes a model alias or id: lowercase letters, digits, dots and hyphens, the first a letter, at most 63 characters, optionally followed by \[1m\]\. Nothing was started\./m]),
-          // `a b` reaches -File as two words: -Model a, then a stray word, which is a Remote Control name's place and refused as one.
-          [['-Resume', randomUUID(), '-Model', 'a b'], /^claude-launch: a word on its own \(b\) is a Remote Control name, and goes after -RemoteControl\. Nothing was started\./m],
+          ...['Opus', 'x;y', '$x', '1opus', 'a'.repeat(64), '--model', 'x"y', 'a b'].map(model => [['-Resume', randomUUID(), '-Model', model], /^claude-launch: -Model takes a model alias or id: lowercase letters, digits, dots and hyphens, the first a letter, at most 63 characters, optionally followed by \[1m\]\. Nothing was started\./m]),
           [['-Model', 'opus'], /^claude-launch: -Model goes with -Start, -Resume or -Lane\. Nothing was started\./m],
           [['-Resume', randomUUID(), 'stray'], /^claude-launch: a word on its own \(stray\) is a Remote Control name, and goes after -RemoteControl\. Nothing was started\./m],
           // Misspelt (a prefix, such as -PromptFil, is PowerShell's own shorthand for -PromptFile, and binds).

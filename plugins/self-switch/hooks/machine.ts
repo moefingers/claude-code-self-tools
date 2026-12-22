@@ -5431,10 +5431,10 @@ export function modelOfCommandLine(commandLine: string): string | undefined {
 }
 
 /**
- * A command line's arguments after the program, split as Windows' C runtime does: whitespace separates outside double
- * quotes; a `"` toggles quoting; 2n backslashes before a `"` give n backslashes and the quote toggles, 2n+1 give n
- * backslashes and a literal `"`; other backslashes are literal. The program ends at its closing quote when it starts with
- * one, else at the first whitespace, and is left out.
+ * A command line's arguments after the program, split as Windows' C runtime does: a space or a tab separates them
+ * outside double quotes (no other whitespace does); a `"` toggles quoting; 2n backslashes before a `"` give n
+ * backslashes and the quote toggles, 2n+1 give n backslashes and a literal `"`; other backslashes are literal. The
+ * program ends at its closing quote when it starts with one, else at the first space or tab, and is left out.
  */
 export function commandLineArguments(commandLine: string): string[] {
   let i = 0
@@ -5443,15 +5443,15 @@ export function commandLineArguments(commandLine: string): string[] {
     const close = text.indexOf('"', 1)
     i = close === -1 ? text.length : close + 1
   } else {
-    while (i < text.length && !/\s/.test(text.charAt(i))) i++
+    while (i < text.length && !/[ \t]/.test(text.charAt(i))) i++
   }
   const args: string[] = []
   while (i < text.length) {
-    while (i < text.length && /\s/.test(text.charAt(i))) i++
+    while (i < text.length && /[ \t]/.test(text.charAt(i))) i++
     if (i >= text.length) break
     let arg = ''
     let quoted = false
-    while (i < text.length && (quoted || !/\s/.test(text.charAt(i)))) {
+    while (i < text.length && (quoted || !/[ \t]/.test(text.charAt(i)))) {
       let slashes = 0
       while (text.charAt(i) === '\\') {
         slashes++
@@ -5464,7 +5464,7 @@ export function commandLineArguments(commandLine: string): string[] {
         i++
       } else {
         arg += '\\'.repeat(slashes)
-        if (i < text.length && (quoted || !/\s/.test(text.charAt(i)))) {
+        if (i < text.length && (quoted || !/[ \t]/.test(text.charAt(i)))) {
           arg += text.charAt(i)
           i++
         }
