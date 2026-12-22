@@ -31,6 +31,11 @@ export type Ticket = {
   resume?: string
   /** Why this pane's slot runner wasn't used, when the switch went to a new window instead. */
   fallback?: string
+  /**
+   * A session launch_sessions opened, not a switch: the ticket only gives its claim back when the session arrives
+   * (no row, no toast), and its `from` is the launching session.
+   */
+  launched?: true
 }
 
 /**

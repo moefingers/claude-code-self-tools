@@ -98,6 +98,235 @@ const launchInput = (dirs, change = {}) => ({
 /** A claim lock as TAKE_CLAIM writes one, naming `by`, by a process that isn't running with that start. */
 const claimText = (by, pid) => JSON.stringify({ v: 1, by, pid, created: '1', at: Date.now(), transport: 'window' })
 
+/** A session record as Claude Code writes one: `sessions\<pid>.json` of a config folder, naming the conversation the process holds. */
+function writeRecord(dirs, pid, sessionId, procStart) {
+  mkdirSync(join(dirs.config, 'sessions'), { recursive: true })
+  writeFileSync(join(dirs.config, 'sessions', `${pid}.json`), JSON.stringify({ pid, sessionId, procStart, cwd: dirs.folder, status: 'idle', kind: 'interactive', version: '2.1.318' }))
+}
+
+/** A FILETIME a second later than `created`: the start time of another process that has this process's pid now. */
+const aSecondOff = created => String(BigInt(created) + 10_000_000n)
+
+/** The claim lock on `id`, written before a launch: `at` is `ageMs` ago; its creator is `pid` started at `created` (gone by default). */
+function writeLock(dirs, id, { by = `launch:${randomUUID()}`, pid = 4, created = '1', ageMs = 0, ...rest } = {}) {
+  mkdirSync(join(dirs.state, 'claims'), { recursive: true })
+  const text = JSON.stringify({ v: 1, by, pid, created, at: Date.now() - ageMs, transport: 'window', ...rest })
+  writeFileSync(machine.claimPath(dirs.state, id), text)
+  return text
+}
+
+/**
+ * One launch to this tab under a stub claude.exe, with the caller's own state set up by `setup(self)` (its pid and creation
+ * time) before the script is built: the lock, the session records. Its answer, the launch's own claim, and the lock as it stands.
+ */
+async function attempt(dirs, id, setup = () => {}) {
+  const token = randomUUID()
+  let input
+  const ran = await underStub({
+    stub,
+    work,
+    env: envOf(dirs),
+    script: self => {
+      setup(self)
+      input = launchInput(dirs, { id, where: { pane: { token } }, waitForExit: { pid: self.pid, created: self.created }, now: Date.now(), deadline: Date.now() + 60_000 })
+      return machine.launchScriptText(input)
+    },
+  })
+  const path = machine.claimPath(dirs.state, id)
+  return { ran, answer: machine.parseLaunch(ran.stdout), input, lock: existsSync(path) ? readFileSync(path, 'utf8') : undefined }
+}
+
+const whyOf = ran => `${ran.stdout}${ran.stderr}`
+
+describe('the claim lock a launch takes over (TAKE_CLAIM), run for real under a stub claude.exe', { skip: !isWindows && 'Windows only', concurrency: 2 }, () => {
+  const MIN = 60_000
+
+  test('the session that holds the conversation takes the claim, proved by its own record and its live process; no other process does', async () => {
+    // It holds it: its record names the conversation, its procStart is its start, and it started after the lock was taken.
+    {
+      const dirs = lab()
+      const id = randomUUID()
+      const { answer, input, lock } = await attempt(dirs, id, self => {
+        writeLock(dirs, id, { ageMs: 2 * MIN })
+        writeRecord(dirs, self.pid, id, self.created)
+      })
+      assert.equal(answer.launched?.transport, 'pane', JSON.stringify(answer))
+      assert.equal(JSON.parse(lock ?? '{}').by, input.claim)
+    }
+    // Its record names another conversation: refused, the lock left as it was.
+    {
+      const dirs = lab()
+      const id = randomUUID()
+      let held
+      const { answer, lock } = await attempt(dirs, id, self => {
+        held = writeLock(dirs, id, { ageMs: 2 * MIN })
+        writeRecord(dirs, self.pid, randomUUID(), self.created)
+      })
+      assert.equal(answer.refused?.code, 'claim')
+      assert.equal(lock, held)
+    }
+    // It started before the lock was taken: the lock is not the launch that made it.
+    {
+      const dirs = lab()
+      const id = randomUUID()
+      let held
+      const { answer, lock } = await attempt(dirs, id, self => {
+        held = writeLock(dirs, id, { ageMs: -2 * MIN })
+        writeRecord(dirs, self.pid, id, self.created)
+      })
+      assert.equal(answer.refused?.code, 'claim')
+      assert.equal(lock, held)
+    }
+    // No record of its own at all: nothing proves it holds the conversation.
+    {
+      const dirs = lab()
+      const id = randomUUID()
+      let held
+      const { answer, lock } = await attempt(dirs, id, () => {
+        held = writeLock(dirs, id, { ageMs: 2 * MIN })
+      })
+      assert.equal(answer.refused?.code, 'claim')
+      assert.equal(lock, held)
+    }
+    // A running holder keeps the lock, whoever asks.
+    {
+      const dirs = lab()
+      const id = randomUUID()
+      const other = await holder({ stub, work, env: envOf(dirs), ms: 60_000 })
+      try {
+        let held
+        const { answer, lock } = await attempt(dirs, id, self => {
+          held = writeLock(dirs, id, { ageMs: 2 * MIN, holder: { pid: other.pid, created: other.created } })
+          writeRecord(dirs, self.pid, id, self.created)
+        })
+        assert.equal(answer.refused?.code, 'claim')
+        assert.equal(lock, held)
+      } finally {
+        other.stop()
+      }
+    }
+  })
+
+  test('a reused pid is no proof: a record whose procStart is another start, a creator or a holder whose pid runs with another start', async () => {
+    // The record's procStart is a second off its process: that pid belongs to another process now.
+    {
+      const dirs = lab()
+      const id = randomUUID()
+      let held
+      const { answer, lock } = await attempt(dirs, id, self => {
+        held = writeLock(dirs, id, { ageMs: 2 * MIN })
+        writeRecord(dirs, self.pid, id, aSecondOff(self.created))
+      })
+      assert.equal(answer.refused?.code, 'claim')
+      assert.equal(lock, held)
+    }
+    // A creator whose pid runs (this caller's) with another start is not the caller's own claude.exe, and not alive: a new lock stands.
+    {
+      const dirs = lab()
+      const id = randomUUID()
+      let held
+      const { answer, lock } = await attempt(dirs, id, self => {
+        held = writeLock(dirs, id, { pid: self.pid, created: aSecondOff(self.created), ageMs: 2 * MIN })
+      })
+      assert.equal(answer.refused?.code, 'claim')
+      assert.equal(lock, held)
+    }
+    // The same creator, the lock 16 minutes old: gone, so stale, and taken over.
+    {
+      const dirs = lab()
+      const id = randomUUID()
+      const { answer } = await attempt(dirs, id, self => writeLock(dirs, id, { pid: self.pid, created: aSecondOff(self.created), ageMs: 16 * MIN }))
+      assert.equal(answer.launched?.transport, 'pane')
+    }
+    // A holder whose pid runs with another start holds nothing: the stale lock is taken over; the running one keeps it.
+    for (const [wrongStart, taken] of [
+      [true, true],
+      [false, false],
+    ]) {
+      const dirs = lab()
+      const id = randomUUID()
+      const other = await holder({ stub, work, env: envOf(dirs), ms: 60_000 })
+      try {
+        const { answer } = await attempt(dirs, id, () => writeLock(dirs, id, { ageMs: 16 * MIN, holder: { pid: other.pid, created: wrongStart ? aSecondOff(other.created) : other.created } }))
+        assert.equal(answer.launched?.transport === 'pane', taken, JSON.stringify(answer))
+        if (!taken) assert.equal(answer.refused?.code, 'claim')
+      } finally {
+        other.stop()
+      }
+    }
+  })
+
+  test('a launch that never arrived frees its claim after 15 minutes though its creator lives; a restart\'s own claim does not', async () => {
+    const dirs = lab()
+    const other = await holder({ stub, work, env: envOf(dirs), ms: 120_000 })
+    try {
+      // The creator launched another conversation than the one it holds (its record names it): 14 minutes held, 16 taken.
+      for (const [ageMs, taken] of [
+        [14 * MIN, false],
+        [16 * MIN, true],
+      ]) {
+        const id = randomUUID()
+        const { answer } = await attempt(dirs, id, () => {
+          writeRecord(dirs, other.pid, randomUUID(), other.created)
+          writeLock(dirs, id, { pid: other.pid, created: other.created, ageMs })
+        })
+        assert.equal(answer.launched?.transport === 'pane', taken, `${ageMs / MIN} minutes: ${JSON.stringify(answer)}`)
+        if (!taken) assert.equal(answer.refused?.code, 'claim')
+      }
+      // A self-restart's own claim: its creator's record names the conversation itself, so 16 minutes free nothing.
+      {
+        const id = randomUUID()
+        let held
+        const { answer, lock } = await attempt(dirs, id, () => {
+          writeRecord(dirs, other.pid, id, other.created)
+          held = writeLock(dirs, id, { pid: other.pid, created: other.created, ageMs: 16 * MIN })
+        })
+        assert.equal(answer.refused?.code, 'claim')
+        assert.equal(lock, held)
+      }
+      // A creator with no record to read, or one whose procStart is another start: nothing says it launched it.
+      for (const record of [undefined, 'off']) {
+        const id = randomUUID()
+        let held
+        const { answer, lock } = await attempt(dirs, id, () => {
+          rmSync(join(dirs.config, 'sessions', `${other.pid}.json`), { force: true })
+          if (record === 'off') writeRecord(dirs, other.pid, randomUUID(), aSecondOff(other.created))
+          held = writeLock(dirs, id, { pid: other.pid, created: other.created, ageMs: 16 * MIN })
+        })
+        assert.equal(answer.refused?.code, 'claim', `record ${record}`)
+        assert.equal(lock, held)
+      }
+    } finally {
+      other.stop()
+    }
+  })
+
+  test('two launches of one conversation at once: exactly one gets the claim, from no lock and from one stale lock', async () => {
+    for (const stale of [false, true]) {
+      const dirs = lab()
+      const id = randomUUID()
+      if (stale) writeLock(dirs, id, { ageMs: 16 * MIN })
+      const both = await Promise.all([attempt(dirs, id), attempt(dirs, id)])
+      const won = both.filter(b => b.answer.launched?.transport === 'pane')
+      const lost = both.filter(b => b.answer.refused?.code === 'claim')
+      assert.equal(won.length, 1, both.map(b => whyOf(b.ran)).join('\n'))
+      assert.equal(lost.length, 1, both.map(b => whyOf(b.ran)).join('\n'))
+      assert.equal(JSON.parse(both[0].lock ?? '{}').by, won[0].input.claim, 'the lock names the winner')
+    }
+  })
+
+  test('the refusal names who holds the claim, since when and when it frees, and no account or command line', async () => {
+    const dirs = lab()
+    const id = randomUUID()
+    const other = `launch:${randomUUID()}`
+    const { answer } = await attempt(dirs, id, () => writeLock(dirs, id, { by: other, pid: 4242, ageMs: MIN }))
+    const why = answer.refused?.why ?? ''
+    assert.equal(answer.refused?.code, 'claim')
+    assert.match(why, /^self-switch: another switch, restart or launch holds the claim on this conversation \(claude\.exe 4242 has held it since \d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ \(UTC\); it frees when that process exits, or at \d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ \(UTC\) if that process launched this conversation and it never arrived\)$/)
+    assert.ok(!why.includes(other) && !/[A-Za-z]:\\|@/.test(why), why)
+  })
+})
+
 describe('the launch script, run under a stub claude.exe', { skip: !isWindows && 'Windows only', concurrency: 2 }, () => {
   test("this tab: the caller's claude.exe found above it, the claim taken, the ticket written whole, and the wrapper takes it", async () => {
     const dirs = lab()
