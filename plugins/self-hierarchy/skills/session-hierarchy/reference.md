@@ -106,7 +106,7 @@ Claude sees each tool as `mcp__<plugin>__<tool>`.
 
 ### `session_check` (self-check)
 
-- No inputs. Only reads: it writes nothing, queues nothing and answers at once. A subagent may call it; its lines are then its own where the engine has them.
+- No inputs. Only reads: it writes nothing and queues nothing; on Windows its first call in a process takes a few seconds (it reads the process's command line), later calls reuse that. A subagent may call it; its lines are then its own where the engine has them.
 - One plain line each: the model now (as `/model` shows it), the `--model` the session's claude.exe was started with (Windows) and whether they differ, the effort of the last request, the working folder, the project root, the repository's root and the session id. A value it can't read says `can't tell (<why>)`.
 - The Bash tool's shell may have changed folders since: `pwd` there shows where. After a restart that names a model, the restarted session's first message also carries `Model now: <model>` after the confirmation.
 

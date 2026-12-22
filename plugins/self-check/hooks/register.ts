@@ -129,7 +129,7 @@ const SESSION_TOOL = 'mcp__self-check__session_check'
 const SESSION_DESCRIPTION = [
   "Reports what this session runs on and in, one plain line each: the model now (as /model shows it; in a subagent's call, that subagent's own), the --model this session's claude.exe was started with (read off its command line, on Windows) and whether the two differ, the effort level of the last request, the working folder, the project root, the repository's root and the session id.",
   'Call it after a restart that names a model, or to confirm which model, effort and folder a session runs on or in.',
-  "It only reads: it writes nothing, queues nothing and answers at once, so a subagent may call it. A value it can't read says can't tell, and why; it never guesses.",
+  "It only reads: it writes nothing and queues nothing, so a subagent may call it. On Windows the first call in a process reads that process's command line, which takes a few seconds; later calls reuse what it read. A value it can't read says can't tell, and why; it never guesses.",
   "The Bash tool's shell may have changed folders: `pwd` there shows where it is.",
 ].join(' ')
 
@@ -198,40 +198,81 @@ async function startedTarget($: EngineInterface): Promise<{ readonly powershell:
 }
 
 /** The `Started with:` line, and the `--model` it names when it names one. */
-async function startedLine($: EngineInterface): Promise<{ readonly line: string; readonly model?: string }> {
+type StartedLine = { readonly line: string; readonly model?: string }
+
+/**
+ * What this process was started with, read once: a process's `--model` never changes, so the first read that could tell
+ * (a model, none, or one of another shape) is kept for the process. A read that couldn't tell is made again.
+ */
+let startedKept: StartedLine | undefined
+
+/** The `Started with:` line: the kept one, else read now (`read` false: not read, in a subagent's call, where the main loop's answer holds it). */
+async function startedLine($: EngineInterface, read: boolean): Promise<StartedLine> {
+  if (startedKept !== undefined) return startedKept
+  if (!read) return { line: "Started with: not read in a subagent's call; the main loop's session_check answer has it" }
   const target = await startedTarget($)
   if (typeof target === 'string') return { line: `Started with: can't tell (${target})` }
-  const read = await startedWith($, target)
-  if ('why' in read) return { line: `Started with: can't tell (${oneLine(read.why, 200)})` }
-  if (read.model === undefined) return { line: "Started with: no --model (the settings' default)" }
-  return { line: `Started with: --model ${read.model}`, model: read.model }
+  const got = await startedWith($, target)
+  if ('why' in got) return { line: `Started with: can't tell (${oneLine(got.why, 200)})` }
+  if (got.model !== undefined) return (startedKept = { line: `Started with: --model ${got.model}`, model: got.model })
+  // An off-shape value is never printed.
+  if (got.offShape === true) return (startedKept = { line: 'Started with: a --model of another shape (not shown)' })
+  return (startedKept = { line: "Started with: no --model (the settings' default)" })
 }
 
-/** The effort line for a loop's last request, or for an agent's own setting where no request was seen. */
-function effortLine(step: Step | undefined, set: string | number | undefined): string {
-  if (step !== undefined) return step.effort === undefined ? 'Effort: none was sent with the last request (the model takes none, or none is set)' : `Effort: ${step.effort} (as of the last request)`
+/**
+ * The effort line. A subagent's own request as the engine lists it (`sent`: what was really sent; `none` inside when the
+ * request carried none) comes first, then the hook's last request of the loop, then the effort set for the subagent.
+ */
+function effortLine(step: Step | undefined, set: string | number | undefined, sent?: { readonly effort: string | number | undefined }): string {
+  const none = 'Effort: none was sent with the last request (the model takes none, or none is set)'
+  if (sent !== undefined) return sent.effort === undefined ? none : `Effort: ${sent.effort} (as sent with its last request)`
+  if (step !== undefined) return step.effort === undefined ? none : `Effort: ${step.effort} (as of the last request)`
   if (set !== undefined) return `Effort: ${set} (as set for this subagent; no request of its was seen)`
   return "Effort: can't tell (it is known only from a request of the model's loop, and none has been seen since this plugin loaded)"
 }
 
-/** The subagent `id` as the engine lists it: its model, its folder and the effort set for it; undefined when it isn't listed or the list can't be read. */
-async function agentOf($: EngineInterface, id: string): Promise<{ readonly model?: string; readonly cwd?: string; readonly effort?: string | number } | undefined> {
+/** The subagent `id` as the engine lists it: its model, its folder, the effort set for it and what its last request sent; undefined when it isn't listed or the list can't be read. */
+async function agentOf(
+  $: EngineInterface,
+  id: string,
+): Promise<{ readonly model?: string; readonly cwd?: string; readonly effort?: string | number; readonly sent?: { readonly effort: string | number | undefined } } | undefined> {
   try {
     const read = await within($, CALL_MS, $.agent.list())
     const found = read?.value.find(a => a.id === id)
     if (found === undefined) return undefined
-    return { ...(found.model === undefined ? {} : { model: found.model }), ...(found.cwd === undefined ? {} : { cwd: found.cwd }), ...(found.effort === undefined ? {} : { effort: found.effort }) }
+    return {
+      ...(found.model === undefined ? {} : { model: found.model }),
+      ...(found.cwd === undefined ? {} : { cwd: found.cwd }),
+      ...(found.effort === undefined ? {} : { effort: found.effort }),
+      ...(found.lastRequest === undefined ? {} : { sent: { effort: found.lastRequest.effort } }),
+    }
   } catch {
     return undefined
   }
 }
 
+/** Whether `inner` is `outer` or beneath it, as Windows reads paths: case and slash direction aside. */
+function isWithin(inner: string, outer: string): boolean {
+  const norm = (p: string): string => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  const a = norm(inner)
+  const b = norm(outer)
+  return a === b || a.startsWith(`${b}/`)
+}
+
 /** The answer of session_check for the main loop, or for subagent `agentId`. */
 async function sessionAnswer($: EngineInterface, agentId: string | undefined): Promise<string> {
-  const agent = agentId === undefined ? undefined : await agentOf($, agentId)
+  // Every read at once: none depends on another.
+  const [agent, main, started, cwdRead, rootRead, repoRead, idRead] = await Promise.all([
+    agentId === undefined ? Promise.resolve(undefined) : agentOf($, agentId),
+    told($, () => $.session.model()),
+    startedLine($, agentId === undefined),
+    told($, () => $.session.cwd()),
+    told($, () => $.session.root()),
+    told($, async () => (await $.session.repo())?.root ?? 'none'),
+    told($, () => $.session.id()),
+  ])
   const step = steps.get(agentId ?? '')
-  const main = await told($, () => $.session.model())
-  const started = await startedLine($)
   const lines: string[] = []
   if (agentId === undefined) {
     lines.push(`Model: ${main}`)
@@ -245,12 +286,18 @@ async function sessionAnswer($: EngineInterface, agentId: string | undefined): P
     const relation = modelRelation(started.model, main)
     if (relation !== 'same') lines.push(`The model now ${relation === 'differ' ? 'differs from' : 'may differ from'} the one this session started with (--model ${started.model}): a /model switch or a fallback may have changed it.`)
   }
-  lines.push(effortLine(step, agent?.effort))
-  const cwd = agentId !== undefined && typeof agent?.cwd === 'string' && agent.cwd !== '' ? oneLine(agent.cwd, 300) : await told($, () => $.session.cwd())
+  lines.push(effortLine(step, agent?.effort, agent?.sent))
+  const cwd = agentId !== undefined && typeof agent?.cwd === 'string' && agent.cwd !== '' ? oneLine(agent.cwd, 300) : cwdRead
   lines.push(`${agentId === undefined ? 'Working folder' : "Working folder (this subagent's)"}: ${cwd}`)
-  lines.push(`Project root: ${await told($, () => $.session.root())}`)
-  lines.push(`Repository: ${await told($, async () => ((await $.session.repo())?.root ?? 'none'))}`)
-  lines.push(`Session id: ${await told($, () => $.session.id())}`)
+  lines.push(`Project root: ${rootRead}`)
+  // The engine gives a worktree's repository as its main working tree's root: say so when the session's own folder lies elsewhere.
+  const isLinked = repoRead !== 'none' && !repoRead.startsWith("can't tell") && !rootRead.startsWith("can't tell") && !isWithin(rootRead, repoRead)
+  lines.push(
+    isLinked
+      ? `Repository (the main working tree's root; this session works in a linked worktree, not in it): ${repoRead}`
+      : `Repository: ${repoRead}`,
+  )
+  lines.push(`Session id: ${idRead}`)
   lines.push("The Bash tool's shell may have changed folders since: `pwd` there shows where it is.")
   return lines.join('\n')
 }
@@ -712,6 +759,7 @@ export const register: Register = (on, options) => {
   envDedupe = options.envDedupe !== 'off'
   damaged.clear()
   steps.clear()
+  startedKept = undefined
   probes = Array.isArray(options.probes) ? options.probes.filter((p): p is string => typeof p === 'string') : []
 
   // First, so it is outermost on this plugin's tools: it sees each answer, and adds the update
@@ -731,6 +779,7 @@ export const register: Register = (on, options) => {
       description: SESSION_DESCRIPTION,
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       isDeferred: false,
+      isReadOnly: true,
     })
     loadUpdateCheck($)
     // #53: where the classic SessionStart doesn't reach this plugin, its partner takes this process's start up: only on

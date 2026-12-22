@@ -4,6 +4,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
+import { startedWithOf } from '../hooks/machine'
 
 const TOOL = 'mcp__self-check__session_check'
 const ID = '0f8fad5b-d9cb-469f-a165-70867728950e'
@@ -45,7 +46,7 @@ type Options = {
   probe?: string | 'fails'
   /** What the command-line read prints. */
   read?: string
-  agents?: { id: string; model?: string; effort?: string; cwd: string }[]
+  agents?: { id: string; model?: string; effort?: string; cwd: string; lastRequest?: { at: number; model: string; effort?: string } }[]
   /** Reads that are refused, by event name. */
   refused?: string[]
   repo?: string | null
@@ -56,6 +57,9 @@ function engine(on: On, { model = 'claude-opus-5-5', env = WINDOWS, probe = prob
   const writes: string[] = []
   const prompts: string[] = []
   const runs: string[] = []
+  const registered: { name: string; isReadOnly: boolean | undefined }[] = []
+  /** Each request that reached the bottom of the step chain. */
+  const reached: unknown[] = []
   mock.clock(on, { now: 1_000_000 })
   mock.session(on)
   mock.env(on, env)
@@ -71,7 +75,10 @@ function engine(on: On, { model = 'claude-opus-5-5', env = WINDOWS, probe = prob
   on('session.root', (): never => (refused.includes('root') ? refusal('root') : ({ value: 'C:\\work\\repo' } as never)))
   on('session.repo', (): never => ({ value: repo === null ? null : { root: repo, remote: null, isKnown: false } } as never))
   on('agent.list', () => ({ value: agents.map(a => ({ ...a, type: 'general-purpose', status: 'running', kind: 'local_agent', taskStatus: 'running', label: '', startTime: 0, tokenCount: 0, tokenSamples: [0], hasRow: false })) as never }))
-  on('tool.register', () => ({ value: { tool: TOOL } }))
+  on('tool.register', (_, e) => {
+    registered.push({ name: String(e.name), isReadOnly: (e as { isReadOnly?: boolean }).isReadOnly })
+    return { value: { tool: TOOL } }
+  })
   on('tool.list', () => ({ value: [] }))
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
@@ -92,13 +99,14 @@ function engine(on: On, { model = 'claude-opus-5-5', env = WINDOWS, probe = prob
     return { value: { exitCode: 0, stdout: probe, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   // The bottom of a request: what the model answered, which the hook must pass on as it is.
-  on('turn.step', async function* () {
+  on('turn.step', async function* (_, e) {
+    reached.push(e)
     return { turnId: 't1', index: 0, answer: '', toolUses: [], stopReason: null, usage: null } as never
   })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: 'done' }))
   on('classic.SessionStart', () => ({}))
-  return { writes, prompts, runs }
+  return { writes, prompts, runs, registered, reached }
 }
 
 const start = { cwd: 'C:\\work\\repo', surface: 'terminal', isInteractive: true } as const
@@ -140,10 +148,53 @@ test('every line known: the model, what it was started with, the effort of the l
   expect(prompts).toEqual([])
 })
 
-test('the hook passes each request on unchanged', async ($, on) => {
-  engine(on)
+test('the hook passes each request on unchanged: the bottom receives what was sent, and the result comes back as it was', async ($, on) => {
+  const { reached } = engine(on)
   await $.session.start(start)
-  expect(await request($, { model: 'claude-opus-5-5', effort: 'low' })).toEqual({ turnId: 't1', index: 0, answer: '', toolUses: [], stopReason: null, usage: null })
+  const sent = { turnId: 't1', index: 0, messageCount: 3, model: 'claude-opus-5-5', effort: 'low' }
+  const stream = $.turn.step(sent as never)
+  for await (const chunk of stream) expect(chunk).toBeUndefined()
+  expect(await stream.result).toEqual({ turnId: 't1', index: 0, answer: '', toolUses: [], stopReason: null, usage: null })
+  expect(reached).toEqual([sent])
+})
+
+test('the tool is registered read-only', async ($, on) => {
+  const { registered } = engine(on)
+  await $.session.start(start)
+  expect(registered.find(r => r.name === 'session_check')?.isReadOnly).toBe(true)
+})
+
+test('a process\'s --model is read once: later calls reuse it, and run no process', async ($, on) => {
+  const { runs } = engine(on)
+  await $.session.start(start)
+  const first = await ask($)
+  const second = await ask($)
+  expect(second).toBe(first)
+  expect(runs).toEqual(['probe', 'read'])
+})
+
+for (const flag of ['--model claude-opus-4-1@20250805', '--model Opus', '--model=Opus']) {
+  test(`a --model of another shape is told from none, and its value is never shown: ${flag}`, async ($, on) => {
+    engine(on, { read: readOf(`claude.exe ${flag}`) })
+    await $.session.start(start)
+    const said = await ask($)
+    expect(said).toContain('Started with: a --model of another shape (not shown)')
+    expect(said).not.toContain('Opus')
+    expect(said).not.toContain('20250805')
+    expect(said).not.toContain('no --model')
+  })
+}
+
+test('a --model after the first prompt separator is no flag: none', async ($, on) => {
+  engine(on, { read: readOf('claude.exe --resume x -- please --model Opus') })
+  await $.session.start(start)
+  expect(await ask($)).toContain("Started with: no --model (the settings' default)")
+})
+
+test('a linked worktree: the repository line says it is the main working tree\'s root', async ($, on) => {
+  engine(on, { repo: 'C:\\main\\repo' })
+  await $.session.start(start)
+  expect(await ask($)).toContain("\nRepository (the main working tree's root; this session works in a linked worktree, not in it): C:\\main\\repo\n")
 })
 
 test('a --model that names another model says the model now differs', async ($, on) => {
@@ -230,17 +281,21 @@ test("a read the engine refuses says can't tell, and the other lines stand; no r
 })
 
 test("a subagent's call answers with its own model, effort and folder, and the main loop's model beside it", async ($, on) => {
-  engine(on, { model: 'claude-opus-5-5', agents: [{ id: 'a1', model: 'claude-haiku-5-5', effort: 'low', cwd: 'C:\\work\\wt' }] })
+  const { runs } = engine(on, { model: 'claude-opus-5-5', agents: [{ id: 'a1', model: 'claude-haiku-5-5', effort: 'low', cwd: 'C:\\work\\wt', lastRequest: { at: 1, model: 'claude-haiku-5-5', effort: 'low' } }] })
   await $.session.start(start)
   await request($, { model: 'claude-opus-5-5', effort: 'high' })
   await request($, { model: 'claude-haiku-5-5', effort: 'medium', agentId: 'a1' })
+  // The main loop's call reads the process once; the subagent's call reuses it.
+  await ask($)
+  expect(runs).toEqual(['probe', 'read'])
 
+  // What the engine lists as sent with its last request wins over the hook's own view of it.
   expect(await ask($, 'a1')).toBe(
     [
       "Model (this subagent's): claude-haiku-5-5",
       "Main loop's model: claude-opus-5-5",
       'Started with: --model claude-opus-5-5',
-      'Effort: medium (as of the last request)',
+      'Effort: low (as sent with its last request)',
       "Working folder (this subagent's): C:\\work\\wt",
       'Project root: C:\\work\\repo',
       'Repository: C:\\work\\repo',
@@ -250,6 +305,30 @@ test("a subagent's call answers with its own model, effort and folder, and the m
   )
   // The main loop's own effort is not the subagent's.
   expect(await ask($)).toContain('Effort: high (as of the last request)')
+  expect(runs).toEqual(['probe', 'read'])
+})
+
+test("a subagent's call before any read runs no process, and its effort falls back to the hook's last request", async ($, on) => {
+  const { runs } = engine(on, { agents: [{ id: 'a1', model: 'claude-haiku-5-5', cwd: 'C:\\work\\wt' }] })
+  await $.session.start(start)
+  await request($, { model: 'claude-haiku-5-5', effort: 'medium', agentId: 'a1' })
+  const said = await ask($, 'a1')
+  expect(said).toContain("Started with: not read in a subagent's call; the main loop's session_check answer has it")
+  expect(said).toContain('Effort: medium (as of the last request)')
+  expect(runs).toEqual([])
+})
+
+test('startedWithOf tells a model, none, a --model of another shape, and what it cannot read', () => {
+  expect(startedWithOf(readOf('claude.exe --model opus'))).toEqual({ model: 'opus' })
+  expect(startedWithOf(readOf('claude.exe --resume x'))).toEqual({ model: undefined })
+  expect(startedWithOf('none\r\n')).toEqual({ model: undefined })
+  expect(startedWithOf(readOf('claude.exe --model Opus'))).toEqual({ model: undefined, offShape: true })
+  expect(startedWithOf(readOf('claude.exe --model=claude-opus-4-1@20250805'))).toEqual({ model: undefined, offShape: true })
+  // A --model after the lone `--` is the first prompt's text; one with no value is no flag.
+  expect(startedWithOf(readOf('claude.exe -- --model Opus'))).toEqual({ model: undefined })
+  expect(startedWithOf(readOf('claude.exe --model'))).toEqual({ model: undefined })
+  expect(startedWithOf('gone\r\n')).toEqual({ why: 'its process is gone, or was started at another time' })
+  expect('why' in startedWithOf('garbage')).toBe(true)
 })
 
 test("a subagent the engine doesn't list, and that made no request, says can't tell for its model and effort", async ($, on) => {

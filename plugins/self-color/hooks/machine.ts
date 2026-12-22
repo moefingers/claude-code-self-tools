@@ -5511,14 +5511,39 @@ export function modelOfRead(stdout: string): string | undefined {
  * none, or one not of MODEL_NAME's shape), or why the output can't say (`why`: the process is gone or was started at
  * another time, or the output is not the script's).
  */
-export type StartedWith = { readonly model: string | undefined } | { readonly why: string }
+export type StartedWith = { readonly model: string | undefined; readonly offShape?: true } | { readonly why: string }
 
-/** What a process's start says of its model, from the output of modelReadScript (startedWith reads it). */
+/** Whether a command line carries a `--model` of any shape (read as modelOfCommandLine reads one): its value is never returned. */
+export function hasModelFlag(commandLine: string): boolean {
+  const args = commandLineArguments(commandLine)
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] as string
+    if (arg === '--') break
+    if (arg === '--model' && i + 1 < args.length && args[i + 1] !== '--') return true
+    if (arg.startsWith('--model=')) return true
+  }
+  return false
+}
+
+/**
+ * What a process's start says of its model, from the output of modelReadScript (startedWith reads it): a model of
+ * MODEL_NAME's shape; none (no `--model` at all); `offShape`, a `--model` of another shape, whose value is never kept.
+ */
 export function startedWithOf(stdout: string): StartedWith {
   if (/^gone\s*$/m.test(stdout)) return { why: 'its process is gone, or was started at another time' }
   if (/^none\s*$/m.test(stdout)) return { model: undefined }
-  if (/^commandline (?:[0-9a-f]{2})+\s*$/m.test(stdout)) return { model: modelOfRead(stdout) }
-  return { why: "the read's output was not what its script prints" }
+  const m = /^commandline ((?:[0-9a-f]{2})+)\s*$/m.exec(stdout)
+  if (m === null) return { why: "the read's output was not what its script prints" }
+  const model = modelOfRead(stdout)
+  if (model !== undefined) return { model }
+  try {
+    const hex = m[1] ?? ''
+    const bytes = new Uint8Array(hex.length / 2)
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Number.parseInt(hex.slice(2 * i, 2 * i + 2), 16)
+    return hasModelFlag(new TextDecoder().decode(bytes)) ? { model: undefined, offShape: true } : { model: undefined }
+  } catch {
+    return { why: "the read's output was not what its script prints" }
+  }
 }
 
 /** How long reading a process's command line may take. */

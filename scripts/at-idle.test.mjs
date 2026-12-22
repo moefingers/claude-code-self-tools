@@ -33,7 +33,7 @@ const words = await import(pathToFileURL(join(ROOT, 'shared', 'hooks', 'at-idle.
 /** The tools that queue nothing for the turn's end, with why: each answers at once, so there is nothing to go idle for. */
 const QUEUES_NOTHING = new Map([
   ['tools_check', 'answers at once with what it found'],
-  ['session_check', 'answers at once, and only reads'],
+  ['session_check', "answers in the call itself, and only reads: it queues nothing for the turn's end"],
   ['context_usage', 'answers at once, and only reads'],
   ['secret_run_command', 'answers at once with a command line, which the session then runs itself'],
   ['cancel_wake', 'takes the wake-up back at once'],
