@@ -1,8 +1,10 @@
 /**
  * A restart the session asked for, waiting for its turn to end: why, and the text that follows the confirmation in
- * the restarted session's first message (absent: the confirmation alone, which is sent either way).
+ * the restarted session's first message (absent: the confirmation alone, which is sent either way); `model`, when
+ * the call named one: a model alias or id of MODEL_NAME's shape, or "default", which drops the model the session
+ * was started with (absent: the restarted session keeps the model this process was started with).
  */
-export type Queued = { reason: string; resume?: string }
+export type Queued = { reason: string; resume?: string; model?: string }
 
 /**
  * A restart under way, kept in the plugin's own store (`$.store`, key `restarts`) by session id, so

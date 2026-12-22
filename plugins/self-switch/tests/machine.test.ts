@@ -64,6 +64,7 @@ import {
   paneFallback,
   panePath,
   paneReads,
+  paneModel,
   paneRemote,
   paneScript,
   paneTicket,
@@ -719,8 +720,9 @@ describe("the claude wrapper's tab", () => {
     }
   })
 
-  test('a pane file is { v: 4, pid, started } (or version 3\'s or 2\'s), the start an exact FILETIME string; version 1 is an older wrapper, and gets nothing', () => {
-    expect(PANE_VERSION).toBe(4)
+  test('a pane file is { v: 5, pid, started } (or version 4\'s, 3\'s or 2\'s), the start an exact FILETIME string; version 1 is an older wrapper, and gets nothing', () => {
+    expect(PANE_VERSION).toBe(5)
+    expect(parsePane(JSON.stringify({ v: 5, pid: 20, started: ft(1) }))).toEqual({ pid: 20, started: ft(1), v: 5 })
     expect(parsePane(JSON.stringify({ v: 4, pid: 20, started: ft(1) }))).toEqual({ pid: 20, started: ft(1), v: 4 })
     expect(parsePane(JSON.stringify({ v: 3, pid: 20, started: ft(1) }))).toEqual({ pid: 20, started: ft(1), v: 3 })
     expect(parsePane(JSON.stringify({ v: 2, pid: 20, started: ft(1) }))).toEqual({ pid: 20, started: ft(1), v: 2 })
@@ -728,13 +730,22 @@ describe("the claude wrapper's tab", () => {
       why: "this tab's claude wrapper is an older one (its pane file is version 1), which checks neither the claim nor whether the conversation is open: copy the current claude-wrapper.ps1 into place",
     })
     expect(parsePane(`\uFEFF${JSON.stringify({ v: 4, pid: 20, started: ft(1) })}`)).toEqual({ pid: 20, started: ft(1), v: 4 })
-    for (const bad of ['{"v":5,"pid":20,"started":"1"}', `{"v":5,"pid":20,"started":"${ft(1)}"}`, '{"v":"4","pid":20,"started":"1"}', '{"v":4,"pid":"20","started":"1"}', `{"v":4,"pid":20,"started":${ft(1)}}`, '{"v":4,"pid":20}', '[]']) {
-      expect(parsePane(bad)).toEqual({ why: "this tab's pane file is not { v: 4, pid, started }" })
+    for (const bad of ['{"v":6,"pid":20,"started":"1"}', `{"v":6,"pid":20,"started":"${ft(1)}"}`, '{"v":"5","pid":20,"started":"1"}', '{"v":5,"pid":"20","started":"1"}', `{"v":5,"pid":20,"started":${ft(1)}}`, '{"v":5,"pid":20}', '[]']) {
+      expect(parsePane(bad)).toEqual({ why: "this tab's pane file is not { v: 5, pid, started }" })
     }
     expect(parsePane('not json')).toEqual({ why: "this tab's pane file is not JSON" })
   })
 
-  test('a move that turns Remote Control on under a name: the tab of a wrapper of pane file version 4 alone, which passes it beside its resume; an older one, the window', () => {
+  test('a move that names a model: the tab of a wrapper of pane file version 5 alone, which passes it beside its resume; an older one, the window', () => {
+    expect(paneModel({ pid: 20, started: ft(1), v: 5 })).toBeUndefined()
+    for (const v of [4, 3, 2] as const) {
+      expect(paneModel({ pid: 20, started: ft(1), v })).toBe(`this tab's claude wrapper is an older one (its pane file is version ${v}), which passes no model on its resume, and this move names one: copy the current claude-wrapper.ps1 into place`)
+    }
+    // Remote Control's name needs only version 4.
+    expect(paneRemote({ pid: 20, started: ft(1), v: 4 })).toBeUndefined()
+  })
+
+  test('a move that turns Remote Control on under a name: the tab of a wrapper of pane file version 4 or later, which passes it beside its resume; an older one, the window', () => {
     const current = tab({ pid: 20, started: ft(1), v: 4 })
     expect(paneRemote(current.pane)).toBeUndefined()
     for (const v of [3, 2] as const) {

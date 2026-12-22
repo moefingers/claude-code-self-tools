@@ -38,7 +38,8 @@
 //   claude-launch.ps1 (plugins/self-switch/slot/claude-launch.ps1, LAUNCH_SCRIPT_SHA256, installed by
 //   its hash's name: launchScriptPath), the only script that starts claude: it takes the same last look
 //   again, by hand too, then alone clears LAUNCH_ENV_CLEAR and LAUNCH_ENV_DROP and sets LAUNCH_ENV_SET
-//   right before claude, passes claude only --resume or --session-id; --name <name> when the launch
+//   right before claude, passes claude only --resume or --session-id; --model <model> (MODEL_NAME's shape)
+//   when the launch names a model; --name <name> when the launch
 //   names the session (a start always; a resume when asked); --remote-control <name> when the launch
 //   turns Remote Control on (at any place: the window hands them to claude-launch.ps1, a slot's record
 //   and a tab's line to the slot runner, which hands them on, and the claude wrapper's ticket to the
@@ -672,13 +673,13 @@ export const REGISTRY_VERSION_MARKERS = ['v', 'schema', 'schemaVersion', 'format
 export const LAUNCH_LINE_TRUSTED_AFTER_MS = 60_000
 
 /** The SHA-256 of plugins/self-switch/slot/claude-slot.ps1, as it is committed. */
-export const SLOT_SCRIPT_SHA256 = '014a9721c8d51c8f48c7a982a2de63573748cde1ab49212597e33388ed69d00c'
+export const SLOT_SCRIPT_SHA256 = '70c14bb5df85058ea6a1a29561d4bb6514f24031d1b9365d074c7120cbbdf995'
 
 /**
  * The SHA-256 of plugins/self-switch/slot/claude-layout.ps1, as it is committed: a release pin, tested and
  * printed in the README for the person to compare. Nothing runs that script but the person, by hand.
  */
-export const LAYOUT_SCRIPT_SHA256 = '1d3a60c159f608dc21df9c3f3fc694637f946b2cda997e8024b984899163af6f'
+export const LAYOUT_SCRIPT_SHA256 = '229a90de49aa08291a6ba46407dd1b2b4b5e38cd43751e9a3c531ef61c301532'
 
 /**
  * The input check of a launch of another process (PM2), so its new window never opens under someone typing: the whole
@@ -716,14 +717,14 @@ export const WT_MIN = { names: '1.8', pos: '1.17', stamps: '1.19' } as const
  * starts claude. A window runs it only from launchScriptPath, with this hash, checked by .NET just
  * before it runs. scripts/embed-launch.mjs writes it.
  */
-export const LAUNCH_SCRIPT_SHA256 = 'a2fb5882af201d0e9bdb41aaabfff00012b7c30712e3d3c0ef9161171d75b4a6'
+export const LAUNCH_SCRIPT_SHA256 = '821dad54d52a6d9ea970ffc525afe56f9b014cb836c2dd614406b50abd698d52'
 
 /**
  * claude-launch.ps1's version, its `# claude-launch version <n>` line: one more with every change to the
  * script. The copy kept for use by hand (launchHandPath) is replaced only by a higher one, so plugins of
  * two versions never trade it back and forth. scripts/embed-launch.mjs writes it from the script.
  */
-export const LAUNCH_SCRIPT_VERSION = 18
+export const LAUNCH_SCRIPT_VERSION = 19
 
 /**
  * Where a launch puts claude-launch.ps1 and a window runs it from: beside the slot runner, named by the
@@ -749,7 +750,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# claude-launch.ps1: starts Claude Code as a top-level session. The one script in",
   "# claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the",
   "# coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.",
-  "# claude-launch version 18",
+  "# claude-launch version 19",
   "#",
   "# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody",
   "# copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\\claude-self-tools,",
@@ -767,7 +768,10 @@ export const LAUNCH_SCRIPT_TEXT = [
   "#                                                                            conversation, by its name",
   "#   claude-launch.ps1 [-Dir <folder>]                                        start a new session",
   "# Each of them takes -RemoteControl [<name>] and -PromptFile <file>, alone or together; each but the last",
-  "# takes -Color <color>.",
+  "# takes -Color <color> and -Model <model>.",
+  "# -Model <model> starts claude with --model <model>, beside --resume or --session-id: a model alias (opus,",
+  "# sonnet, haiku, opusplan) or an id (claude-opus-5-6), lowercase letters, digits, dots and hyphens, the first a",
+  "# letter, at most 63 characters, optionally followed by [1m]. Anything else refuses, starting nothing.",
   "# -Name is the session's name: claude --name, which sets its prompt box and terminal title (a resume's",
   "# too, over the title its conversation carries). -Lane gives the lane's name, unless -Name gives another.",
   "# -RemoteControl [<name>] starts the session with Remote Control on (claude --remote-control): under",
@@ -892,7 +896,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# the pins stop a stale or edited copy, not that user. The wrapper's copy runs at this process's own",
   "# level, as claude.exe does; it adds a function, not a power.",
   "",
-  "param([string]$RemoteControlName, [string]$Resume, [string]$Start, [string]$Name, [string]$Dir, [string]$Lane, [string[]]$ConfigDir, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [switch]$Wrapper, [switch]$Hosted, [switch]$RemoteControl, [string]$PromptFile, [string]$Color)",
+  "param([string]$RemoteControlName, [string]$Resume, [string]$Start, [string]$Name, [string]$Dir, [string]$Lane, [string[]]$ConfigDir, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [switch]$Wrapper, [switch]$Hosted, [switch]$RemoteControl, [string]$PromptFile, [string]$Color, [string]$Model)",
   "",
   "$ErrorActionPreference = 'Stop'",
   "$ProgressPreference = 'SilentlyContinue'",
@@ -902,6 +906,8 @@ export const LAUNCH_SCRIPT_TEXT = [
   "",
   "$SessionId = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\z'",
   "$AreaName = '^[a-z0-9][a-z0-9-]{0,39}\\z'",
+  "# A model alias or id: MODEL_NAME in the plugins' machine code.",
+  "$ModelName = '^[a-z][a-z0-9.-]{0,62}(\\[1m\\])?\\z'",
   "$Whole = '^\\d{1,16}\\z'",
   "# The launch environment: LAUNCH_ENV_CLEAR, LAUNCH_ENV_DROP and LAUNCH_ENV_SET in the plugins' machine code.",
   "$Clear = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS', 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', 'NO_COLOR'",
@@ -911,7 +917,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "$Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'",
   "$AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'",
   "# The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.",
-  "$WrapperSha256 = '8e89e152578eb92ba0e9522d57a4ce4834e5154aa2d844f523d2f74ba482129c'",
+  "$WrapperSha256 = 'af8f5a24d359e7ee44c808e0ea6bafd8899ee555b64cedd45d1c8dcc6cc199ba'",
   "",
   "function Stop-Launch($why) {",
   "  Write-Host ('claude-launch: ' + $why + ' Nothing was started.')",
@@ -1286,7 +1292,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "}",
   "",
   "# 1. The arguments, each checked before anything changes.",
-  "foreach ($k in 'Resume', 'Start', 'Name', 'Dir', 'Lane', 'LeftSize', 'LeftMtime', 'LeftExitAt', 'RemoteControlName', 'PromptFile', 'Color') {",
+  "foreach ($k in 'Resume', 'Start', 'Name', 'Dir', 'Lane', 'LeftSize', 'LeftMtime', 'LeftExitAt', 'RemoteControlName', 'PromptFile', 'Color', 'Model') {",
   "  if ($PSBoundParameters.ContainsKey($k) -and [string]::IsNullOrEmpty($PSBoundParameters[$k])) { Stop-Launch ('-' + $k + ' was given empty.') }",
   "}",
   "# An argument it doesn't take (a parameter misspelt, say) refuses: never a launch without what was meant.",
@@ -1304,6 +1310,10 @@ export const LAUNCH_SCRIPT_TEXT = [
   "if ($Color) {",
   "  if ($Colors -cnotcontains $Color) { Stop-Launch ('-Color takes one of: ' + ($Colors -join ', ') + '.') }",
   "  if ($modes -eq 0) { Stop-Launch '-Color goes with -Start, -Resume or -Lane: the color is left for the session by its id.' }",
+  "}",
+  "if ($Model) {",
+  "  if ($Model -cnotmatch $ModelName) { Stop-Launch '-Model takes a model alias or id: lowercase letters, digits, dots and hyphens, the first a letter, at most 63 characters, optionally followed by [1m].' }",
+  "  if ($modes -eq 0) { Stop-Launch '-Model goes with -Start, -Resume or -Lane.' }",
   "}",
   "if ($PSBoundParameters.ContainsKey('ConfigDir')) {",
   "  if ($modes -eq 0) { Stop-Launch '-ConfigDir goes with -Resume, -Start or -Lane.' }",
@@ -1358,6 +1368,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# own, and a function never gets it), and the prompt.",
   "$claudeArgs = @()",
   "if ($Resume) { $claudeArgs += '--resume', $Resume } elseif ($Start) { $claudeArgs += '--session-id', $Start }",
+  "if ($Model) { $claudeArgs += '--model', $Model }",
   "if ($Name) { $claudeArgs += '--name', $Name }",
   "if ($RemoteControl) {",
   "  $claudeArgs += '--remote-control'",
@@ -1536,7 +1547,7 @@ export const LAUNCH_SCRIPT_TEXT = [
  * inside its own pinned text, and checks the copy's bytes against it before it defines the function from
  * those bytes. scripts/embed-launch.mjs writes both.
  */
-export const WRAPPER_SCRIPT_SHA256 = '8e89e152578eb92ba0e9522d57a4ce4834e5154aa2d844f523d2f74ba482129c'
+export const WRAPPER_SCRIPT_SHA256 = 'af8f5a24d359e7ee44c808e0ea6bafd8899ee555b64cedd45d1c8dcc6cc199ba'
 
 /**
  * Where a launch puts the claude wrapper's copy, and claude-launch.ps1 -Wrapper loads it from: beside the
@@ -1562,13 +1573,13 @@ export const WRAPPER_SCRIPT_TEXT = [
   "# the plugins carry this same file, pinned by its SHA-256 (WRAPPER_SCRIPT_SHA256), put it beside",
   "# claude-launch.ps1 as claude-wrapper-<the first 8 hex digits of that SHA-256>.ps1, and the window's",
   "# claude-launch.ps1 -Wrapper runs claude through that copy, checked byte for byte, whatever the execution",
-  "# policy. Your copy here is never read by a launch. Both write the pane file of version 4 (the window's",
+  "# policy. Your copy here is never read by a launch. Both write the pane file of version 5 (the window's",
   "# adds \"hosted\": true) and read the same ticket (version 1).",
   "#",
   "# What it does:",
   "# - It runs the real claude.exe with your arguments, in this tab, and waits for it, as before.",
   "# - It gives this run a fresh token, CLAUDE_PANE_TOKEN, which claude inherits, and writes a pane file,",
-  "#   %LOCALAPPDATA%\\claude-self-tools\\panes\\<token>.json (version 4), naming this PowerShell by its",
+  "#   %LOCALAPPDATA%\\claude-self-tools\\panes\\<token>.json (version 5), naming this PowerShell by its",
   "#   process id and start time. self-restart and self-switch leave this tab a ticket only when claude's",
   "#   parent process is that one; otherwise they open a new window, as they do without this function.",
   "# - When claude exits, it looks for that ticket, panes\\<token>.next.json, and deletes it before anything",
@@ -1582,8 +1593,8 @@ export const WRAPPER_SCRIPT_TEXT = [
   "#   this tab's own config folder or any the ticket names: a switch that reads more than one gets the",
   "#   same look here as in its window; and, for a switch back to a conversation left moments ago (one that",
   "#   rests on a left record), its transcript is as the record says, unchanged since. Then it runs",
-  "#   claude --resume <id> in that folder, in this tab, with --name <name> and --remote-control <name> when",
-  "#   the ticket names them, and loops: a resumed session can restart again.",
+  "#   claude --resume <id> in that folder, in this tab, with --model <model> (a model alias or id), --name <name> and",
+  "#   --remote-control <name> when the ticket names them, and loops: a resumed session can restart again.",
   "#   At most 30 resumes within any hour, never a fourth within 30 seconds, and never a ninth in a row",
   "#   when each of the 8 before it ended within 5 minutes of its start: those stop a loop. One run of 5",
   "#   minutes or more starts that count again, and nothing caps a tab's resumes in all, so a long-lived",
@@ -1597,7 +1608,8 @@ export const WRAPPER_SCRIPT_TEXT = [
   "#   $ClaudeWrapperLast, the conversation it resumed last and its folder, and $ClaudeWrapperUnused, a",
   "#   ticket it didn't use and why, so that window can name the right conversation, record the refusal and",
   "#   stay open for you to read it. In your profile they are two harmless variables of your session.",
-  "# - A resumed claude gets no argument but --resume <id>, --name <name> when its ticket names the session's",
+  "# - A resumed claude gets no argument but --resume <id>, --model <model> when its ticket names a model,",
+  "#   --name <name> when its ticket names the session's",
   "#   name, and --remote-control <name> when it names one (a move out of a session with Remote Control on: it",
   "#   connects under the session's own name from its first connect), and the environment a new session would:",
   "#   the variables Claude Code sets in the processes it starts are cleared, NO_COLOR among them, and",
@@ -1648,6 +1660,8 @@ export const WRAPPER_SCRIPT_TEXT = [
   "  $claim = '^launch:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\z'",
   "  # A ticket's Remote Control name: a session name, as claude-launch.ps1's -RemoteControl takes one.",
   "  $areaName = '^[a-z0-9][a-z0-9-]{0,39}\\z'",
+  "  # A ticket's model: an alias or an id, as claude-launch.ps1's -Model takes one.",
+  "  $modelName = '^[a-z][a-z0-9.-]{0,62}(\\[1m\\])?\\z'",
   "  # Set by Claude Code in the processes it starts, and NO_COLOR: a resumed claude must not inherit them.",
   "  $markers = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS', 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', 'NO_COLOR'",
   "  # Set for a resumed claude: LAUNCH_ENV_SET in the plugins' machine code, as claude-launch.ps1 sets it.",
@@ -1955,7 +1969,7 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      if (-not ((& $isNumber $owner.pid) -and (Get-Process -Id $owner.pid -ErrorAction SilentlyContinue))) { Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue }",
   "    }",
   "    $started = [string](Get-Process -Id $PID).StartTime.ToFileTimeUtc()",
-  "    $paneText = [ordered]@{ v = 4; pid = $PID; started = $started }",
+  "    $paneText = [ordered]@{ v = 5; pid = $PID; started = $started }",
   "    if ($hosted) { $paneText['hosted'] = $true }",
   "    [IO.File]::WriteAllText($paneFile, (ConvertTo-Json -Compress -InputObject $paneText))",
   "    $env:CLAUDE_PANE_TOKEN = $token",
@@ -2014,6 +2028,7 @@ export const WRAPPER_SCRIPT_TEXT = [
   "        elseif ($null -ne $t.left -and -not (& $isLeft $t.left)) { 'its left record''s stat is not a size and a time, or an exit time' }",
   "        elseif ($null -ne $t.rc -and ($t.rc -isnot [string] -or $t.rc -cnotmatch $areaName)) { 'its Remote Control name is not a session name' }",
   "        elseif ($null -ne $t.name -and ($t.name -isnot [string] -or $t.name -cnotmatch $areaName)) { 'its name is not a session name' }",
+  "        elseif ($null -ne $t.model -and ($t.model -isnot [string] -or $t.model -cnotmatch $modelName)) { 'its model is not a model alias or id' }",
   "        elseif (-not (Test-Path -LiteralPath (Join-Path $config ('projects\\' + ($t.dir -replace '[^A-Za-z0-9]', '-') + '\\' + $t.resume + '.jsonl')) -PathType Leaf)) { \"no transcript of it is under its folder's project\" }",
   "        elseif ($null -eq $lock -or $lock.by -cne $t.by) { 'the claim lock on that conversation does not name this ticket' }",
   "        elseif (@($resumes | Where-Object { ($now - $_) / $ticks -lt $hourSecs }).Count -ge $hourCap) { \"this $place resumed $hourCap times within the last hour\" }",
@@ -2083,7 +2098,9 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      if ($null -ne $t.name) { $named = @('--name', $t.name) }",
   "      $remote = @()",
   "      if ($null -ne $t.rc) { $remote = @('--remote-control', $t.rc) }",
-  "      & $exe --resume $resumeId @named @remote",
+  "      $modeled = @()",
+  "      if ($null -ne $t.model) { $modeled = @('--model', $t.model) }",
+  "      & $exe --resume $resumeId @modeled @named @remote",
   "      $code = $LASTEXITCODE",
   "      Remove-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -ErrorAction SilentlyContinue",
   "      if ($redirectSaved) { $global:ClaudeLaunchRedirect = $redirectBefore; $redirectSaved = $false }",
@@ -5225,6 +5242,14 @@ export type LaunchInput = {
    */
   readonly remoteControl?: true | string
   /**
+   * The model claude starts with, as `--model <model>` right after `--resume <id>` (or `--session-id <id>`): a model
+   * alias or id of MODEL_NAME's shape, checked here and again by every script that takes it. At every place: the window
+   * passes claude-launch.ps1 -Model <model>; a slot's record carries `model` and a tab's line -Model <model>, for the slot
+   * runner to pass on; the claude wrapper's ticket carries `model`, which a wrapper of pane file version PANE_VERSION
+   * passes as --model <model> (the launch refuses `pane` for an older one). It travels as data, never in a script's text but as a checked literal.
+   */
+  readonly model?: string
+  /**
    * A first prompt (claude-launch.ps1 -PromptFile): the path of a UTF-8 file whose text claude gets once, as
    * its first prompt. A path of launchFolderFault's shape (absolute, no quote, control character or `;`): it
    * travels as a path, never the text. The launch reads it before the claim, by claude-launch.ps1's own checks
@@ -5361,6 +5386,74 @@ export const LAUNCH_RETRY_MS = 3000
 
 /** A session's name at a launch (`--name`), a lane's name in lanes.json: lowercase letters, digits and hyphens. */
 export const AREA_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/
+
+/**
+ * A model as claude's `--model` takes it, in the one shape every launch accepts: an alias (`opus`, `sonnet`, `haiku`,
+ * `opusplan`) or an id (`claude-opus-5-6`), lowercase letters, digits, dots and hyphens, the first a letter, at most 63
+ * characters, optionally followed by `[1m]`. claude-launch.ps1, the slot runner and the claude wrapper check the same
+ * shape again before they use a value.
+ */
+export const MODEL_NAME = /^[a-z][a-z0-9.-]{0,62}(\[1m\])?$/
+
+/** MODEL_NAME's shape in words, as a refusal says it. */
+export const MODEL_SHAPE = 'a model alias or id: lowercase letters, digits, dots and hyphens, the first a letter, at most 63 characters, optionally followed by [1m]'
+
+/** The word that drops the model a session was started with, so the restarted session comes back on the settings' default. */
+export const MODEL_DEFAULT = 'default'
+
+/**
+ * What a restart's `model` asks for: nothing (`undefined`), the settings' default (`'default'`), or a model of
+ * MODEL_NAME's shape; anything else is refused, saying the shape.
+ */
+export function modelAsked(raw: unknown): { readonly model: string | undefined } | { readonly refusal: string } {
+  if (raw === undefined || raw === null) return { model: undefined }
+  if (typeof raw !== 'string') return { refusal: `\`model\` is ${MODEL_SHAPE}, or "${MODEL_DEFAULT}"; this is not text` }
+  if (raw === MODEL_DEFAULT || MODEL_NAME.test(raw)) return { model: raw }
+  return { refusal: `\`model\` is ${MODEL_SHAPE}, or "${MODEL_DEFAULT}": ${JSON.stringify(raw.length > 80 ? `${raw.slice(0, 80)}...` : raw)} is neither` }
+}
+
+/**
+ * The model a claude.exe was started with, from its command line: the last `--model <x>` or `--model=<x>` before a
+ * lone `--` (what follows is the first prompt, never read), when <x> has MODEL_NAME's shape (a double quote around it
+ * is taken off); undefined when there is none or it isn't of that shape.
+ */
+export function modelOfCommandLine(commandLine: string): string | undefined {
+  const args = commandLine.split(/\s--(?:\s|$)/)[0] ?? ''
+  const found = [...args.matchAll(/(?:^|\s)--model(?:=|\s+)"?([^\s"]+)"?(?=\s|$)/g)]
+  const last = found.at(-1)?.[1]
+  return last !== undefined && MODEL_NAME.test(last) ? last : undefined
+}
+
+/**
+ * A script that reads the command line of the process `pid` started at `created` (a FILETIME as an exact decimal
+ * string), and prints `commandline <the hex of its UTF-8 text>`, `none` (no text), or `gone` (no such process, or one
+ * started at another time). The line reaches only the caller, which reads the model off it (modelOfCommandLine): the
+ * command line may hold a first prompt, so none of it is printed as it is.
+ */
+export function modelReadScript(pid: number, created: string): string {
+  if (!isPid(pid) || !isTicks(created)) throw new Error('the process is not a pid and a time as a string')
+  return [
+    '$ErrorActionPreference = "Stop"',
+    `$p = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = ${pid}" -Property ProcessId, CreationDate, CommandLine`,
+    `if ($null -eq $p -or [math]::Abs([double]$p.CreationDate.ToFileTimeUtc() - [double]'${created}') -gt 10000) { [Console]::Out.WriteLine('gone') }`,
+    `elseif ([string]::IsNullOrEmpty("$($p.CommandLine)")) { [Console]::Out.WriteLine('none') }`,
+    `else { [Console]::Out.WriteLine('commandline ' + (([Text.Encoding]::UTF8.GetBytes("$($p.CommandLine)") | ForEach-Object { $_.ToString('x2') }) -join '')) }`,
+  ].join('\n')
+}
+
+/** The model of the process modelReadScript read, from its output: undefined when it has none, the process is gone or the output is not its. */
+export function modelOfRead(stdout: string): string | undefined {
+  const m = /^commandline ((?:[0-9a-f]{2})+)\s*$/m.exec(stdout)
+  if (m === null) return undefined
+  try {
+    const hex = m[1] ?? ''
+    const bytes = new Uint8Array(hex.length / 2)
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Number.parseInt(hex.slice(2 * i, 2 * i + 2), 16)
+    return modelOfCommandLine(new TextDecoder().decode(bytes))
+  } catch {
+    return undefined
+  }
+}
 
 /** Windows PowerShell by its known path, as powershellPath(SystemRoot) gives it. */
 const POWERSHELL_PATH = /^[A-Za-z]:\\[A-Za-z0-9_ -]{1,64}\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe$/
@@ -5656,8 +5749,8 @@ export const wtFolder = (folder: string): string => (folder.length > 3 ? folder.
  */
 export type TabRun =
   | { readonly idle: true }
-  | { readonly start: string; readonly name: string; readonly claim: string; readonly configDirs?: readonly string[]; readonly place?: PixelRect; readonly prompt?: true; readonly remoteControl?: string }
-  | { readonly resume: string; readonly name?: string; readonly claim: string; readonly waitFor?: ProcessRef; readonly configDirs?: readonly string[]; readonly left?: LeftStat; readonly place?: PixelRect; readonly prompt?: true; readonly remoteControl?: string }
+  | { readonly start: string; readonly name: string; readonly claim: string; readonly configDirs?: readonly string[]; readonly place?: PixelRect; readonly prompt?: true; readonly remoteControl?: string; readonly model?: string }
+  | { readonly resume: string; readonly name?: string; readonly claim: string; readonly waitFor?: ProcessRef; readonly configDirs?: readonly string[]; readonly left?: LeftStat; readonly place?: PixelRect; readonly prompt?: true; readonly remoteControl?: string; readonly model?: string }
 
 /**
  * A rect as the slot runner's -Place takes it: `r<x>,<y>,<width>,<height>`, checked by isRect first. The leading `r`
@@ -5722,10 +5815,11 @@ export function wtTabParts(input: WtTabInput): { readonly head: string; readonly
   }
   let doing: string[]
   // #91: its own window's place and its first prompt, each after the launcher, only when asked; then Remote Control's name.
-  const extra = (r: { readonly place?: PixelRect; readonly prompt?: true; readonly remoteControl?: string }): string[] => {
+  const extra = (r: { readonly place?: PixelRect; readonly prompt?: true; readonly remoteControl?: string; readonly model?: string }): string[] => {
     if (r.prompt !== undefined && r.prompt !== true) throw new Error('a tab\'s prompt is true or left out')
     if (r.remoteControl !== undefined && !AREA_NAME.test(r.remoteControl)) throw new Error(`a tab's Remote Control name is a session name: ${JSON.stringify(r.remoteControl)}`)
-    return [...(r.place === undefined ? [] : ['-Place', placeArgument(r.place)]), ...(r.prompt === true ? ['-Prompt'] : []), ...(r.remoteControl === undefined ? [] : ['-RemoteControl', r.remoteControl])]
+    if (r.model !== undefined && !MODEL_NAME.test(r.model)) throw new Error(`a tab's model is not ${MODEL_SHAPE}: ${JSON.stringify(r.model)}`)
+    return [...(r.place === undefined ? [] : ['-Place', placeArgument(r.place)]), ...(r.prompt === true ? ['-Prompt'] : []), ...(r.remoteControl === undefined ? [] : ['-RemoteControl', r.remoteControl]), ...(r.model === undefined ? [] : ['-Model', r.model])]
   }
   if ('idle' in run) doing = ['-Idle']
   else if ('start' in run) {
@@ -5822,6 +5916,9 @@ function checkLaunch(input: LaunchInput) {
   if (remoteControl !== undefined && remoteControl !== true && (typeof remoteControl !== 'string' || !AREA_NAME.test(remoteControl))) throw new Error(`Remote Control at launch is true or a session name: ${JSON.stringify(remoteControl)}`)
   if (remoteControl === true && input.name === undefined) throw new Error('Remote Control at launch is `true` only with the launch\'s own `name`, which it comes up under: give the name, or Remote Control\'s own')
   const rcName = remoteControl === undefined ? undefined : remoteControl === true ? (input.name as string) : remoteControl
+  // The model claude starts with (--model), at every place: an alias or an id of MODEL_NAME's shape, checked again by each script.
+  const model = input.model
+  if (model !== undefined && (typeof model !== 'string' || !MODEL_NAME.test(model))) throw new Error(`a launch's model is not ${MODEL_SHAPE}: ${JSON.stringify(model)}`)
   // A prompt bar color for self-color to set at the session's start: one /color takes.
   if (input.color !== undefined && !(COLORS as readonly string[]).includes(input.color)) throw new Error(`a launch's color is one /color takes (${COLORS.join(', ')}): ${JSON.stringify(input.color)}`)
   let label: string | undefined
@@ -5831,7 +5928,7 @@ function checkLaunch(input: LaunchInput) {
   /** The tab's stamp, for a tab or a named window. */
   let stamp: { readonly window: string; readonly tab: string } | undefined
   // #91: a tab's own window's place (a grid window's rect) and its first prompt ride on its line; and Remote Control's name.
-  const tabExtra = (place?: PixelRect): { place?: PixelRect; prompt?: true; remoteControl?: string } => ({ ...(place === undefined ? {} : { place }), ...(input.prompt === undefined ? {} : { prompt: true as const }), ...(rcName === undefined ? {} : { remoteControl: rcName }) })
+  const tabExtra = (place?: PixelRect): { place?: PixelRect; prompt?: true; remoteControl?: string; model?: string } => ({ ...(place === undefined ? {} : { place }), ...(input.prompt === undefined ? {} : { prompt: true as const }), ...(rcName === undefined ? {} : { remoteControl: rcName }), ...(model === undefined ? {} : { model }) })
   const tabRun = (place?: PixelRect): TabRun =>
     input.kind === 'start'
       ? { start: id, name: input.name as string, claim: input.claim, configDirs, ...tabExtra(place) }
@@ -5858,7 +5955,7 @@ function checkLaunch(input: LaunchInput) {
     // one: the wrapper's last look (pane file version 3 and later) reads them all, and checks the transcript.
     // And Remote Control's name, which the wrapper of pane file version PANE_VERSION passes beside --resume; and the
     // session's name, which the current wrapper passes as --name (an older one resumes without it).
-    ticket = paneTicket({ token: where.pane.token, resume: id, by: input.claim, dir: folder, at: input.now, configDirs, ...(input.left === undefined ? {} : { left: input.left }), ...(rcName === undefined ? {} : { rc: rcName }), ...(input.name === undefined ? {} : { name: input.name }) })
+    ticket = paneTicket({ token: where.pane.token, resume: id, by: input.claim, dir: folder, at: input.now, configDirs, ...(input.left === undefined ? {} : { left: input.left }), ...(rcName === undefined ? {} : { rc: rcName }), ...(input.name === undefined ? {} : { name: input.name }), ...(model === undefined ? {} : { model }) })
     label = where.pane.token
   } else if ('slot' in where) {
     idPath(state, 'slotRecord', where.slot)
@@ -5895,7 +5992,7 @@ function checkLaunch(input: LaunchInput) {
   }
   /** A tab's own window's place (#91): the first tab of a new window sets it, and the launch waits for its word. */
   const tabPlace = typeof where === 'object' && 'tab' in where ? where.tab.rect : undefined
-  return { id, folder, state, configDirs, tool, checks, where, waitFor, label, ticket, wtParts, stamp, maxSessions, heavyRoot, deadline: input.deadline, remoteControl: rcName, promptFile, place, prompt, tabPlace, color: input.color }
+  return { id, folder, state, configDirs, tool, checks, where, waitFor, label, ticket, wtParts, stamp, maxSessions, heavyRoot, deadline: input.deadline, remoteControl: rcName, model, promptFile, place, prompt, tabPlace, color: input.color }
 }
 
 /** A plain window's place, checked: a rect within RECT_LIMITS, maximized true, at least one, nothing else. Throws otherwise. */
@@ -6324,7 +6421,7 @@ export function windowPlaceLines(place: PlainPlace): string[] {
  * checked numbers. With a `place`, the window places itself (windowPlaceLines) right after its module path, before
  * anything waits; without one, not a line of it is there.
  */
-function windowScript(v: { id: string; kind: 'resume' | 'start'; name?: string; folder: string; state: string; configDirs: readonly string[]; by: string; file: string; signal: string; waitFor?: ProcessRef; left?: LeftStat; remoteControl?: string; promptFile?: string; place?: PlainPlace }): string {
+function windowScript(v: { id: string; kind: 'resume' | 'start'; name?: string; folder: string; state: string; configDirs: readonly string[]; by: string; file: string; signal: string; waitFor?: ProcessRef; left?: LeftStat; remoteControl?: string; model?: string; promptFile?: string; place?: PlainPlace }): string {
   const resume = v.kind === 'resume'
   // A line that runs as it is printed: the script's whole path, and the folder quoted, whatever it holds
   // (neither can hold a quote). The copy kept for use by hand: the one this window pins may be what changed.
@@ -6344,7 +6441,7 @@ function windowScript(v: { id: string; kind: 'resume' | 'start'; name?: string; 
   // prompt, as the launch asked: Remote Control always under its name (checked, AREA_NAME), the file by its
   // path, never its text; claude-launch.ps1 checks both again, reads the file, and gives claude its text once.
   // The by-hand lines name neither: they are a way back into the conversation, and a prompt goes once, by the launch.
-  const asked = `${v.remoteControl === undefined ? '' : ' -RemoteControl $rcName'}${v.promptFile === undefined ? '' : ' -PromptFile $promptFile'}`
+  const asked = `${v.remoteControl === undefined ? '' : ' -RemoteControl $rcName'}${v.model === undefined ? '' : ' -Model $model'}${v.promptFile === undefined ? '' : ' -PromptFile $promptFile'}`
   const runs = resume ? `& $launchPath -Resume $id${v.name === undefined ? '' : ' -Name $name'} -Dir $folder -ConfigDir $configDirs${leftArgs} -Wrapper -Hosted${asked}` : `& $launchPath -Start $id -Name $name -Dir $folder -ConfigDir $configDirs -Wrapper -Hosted${asked}`
   return [
     // The window began: its launch's start signal, set first, before anything that could fail or wait. The
@@ -6376,6 +6473,7 @@ function windowScript(v: { id: string; kind: 'resume' | 'start'; name?: string; 
     `$handPath = ${literal(launchHandPath(v.state))}`,
     `$stateDir = ${literal(v.state)}`,
     ...(v.remoteControl === undefined ? [] : [`$rcName = '${v.remoteControl}'`]),
+    ...(v.model === undefined ? [] : [`$model = '${v.model}'`]),
     ...(v.promptFile === undefined ? [] : [`$promptFile = ${literal(v.promptFile)}`]),
     ...GET_SHA256,
     ...RELEASE_CLAIM,
@@ -6791,13 +6889,14 @@ const CMD_UNSAFE = /[%"]/
  * the launch's run finds (FIND_CLAUDE), `tail` (its arguments, then the closing lines). Each part ends with CRLF. Throws on
  * a value that holds `%` or `"` (the caller checks first: such a launch never takes cmd).
  */
-export function cmdWindowParts(v: { id: string; kind: 'resume' | 'start'; name?: string; folder: string; state: string; by: string; launch: string; system: string; waitFor?: ProcessRef; remoteControl?: string }): { readonly head: string; readonly account: string; readonly middle: string; readonly tail: string } {
+export function cmdWindowParts(v: { id: string; kind: 'resume' | 'start'; name?: string; folder: string; state: string; by: string; launch: string; system: string; waitFor?: ProcessRef; remoteControl?: string; model?: string }): { readonly head: string; readonly account: string; readonly middle: string; readonly tail: string } {
   for (const [what, value] of [['the folder', v.folder], ['the state folder', v.state], ['the System32 folder', v.system]] as const) {
     if (CMD_UNSAFE.test(value)) throw new Error(`${what} ${JSON.stringify(value)} holds a % or a double quote, which a cmd window's batch file can't carry`)
   }
   if (!SESSION_ID.test(v.id) || !LAUNCH_ID.test(v.launch) || !CLAIM_BY.test(v.by)) throw new Error("a cmd window takes a session id and a launch's own claim")
   if (v.name !== undefined && !AREA_NAME.test(v.name)) throw new Error(`not a session name: ${JSON.stringify(v.name)}`)
   if (v.remoteControl !== undefined && !AREA_NAME.test(v.remoteControl)) throw new Error(`not a session name: ${JSON.stringify(v.remoteControl)}`)
+  if (v.model !== undefined && !MODEL_NAME.test(v.model)) throw new Error(`not a model alias or id: ${JSON.stringify(v.model)}`)
   if (v.waitFor !== undefined && !isPid(v.waitFor.pid)) throw new Error('the process to wait for is not a pid')
   const sys = v.system.replace(/\\+$/, '')
   const resume = v.kind === 'resume'
@@ -6851,7 +6950,7 @@ export function cmdWindowParts(v: { id: string; kind: 'resume' | 'start'; name?:
     `cd /d "${v.folder}"`,
     'if errorlevel 1 goto nofolder',
   )
-  const args = [resume ? `--resume ${v.id}` : `--session-id ${v.id}`, ...(v.name === undefined ? [] : [`--name ${v.name}`]), ...(v.remoteControl === undefined ? [] : [`--remote-control ${v.remoteControl}`])].join(' ')
+  const args = [resume ? `--resume ${v.id}` : `--session-id ${v.id}`, ...(v.model === undefined ? [] : [`--model ${v.model}`]), ...(v.name === undefined ? [] : [`--name ${v.name}`]), ...(v.remoteControl === undefined ? [] : [`--remote-control ${v.remoteControl}`])].join(' ')
   const tail = lines(
     ` ${args}`,
     'if errorlevel 1 pause',
@@ -6943,7 +7042,7 @@ export function launchScriptText(input: LaunchInput): string {
         const launchId = input.claim.slice('launch:'.length)
         const file = windowScriptPath(v.state, launchId)
         const signal = windowSignalName(launchId)
-        const inner = windowScript({ id: v.id, kind: input.kind, ...(input.name === undefined ? {} : { name: input.name }), folder: v.folder, state: v.state, configDirs: v.configDirs, by: input.claim, file, signal, ...(v.waitFor === undefined ? {} : { waitFor: v.waitFor }), ...(input.left === undefined ? {} : { left: input.left }), ...(v.remoteControl === undefined ? {} : { remoteControl: v.remoteControl }), ...(v.promptFile === undefined ? {} : { promptFile: v.promptFile }), ...(v.place === undefined ? {} : { place: v.place }) })
+        const inner = windowScript({ id: v.id, kind: input.kind, ...(input.name === undefined ? {} : { name: input.name }), folder: v.folder, state: v.state, configDirs: v.configDirs, by: input.claim, file, signal, ...(v.waitFor === undefined ? {} : { waitFor: v.waitFor }), ...(input.left === undefined ? {} : { left: input.left }), ...(v.remoteControl === undefined ? {} : { remoteControl: v.remoteControl }), ...(v.model === undefined ? {} : { model: v.model }), ...(v.promptFile === undefined ? {} : { promptFile: v.promptFile }), ...(v.place === undefined ? {} : { place: v.place }) })
         return { file, signal, inner }
       })()
     : undefined
@@ -6990,7 +7089,7 @@ export function launchScriptText(input: LaunchInput): string {
   const cmdParts =
     windowed === undefined || cmdValueFault !== undefined || v.promptFile !== undefined
       ? undefined
-      : cmdWindowParts({ id: v.id, kind: input.kind, ...(input.name === undefined ? {} : { name: input.name }), folder: v.folder, state: v.state, by: input.claim, launch: input.claim.slice('launch:'.length), system: system32, ...(v.waitFor === undefined ? {} : { waitFor: v.waitFor }), ...(v.remoteControl === undefined ? {} : { remoteControl: v.remoteControl }) })
+      : cmdWindowParts({ id: v.id, kind: input.kind, ...(input.name === undefined ? {} : { name: input.name }), folder: v.folder, state: v.state, by: input.claim, launch: input.claim.slice('launch:'.length), system: system32, ...(v.waitFor === undefined ? {} : { waitFor: v.waitFor }), ...(v.remoteControl === undefined ? {} : { remoteControl: v.remoteControl }), ...(v.model === undefined ? {} : { model: v.model }) })
   /**
    * Where a window opens, whether cmd hosts it (the launch shell order's cmd): for a start or a resume of another
    * process (no waitForExit), when the order names cmd before every PowerShell usable here; for a move that replaces its
@@ -7168,9 +7267,9 @@ export function launchScriptText(input: LaunchInput): string {
           `$placed = '${transport} ${v.label ?? ''}'`,
         ]
   const leftField = input.left === undefined ? '' : 'size' in input.left ? `; left = [ordered]@{ size = ${input.left.size}; mtime = ${input.left.mtime} }` : `; left = [ordered]@{ exitAt = ${input.left.exitAt} }`
-  /** Remote Control's name (checked, AREA_NAME), which the slot runner hands claude-launch.ps1 as -RemoteControl <name>. */
-  const rcField = v.remoteControl === undefined ? '' : `rc = '${v.remoteControl}'; `
-  /** The slot's record: the conversation, its folder, when, Remote Control's name, the config folders the runner's re-check also reads, the launcher it runs by this release's pin (put in place below, before the record), and a left record's stat. */
+  /** Remote Control's name (checked, AREA_NAME) as `rc`, and the model (checked, MODEL_NAME) as `model`, which the slot runner hands claude-launch.ps1 as -RemoteControl <name> and -Model <model>. */
+  const rcField = `${v.remoteControl === undefined ? '' : `rc = '${v.remoteControl}'; `}${v.model === undefined ? '' : `model = '${v.model}'; `}`
+  /** The slot's record: the conversation, its folder, when, Remote Control's name and the model, the config folders the runner's re-check also reads, the launcher it runs by this release's pin (put in place below, before the record), and a left record's stat. */
   const writeRecord = [
     // The slot asked for, by the path built from its checked id; or, for 'auto', the slot found here,
     // whose id the script made of two numbers.
@@ -7319,15 +7418,19 @@ export function launchScriptText(input: LaunchInput): string {
     // wrapper of pane file version PANE_LOOKS_VERSION or later, whose last look reads them; one whose ticket
     // carries Remote Control's name, the wrapper of version PANE_VERSION, which passes it beside its resume:
     // read here, whatever the caller judged (a wrapper of version 2 reads its own config folder alone and
-    // checks no left record; one of version 3 passes no Remote Control name).
-    ...(where !== 'auto' && 'pane' in where && (v.configDirs.length > 1 || input.left !== undefined || v.remoteControl !== undefined)
+    // checks no left record; one of version 3 passes no Remote Control name); one that carries a model, the wrapper
+    // of version PANE_VERSION, which passes it beside its resume (one of version 4 passes none).
+    ...(where !== 'auto' && 'pane' in where && (v.configDirs.length > 1 || input.left !== undefined || v.remoteControl !== undefined || v.model !== undefined)
       ? [
           `$paneFile = ${literal(panePath(v.state, where.pane.token) ?? '')}`,
           '$paneV = $null',
           'try { $paneDoc = [IO.File]::ReadAllText($paneFile) | ConvertFrom-Json; if ($paneDoc.v -is [ValueType]) { $paneV = [long]$paneDoc.v } } catch { $paneV = $null }',
+          ...(v.model === undefined
+            ? []
+            : [`if ($null -eq $paneV -or $paneV -lt ${PANE_VERSION}) { Refuse 'pane' ($tool + ': this tab' + [char]39 + 's claude wrapper is not of pane file version ${PANE_VERSION}, which passes the model beside its resume, and this move names one: copy the current claude-wrapper.ps1 into place') }`]),
           v.remoteControl === undefined
             ? `if ($null -eq $paneV -or $paneV -lt ${PANE_LOOKS_VERSION}) { Refuse 'pane' ($tool + ': this tab' + [char]39 + 's claude wrapper is not of pane file version ${PANE_LOOKS_VERSION}, whose last look reads every config folder its ticket names and checks a left record, and this move needs that: copy the current claude-wrapper.ps1 into place') }`
-            : `if ($null -eq $paneV -or $paneV -lt ${PANE_VERSION}) { Refuse 'pane' ($tool + ': this tab' + [char]39 + 's claude wrapper is not of pane file version ${PANE_VERSION}, which passes the Remote Control name beside its resume, and this move turns Remote Control on under one: copy the current claude-wrapper.ps1 into place') }`,
+            : `if ($null -eq $paneV -or $paneV -lt ${PANE_REMOTE_VERSION}) { Refuse 'pane' ($tool + ': this tab' + [char]39 + 's claude wrapper is not of pane file version ${PANE_REMOTE_VERSION}, which passes the Remote Control name beside its resume, and this move turns Remote Control on under one: copy the current claude-wrapper.ps1 into place') }`,
         ]
       : []),
     // A window's or a tab's host, by the launch shell order: refused here, before anything is written or claimed, when
@@ -7851,6 +7954,8 @@ export type PickOptions = {
   readonly needsLeft: boolean
   /** Whether the launch turns Remote Control on under a name: a tab whose claude wrapper is older than pane file version PANE_VERSION passes none on its resume (paneRemote). */
   readonly remoteControl?: boolean
+  /** Whether the launch names a model: a tab whose claude wrapper is older than pane file version PANE_VERSION passes none on its resume (paneModel). */
+  readonly model?: boolean
   /** The placement's section: `restart` for self-restart, else `launch`. */
   readonly using?: 'launch' | 'restart'
   /** This tab's stamp, as its environment says (`same`, and a tab's label). */
@@ -7932,7 +8037,7 @@ function placedLegs(probe: Probe, placement: Placement | null, opts: PickOptions
  * Two are required, never defaulted, so a caller can't leave out what weakens a tab's last look:
  * `configCount` (1 to 8), and `needsLeft`, whether the verdict rests on a left record. The launch itself
  * refuses a tab of pane file version 2 for either all the same. `remoteControl` passes over a tab whose wrapper
- * passes no Remote Control name (paneRemote); the launch refuses one all the same. Throws on a count that isn't 1 to 8. A launch
+ * passes no Remote Control name (paneRemote), and `model` one whose wrapper passes no model (paneModel); the launch refuses one all the same. Throws on a count that isn't 1 to 8. A launch
  * of another process names `configDir`, `now` and `workspace` too, or it throws: with no workspace, idleSlots
  * would pass over a tagged slot and the placed legs take a tagged tab or window instead.
  */
@@ -7942,7 +8047,7 @@ export function pickLaunchTransport(probe: Probe, placement: Placement | null, o
   const notIdle: LaunchPick = { wait: 'input', why: INPUT_REFUSALS.unread }
   if (opts.replacing) {
     const tab = opts.pane
-    const paneOk = tab !== undefined && PANE_TOKEN.test(tab.token) && paneFallback(probe, tab.pane) === undefined && paneReads(tab.pane, opts.configCount) === undefined && (!opts.needsLeft || paneNoLeft(tab.pane) === undefined) && (opts.remoteControl !== true || paneRemote(tab.pane) === undefined)
+    const paneOk = tab !== undefined && PANE_TOKEN.test(tab.token) && paneFallback(probe, tab.pane) === undefined && paneReads(tab.pane, opts.configCount) === undefined && (!opts.needsLeft || paneNoLeft(tab.pane) === undefined) && (opts.remoteControl !== true || paneRemote(tab.pane) === undefined) && (opts.model !== true || paneModel(tab.pane) === undefined)
     // A window a launch opened (its wrapper hosted, the pane file says): the places placement.json names
     // come first, so a session that landed in a plain window only because its tab or named window was
     // refused goes back to it; this window is the fallback, before a new one. A tab you typed `claude`
@@ -8359,13 +8464,14 @@ export function claimCheckScript(input: { readonly stateDir: string; readonly id
 
 /**
  * The claude wrapper's pane file: the PowerShell that runs claude, by its process id and its start (a
- * FILETIME as an exact decimal string), and the wrapper's version: 4 passes a ticket's Remote Control
- * name beside its resume; 3 and 4 read every config folder a ticket names at their last look, 2 its own alone.
+ * FILETIME as an exact decimal string), and the wrapper's version: 5 passes a ticket's model beside its resume; 4 and
+ * 5 pass its Remote Control name beside its resume; 3, 4 and 5 read every config folder a ticket names at their last
+ * look, 2 its own alone.
  */
 export type Pane = {
   readonly pid: number
   readonly started: string
-  readonly v: 2 | 3 | 4
+  readonly v: 2 | 3 | 4 | 5
   /**
    * The wrapper is hosted by claude-launch.ps1 -Wrapper -Hosted in a window a launch opened (`"hosted": true` in the
    * file), not typed at a prompt: a move out of it goes first to the place placement.json names, when it
@@ -8374,8 +8480,11 @@ export type Pane = {
   readonly hosted?: true
 }
 
-/** The pane file's version that the current claude wrapper writes: the claim check, the last look, the ticket's config folders read, and its Remote Control name passed beside the resume. */
-export const PANE_VERSION = 4
+/** The pane file's version that the current claude wrapper writes: the claim check, the last look, the ticket's config folders read, and its Remote Control name and model passed beside the resume. */
+export const PANE_VERSION = 5
+
+/** The pane file's version from which the wrapper passes a ticket's Remote Control name beside the resume. */
+export const PANE_REMOTE_VERSION = 4
 
 /** The pane file's version from which the wrapper's last look reads every config folder its ticket names and checks its left record. */
 export const PANE_LOOKS_VERSION = 3
@@ -8394,8 +8503,8 @@ export function parsePane(text: string): Pane | { readonly why: string } {
   if (isRecord(raw) && raw.v === 1) {
     return { why: "this tab's claude wrapper is an older one (its pane file is version 1), which checks neither the claim nor whether the conversation is open: copy the current claude-wrapper.ps1 into place" }
   }
-  if (!isRecord(raw) || (raw.v !== PANE_VERSION && raw.v !== 3 && raw.v !== 2) || !isPid(raw.pid) || !isTicks(raw.started)) return { why: "this tab's pane file is not { v: 4, pid, started }" }
-  return { pid: raw.pid as number, started: raw.started as string, v: raw.v as 2 | 3 | 4, ...(raw.hosted === true ? { hosted: true as const } : {}) }
+  if (!isRecord(raw) || (raw.v !== PANE_VERSION && raw.v !== 4 && raw.v !== 3 && raw.v !== 2) || !isPid(raw.pid) || !isTicks(raw.started)) return { why: `this tab's pane file is not { v: ${PANE_VERSION}, pid, started }` }
+  return { pid: raw.pid as number, started: raw.started as string, v: raw.v as 2 | 3 | 4 | 5, ...(raw.hosted === true ? { hosted: true as const } : {}) }
 }
 
 /**
@@ -8405,8 +8514,18 @@ export function parsePane(text: string): Pane | { readonly why: string } {
  * back under whatever title Claude Code gives it.
  */
 export function paneRemote(pane: Pane): string | undefined {
-  if (pane.v >= PANE_VERSION) return undefined
+  if (pane.v >= PANE_REMOTE_VERSION) return undefined
   return `this tab's claude wrapper is an older one (its pane file is version ${pane.v}), which passes no Remote Control name on its resume, and this move turns Remote Control on under the session's name: copy the current claude-wrapper.ps1 into place`
+}
+
+/**
+ * Why the claude wrapper's tab can't take a move that names a model, or undefined when it can: the wrapper of pane
+ * file version PANE_VERSION passes the ticket's `model` as --model <model> beside its --resume; an older one
+ * resumes without it, and the session would come back on the settings' default model.
+ */
+export function paneModel(pane: Pane): string | undefined {
+  if (pane.v >= PANE_VERSION) return undefined
+  return `this tab's claude wrapper is an older one (its pane file is version ${pane.v}), which passes no model on its resume, and this move names one: copy the current claude-wrapper.ps1 into place`
 }
 
 /**
@@ -8488,6 +8607,8 @@ export type PaneTicket = {
   readonly rc?: string
   /** The session's name (AREA_NAME): the wrapper passes it as --name <name> beside its --resume; an older wrapper resumes without it. */
   readonly name?: string
+  /** The model (MODEL_NAME): the wrapper of pane file version PANE_VERSION passes it as --model <model> beside its --resume; an older wrapper resumes without it (paneModel). */
+  readonly model?: string
 }
 
 
@@ -8509,6 +8630,7 @@ export const PANE_WHY = {
   left: "its left record's stat is not a size and a time, or an exit time",
   rc: 'its Remote Control name is not a session name',
   name: 'its name is not a session name',
+  model: 'its model is not a model alias or id',
   transcript: "no transcript of it is under its folder's project",
   lock: 'the claim lock on that conversation does not name this ticket',
 } as const
@@ -8559,6 +8681,9 @@ export function checkPaneTicket(text: string, token: string, now: number): { rea
   // No name, or null: --resume without --name.
   const name = raw.name === undefined || raw.name === null ? undefined : raw.name
   if (name !== undefined && (typeof name !== 'string' || !AREA_NAME.test(name))) return { why: PANE_WHY.name }
+  // No model, or null: --resume without --model.
+  const model = raw.model === undefined || raw.model === null ? undefined : raw.model
+  if (model !== undefined && (typeof model !== 'string' || !MODEL_NAME.test(model))) return { why: PANE_WHY.model }
   return {
     ticket: {
       v: 1,
@@ -8571,6 +8696,7 @@ export function checkPaneTicket(text: string, token: string, now: number): { rea
       ...(left === undefined ? {} : { left }),
       ...(rc === undefined ? {} : { rc: rc as string }),
       ...(name === undefined ? {} : { name: name as string }),
+      ...(model === undefined ? {} : { model: model as string }),
     },
   }
 }
@@ -8607,6 +8733,7 @@ export function paneTicket(input: PaneTicketInput): string {
     ...(input.left === undefined ? {} : { left: 'size' in input.left ? { size: input.left.size, mtime: input.left.mtime } : { exitAt: input.left.exitAt } }),
     ...(input.rc === undefined ? {} : { rc: input.rc }),
     ...(input.name === undefined ? {} : { name: input.name }),
+    ...(input.model === undefined ? {} : { model: input.model }),
   })
   const checked = checkPaneTicket(text, input.token, input.at)
   if ('why' in checked) throw new Error(`not a ticket the claude wrapper takes: ${checked.why}`)

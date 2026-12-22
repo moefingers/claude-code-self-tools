@@ -204,6 +204,8 @@ function engine(on: On, { token = TOKEN, pane = PANE, probe = probeOf(), paneScr
     const script = String(e.init?.stdin ?? '')
     // #126: the `claude --cloud` start check (cloud-start.ts), answered apart: an ordinary session.
     if (script === CLOUD_START_SCRIPT) return ok('session\r\n')
+    // This session's own command line, read for its model (modelReadScript): started with none.
+    if (script.includes('-Property ProcessId, CreationDate, CommandLine')) return ok('none\r\n')
     if (script.includes('$ids = @(')) return ok(world.probe)
     // The shared launcher's script: for this tab when it places a ticket ({ pane }), else 'auto'.
     const kind = script.includes("$placed = 'pane ") ? 'pane' : script.includes("'not-ours'") ? 'release' : 'launcher'
@@ -466,7 +468,7 @@ for (const [name, options, why] of [
   ['a pane file naming another PowerShell than claude.exe\'s parent', { pane: SHELL_21 }, "the tab's claude wrapper (PowerShell 21) is not the parent of claude.exe 100; pwsh.exe 20 is"],
   ['a pane file whose process started at another time', { pane: JSON.stringify({ v: 2, pid: 20, started: '134062345698901240' }) }, "the tab's pane file names process 20, but that process started at another time (another process took its id)"],
   ['no pane file', { pane: null }, `this tab's pane file (${STATE}\\panes\\${TOKEN}.json) can't be read`],
-  ['a pane file of another shape', { pane: '{"v":2}' }, "this tab's pane file is not { v: 4, pid, started }"],
+  ['a pane file of another shape', { pane: '{"v":2}' }, "this tab's pane file is not { v: 5, pid, started }"],
   [
     'a version 1 pane file (an older wrapper, without the claim check and the last look), though its PowerShell is the parent',
     { pane: JSON.stringify({ v: 1, pid: 20, started: SHELL_STARTED }) },

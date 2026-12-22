@@ -39,7 +39,15 @@ function runnerProblems(text) {
   const has = line => text.includes(line)
   const code = text.split('\n').filter(line => !line.trimStart().startsWith('#')).join('\n')
 
-  need(has('param([switch]$Idle, [string]$Start, [string]$Name, [string]$Resume, [string]$WaitFor, [string]$ConfigDirs, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [string]$Launcher, [string]$Claim, [string]$Place, [switch]$Prompt, [string]$RemoteControl)'), 'its parameters')
+  need(has('param([switch]$Idle, [string]$Start, [string]$Name, [string]$Resume, [string]$WaitFor, [string]$ConfigDirs, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [string]$Launcher, [string]$Claim, [string]$Place, [switch]$Prompt, [string]$RemoteControl, [string]$Model)'), 'its parameters')
+
+  // The model: a tab's -Model and a record's `model`, each a model alias or id (MODEL_NAME's shape), checked, and handed to
+  // claude-launch.ps1 alone as -Model with the value: never --model of its own.
+  need(has("$ModelName = '^[a-z][a-z0-9.-]{0,62}(\\[1m\\])?\\z'\n"), "the model's shape is MODEL_NAME's")
+  need(has("  if ($null -eq $why -and $Model -and $Model -cnotmatch $ModelName) { $why ="), "a tab's model checked as a model alias or id")
+  need(has("  if ($null -eq $why -and $null -ne $record.model -and ($record.model -isnot [string] -or $record.model -cnotmatch $ModelName)) { $why = 'its model is not a model alias or id' }"), "a record's model checked as a model alias or id")
+  need(has('  if ($Model) { $run.Model = $Model }') && has('  if ($null -ne $record.model) { $run.Model = $record.model }'), "the model handed to the launcher")
+  need(text.indexOf("{ $why = 'its model is not a model alias or id' }") < text.indexOf('$run = @{ Launcher = $record.launcher;'), "a record's model checked before anything runs")
 
   // Remote Control's name: a tab's -RemoteControl and a record's `rc`, each a session name, checked, and handed to
   // claude-launch.ps1 alone, as -RemoteControl with the name: never --name, never a claude of its own.
@@ -307,6 +315,10 @@ for (const [name, from, to, expect] of [
   ["a record's Remote Control name taken unchecked", " -or $record.rc -cnotmatch $AreaName)) { $why = 'its Remote Control name", ")) { $why = 'its Remote Control name", /a record's Remote Control name checked/],
   ["a tab's Remote Control name dropped on the way to the launcher", '  if ($RemoteControl) { $run.RemoteControl = $true; $run.RemoteControlName = $RemoteControl }\n', '', /handed to the launcher/],
   ["a record's Remote Control name dropped on the way to the launcher", '  if ($null -ne $record.rc) { $run.RemoteControl = $true; $run.RemoteControlName = $record.rc }\n', '', /handed to the launcher/],
+  ["a tab's model taken unchecked", ' -and $Model -and $Model -cnotmatch $ModelName) {', ' -and $false) {', /a tab's model checked/],
+  ["a record's model taken unchecked", " -or $record.model -cnotmatch $ModelName)) { $why = 'its model", ")) { $why = 'its model", /a record's model checked/],
+  ["a tab's model dropped on the way to the launcher", '  if ($Model) { $run.Model = $Model }\n', '', /model handed to the launcher/],
+  ["a record's model dropped on the way to the launcher", '  if ($null -ne $record.model) { $run.Model = $record.model }\n', '', /model handed to the launcher/],
   ['--name passed beside a resume by the runner itself', '$run.Resume = $id; if ($null -ne $record.name)', "$run.Resume = $id; $run.Name = '--name'; if ($null -ne $record.name)", /no argument for claude of its own/],
 ]) {
   test(`planted: ${name}`, () => {

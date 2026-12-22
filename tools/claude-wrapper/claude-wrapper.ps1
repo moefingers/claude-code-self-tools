@@ -9,13 +9,13 @@
 # the plugins carry this same file, pinned by its SHA-256 (WRAPPER_SCRIPT_SHA256), put it beside
 # claude-launch.ps1 as claude-wrapper-<the first 8 hex digits of that SHA-256>.ps1, and the window's
 # claude-launch.ps1 -Wrapper runs claude through that copy, checked byte for byte, whatever the execution
-# policy. Your copy here is never read by a launch. Both write the pane file of version 4 (the window's
+# policy. Your copy here is never read by a launch. Both write the pane file of version 5 (the window's
 # adds "hosted": true) and read the same ticket (version 1).
 #
 # What it does:
 # - It runs the real claude.exe with your arguments, in this tab, and waits for it, as before.
 # - It gives this run a fresh token, CLAUDE_PANE_TOKEN, which claude inherits, and writes a pane file,
-#   %LOCALAPPDATA%\claude-self-tools\panes\<token>.json (version 4), naming this PowerShell by its
+#   %LOCALAPPDATA%\claude-self-tools\panes\<token>.json (version 5), naming this PowerShell by its
 #   process id and start time. self-restart and self-switch leave this tab a ticket only when claude's
 #   parent process is that one; otherwise they open a new window, as they do without this function.
 # - When claude exits, it looks for that ticket, panes\<token>.next.json, and deletes it before anything
@@ -29,8 +29,8 @@
 #   this tab's own config folder or any the ticket names: a switch that reads more than one gets the
 #   same look here as in its window; and, for a switch back to a conversation left moments ago (one that
 #   rests on a left record), its transcript is as the record says, unchanged since. Then it runs
-#   claude --resume <id> in that folder, in this tab, with --name <name> and --remote-control <name> when
-#   the ticket names them, and loops: a resumed session can restart again.
+#   claude --resume <id> in that folder, in this tab, with --model <model> (a model alias or id), --name <name> and
+#   --remote-control <name> when the ticket names them, and loops: a resumed session can restart again.
 #   At most 30 resumes within any hour, never a fourth within 30 seconds, and never a ninth in a row
 #   when each of the 8 before it ended within 5 minutes of its start: those stop a loop. One run of 5
 #   minutes or more starts that count again, and nothing caps a tab's resumes in all, so a long-lived
@@ -44,7 +44,8 @@
 #   $ClaudeWrapperLast, the conversation it resumed last and its folder, and $ClaudeWrapperUnused, a
 #   ticket it didn't use and why, so that window can name the right conversation, record the refusal and
 #   stay open for you to read it. In your profile they are two harmless variables of your session.
-# - A resumed claude gets no argument but --resume <id>, --name <name> when its ticket names the session's
+# - A resumed claude gets no argument but --resume <id>, --model <model> when its ticket names a model,
+#   --name <name> when its ticket names the session's
 #   name, and --remote-control <name> when it names one (a move out of a session with Remote Control on: it
 #   connects under the session's own name from its first connect), and the environment a new session would:
 #   the variables Claude Code sets in the processes it starts are cleared, NO_COLOR among them, and
@@ -95,6 +96,8 @@ function claude {
   $claim = '^launch:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z'
   # A ticket's Remote Control name: a session name, as claude-launch.ps1's -RemoteControl takes one.
   $areaName = '^[a-z0-9][a-z0-9-]{0,39}\z'
+  # A ticket's model: an alias or an id, as claude-launch.ps1's -Model takes one.
+  $modelName = '^[a-z][a-z0-9.-]{0,62}(\[1m\])?\z'
   # Set by Claude Code in the processes it starts, and NO_COLOR: a resumed claude must not inherit them.
   $markers = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS', 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', 'NO_COLOR'
   # Set for a resumed claude: LAUNCH_ENV_SET in the plugins' machine code, as claude-launch.ps1 sets it.
@@ -402,7 +405,7 @@ function claude {
       if (-not ((& $isNumber $owner.pid) -and (Get-Process -Id $owner.pid -ErrorAction SilentlyContinue))) { Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue }
     }
     $started = [string](Get-Process -Id $PID).StartTime.ToFileTimeUtc()
-    $paneText = [ordered]@{ v = 4; pid = $PID; started = $started }
+    $paneText = [ordered]@{ v = 5; pid = $PID; started = $started }
     if ($hosted) { $paneText['hosted'] = $true }
     [IO.File]::WriteAllText($paneFile, (ConvertTo-Json -Compress -InputObject $paneText))
     $env:CLAUDE_PANE_TOKEN = $token
@@ -461,6 +464,7 @@ function claude {
         elseif ($null -ne $t.left -and -not (& $isLeft $t.left)) { 'its left record''s stat is not a size and a time, or an exit time' }
         elseif ($null -ne $t.rc -and ($t.rc -isnot [string] -or $t.rc -cnotmatch $areaName)) { 'its Remote Control name is not a session name' }
         elseif ($null -ne $t.name -and ($t.name -isnot [string] -or $t.name -cnotmatch $areaName)) { 'its name is not a session name' }
+        elseif ($null -ne $t.model -and ($t.model -isnot [string] -or $t.model -cnotmatch $modelName)) { 'its model is not a model alias or id' }
         elseif (-not (Test-Path -LiteralPath (Join-Path $config ('projects\' + ($t.dir -replace '[^A-Za-z0-9]', '-') + '\' + $t.resume + '.jsonl')) -PathType Leaf)) { "no transcript of it is under its folder's project" }
         elseif ($null -eq $lock -or $lock.by -cne $t.by) { 'the claim lock on that conversation does not name this ticket' }
         elseif (@($resumes | Where-Object { ($now - $_) / $ticks -lt $hourSecs }).Count -ge $hourCap) { "this $place resumed $hourCap times within the last hour" }
@@ -530,7 +534,9 @@ function claude {
       if ($null -ne $t.name) { $named = @('--name', $t.name) }
       $remote = @()
       if ($null -ne $t.rc) { $remote = @('--remote-control', $t.rc) }
-      & $exe --resume $resumeId @named @remote
+      $modeled = @()
+      if ($null -ne $t.model) { $modeled = @('--model', $t.model) }
+      & $exe --resume $resumeId @modeled @named @remote
       $code = $LASTEXITCODE
       Remove-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -ErrorAction SilentlyContinue
       if ($redirectSaved) { $global:ClaudeLaunchRedirect = $redirectBefore; $redirectSaved = $false }
