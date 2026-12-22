@@ -324,17 +324,68 @@ async function sendLine($: EngineInterface, line: string): Promise<boolean> {
 
 /**
  * The not-done line this plugin sent as a message while a turn ran (cancelled), until that message's own turn starts:
- * its text, and when it was sent. That turn is the plugin's, so it takes nothing back (turn.start), and a restart
- * queued meanwhile waits for it (noticeWaits).
+ * its text, when it was sent, and `over`: when the first turn ended after the send. A plugin's own message runs once the
+ * session is idle, so it waits behind the turn that cancelled; its hold starts there. Its own turn takes nothing back
+ * (turn.start), and a restart queued meanwhile waits for it (noticeWaits).
  */
-let ownNotice: { readonly text: string; readonly at: number } | undefined
+let ownNotice: { readonly text: string; readonly at: number; readonly over?: number } | undefined
 
-/** How long a restart waits for the plugin's own not-done line to start its turn. */
+/** How long a restart waits, from the end of the turn the notice waited behind, for the notice to start its turn. */
 const NOTICE_MS = 60_000
 
-/** Whether the plugin's own not-done line, sent less than NOTICE_MS ago, hasn't started its turn yet. */
+/** Whether the plugin's own not-done line hasn't started its turn yet and its hold, from the end of the turn it waited behind, hasn't run out. */
 function noticeWaits(now: number): boolean {
-  return ownNotice !== undefined && now >= ownNotice.at && now - ownNotice.at < NOTICE_MS
+  if (ownNotice === undefined) return false
+  return ownNotice.over === undefined || (now >= ownNotice.over && now - ownNotice.over < NOTICE_MS)
+}
+
+/**
+ * Whether a turn's text is the plugin's own notice's turn: the notice's line, alone or after a prefix another plugin's
+ * prompt.submit hook added. Text after the line (a person's message queued with it) is a message of its own. The engine's
+ * turn.start carries no origin, so the line itself is the mark.
+ */
+function isOwnNotice(turnText: string, line: string): boolean {
+  const text = turnText.trim()
+  const mark = line.trim()
+  const at = text.indexOf(mark)
+  return at >= 0 && text.slice(at + mark.length).trim() === ''
+}
+
+/**
+ * Arms a queued restart: the pending marker, the line it owes, and its run half a second on (restartOrSay). Used at the
+ * end of a finished turn and by the timer at the end of a notice's hold.
+ */
+async function armQueued($: EngineInterface, value: Queued): Promise<void> {
+  armed = value
+  await mark($, 'restart')
+  // The line this restart owes while it lives in this module alone: a plugin reload before it ends sends it (sayOwedAtStart).
+  try {
+    await $.state.set(owedKey, { line: notRestarted(RELOADED_FIRST), at: await $.clock.now() })
+    if (armed === value) owedWritten.add(value)
+    // A turn that took it back while the line was written has said its own: the record goes.
+    else await takeOwed($)
+  } catch {
+    // Unwritten, a reload leaves no line for it; the run's own lines still go.
+  }
+  $.clock.after(SETTLE_MS, () => void restartOrSay($, value))
+}
+
+/**
+ * The end of a notice's hold: a restart still queued, with no turn running, is armed now (a running turn's end arms it);
+ * the notice's turn was not recognised, merged with another message, or never came.
+ */
+async function noticeLapsed($: EngineInterface, notice: { readonly text: string; readonly at: number }): Promise<void> {
+  if (ownNotice === undefined || ownNotice.text !== notice.text || ownNotice.at !== notice.at) return
+  ownNotice = undefined
+  if (go.running) return
+  try {
+    const { value } = await $.state.get(queued)
+    if (!value) return
+    await $.state.set(queued, null)
+    await armQueued($, value)
+  } catch {
+    // The next turn's end arms what is still queued.
+  }
 }
 
 /** The agents still to report (any that hasn't ended); undefined when the list can't be read. */
@@ -1511,12 +1562,20 @@ export const register: Register = (on, options) => {
     const done = await next(e)
     if (e.agentId !== undefined) return done
     go.turnEnded()
+    const now = await $.clock.now()
+    // The plugin's own not-done line runs once the session is idle, so it waits behind the turn that cancelled: the
+    // hold's clock starts at this first end after the send, never at the send.
+    if (ownNotice !== undefined && ownNotice.over === undefined) {
+      const notice = { ...ownNotice, over: now }
+      ownNotice = notice
+      $.clock.after(NOTICE_MS, () => void noticeLapsed($, notice))
+    }
     const { value } = await $.state.get(queued)
     if (!value) return done
     const finished = !e.isAborted && e.reason === 'answer'
-    // The plugin's own not-done line waits to start its turn: the restart stays queued and arms at the end of that turn,
-    // so the line's turn never takes it back. One that never starts a turn is waited for NOTICE_MS.
-    if (finished && noticeWaits(await $.clock.now())) return done
+    // The line waits to start its turn: the restart stays queued and arms at the end of that turn, so the line's turn
+    // never takes it back. One that never starts a turn is waited for NOTICE_MS, and a timer arms the restart then.
+    if (finished && noticeWaits(now)) return done
     if (finished) ownNotice = undefined
     await $.state.set(queued, null)
     if (!finished) {
@@ -1527,18 +1586,7 @@ export const register: Register = (on, options) => {
       await tellModel($, notRestarted("the turn didn't finish"))
       return done
     }
-    armed = value
-    await mark($, 'restart')
-    // The line this restart owes while it lives in this module alone: a plugin reload before it ends sends it (sayOwedAtStart).
-    try {
-      await $.state.set(owedKey, { line: notRestarted(RELOADED_FIRST), at: await $.clock.now() })
-      if (armed === value) owedWritten.add(value)
-      // A turn that took it back while the line was written has said its own: the record goes.
-      else await takeOwed($)
-    } catch {
-      // Unwritten, a reload leaves no line for it; the run's own lines still go.
-    }
-    $.clock.after(SETTLE_MS, () => void restartOrSay($, value))
+    await armQueued($, value)
     return done
   })
 
@@ -1546,7 +1594,7 @@ export const register: Register = (on, options) => {
   on('turn.start', async ($, e, next) => {
     const started = await next(e)
     // The turn of the plugin's own not-done line (cancelled) is no new turn: it takes nothing back and counts for nothing.
-    const own = e.agentId === undefined && ownNotice !== undefined && typeof e.text === 'string' && e.text.trim() === ownNotice.text.trim()
+    const own = e.agentId === undefined && ownNotice !== undefined && typeof e.text === 'string' && isOwnNotice(e.text, ownNotice.text)
     if (own) {
       ownNotice = undefined
       go.running = true

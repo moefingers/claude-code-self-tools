@@ -2724,6 +2724,21 @@ const FIND_SLOT = [
   String.raw`} elseif ($null -ne $session -and $null -ne $up -and ($up.Name -eq "powershell.exe" -or $up.Name -eq "pwsh.exe") -and "$($up.CommandLine)" -match "claude-slot\.ps1") { $slotSeen = $true }`,
 ]
 
+/**
+ * Reads a registry file (`$path` is the PowerShell expression naming it) into `$e`, as the last-moment re-check reads one
+ * (RECHECK): Claude Code may be rewriting it, so up to three tries 250 ms apart, and `$e` stays $null unless it parsed
+ * with a string sessionId and a procStart. Each line begins with `indent`. Needs `$e = $null` before.
+ */
+function readSessionRecord(path: string, indent: string): string[] {
+  return [
+    `${indent}for ($try = 1; $try -le 3 -and $null -eq $e; $try++) {`,
+    `${indent}  try { $e = Get-Content -LiteralPath ${path} -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $e = $null }`,
+    `${indent}  if ($null -ne $e -and ($e.sessionId -isnot [string] -or $null -eq $e.procStart)) { $e = $null }`,
+    `${indent}  if ($null -eq $e -and $try -lt 3) { Start-Sleep -Milliseconds 250 }`,
+    `${indent}}`,
+  ]
+}
+
 /** Whether the error in a catch block is a sharing violation, a file already there, or another plain I/O failure. */
 const IS_IO = '($_.Exception -is [IO.IOException] -or $_.Exception.InnerException -is [IO.IOException])'
 
@@ -2757,11 +2772,14 @@ const TAKE_CLAIM = [
   '  $proc = $table[[int]$pidValue]',
   `  if ($null -eq $proc -or $proc.Name -ne "claude.exe" -or $null -eq $proc.CreationDate -or [math]::Abs([long]$proc.CreationDate.ToFileTimeUtc() - [long]"$createdValue") -gt ${PROC_START_TOLERANCE}) { return $null }`,
   '  foreach ($dir in @($configDirs)) {',
-  '    $record = $null',
-  '    try { $record = [IO.File]::ReadAllText((Join-Path $dir ("sessions\\" + [int]$pidValue + ".json")), [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { continue }',
+  '    $file = Join-Path $dir ("sessions\\" + [int]$pidValue + ".json")',
+  '    if (-not [IO.File]::Exists($file)) { continue }',
+  '    $e = $null',
+  ...readSessionRecord('$file', '    '),
   '    $current = $false',
-  `    try { $current = $record.sessionId -is [string] -and [long]$record.pid -eq [long]$pidValue -and [math]::Abs([double]$proc.CreationDate.ToFileTimeUtc() - [double]$record.procStart) -le ${PROC_START_TOLERANCE} } catch { $current = $false }`,
-  '    if ($current) { return $record.sessionId }',
+  // A sessionId counts only in a session id's shape.
+  String.raw`    try { $current = $e.sessionId -is [string] -and $e.sessionId -match "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z" -and [long]$e.pid -eq [long]$pidValue -and [math]::Abs([double]$proc.CreationDate.ToFileTimeUtc() - [double]$e.procStart) -le ` + `${PROC_START_TOLERANCE} } catch { $current = $false }`,
+  '    if ($current) { return $e.sessionId }',
   '  }',
   '  return $null',
   '}',
@@ -2819,9 +2837,9 @@ const TAKE_CLAIM = [
 
 /**
  * What a refusal for a held claim adds: `Get-ClaimHolder $path` answers who holds the lock (the pid of the
- * claude.exe that took it), since when (its `at`, UTC), and when it frees: when that process exits, or, for a
- * launch that never arrived, 15 minutes after `at`. An empty string when the lock can't be read. No account and
- * no command line.
+ * claude.exe that took it), since when (its `at`, UTC), and when it frees: no sooner than 15 minutes after `at`, and
+ * then when that process has exited or its own session record names another conversation. An empty string when the
+ * lock can't be read. No account and no command line.
  */
 const CLAIM_HOLDER = [
   'function Get-ClaimHolder($path) {',
@@ -2830,7 +2848,7 @@ const CLAIM_HOLDER = [
   '    if ($lock.pid -isnot [ValueType] -or $lock.at -isnot [ValueType]) { return "" }',
   '    $since = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$lock.at).UtcDateTime',
   `    $frees = $since.AddMilliseconds(${CLAIM_STALE_MS})`,
-  `    return " (claude.exe " + [long]$lock.pid + " has held it since " + $since.ToString("u") + " (UTC); it frees when that process exits, or at " + $frees.ToString("u") + " (UTC) if that process launched this conversation and it never arrived)"`,
+  `    return " (claude.exe " + [long]$lock.pid + " took it at " + $since.ToString("u") + " (UTC); it frees no sooner than " + $frees.ToString("u") + " (UTC), 15 minutes after that, and then when that process has exited or its own session record names another conversation)"`,
   '  } catch { return "" }',
   '}',
 ]
@@ -2883,11 +2901,7 @@ export const RECHECK = [
   '    if ($null -eq $p -or $p.Name -ne "claude.exe") { continue }',
   '    if (Test-Exited $p) { continue }',
   '    $e = $null',
-  '    for ($try = 1; $try -le 3 -and $null -eq $e; $try++) {',
-  '      try { $e = Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $e = $null }',
-  '      if ($null -ne $e -and ($e.sessionId -isnot [string] -or $null -eq $e.procStart)) { $e = $null }',
-  '      if ($null -eq $e -and $try -lt 3) { Start-Sleep -Milliseconds 250 }',
-  '    }',
+  ...readSessionRecord('$f.FullName', '    '),
   '    if ($null -eq $e) { $live = "whether it is open elsewhere is unknown: the registry file of Claude Code $($f.BaseName) could not be read, three times, or has another shape"; break }',
   // A running claude.exe whose file names the id holds it, whatever its procStart: the start time only
   // words the line (a unit or a field that moved, procStartFt, must never read as free).

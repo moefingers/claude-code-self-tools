@@ -284,13 +284,16 @@ describe('the claim lock a launch takes over (TAKE_CLAIM), run for real under a 
         assert.equal(answer.refused?.code, 'claim')
         assert.equal(lock, held)
       }
-      // A creator with no record to read, or one whose procStart is another start: nothing says it launched it.
-      for (const record of [undefined, 'off']) {
+      // A creator with no record to read, one whose procStart is another start, or one whose sessionId is empty or not a
+      // session id's shape: nothing says it launched it.
+      for (const record of [undefined, 'off', 'empty', 'malformed']) {
         const id = randomUUID()
         let held
         const { answer, lock } = await attempt(dirs, id, () => {
           rmSync(join(dirs.config, 'sessions', `${other.pid}.json`), { force: true })
           if (record === 'off') writeRecord(dirs, other.pid, randomUUID(), aSecondOff(other.created))
+          if (record === 'empty') writeRecord(dirs, other.pid, '', other.created)
+          if (record === 'malformed') writeRecord(dirs, other.pid, 'not a session id', other.created)
           held = writeLock(dirs, id, { pid: other.pid, created: other.created, ageMs: 16 * MIN })
         })
         assert.equal(answer.refused?.code, 'claim', `record ${record}`)
@@ -322,7 +325,7 @@ describe('the claim lock a launch takes over (TAKE_CLAIM), run for real under a 
     const { answer } = await attempt(dirs, id, () => writeLock(dirs, id, { by: other, pid: 4242, ageMs: MIN }))
     const why = answer.refused?.why ?? ''
     assert.equal(answer.refused?.code, 'claim')
-    assert.match(why, /^self-switch: another switch, restart or launch holds the claim on this conversation \(claude\.exe 4242 has held it since \d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ \(UTC\); it frees when that process exits, or at \d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ \(UTC\) if that process launched this conversation and it never arrived\)$/)
+    assert.match(why, /^self-switch: another switch, restart or launch holds the claim on this conversation \(claude\.exe 4242 took it at \d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ \(UTC\); it frees no sooner than \d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ \(UTC\), 15 minutes after that, and then when that process has exited or its own session record names another conversation\)$/)
     assert.ok(!why.includes(other) && !/[A-Za-z]:\\|@/.test(why), why)
   })
 })
