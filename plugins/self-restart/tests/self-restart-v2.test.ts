@@ -344,7 +344,8 @@ test('at the call and before the launch, the full safe point: the probe asks of 
     expect(probe).toContain(`$ids = @('${ID}')`)
     expect(probe).toContain('$configDirs = @()')
     expect(probe).toContain('$take = $null')
-    expect(probe).toContain('$state = $null')
+    // The state folder, where this pane's slot runner keeps its beacon.
+    expect(probe).toContain("$state = 'C:\\Users\\u\\AppData\\Local\\claude-self-tools'")
   }
   // An MCP server's node under the session doesn't count: the launch goes ahead.
   expect(scripts).toEqual([launchScriptText(restartInput(claimOf(scripts[0] ?? '')))])

@@ -1141,6 +1141,45 @@ describe("the probe's slots mode, and the launch's own run, against a running ru
     })
   }
 
+  for (const [name, stateOf, changed] of [
+    ['with the state folder: its slot, so a restart stays in its pane', dirs => dirs.state, script => script],
+    ['with none: no slot, and why', () => null, script => script],
+    // Its own beacon there, and unreadable: half of one.
+    ['with a beacon that is no JSON: no slot, and why', dirs => dirs.state, (script, dirs) => script.replace('$slot = $null', `foreach ($b in @(Get-ChildItem -LiteralPath '${join(dirs.state, 'slots')}' -Filter '*.state.json')) { [IO.File]::WriteAllText($b.FullName, '{"v":1,') }; $slot = $null`)],
+  ]) {
+    test(`the look a restart sends (runProbe), under a running slot runner and the beacon it wrote itself, ${name}`, async () => {
+      const dirs = lab()
+      const child = mkdtempSync(join(work, 'child-'))
+      const files = { self: join(child, 'self.json'), stdin: join(child, 'stdin.ps1'), out: join(child, 'out.txt'), err: join(child, 'err.txt') }
+      // What runProbe itself runs, taken from it: never a script built here.
+      const calls = []
+      const $ = { process: { run: async (argv, init) => (calls.push({ argv, stdin: init.stdin }), { exitCode: 1, stdout: '', stderr: 'taken, not run' }) } }
+      await machine.runProbe($, { powershell: WINDOWS_POWERSHELL, id: randomUUID(), state: stateOf(dirs) })
+      assert.equal(calls.length, 1)
+      const [{ argv, stdin }] = calls
+      writeFileSync(files.stdin, changed(stdin, dirs))
+      const runner = startRunner(dirs, [], { env: { STUB_SELF: files.self, STUB_CHILD_EXE: argv[0], STUB_CHILD_ARGS: argv.slice(1).join(' '), STUB_CHILD_STDIN: files.stdin, STUB_CHILD_OUT: files.out, STUB_CHILD_ERR: files.err } })
+      try {
+        await until(() => existsSync(files.out) && readFileSync(files.out, 'utf8').includes('"procs"'), `the probe\n${runner.out()}`)
+        const probe = machine.parseProbe(readFileSync(files.out, 'utf8'))
+        assert.ok(!('error' in probe), JSON.stringify(probe))
+        assert.equal(probe.slot?.sha256, machine.SLOT_SCRIPT_SHA256)
+        const pick = machine.pickLaunchTransport(probe, null, { replacing: true, configCount: 1, needsLeft: false })
+        if (name.startsWith('with the state folder')) {
+          assert.ok(machine.slotVerified(probe.slot), JSON.stringify(probe.slot))
+          assert.equal(machine.slotPassed(probe), undefined)
+          assert.deepEqual(pick.where, { slot: probe.slot.id })
+        } else {
+          assert.ok(!machine.slotVerified(probe.slot), JSON.stringify(probe.slot))
+          assert.deepEqual(pick.where, { window: true })
+          assert.match(machine.slotPassed(probe), stateOf(dirs) === null ? /is unknown: the look was given no state folder$/ : /is unknown: its state file could not be read: ./)
+        }
+      } finally {
+        runner.stop()
+      }
+    })
+  }
+
   // The tab runs the runner in the PowerShell the rule chooses here (TAB_SHELL), by -File: skipped, saying why, where this
   // machine's own Group Policy for that PowerShell would stop that file. Its launch reads Group Policy from the test's own
   // empty hives, never this machine's.

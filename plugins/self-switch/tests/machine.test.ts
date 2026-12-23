@@ -534,6 +534,9 @@ describe('the probe answer is checked field by field', () => {
     expect(bad(p => (p.claim = { id: T, taken: true, by: 'launch:x; calc' }))).toMatchObject({ error: expect.stringContaining('claimant') })
     expect(bad(p => (p.slot = { pid: 1, created: '1', id: '1-1', path: "C:\\x'\\claude-slot.ps1", sha256: null }))).toMatchObject({ error: expect.stringContaining('plain path') })
     expect(bad(p => (p.slot = { pid: 20, created: ft(1), id: `20-${ft(1)}`, path: 'C:\\x\\claude-slot.ps1', sha256: null, hashError: 3 as unknown as string }))).toMatchObject({ error: expect.stringContaining("slot's hash error") })
+    for (const wrong of [{ live: false, liveError: 3 as unknown as string }, { live: false, liveError: 'x'.repeat(2001) }, { live: true, liveError: 'denied' }]) {
+      expect(bad(p => (p.slot = { pid: 20, created: ft(1), id: `20-${ft(1)}`, path: 'C:\\x\\claude-slot.ps1', sha256: null, ...wrong }))).toMatchObject({ error: expect.stringContaining("slot's live error") })
+    }
     expect(bad(p => p.errors.push('everything'))).toMatchObject({ error: expect.stringContaining('fixed list') })
     expect(parseProbe('')).toEqual({ error: 'the probe printed no answer' })
     expect(parseProbe('{not json')).toEqual({ error: "the probe's answer is not JSON" })

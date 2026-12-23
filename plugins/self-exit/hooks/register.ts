@@ -40,7 +40,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { Owed, Queued } from '../types'
 import { confirmation, idleWords, notDoneLine, queuedLine, RELOADED_FIRST } from './at-idle'
 import { blockersText, exitBlockers, isSafeFolder, markPending, powershellPath, readExit, SESSION_ID, stateFolder, SYSTEM_ROOT } from './machine'
-import type { PendingKind } from './machine'
+import type { PendingKind, ProbeTarget } from './machine'
 import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './update-check'
 
 const queued = { plugin: 'self-exit', key: 'queued' } as const
@@ -151,7 +151,7 @@ async function env(read: () => Promise<string | undefined>): Promise<string | un
  * Where the probe runs from: Windows PowerShell by its known path, for this session's id. Undefined
  * off Windows, where there is no probe; on Windows, a string says why it can't run, which refuses.
  */
-async function probeTarget($: EngineInterface): Promise<{ powershell: string; id: string } | string | undefined> {
+async function probeTarget($: EngineInterface): Promise<ProbeTarget | string | undefined> {
   if ((await env(() => $.env.get('OS'))) !== 'Windows_NT') return undefined
   const root = await env(() => $.env.get('SystemRoot'))
   if (root === undefined || !SYSTEM_ROOT.test(root)) return `the Windows folder (SystemRoot) reads ${JSON.stringify(root ?? '')}, so PowerShell can't be found by its known path`
@@ -162,7 +162,8 @@ async function probeTarget($: EngineInterface): Promise<{ powershell: string; id
     return `this session's id can't be read: ${why(err)}`
   }
   if (!SESSION_ID.test(id)) return `this session's id (${JSON.stringify(id)}) is not a session id`
-  return { powershell: powershellPath(root), id }
+  // An exit judges no slot: the probe says only what runs under this session.
+  return { powershell: powershellPath(root), id, state: null }
 }
 
 /** What stands in the exit's way now, each with how to stop it, as one line; undefined when nothing does. */

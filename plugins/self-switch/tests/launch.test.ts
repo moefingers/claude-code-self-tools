@@ -442,8 +442,8 @@ describe('launch(): one powershellCall, the script on standard input', () => {
   })
 
   test("WF-M-1, WF-M-2, R2-I-2: the window's start signal created for this launch alone before Start-Process, and the window watched for it: ended without it, or not begun by the bound (ended through its handle, said ended only once gone), thrown on (refused place); disposed on every path", () => {
-    expect(WINDOW_START_MS).toBe(8000)
-    expect(WINDOW_START_MS * 2).toBeLessThanOrEqual(LAUNCH_DEADLINE_MS)
+    expect(WINDOW_START_MS).toBe(15_000)
+    expect(WINDOW_START_MS).toBeLessThan(LAUNCH_DEADLINE_MS)
     for (const [script, claim] of [
       [SCRIPTS[0]?.[1] ?? '', LAUNCH],
       [SCRIPTS[6]?.[1] ?? '', LAUNCH],
@@ -466,7 +466,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
         '}',
         '$windowHeld = $false',
         'try { $windowHeld = $null -ne $window.Handle } catch { $windowHeld = $false }',
-        '$windowLimit = 8000',
+        '$windowLimit = 15000',
         '$windowWatch = [Diagnostics.Stopwatch]::StartNew()',
         'while ($true) {',
         '$windowEnded = $false',
@@ -477,8 +477,8 @@ describe('launch(): one powershellCall, the script on standard input', () => {
         '$windowSecs = [math]::Round($windowWatch.Elapsed.TotalSeconds, 1)',
         '$windowGone = $false',
         'if ($windowHeld) { try { $window.Kill() } catch { }; try { [void]$window.WaitForExit(2000) } catch { }; try { $windowGone = $true -eq $window.HasExited } catch { $windowGone = $false } }',
-        'if ($windowGone) { throw ("the window had not begun " + $windowSecs + " s after it started, so it was ended; the session goes on here, and trying again is reasonable") }',
-        'throw ("the window had not begun " + $windowSecs + " s after it started, and could not be ended; its claim is given back, so it resumes nothing; the session goes on here, and trying again is reasonable")',
+        'if ($windowGone) { throw ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", so it was ended; the session goes on here, and trying again is reasonable") }',
+        'throw ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", and could not be ended; its claim is given back, so it resumes nothing; the session goes on here, and trying again is reasonable")',
         '}',
         '[void]$windowSignal.WaitOne(100)',
         '}',
@@ -491,7 +491,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
       expect([caught > script.indexOf('throw ("the window ended before its first line ran'), caught > script.indexOf('throw ("the window had not begun ')]).toEqual([true, true])
     }
     // With a deadline, the watch ends at the bound or the deadline, whichever comes first.
-    expect(launchScriptText(input({ deadline: NOW }))).toContain(`\r\n    $windowLimit = 8000\r\n    $windowLimit = [math]::Min($windowLimit, [math]::Max(0, ${NOW} - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))\r\n`)
+    expect(launchScriptText(input({ deadline: NOW }))).toContain(`\r\n    $windowLimit = 15000\r\n    $windowLimit = [math]::Min($windowLimit, [math]::Max(0, ${NOW} - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))\r\n`)
     // A tab's wt.exe hands its tab over at once: no signal, no watch.
     const tab = launchScriptText(input({ where: { tab: { window: 'claude-1', title: 'tab one' } }, claim: `launch:${T}` }))
     expect([tab.includes('$windowWatch'), tab.includes('EventWaitHandle')]).toEqual([false, false])
