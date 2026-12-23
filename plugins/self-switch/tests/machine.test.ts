@@ -38,10 +38,6 @@ import {
   quoted,
   RECHECK,
   readGate,
-  refusedOwnPath,
-  refusedSeenPath,
-  refusedSeenText,
-  unreadRefused,
   REGISTRY_FIELDS,
   REGISTRY_KEYS,
   REGISTRY_VERSION_MARKERS,
@@ -331,7 +327,6 @@ describe('liveness', () => {
       '  if ("$($p.Name)".ToLowerInvariant() -ne "claude.exe") { return $false }',
       String.raw`  if ("$($p.CommandLine)" -notmatch '^\s*("[^"]*"|\S+)\s*(?<rest>.*)$') { return $false }`,
       '  $rest = $Matches["rest"]',
-      String.raw`  if ($rest -match '^--ant-search-server\s*$') { return $true }`,
       String.raw`  if ($rest -notmatch '^(plugin|mcp|doctor|update|install|config|auth|--version|-v|--help|-h)(\s|$)') { return $false }`,
       String.raw`  if ($rest -match '(^|\s)(--resume|-r|--session-id|--continue|-c|-p|--print)(\s|=|$)') { return $false }`,
       '  return $true',
@@ -340,23 +335,6 @@ describe('liveness', () => {
     const probe = probeScript({ ids: [W, T], configDirs: [CONFIG], stateDir: STATE })
     for (const line of GET_CLI) expect(probe).toContain(line)
     expect(probe).toContain('  if (Get-Cli $p) { $o["cli"] = $true }')
-  })
-
-  test("a refusal's own files: each path by its own id's shape alone; the unread ones are the conversation's own that the marker doesn't name, oldest first", () => {
-    const own = (id: string, at: number, hex: string): string => `${id}.${at}-${hex}`
-    expect(refusedOwnPath(STATE, own(T, 5, '0a1b2c3d'))).toBe(`${STATE}\\refused\\${T}.5-0a1b2c3d.json`)
-    expect(refusedSeenPath(STATE, T)).toBe(`${STATE}\\refused\\${T}.seen`)
-    for (const bad of [T, `${T}.5`, own(T, 5, '0A1B2C3D'), `..\\${own(T, 5, '0a1b2c3d')}`]) expect(() => refusedOwnPath(STATE, bad)).toThrow()
-    const first = `${own(T, 900, 'aaaaaaaa')}.json`
-    const second = `${own(T, 1000, '00000000')}.json`
-    const third = `${own(T, 1000, 'bbbbbbbb')}.json`
-    // The latest, the marker, a file being written and another conversation's are none of them.
-    const names = [third, `${T}.json`, `${T}.seen`, `${own(T, 1, 'cccccccc')}.tmp`, `${own(W, 1, 'cccccccc')}.json`, second, first]
-    expect(unreadRefused(names, T, '', 1000)).toEqual([first, second, third])
-    expect(unreadRefused(names, T, refusedSeenText([first, third]), 1000)).toEqual([second])
-    expect(unreadRefused(names, T, `${first}\r\n${second}\r\n${third}`, 1000)).toEqual([])
-    // One whose time is still to come is a resume that waits, not a refusal yet.
-    expect(unreadRefused(names, T, '', 999)).toEqual([first])
   })
 
   test('a nested claude.exe under an accounted session is not unknown, but under a younger "parent" it is', () => {

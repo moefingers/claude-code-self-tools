@@ -620,7 +620,7 @@ test('a ticket written by a run that then gave no clean answer: written over as 
 test("an 'auto' run that timed out after this pane's slot was verified: the slot's record written over as withdrawn, and the slot's claim released with this launch's (N4)", async ($, on) => {
   const slotted = probeOf().replace(
     '"slot":null',
-    `"slot":${JSON.stringify({ pid: 20, created: SHELL_STARTED, id: SLOT, path: 'C:\\Users\\u\\AppData\\Local\\claude-self-tools\\claude-slot.ps1', sha256: SLOT_SCRIPT_SHA256, live: true })}`,
+    `"slot":${JSON.stringify({ pid: 20, created: SHELL_STARTED, id: SLOT, path: 'C:\\Users\\u\\AppData\\Local\\claude-self-tools\\claude-slot.ps1', sha256: SLOT_SCRIPT_SHA256 })}`,
   )
   const { kinds, scripts, writes, commands, clock } = engine(on, { token: '', probe: slotted, launcher: 'slot-late' })
   await $.session.start(start)

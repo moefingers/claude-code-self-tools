@@ -506,9 +506,6 @@ const CHECKS = {
     assert.ok(s.indexOf('} catch { Refuse \'heavy\' (') > s.indexOf(noFolder), "in the launch's try: a refusal")
     assert.ok(probe.indexOf('[void]$errors.Add("heavy:") } } }') > probe.indexOf(noFolder), "in the probe's try: an error")
     assert.ok(s.includes("if ($room -ge 12) { Refuse 'cap'"), 'the cap')
-    // Who the cap counts: no search helper left behind by its session, and no session's own one-shot run.
-    assert.ok(s.includes("  if ($rest -match '^--ant-search-server\\s*$') { return $true }"), 'a search helper is no session')
-    assert.ok(s.includes(m.GET_ONE_SHOT.join('\r\n')) && s.includes('(Test-Exited $p) -or (Get-OneShot $p $table)) { continue }'), "a session's one-shot run is no session")
     // The same run: floor, cap, slot, freshness, then the input check last before the deadline and the claim, then the
     // record, each in this one script, in order.
     const order = ["Refuse 'memory'", "Refuse 'heavy'", "Refuse 'cap'", "$slotBeacon['state'] -cne 'idle'", "Refuse 'fresh'", "Refuse 'input'", '$taken = New-Claim', '[IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)\r\n']
@@ -722,12 +719,8 @@ const CHECKS = {
     assert.ok(cleared > 0 && cleared < inner.indexOf('while (-not $gone) {') && inner.split('$refusal = $null').length === 2, 'a refusal while waiting stands: it is not cleared after the wait')
     // The 10-minute line by the clock, never by the count of looks (a start time that can't be read makes each look short).
     assert.ok(inner.includes('  if (-not $toldLong -and $waitClock.Elapsed.TotalSeconds -ge 600) { $toldLong = $true; Write-Host '), 'the 10-minute line by the clock')
-    // An end with any code but 0 is recorded as a refusal only at once, never Claude Code's own exit code after a session.
-    assert.ok(inner.includes('  if ($code -ne 0 -and -not $resumedHere -and ((Get-Date) - $started).TotalSeconds -lt 60) { Write-Refused '), 'an early end with any code but 0 recorded, only within a minute (the launcher\'s last look under load), and never once the window resumed another conversation')
-    // Each refusal in a file of its own as well, before the conversation's latest is written over.
-    const kept = m.KEEP_REFUSED.map(line => `      ${line}\r\n`).join('')
-    const writes = inner.indexOf('function Write-Refused($why) {')
-    assert.ok(writes > 0 && inner.indexOf(kept) > writes && inner.indexOf(kept) < inner.indexOf('[IO.File]::Replace($temp, $final', writes), 'a refusal kept in a file of its own')
+    // Exit 2 recorded as a refusal only at once: claude-launch.ps1's own refusal, never Claude Code's own exit code after a session.
+    assert.ok(inner.includes('  if ($code -eq 2 -and -not $resumedHere -and ((Get-Date) - $started).TotalSeconds -lt 60) { Write-Refused '), 'exit 2 recorded only within a minute (the launcher\'s last look under load), and never once the window resumed another conversation')
     // R3 (delta): only a clear answer ends the wait: the claim gone, or naming another; one that can't be read is looked at again.
     assert.ok(inner.includes('  if ($claimSays -eq "gone" -or $claimSays -eq "other") { $refusal = '), 'only a clear answer ends the wait')
     assert.ok(inner.includes('  if ($claimSays -eq "unknown") { $unread++ } else { $unread = 0 }') && inner.includes('  if ($unread -ge 10) { $refusal = '), 'a claim unreadable for 10 looks in a row ends the wait, saying so')
@@ -1577,11 +1570,7 @@ const FAULTS = [
   ['S3: a window that gives up after its first look', 'windowRefusal', "          'while (-not $gone) {',", "          'if (-not $gone) {',"],
   ['R4: the claim not read while waiting', 'windowRefusal', "          '  if (-not (Test-Path -LiteralPath $claimPath)) { $claimSays = \"gone\" } else { try { $held = ", "          '  if ($false) { $claimSays = \"gone\" } else { try { $held = "],
   ['R4: a refusal while waiting cleared after the wait', 'windowRefusal', "    '$refusal = $null',\n    ...(v.waitFor === undefined", "    ...(v.waitFor === undefined"],
-  ['R5: an end after a long session recorded as a refusal', 'windowRefusal', "`  if ($code -ne 0 -and -not $resumedHere -and ((Get-Date) - $started).TotalSeconds -lt ${LAUNCH_REFUSED_SECONDS}) {", "`  if ($code -ne 0 -and -not $resumedHere) {"],
-  ['an early end recorded for exit 2 alone', 'windowRefusal', "`  if ($code -ne 0 -and -not $resumedHere -and", "`  if ($code -eq 2 -and -not $resumedHere -and"],
-  ['a refusal a later one replaces', 'windowRefusal', "  ...KEEP_REFUSED.map(line => `      ${line}`),\n", ''],
-  ["a session's own one-shot run counted at the cap", 'floorScript', ' -or (Test-Exited $p) -or (Get-OneShot $p $table)) { continue }; $above', ' -or (Test-Exited $p)) { continue }; $above'],
-  ['a search helper left behind counted at the cap', 'floorScript', "  String.raw`  if ($rest -match '^--ant-search-server\\s*$') { return $true }`,\n", ''],
+  ['R5: exit 2 after a long session recorded as a refusal', 'windowRefusal', "`  if ($code -eq 2 -and -not $resumedHere -and ((Get-Date) - $started).TotalSeconds -lt ${LAUNCH_REFUSED_SECONDS}) {", "`  if ($code -eq 2 -and -not $resumedHere) {"],
   ['R3: a claim that cannot be read now ends the wait', 'windowRefusal', "'  if ($claimSays -eq \"gone\" -or $claimSays -eq \"other\") { $refusal = ", "'  if ($claimSays -ne \"ours\") { $refusal = "],
   ['R5 (final): a claim unreadable for ever holds the wait for ever', 'windowRefusal', "  if ($unread -ge ${CLAIM_UNREAD_LOOKS}) {", "  if ($false) {"],
   ['S3: a refusal no one but the window hears of', 'windowRefusal', "    '  Write-Refused $refusal',\n", ''],
