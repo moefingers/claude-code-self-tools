@@ -890,7 +890,7 @@ const CHECKS = {
     assert.throws(() => m.wtTabLine({ powershell: POWERSHELL, stateDir: STATE, window: 'a', title: 'a', folder: 'C:\\work', run: { resume: T, claim: `slot:${SLOT}` } }), /launch's own/)
     assert.throws(() => m.launchScriptText(launchInput({ claim: `slot:${SLOT}`, where: { window: { name: 'a' } } })), /names a launch's claim/)
   },
-  slotLive(m) {
+  async slotLive(m) {
     // F4: the pane's slot by what it runs: the file's hash, and its own beacon, by its id, at that hash.
     const slot = live => ({ slot: { pid: 20, created: '134062345678901240', id: SLOT, path: `${STATE}\\claude-slot.ps1`, sha256: m.SLOT_SCRIPT_SHA256, ...(live === undefined ? {} : { live }) } })
     const pick = change => m.pickLaunchTransport(probeOf(m, change), null, { ...PICK, replacing: true })
@@ -899,6 +899,16 @@ const CHECKS = {
       assert.deepEqual(pick(slot(stale)).where, { window: true })
       assert.equal(pick(slot(stale)).fallback, m.SLOT_NOT_LIVE)
     }
+    // A look that couldn't read the beacon says so, never that the runner is an older one.
+    const unread = slot(false)
+    assert.equal(pick({ slot: { ...unread.slot, liveError: 'its state file could not be read: denied' } }).fallback, "whether this pane's slot runner reads records is unknown: its state file could not be read: denied")
+    assert.deepEqual([slot(true).slot, unread.slot, null].map(found => m.slotPassed({ slot: found, slotSeen: false })), [undefined, m.SLOT_NOT_LIVE, undefined])
+    assert.equal(m.slotPassed({ slot: null, slotSeen: true }), m.SLOT_NOT_RECOGNISED)
+    // The script runProbe itself sends names the state folder it was given: without it no beacon is read, and no slot is live.
+    const sent = []
+    const $ = { process: { run: async (_, init) => (sent.push(init.stdin), { exitCode: 1, stdout: '', stderr: 'not run' }) } }
+    for (const state of [STATE, null]) await m.runProbe($, { powershell: POWERSHELL, id: T, state })
+    assert.deepEqual(sent.map(text => [text.includes(`$state = '${STATE}'`), text.includes('$state = $null')]), [[true, false], [false, true]])
     const script = m.probeScript({ ids: [T], configDirs: [CONFIG], stateDir: STATE })
     assert.ok(script.includes(`if ($null -eq $slotLook -or $slotLook["sha256"] -cne '${m.SLOT_SCRIPT_SHA256}') { $slotOk = $false; $slotStale = $true }`))
     assert.ok(script.indexOf('function Get-Beacon') < script.indexOf('$slotLook = Get-Beacon'), 'defined before it is called')
@@ -1176,11 +1186,14 @@ const CHECKS = {
     const placed = lines.indexOf('$placed = "window - " + $window.Id')
     assert.ok(start > 0 && held === start + 2 && limit > held && capped === limit + 1 && ended > capped && signal === ended + 1 && thrown === signal + 1 && bound === thrown + 1 && lines[bound + 2] === '$windowGone = $false' && kill === bound + 3 && wait > kill && placed > wait, 'the handle at once; the bound, capped at the deadline; at each look its end, then the signal, then the throw, then the bound; at the bound the Kill, then whether it has gone; a wait on the signal; placed after')
     // R2-I-2: "ended" only once it has gone; else (no handle, a Kill that failed, not gone after the wait) refused all the same, saying it could not be ended.
-    assert.ok(lines[kill + 1].startsWith('if ($windowGone) { throw ("the window had not begun ') && lines[kill + 1].includes('so it was ended;'), 'said ended only once gone')
-    assert.ok(lines[kill + 2].startsWith('throw ("the window had not begun ') && lines[kill + 2].includes('and could not be ended; its claim is given back, so it resumes nothing;'), 'else refused all the same, saying it could not be ended')
+    assert.ok(lines[kill + 1].startsWith('if ($windowGone) { throw ("the window had not begun ') && lines[kill + 1].includes('" s after it started" + (Get-LoadSaid) + ", so it was ended;'), 'said ended only once gone, with the load then')
+    assert.ok(lines[kill + 2].startsWith('throw ("the window had not begun ') && lines[kill + 2].includes('" s after it started" + (Get-LoadSaid) + ", and could not be ended; its claim is given back, so it resumes nothing;'), 'else refused all the same, saying it could not be ended')
     assert.ok(!late.includes('Start-Sleep -Milliseconds 100'), 'between looks it waits on the signal, not a sleep')
     assert.ok(!m.launchScriptText(launchInput({ claim: `launch:${FRESH}` })).includes('[math]::Min($windowLimit'), 'no deadline: the bound alone')
-    assert.ok(m.WINDOW_START_MS >= 1000 && m.WINDOW_START_MS * 2 <= m.LAUNCH_DEADLINE_MS, 'seconds, well inside the deadline')
+    assert.ok(lines.indexOf('function Get-LoadSaid {') >= 0 && lines.indexOf('function Get-LoadSaid {') < start, 'defined before the watch')
+    assert.equal((late.match(/-OperationTimeoutSec 2\b/g) ?? []).length, 2, 'each reading of the load has a limit of its own')
+    // The wait for a killed window, then the two readings: all inside the caller's run, past the deadline.
+    assert.ok(m.WINDOW_START_MS >= 1000 && m.WINDOW_START_MS < m.LAUNCH_DEADLINE_MS && m.LAUNCH_DEADLINE_MS + 6000 < m.LAUNCH_RUN_MS, 'seconds, inside the deadline')
   },
   leftAtLastLook(m) {
     // D1: every stat a window takes, claude-launch.ps1 takes.
@@ -1596,6 +1609,7 @@ const FAULTS = [
   ['F3: the workspace tag ignored on tabs and named windows', 'workspaceTabs', 'return opts.workspace !== undefined && tag !== undefined && tag !== opts.workspace', 'return false'],
   ['F3: a caller naming no workspace held to one', 'workspaceTabs', 'return opts.workspace !== undefined && tag !== undefined && tag !== opts.workspace', 'return tag !== undefined && tag !== opts.workspace'],
   ["F4: this pane's slot by the file's hash alone", 'slotLive', 'slot.sha256 === SLOT_SCRIPT_SHA256 && slot.live === true', 'slot.sha256 === SLOT_SCRIPT_SHA256'],
+  ["the process probe sent without the state folder it was given", 'slotLive', '...(target.state === null ? {} : { stateDir: target.state })', ''],
   ["F4: this pane's slot by the file's hash alone, in the script", 'slotLive', "$slotOk = $false; $slotStale = $true }`", "$slotStale = $true }`"],
   ['F4: a slot elsewhere running older code', 'slotLive', " || beacon.sha256 !== SLOT_SCRIPT_SHA256) return false", ') return false'],
   ['F4: a slot elsewhere running older code, in the script', 'slotLive', "if ($slotBeacon['sha256'] -cne '${SLOT_SCRIPT_SHA256}') { Refuse 'slot'", "if ($false) { Refuse 'slot'"],
@@ -1674,13 +1688,13 @@ const FAULTS = [
   ['WF-M-1: the signal read before the end (a window that began, then ended at once, refused)', 'windowStart', "    '  try { $windowEnded = $true -eq $window.HasExited } catch { $windowEnded = $false }',\n    '  if ($windowSignal.WaitOne(0) -or ($null -ne $windowBegan -and [IO.File]::Exists($windowBegan))) { break }',\n", "    '  if ($windowSignal.WaitOne(0) -or ($null -ne $windowBegan -and [IO.File]::Exists($windowBegan))) { break }',\n    '  try { $windowEnded = $true -eq $window.HasExited } catch { $windowEnded = $false }',\n"],
   ['WF-M-1: the file going taken as the window begun again', 'windowStart', "    '  if ($windowSignal.WaitOne(0) -or ($null -ne $windowBegan -and [IO.File]::Exists($windowBegan))) { break }',\n", "    '  if (-not [IO.File]::Exists($windowFile)) { break }',\n"],
   ["a cmd window's start marker never looked for", 'windowStart', ' -or ($null -ne $windowBegan -and [IO.File]::Exists($windowBegan))', ''],
-  ['WF-M-2: a window not begun by the bound placed anyway', 'windowStart', 'throw ("the window had not begun " + $windowSecs + " s after it started, so it was ended', 'break; ("the window had not begun " + $windowSecs + " s after it started, so it was ended'],
+  ['WF-M-2: a window not begun by the bound placed anyway', 'windowStart', 'throw ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", so it was ended', 'break; ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", so it was ended'],
   ['R2-I-2: "ended" said without reading that the window has gone', 'windowStart', 'try { $windowGone = $true -eq $window.HasExited } catch { $windowGone = $false }', '$windowGone = $true'],
-  ['R2-I-2: a window that could not be ended placed anyway', 'windowStart', `'    throw ("the window had not begun " + $windowSecs + " s after it started, and could not be ended;`, `'    break; ("the window had not begun " + $windowSecs + " s after it started, and could not be ended;`],
+  ['R2-I-2: a window that could not be ended placed anyway', 'windowStart', `'    throw ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", and could not be ended;`, `'    break; ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", and could not be ended;`],
   ['WF-M-2: a watch with no bound', 'windowStart', "    '  if ($windowWatch.ElapsedMilliseconds -ge $windowLimit) {',\n", ''],
   ['WF-M-2: the watch not ended at the deadline (a run that could outlast LAUNCH_RUN_MS)', 'windowStart', '[math]::Min($windowLimit, [math]::Max(0, ${deadline} - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))', '$windowLimit'],
   ["WF-M-2: the window's handle not taken at once (its end and exit code may be another process's)", 'windowStart', "    'try { $windowHeld = $null -ne $window.Handle } catch { $windowHeld = $false }',\n", ''],
-  ['WF-M-2: a bound past the deadline', 'windowStart', 'export const WINDOW_START_MS = 8000', 'export const WINDOW_START_MS = 30000'],
+  ['WF-M-2: a bound past the deadline', 'windowStart', 'export const WINDOW_START_MS = 15_000', 'export const WINDOW_START_MS = 30000'],
   ['WF-M-1: the window not setting its start signal', 'windowSignal', '    `try { $launchSignal = [Threading.EventWaitHandle]::OpenExisting(${literal(v.signal)}); try { [void]$launchSignal.Set() } finally { $launchSignal.Dispose() } } catch { }`,\n', ''],
   ["WF-M-1: a start signal already there taken as this launch's own", 'windowSignal', "'  if (-not $windowSignalNew) { throw (", "'  if ($false) { throw ("],
   ['WF-M-1: the start signal never disposed', 'windowSignal', "          '} finally { $windowSignal.Dispose() }',\n", "          '}',\n"],

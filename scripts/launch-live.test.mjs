@@ -1655,7 +1655,7 @@ describe("WF-M-1, WF-M-2: a launch answers launched only on its window's start s
     const dirs = lab()
     const r = await launchWith(dirs, { signals: false })
     assert.equal(r.answer.refused?.code, 'place', r.ran.stdout + r.ran.stderr)
-    assert.match(r.answer.refused.why, /^self-restart: the launch could not be placed: the window had not begun [\d.]+ s after it started, so it was ended; the session goes on here, and trying again is reasonable$/)
+    assert.match(r.answer.refused.why, /^self-restart: the launch could not be placed: the window had not begun [\d.]+ s after it started \([\d.]+ GB of memory free(?:, CPU at \d+%)?\), so it was ended; the session goes on here, and trying again is reasonable$/)
     // Measured inside the script, by the recorded window: from the watch's first look to the window's Kill.
     assert.ok(r.killed !== undefined, 'the window was ended through its handle')
     assert.ok(r.killed.ms >= machine.WINDOW_START_MS - 100, `the watch waited for its bound before it ended the window: ${JSON.stringify(r.killed)}`)
@@ -1670,7 +1670,7 @@ describe("WF-M-1, WF-M-2: a launch answers launched only on its window's start s
     const dirs = lab()
     const r = await launchWith(dirs, { signals: false, survivesKill: true })
     assert.equal(r.answer.refused?.code, 'place', r.ran.stdout + r.ran.stderr)
-    assert.match(r.answer.refused.why, /^self-restart: the launch could not be placed: the window had not begun [\d.]+ s after it started, and could not be ended; its claim is given back, so it resumes nothing; the session goes on here, and trying again is reasonable$/)
+    assert.match(r.answer.refused.why, /^self-restart: the launch could not be placed: the window had not begun [\d.]+ s after it started \([\d.]+ GB of memory free(?:, CPU at \d+%)?\), and could not be ended; its claim is given back, so it resumes nothing; the session goes on here, and trying again is reasonable$/)
     assert.ok(r.killed !== undefined, 'a Kill was tried, through its handle')
     assert.ok(!existsSync(machine.claimPath(dirs.state, r.input.id)), 'the claim given back')
     assert.ok(!existsSync(r.file), 'its file gone')

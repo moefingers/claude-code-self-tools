@@ -1884,7 +1884,10 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
         break
       }
       const next = placeAfter(legs, n, tried.code)
-      if (next === undefined) return undo(`no window opened (${tried.said})`, undefined, tried.unclean)
+      if (next === undefined) {
+        if (fallback !== undefined) $.ui.log(`this pane's slot runner isn't used: ${fallback}. The switch was refused elsewhere too: ${oneLine(tried.said, 300)}`)
+        return undo(`no window opened (${tried.said})${fallback === undefined ? '' : `; and this pane's slot wasn't used: ${fallback}`}`, undefined, tried.unclean)
+      }
       from = next
       $.ui.log(`the placed launch wasn't used: ${oneLine(tried.said, 300)}. The next place is tried.`)
     }
@@ -1935,7 +1938,8 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
     conversation: ctx.own,
     holds: async () => current ?? (await sessionId($)),
     agents: () => agentList($),
-    probe: () => runProbe($, { powershell: ctx.powershell, id: ctx.own }),
+    // What runs under this session, right before the exit: no slot is judged by it.
+    probe: () => runProbe($, { powershell: ctx.powershell, id: ctx.own, state: null }),
     ...(stands ? {} : { before: writeExitRecord }),
     failed: err => undo(`the exit didn't run: ${why(err)}`, record),
     withdraw: said => undo(said, record),

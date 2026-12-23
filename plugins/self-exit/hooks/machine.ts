@@ -2767,7 +2767,9 @@ const GET_CREATED = ['function Get-Created($p) { if ($null -eq $p.CreationDate) 
  * hashed; created and id strings) and `$slotOk` (its script has the shipped hash). The hash is .NET's,
  * never Get-FileHash: in a Windows Terminal tab whose PSModulePath puts PowerShell 7's folders first,
  * Windows PowerShell 5.1 loads 7's Utility module, which has no Get-FileHash. A file over 64 KB isn't
- * read: it is no slot runner, and its hash error says so. `$slotSeen`: the parent runs claude-slot.ps1
+ * read: it is no slot runner, and its hash error says so. `live` is whether its own beacon, in the state folder
+ * (`$state`), says the shipped hash too; with no `$state`, or a beacon that is there and can't be read, it is false and
+ * `liveError` says why. So a caller that judges a slot by the answer gives the state folder. `$slotSeen`: the parent runs claude-slot.ps1
  * some other way (a pwsh.exe elsewhere than its standard path or Store package, -f, a path the match doesn't take), so it is
  * no slot this code uses, and the fallback says so. Needs SLOT_SHELL.
  */
@@ -2789,7 +2791,9 @@ const FIND_SLOT = [
   // record, and started before a newer copy it runs older code. Its own beacon, by its id, says both.
   '  if ($slotOk) {',
   '    $slotLook = $null',
-  '    if ($null -ne $state) { try { $slotLook = Get-Beacon ([IO.File]::ReadAllText((Join-Path $state ("slots\\" + $slot["id"] + ".state.json")), [Text.Encoding]::UTF8) | ConvertFrom-Json) } catch { $slotLook = $null } }',
+  '    $slotLookWhy = $null',
+  '    if ($null -eq $state) { $slotLookWhy = "the look was given no state folder" } else { try { $slotLook = Get-Beacon ([IO.File]::ReadAllText((Join-Path $state ("slots\\" + $slot["id"] + ".state.json")), [Text.Encoding]::UTF8) | ConvertFrom-Json) } catch [IO.FileNotFoundException] { $slotLook = $null } catch { $slotLook = $null; $slotLookWhy = "its state file could not be read: $($_.Exception.Message)"; if ($slotLookWhy.Length -gt 300) { $slotLookWhy = $slotLookWhy.Substring(0, 300) } } }',
+  '    if ($null -ne $slotLookWhy) { $slot["liveError"] = $slotLookWhy }',
   `    if ($null -eq $slotLook -or $slotLook["sha256"] -cne '${SLOT_SCRIPT_SHA256}') { $slotOk = $false; $slotStale = $true }`,
   '  }',
   '  $slot["live"] = $slotOk',
@@ -3424,7 +3428,7 @@ export type ProbeInput = {
   readonly take?: string
   /** The config folders known on this machine, this session's own first; none for a probe of the process tree alone. */
   readonly configDirs: readonly string[]
-  /** stateFolder(%LOCALAPPDATA%): where the claim locks are; absent, they are neither read nor taken. */
+  /** stateFolder(%LOCALAPPDATA%): where the claim locks and the slot runners' beacons are; absent, no lock is read or taken, and no slot reads as live. */
   readonly stateDir?: string
   /** The folder holding heavy-slot.sh's .gate-lock folders; null: this machine has none. Required with `slots`, whose answer says which it was (`heavyChecked`). */
   readonly heavySlotRoot?: string | null
@@ -3888,7 +3892,7 @@ export type LockHolder = { readonly id: string; readonly pid: number; readonly c
 export type ClaimResult = { readonly id: string; readonly taken: true; readonly by: string } | { readonly id: string; readonly taken: false; readonly why: string }
 
 /** The slot runner: its pid, its creation FILETIME and its id (`<pid>-<created>`) as exact strings, its script and that script's hash. */
-export type SlotParent = { readonly pid: number; readonly created: string; readonly id: string; readonly path: string; readonly sha256: string | null; readonly hashError?: string; readonly live?: boolean }
+export type SlotParent = { readonly pid: number; readonly created: string; readonly id: string; readonly path: string; readonly sha256: string | null; readonly hashError?: string; readonly live?: boolean; readonly liveError?: string }
 
 export type HeavySlot = { readonly slot: (typeof HEAVY_SLOTS)[number]; readonly winpid: number | null }
 
@@ -4075,8 +4079,9 @@ export function parseProbe(stdout: string): Probe | { error: string } {
     }
     let slot: SlotParent | null = null
     if (top.slot !== null) {
-      const s = fields(top.slot, 'the slot', ['pid', 'created', 'id', 'path', 'sha256'], ['hashError', 'live'])
+      const s = fields(top.slot, 'the slot', ['pid', 'created', 'id', 'path', 'sha256'], ['hashError', 'live', 'liveError'])
       if ('live' in s && typeof s.live !== 'boolean') bad("the slot's live is not true or false")
+      if ('liveError' in s && (typeof s.liveError !== 'string' || s.liveError.length > 2000 || s.live !== false)) bad("the slot's live error is not a line of text beside live: false")
       if ('hashError' in s && (typeof s.hashError !== 'string' || s.hashError.length > 2000)) bad("the slot's hash error is not a line of text")
       if (!isPid(s.pid) || !isTicks(s.created)) bad('the slot is not a pid and a time as a string')
       if (s.id !== `${s.pid}-${s.created}`) bad("the slot's id is not its pid and time")
@@ -4090,6 +4095,7 @@ export function parseProbe(stdout: string): Probe | { error: string } {
         sha256: s.sha256 as string | null,
         ...(typeof s.hashError === 'string' ? { hashError: s.hashError } : {}),
         ...(typeof s.live === 'boolean' ? { live: s.live } : {}),
+        ...(typeof s.liveError === 'string' ? { liveError: s.liveError } : {}),
       }
     }
     const procs = list(top.procs, 'the processes').map((value): ProcessEntry => {
@@ -5124,12 +5130,18 @@ export const SLOT_NOT_LIVE = "this pane's slot runner doesn't say it reads recor
 
 export function slotFallback(slot: SlotParent): string {
   if (slot.sha256 === null) return `slot hash unreadable: ${slot.hashError === undefined ? 'no reason given' : oneLine(slot.hashError, 200)}`
-  if (slot.sha256 === SLOT_SCRIPT_SHA256) return SLOT_NOT_LIVE
+  if (slot.sha256 === SLOT_SCRIPT_SHA256) return slot.liveError === undefined ? SLOT_NOT_LIVE : `whether this pane's slot runner reads records is unknown: ${oneLine(slot.liveError, 200)}`
   return "this pane's claude-slot.ps1 has another SHA-256 than the one shipped (an edited or older copy: copy the shipped script and restart the pane)"
 }
 
 /** Whether this pane's slot runner takes a record: the shipped hash on disk, and in the beacon of the process running it. */
 export const slotVerified = (slot: SlotParent | null): boolean => slot !== null && slot.sha256 === SLOT_SCRIPT_SHA256 && slot.live === true
+
+/** Why a slot runner found over this session isn't used, by the probe that judged it; undefined when it is, or there is none. */
+export function slotPassed(probe: Pick<Probe, 'slot' | 'slotSeen'>): string | undefined {
+  if (probe.slot !== null) return slotVerified(probe.slot) ? undefined : slotFallback(probe.slot)
+  return probe.slotSeen ? SLOT_NOT_RECOGNISED : undefined
+}
 
 /**
  * How conversation `to` comes to this pane, from the probe that judged it (\u00a75.3 of the design):
@@ -5631,20 +5643,21 @@ export const inputCheckMs = (checks: LaunchChecks | undefined): number => (check
  * by this bound is ended (watchWindowStart); either way the launch is refused `place`, its claim given back,
  * and the caller's session goes on. Decided on principle, open to the owner's revision: a refusal that leaves
  * the session running is recoverable, a dead window after the caller exits is not.
- * 8 s is an estimate, not a measurement: a healthy window sets its signal at its first line, estimated to come
- * well within 8 s of its start in either PowerShell, so the bound costs it nothing; a machine slower than that
- * gets the refusal, and trying again is reasonable.
+ * 15 s is an estimate: a healthy window sets its signal at its first line within a second or two, so the bound costs it
+ * nothing, and on a PC whose CPU is full that line can take over 8 s. A machine slower than the bound gets the refusal,
+ * which says the free memory and the CPU's load then (LOAD_SAID), and trying again is reasonable.
  * The sums, for a caller's run of LAUNCH_RUN_MS (30 s) with a deadline LAUNCH_DEADLINE_MS (20 s) after its
  * clock's now (each INPUT_CHECK_MS more for a launch that makes the input check, so the two stay 10 s apart): nothing is claimed past the deadline, so the window starts at about the deadline at the latest;
  * the watch ends at this bound or at the deadline, whichever comes first (a window that began after the
  * deadline would be withdrawn as late in any case); ending a window that hadn't begun waits at most 2 s for
- * it to go. So such a run ends by about the deadline + 2 s = 22 s, 8 s inside LAUNCH_RUN_MS. That sum assumes
+ * it to go, and the two readings of the load at most 2 s each. So such a run ends by about the deadline + 6 s = 26 s,
+ * 4 s inside LAUNCH_RUN_MS. That sum assumes
  * the work between the deadline's check and Start-Process (the sweep, the file's write and move, the event,
  * the process's start) is fast: an antivirus scanning the new file or the new process can push it later, and
  * the run is then still bounded by its caller's timeout, which takes back a run it gave up on. A launch with
- * no deadline watches for this bound alone: at most 8 + 2 = 10 s past its Start-Process.
+ * no deadline watches for this bound alone: at most 15 + 6 = 21 s past its Start-Process.
  */
-export const WINDOW_START_MS = 8000
+export const WINDOW_START_MS = 15_000
 
 /** How long after a launch that failed its caller takes it back once more: a run killed at its timeout may have been writing still. */
 export const LAUNCH_RETRY_MS = 3000
@@ -5820,7 +5833,8 @@ const STARTED_WITH_MS = 15_000
  * couldn't be read.
  */
 export async function startedWith($: EngineInterface, target: { readonly powershell: string; readonly id: string }): Promise<StartedWith> {
-  const probe = await runProbe($, target)
+  // It judges no slot: the process alone is looked for.
+  const probe = await runProbe($, { ...target, state: null })
   if (typeof probe === 'string') return { why: `the process probe failed: ${probe}` }
   const own = probe.session
   if (own === null) return { why: "this session's own claude.exe wasn't found" }
@@ -7355,6 +7369,21 @@ export function cmdWindowParts(v: { id: string; kind: 'resume' | 'start'; name?:
 }
 
 /**
+ * The machine's load, as words for a refusal: ` (3.1 GB of memory free, CPU at 98%)`. Each reading at most 2 s, and left
+ * out when it can't be read; nothing when neither can. Run only once a window hasn't begun, so a launch that works
+ * never waits for it.
+ */
+const LOAD_SAID = [
+  'function Get-LoadSaid {',
+  '  $said = @()',
+  '  try { $said += "$([math]::Round((Get-CimInstance -ClassName Win32_OperatingSystem -Property FreePhysicalMemory -OperationTimeoutSec 2).FreePhysicalMemory / 1MB, 1)) GB of memory free" } catch { }',
+  '  try { $load = (Get-CimInstance -ClassName Win32_Processor -Property LoadPercentage -OperationTimeoutSec 2 | Measure-Object -Property LoadPercentage -Average).Average; if ($null -ne $load) { $said += "CPU at $([math]::Round($load))%" } } catch { }',
+  '  if ($said.Count -eq 0) { return "" }',
+  '  return " (" + ($said -join ", ") + ")"',
+  '}',
+]
+
+/**
  * Watches `$window` until it begins: its first line sets `$windowSignal`, the event this launch alone created,
  * which nothing else can set for it (a file someone else removed could look like a begun window; this can't).
  * Each look reads whether the window has ended before whether the signal is set, so a window that ended
@@ -7366,7 +7395,7 @@ export function cmdWindowParts(v: { id: string; kind: 'resume' | 'start'; name?:
  * that took the id. A window that couldn't be ended (no handle, a Kill that failed, one not gone after the
  * wait), if it begins after all, finds no signal and its claim given back, so its own claim check resumes
  * nothing. Both the ended and the unbegun window throw, the words saying what happened, "ended" only when it
- * has gone: the place's catch deletes the file if it is there and refuses `place`, its claim given back, and
+ * has gone, and the machine's load then (LOAD_SAID): the place's catch deletes the file if it is there and refuses `place`, its claim given back, and
  * the caller's session goes on. `$windowHeld` is whether the window's Handle was read, taken at once so its
  * end and exit code are its own, never a later process's. A cmd window (the shell order's cmd host) can set no
  * event: its first act creates its start marker, `$windowBegan` (windowBeganPath, a file this run made sure was not
@@ -7388,8 +7417,8 @@ function watchWindowStart(deadline: number | undefined): string[] {
     '    $windowSecs = [math]::Round($windowWatch.Elapsed.TotalSeconds, 1)',
     '    $windowGone = $false',
     '    if ($windowHeld) { try { $window.Kill() } catch { }; try { [void]$window.WaitForExit(2000) } catch { }; try { $windowGone = $true -eq $window.HasExited } catch { $windowGone = $false } }',
-    '    if ($windowGone) { throw ("the window had not begun " + $windowSecs + " s after it started, so it was ended; the session goes on here, and trying again is reasonable") }',
-    '    throw ("the window had not begun " + $windowSecs + " s after it started, and could not be ended; its claim is given back, so it resumes nothing; the session goes on here, and trying again is reasonable")',
+    '    if ($windowGone) { throw ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", so it was ended; the session goes on here, and trying again is reasonable") }',
+    '    throw ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", and could not be ended; its claim is given back, so it resumes nothing; the session goes on here, and trying again is reasonable")',
     '  }',
     '  [void]$windowSignal.WaitOne(100)',
     '}',
@@ -7746,7 +7775,7 @@ export function launchScriptText(input: LaunchInput): string {
     // delete, and never a file this run didn't write.
     ...(usesWindow ? ['$windowFile = $null'] : []),
     // A cmd window's start marker, once this run has named it (the shell order's cmd host): what the watch looks for.
-    ...(usesWindow ? ['$windowBegan = $null'] : []),
+    ...(usesWindow ? ['$windowBegan = $null', ...LOAD_SAID] : []),
     ...RELEASE_CLAIM,
     // A refusal: the lock this run took given back first, then one line, and nothing else.
     'function Refuse($code, $why) {',
@@ -8445,7 +8474,7 @@ export function pickLaunchTransport(probe: Probe, placement: Placement | null, o
     if (paneOk && placedFirst.length === 0) return { where: { pane: { token: tab.token } } }
     const slot = probe.slot
     if (slot !== null && slotVerified(slot)) return { where: { slot: slot.id } }
-    const fallback = slot !== null ? slotFallback(slot) : probe.slotSeen ? SLOT_NOT_RECOGNISED : undefined
+    const fallback = slotPassed(probe)
     if (opts.needsInput === true && !inputReadable(probe)) return notIdle
     if (paneOk) {
       const [first, ...then] = [...placedFirst, { pane: { token: tab.token } } as const]
@@ -9543,13 +9572,20 @@ export async function readAgents($: EngineInterface, ms = EXIT_READ_MS): Promise
 }
 
 /**
- * The probe of this session's process tree alone (its id, no config folder, no claim), run as every
- * script is: Windows PowerShell by its known path, the script on standard input (powershellCall).
- * A string says why it failed.
+ * What runProbe looks at, and from where. `state` is the plugins' state folder (stateFolder), where a slot runner's beacon
+ * is: without it no slot reads as live (FIND_SLOT), so a caller that judges a slot by the answer (slotVerified,
+ * pickLaunchTransport) names it, and one that judges none says null. Never left out, so no caller forgets it.
  */
-export async function runProbe($: EngineInterface, target: { readonly powershell: string; readonly id: string }): Promise<Probe | string> {
+export type ProbeTarget = { readonly powershell: string; readonly id: string; readonly state: string | null }
+
+/**
+ * The probe of this session's process tree, and of its slot when `state` names the state folder (its id, no config
+ * folder, no claim), run as every script is: Windows PowerShell by its known path, the script on standard input
+ * (powershellCall). A string says why it failed.
+ */
+export async function runProbe($: EngineInterface, target: ProbeTarget): Promise<Probe | string> {
   try {
-    const call = powershellCall(target.powershell, probeScript({ ids: [target.id], configDirs: [] }))
+    const call = powershellCall(target.powershell, probeScript({ ids: [target.id], configDirs: [], ...(target.state === null ? {} : { stateDir: target.state }) }))
     const run = await $.process.run(call.argv, { stdin: call.stdin, timeoutMs: PROBE_MS })
     if (run.exitCode !== 0) {
       const err = plainOutput(run.stderr)
@@ -9569,7 +9605,7 @@ export async function runProbe($: EngineInterface, target: { readonly powershell
  */
 export async function readExit(
   $: EngineInterface,
-  probe?: { readonly powershell: string; readonly id: string } | string,
+  probe?: ProbeTarget | string,
   more: { readonly wake?: { readonly state: string; readonly id: string } } = {},
 ): Promise<ExitInputs> {
   const [crons, agents, busy, wake] = await Promise.all([

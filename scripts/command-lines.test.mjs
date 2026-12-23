@@ -51,8 +51,8 @@ const prompted = launchFor({ remoteControl: 'r'.repeat(40), promptFile: folder('
 const TOKEN = '00000000-0000-4000-a000-000000000001'
 const scripts = [
   ["self-switch's probe: two ids, the claim, 8 config folders, a heavy-slot root", machine.probeScript({ ids: [W, T], take: T, configDirs, stateDir: state, heavySlotRoot: folder('F', 'heavy') })],
-  ["self-restart's probe", machine.probeScript({ ids: [W], configDirs: [], stateDir: state })],
-  ["the exit pre-check's probe (runProbe, for self-exit and self-restart)", machine.probeScript({ ids: [W], configDirs: [] })],
+  ["self-restart's probe (runProbe, with the state folder)", machine.probeScript({ ids: [W], configDirs: [], stateDir: state })],
+  ["the exit pre-check's probe (runProbe with no state folder, for self-exit and self-switch)", machine.probeScript({ ids: [W], configDirs: [] })],
   ['the in-place claim check, 8 config folders', machine.claimCheckScript({ stateDir: state, id: T, by: BY, configDirs })],
   ['the release', machine.releaseScript({ stateDir: state, id: T, by: BY })],
   ["a switch's launcher, 8 config folders", window],
