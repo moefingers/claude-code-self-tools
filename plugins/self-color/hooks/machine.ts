@@ -717,7 +717,7 @@ export const WT_MIN = { names: '1.8', pos: '1.17', stamps: '1.19' } as const
  * starts claude. A window runs it only from launchScriptPath, with this hash, checked by .NET just
  * before it runs. scripts/embed-launch.mjs writes it.
  */
-export const LAUNCH_SCRIPT_SHA256 = '44b3e5df664bde41abbcacfb7a9cc731b62c2e518609175f6ada023db3f08cae'
+export const LAUNCH_SCRIPT_SHA256 = '269898cff5276f27b1d0ab2c5ff77c0a1e13748646b9fb08d85fe686e782aa7f'
 
 /**
  * claude-launch.ps1's version, its `# claude-launch version <n>` line: one more with every change to the
@@ -1191,11 +1191,12 @@ export const LAUNCH_SCRIPT_TEXT = [
   "  if ($over) { return $stream }",
   "  return $null",
   "}",
-  "# A resume sent to another conversation (Resolve-AccountCopy) takes the asked one's claim lock and color with it: the",
-  "# lock's bytes to the copy's lock (never over one; a stale one taken over) and the asked one deleted, the color file",
-  "# moved. $global:ClaudeLaunchRedirect names the copy for the window, which gives that claim back. A copy a live launch",
-  "# holds stops the move before anything moves, color included: it answers why (a sentence ending in a period), and the",
-  "# caller stops the launch. Anything else it can't move is said, the launch goes on, and it answers nothing.",
+  "# A resume sent to another conversation (Resolve-AccountCopy) takes the asked conversation's claim lock and color with it:",
+  "# the lock's bytes written to the copy's lock (CreateNew: never over one, a stale one taken over: Open-Stale-Claim) and the",
+  "# asked one's deleted; colors\\<asked>.json moved to colors\\<copy>.json. $global:ClaudeLaunchRedirect names the copy for the",
+  "# window that ran this script, which gives that claim back. A copy whose claim lock a live launch holds stops the move before",
+  "# anything is moved, the color included: the function answers why (a sentence ending in a period), and the caller stops the",
+  "# launch. Anything else it can't move is said, and the launch goes on; it answers nothing then.",
   "function Move-Redirect($asked, $copy) {",
   "  try {",
   "    if (-not $env:LOCALAPPDATA) { return }",

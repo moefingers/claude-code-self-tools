@@ -442,11 +442,12 @@ function Open-Stale-Claim($path) {
   if ($over) { return $stream }
   return $null
 }
-# A resume sent to another conversation (Resolve-AccountCopy) takes the asked one's claim lock and color with it: the
-# lock's bytes to the copy's lock (never over one; a stale one taken over) and the asked one deleted, the color file
-# moved. $global:ClaudeLaunchRedirect names the copy for the window, which gives that claim back. A copy a live launch
-# holds stops the move before anything moves, color included: it answers why (a sentence ending in a period), and the
-# caller stops the launch. Anything else it can't move is said, the launch goes on, and it answers nothing.
+# A resume sent to another conversation (Resolve-AccountCopy) takes the asked conversation's claim lock and color with it:
+# the lock's bytes written to the copy's lock (CreateNew: never over one, a stale one taken over: Open-Stale-Claim) and the
+# asked one's deleted; colors\<asked>.json moved to colors\<copy>.json. $global:ClaudeLaunchRedirect names the copy for the
+# window that ran this script, which gives that claim back. A copy whose claim lock a live launch holds stops the move before
+# anything is moved, the color included: the function answers why (a sentence ending in a period), and the caller stops the
+# launch. Anything else it can't move is said, and the launch goes on; it answers nothing then.
 function Move-Redirect($asked, $copy) {
   try {
     if (-not $env:LOCALAPPDATA) { return }
