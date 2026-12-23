@@ -175,6 +175,7 @@ function runnerProblems(text) {
   need(goes.every(at => at > 0 && /\n {2}if \(\$null -eq \$why\) \{ \$why = End-Wait \}\n {2}if \(\$null -ne \$why\) \{\n(?: {4}.*\n)+ {2}\}\n$/.test(text.slice(0, at))), "a wait's refusal taken back last, before the resume goes ahead")
   const ends = text.slice(text.indexOf('function End-Wait {'), text.indexOf('function End-Wait {') + 700)
   need(ends.includes('[IO.File]::Delete($file)') && ends.includes('if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $script:waitEnds) { return '), "no resume goes ahead once its wait's refusal was due")
+  need(/Delete\(\$file\); break \} catch \{.*\n {2}if \(\[IO\.File\]::Exists\(\$file\)\) \{ return /.test(ends), "no resume goes ahead with its wait's refusal still there")
   const wait =text.slice(text.indexOf('function Wait-Cap('), text.indexOf('# Gives the claim back while it names $by'))
   need(has('$CapWaitMs = 60000\n') && wait.includes('if ($capClock.ElapsedMilliseconds -ge $CapWaitMs) { return $why }') && wait.includes('if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $until) { return '), 'the wait ends at 60 seconds, or when the record is too old')
   need(wait.includes('for ($i = 0; $i -lt 10; $i++) { if (Test-KeyPending) { return ') && wait.includes('if ($null -eq $again -and (Test-KeyPending)) { return '), 'a key typed during the wait ends it')
@@ -295,6 +296,7 @@ for (const [name, from, to, expect] of [
   ["a wait's refusal written as the latest", "$script:waiting = $kept + '.json' }; return }", "$script:waiting = $kept + '.json' } }", /file of its own alone/],
   ["a record's resume going ahead with its wait's refusal kept", "  if ($null -eq $why) { $why = End-Wait }\n  if ($null -ne $why) {\n    Refuse-Record", "  if ($null -ne $why) {\n    Refuse-Record", /taken back last/],
   ["a resume going ahead once its wait's refusal was due", '-ge $script:waitEnds) {', '-ge [double]::MaxValue) {', /was due/],
+  ["a resume going ahead with its wait's refusal still there", 'if ([IO.File]::Exists($file)) {', 'if ($false) {', /still there/],
   ['an Enter typed during a wait starting a session', 'if ($waited) { Clear-Keys; ', 'if ($waited) { ', /start nothing/],
   ["a wait past the record's time", '-ge $until) {', '-ge [double]::MaxValue) {', /too old/],
   ['a wait at the cap a key does not end', 'for ($i = 0; $i -lt 10; $i++) { if (Test-KeyPending) {', 'for ($i = 0; $i -lt 10; $i++) { if ($false) {', /a key typed during the wait/],

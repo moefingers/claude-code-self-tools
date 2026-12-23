@@ -189,12 +189,13 @@ function Write-Refused($id, $by, $kind, $folder, $said, $ends) {
   } catch { }
 }
 
-# Takes back the record a wait at the cap kept, if any. $null, or why its resume can't go ahead: that record was due.
+# Takes back the record a wait at the cap kept, if any. $null, or why its resume can't go ahead: that record stays, or was due.
 function End-Wait {
   $file = $script:waiting
   $script:waiting = $null
   if ($null -eq $file) { return $null }
-  for ($i = 0; $i -lt 3; $i++) { try { [IO.File]::Delete($file); break } catch { Start-Sleep -Milliseconds 100 } }
+  for ($i = 0; $i -lt 20; $i++) { try { [IO.File]::Delete($file); break } catch { Start-Sleep -Milliseconds 100 } }
+  if ([IO.File]::Exists($file)) { return 'the record its wait at the cap kept could not be deleted' }
   if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $script:waitEnds) { return 'its last looks took too long after a wait at the cap' }
   return $null
 }

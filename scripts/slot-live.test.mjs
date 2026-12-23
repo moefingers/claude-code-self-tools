@@ -918,21 +918,38 @@ describe('the cap and the refusals: a runner whose session count reads a process
   }
 
   for (const [name, more] of [
-    ['a claude -p with no claude.exe above it', row(960_002, '-p --model haiku')],
-    ["a session another one started, its first prompt holding a quoted -p", row(960_002, '--resume "a -p b"', { ppid: 900_001, created: 300 })],
+    ['a claude -p with no claude.exe above it', [row(960_002, '-p --model haiku')]],
+    // Through its shell: one started directly by a claude.exe is left out whatever its command line says.
+    ["a session another one's shell started, its first prompt holding a quoted -p", [ONE_SHOT[0], row(960_002, '--resume "a -p b"', { ppid: 960_001, created: 300 })]],
   ]) {
     test(`${name} counts: at the cap`, async () => {
       const dirs = lab()
-      const runner = counting(dirs, { sessions: 14, more: [more], waitMs: 1000 })
+      const runner = counting(dirs, { sessions: 14, more, waitMs: 1000 })
       try {
         await ask(dirs, runner)
         await refusedTimes(runner, 1)
+        assert.match(runner.out(), /was not used: 15 Claude Codes are running, at this slot's cap of 15/)
         assert.equal(runsOf(dirs).length, 0)
       } finally {
         runner.stop()
       }
     })
   }
+
+  test("a wait's record that can't be deleted: the resume is refused though there is room, never run with a refusal kept", async () => {
+    const dirs = lab()
+    const runner = counting(dirs, { sessions: 15, edits: [['try { [IO.File]::Delete($file); break }', "try { throw 'held' }"]] })
+    try {
+      const id = await ask(dirs, runner)
+      await until(() => /Looking again/.test(runner.out()), () => `the wait\n${runner.out()}`)
+      writeFileSync(freedFile(dirs), '')
+      await refusedTimes(runner, 1)
+      assert.match(latest(dirs, id).why, /the record its wait at the cap kept could not be deleted/)
+      assert.equal(runsOf(dirs).length, 0)
+    } finally {
+      runner.stop()
+    }
+  })
 
   test('a runner killed while a resume waits at the cap: the refusal it kept is no refusal until its time, then says so; only in a file of its own', async () => {
     const dirs = lab()
