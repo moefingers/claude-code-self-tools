@@ -37,8 +37,8 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
  * (embed-launch.mjs rewrites its $SlotSha), so a slot change raises both.
  */
 const RELEASED = [
-  { name: 'claude-slot.ps1', version: 5, sha256: 'ea27d591d3f3d1a747141cdc914e1a61833ca747ec9dba0358aeebd73ec6b995' },
-  { name: 'claude-layout.ps1', version: 5, sha256: 'a91dca34d613944d7319c1e34d82e87c886273c9de23e56e1a0972f7dfbe446b' },
+  { name: 'claude-slot.ps1', version: 5, sha256: '0ab2c1546b07c8a21771a04af0998d3181d9b5c5472fab8d76c374b2b251dd66' },
+  { name: 'claude-layout.ps1', version: 5, sha256: 'e881b54d9d032161871cddbb50990aefbae6c13b71c66a0e553b80afd9e4edc7' },
 ]
 
 test('a placed script whose bytes change raises its version line: the table of released versions holds', () => {

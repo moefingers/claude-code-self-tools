@@ -17,11 +17,11 @@ const launcher = readFileSync(join(ROOT, 'plugins', 'self-switch', 'slot', 'clau
 const machine = await import(pathToFileURL(join(ROOT, 'shared', 'hooks', 'machine.ts')).href)
 const slotText = await import(pathToFileURL(join(ROOT, 'plugins', 'self-switch', 'hooks', 'slot-text.ts')).href)
 
-test("the hash the plugins check is the runner's own, and the runner is plain ASCII with LF line ends, under the 64 KB the probe reads", () => {
+test("the hash the plugins check is the runner's own, and the runner is plain ASCII with LF line ends, 1024 bytes under the 64 KB its readers take", () => {
   assert.equal(createHash('sha256').update(bytes).digest('hex'), machine.SLOT_SCRIPT_SHA256)
   assert.ok(bytes.every(b => b < 128), 'Windows PowerShell 5.1 reads a file without a BOM as ANSI: keep it ASCII')
   assert.ok(!bytes.includes(13), 'committed with LF line ends (.gitattributes), so the hash is of that')
-  assert.ok(bytes.length < 65536)
+  assert.ok(bytes.length <= 64512, `claude-slot.ps1 is ${bytes.length} bytes, over 64512 (claude-launch.test.mjs holds every embedded script to it): tighten its comments, then run node scripts/embed-launch.mjs`)
 })
 
 /**
