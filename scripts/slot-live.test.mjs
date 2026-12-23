@@ -1144,6 +1144,15 @@ describe("the probe's slots mode, and the launch's own run, against a running ru
   for (const [name, stateOf, changed] of [
     ['with the state folder: its slot, so a restart stays in its pane', dirs => dirs.state, script => script],
     ['with none: no slot, and why', () => null, script => script],
+    // Half of it at the first read; its own again in place of the pause before the second.
+    [
+      'with the state folder, its beacon half-written at the first read: its slot, by the second',
+      dirs => dirs.state,
+      (script, dirs) =>
+        script
+          .replace('$slot = $null', () => `$torn = (Get-ChildItem -LiteralPath '${join(dirs.state, 'slots')}' -Filter '*.state.json').FullName; $whole = [IO.File]::ReadAllText($torn); [IO.File]::WriteAllText($torn, '{"v":1,'); $slot = $null`)
+          .replace('if ($slotTry -eq 2) { Start-Sleep -Milliseconds 250 }', () => 'if ($slotTry -eq 2) { [IO.File]::WriteAllText($torn, $whole) }'),
+    ],
     // Its own beacon there, and unreadable: half of one.
     ['with a beacon that is no JSON: no slot, and why', dirs => dirs.state, (script, dirs) => script.replace('$slot = $null', `foreach ($b in @(Get-ChildItem -LiteralPath '${join(dirs.state, 'slots')}' -Filter '*.state.json')) { [IO.File]::WriteAllText($b.FullName, '{"v":1,') }; $slot = $null`)],
   ]) {
