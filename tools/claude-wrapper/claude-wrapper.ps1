@@ -219,7 +219,7 @@ function claude {
         $a = [regex]::Match($login.Value, '"accountUuid"\s*:\s*"(' + $acctId + ')"')
         $o = [regex]::Match($login.Value, '"organizationUuid"\s*:\s*"(' + $acctId + ')"')
         $bare = [regex]::Replace($text, '"[^"\\]*(?:\\.[^"\\]*)*"', '')
-        if ($text.StartsWith('{') -and $text.EndsWith('}') -and $bare.Split('{').Count -eq $bare.Split('}').Count -and $a.Success -and $o.Success) { break }
+        if ($text -cmatch '^\{' -and $text -cmatch '\}\z' -and $bare.Split('{').Count -eq $bare.Split('}').Count -and $a.Success -and $o.Success) { break }
         if ($clock.ElapsedMilliseconds -ge 2000) { $global:AccountSkipWhy = '.claude.json could not be read whole, or names no signed-in account'; return $false }
         Start-Sleep -Milliseconds 200
       }
