@@ -2,6 +2,24 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-23: the slot runner's refusals, cap and wait go back: self-switch 0.9.1, self-restart 0.6.2, self-check 0.3.5, self-chrome 0.5.13, self-color 0.1.17, self-exit 0.2.13, self-wake 0.5.13
+
+- **What goes back** to self-switch 0.8.1 and self-restart 0.6.0: a refusal is written to `refused\<conversation>.json` alone, the cap counts and refuses as it did, a resume at the cap doesn't wait, and `launch_sessions` neither checks a resume's folder first nor tells of a tab that refuses after its answer. Nothing reads the other files 0.9.0 left in `refused\`; they can be deleted.
+- **What stays:** a restart from a pane that runs another slot runner than the shipped one goes to the tab or window `placement.json` names for restarts.
+- **Update.** The slot runner and the layout script are version 6. self-switch places them at its next start; restart each slot pane after that. Update the seven plugins together.
+
+## 2026-12-23: a slot's refusals are kept and told, and its cap counts sessions alone: self-switch 0.9.0, self-restart 0.6.1, self-check 0.3.4, self-chrome 0.5.12, self-color 0.1.16, self-exit 0.2.12, self-wake 0.5.12
+
+- **Each refusal has a file of its own** in `refused\`, beside `<conversation>.json`, which stays the latest. A reader names the files it has read in `<conversation>.seen`, and that conversation's next refusal deletes those alone. With 20 unread, a further one is written to the latest alone (`unreadRefused`, `refusedOwnPath`, `refusedSeenPath`, `refusedSeenText`).
+- **The cap counts sessions someone could resume.** Claude Code's search helper (`--ant-search-server`) and a `claude -p` that a session runs, through a shell too, are left out, in the slot runner and in the launch alike.
+- **A resume at the cap waits up to 60 seconds** for a session that is still closing, and is refused only then. The record's 120 seconds, a claim taken back, or a key typed in the pane ends the wait; that key does nothing else. A new session at the cap is refused at once.
+- **A pane closed during that wait leaves a refusal.** The runner keeps one in a file of its own, its time 90 seconds after the wait began, and deletes it when the wait ends; a resume whose file can't be deleted is refused. A reader passes over an own file whose time is still to come (`unreadRefused` takes the time now).
+- **An early end is recorded whatever its exit code.** `claude-launch.ps1` ending within a minute with any code but 0 leaves a refusal record, from a slot and from a window, unless the session ran and left a move of its own.
+- **`launch_sessions` checks a resume's folder first,** opens no tab for one that isn't the conversation's own, and says where the transcript is. It tells the calling session of a tab that refuses within 2 minutes of its answer, a second try of the same conversation included. A `/clear`, a `/resume` or a reload of the plugins ends that watch; the record stays.
+- **A restart from a pane that runs an older slot runner** goes to the tab or window `placement.json` names for restarts, though the runner on disk is the shipped one. With none named, it opens a plain window and says why.
+- **Update.** The slot runner and the layout script are version 5. self-switch places them at its next start; a pane keeps the runner it started with, and moves go to a tab or a window until that pane is restarted. Update the seven plugins together.
+- **What ran.** No local test suite, type check or build ran: the Windows check is the gate. What ran locally: the sync check, `claude plugin validate --strict` for each changed plugin, and the control-character scan.
+
 ## 2026-12-22: a restart goes ahead past a merge or rebase paused in another worktree, and names it: self-restart 0.6.0, self-switch 0.8.1, self-check 0.3.3, self-chrome 0.5.11, self-color 0.1.15, self-exit 0.2.11, self-wake 0.5.11, self-hierarchy 0.1.10
 
 - **`restart_after_turn` leaves be a merge, rebase, cherry-pick, revert or bisect paused in a linked worktree** that holds neither the folder the session started in nor the one it works in: the same conversation comes back, and the files stay as they are. The restarted session's first message names the worktree and what is paused there, in case it was this session's.

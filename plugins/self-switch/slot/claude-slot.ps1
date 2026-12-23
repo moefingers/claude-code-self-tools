@@ -1,8 +1,8 @@
-# claude-slot version 4
+# claude-slot version 6
 # claude-slot.ps1: a Windows Terminal pane that runs Claude Code, and runs it again here when told to.
 #
 # Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-slot.ps1). Slot runner
-# version 4. self-switch places it at %LOCALAPPDATA%\claude-self-tools\claude-slot.ps1 at each start, from
+# version 6. self-switch places it at %LOCALAPPDATA%\claude-self-tools\claude-slot.ps1 at each start, from
 # the copy it ships, when that copy is missing or does not have a higher version line. Give a Windows
 # Terminal profile this command line (the layout script, claude-layout.ps1, makes such tabs too):
 #

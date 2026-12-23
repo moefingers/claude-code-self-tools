@@ -3,11 +3,11 @@
 
 /** claude-slot.ps1 as this release ships it, byte for byte (ASCII, LF line ends): the copy placeShippedScripts places in the state folder at each start, checked against SLOT_SCRIPT_SHA256 (machine.ts). scripts/slot-runner.test.mjs holds it equal to plugins/self-switch/slot/claude-slot.ps1. */
 export const SLOT_SCRIPT_TEXT = [
-  "# claude-slot version 4",
+  "# claude-slot version 6",
   "# claude-slot.ps1: a Windows Terminal pane that runs Claude Code, and runs it again here when told to.",
   "#",
   "# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-slot.ps1). Slot runner",
-  "# version 4. self-switch places it at %LOCALAPPDATA%\\claude-self-tools\\claude-slot.ps1 at each start, from",
+  "# version 6. self-switch places it at %LOCALAPPDATA%\\claude-self-tools\\claude-slot.ps1 at each start, from",
   "# the copy it ships, when that copy is missing or does not have a higher version line. Give a Windows",
   "# Terminal profile this command line (the layout script, claude-layout.ps1, makes such tabs too):",
   "#",
@@ -791,7 +791,7 @@ export const SLOT_SCRIPT_TEXT = [
 
 /** claude-layout.ps1 as this release ships it, byte for byte (ASCII, LF line ends): the copy placeShippedScripts places in the state folder at each start, checked against LAYOUT_SCRIPT_SHA256 (machine.ts). scripts/slot-runner.test.mjs holds it equal to plugins/self-switch/slot/claude-layout.ps1. */
 export const LAYOUT_SCRIPT_TEXT = [
-  "# claude-layout version 4",
+  "# claude-layout version 6",
   "# claude-layout.ps1: opens the Windows Terminal windows and tabs placement.json names, each tab an idle",
   "# slot. Nothing runs it but you, by hand, once (or again after Windows Terminal lost its windows).",
   "#",
@@ -850,7 +850,7 @@ export const LAYOUT_SCRIPT_TEXT = [
   "if ($PSVersionTable.PSEdition -ne 'Core') { $env:PSModulePath = @(([Environment]::GetFolderPath(\"MyDocuments\") + \"\\WindowsPowerShell\\Modules\"), ([Environment]::GetFolderPath(\"ProgramFiles\") + \"\\WindowsPowerShell\\Modules\"), ([Environment]::GetFolderPath(\"System\") + \"\\WindowsPowerShell\\v1.0\\Modules\")) -join \";\" }",
   "",
   "# The slot runner this release ships.",
-  "$SlotSha = '70c14bb5df85058ea6a1a29561d4bb6514f24031d1b9365d074c7120cbbdf995'",
+  "$SlotSha = 'e1e1614afd5cb12a77130d6011d0e2efa4330a97555c1a06259afe1e67031dbc'",
   "# Set by Claude Code in the processes it starts, and NO_COLOR: LAUNCH_ENV_CLEAR in the plugins' machine code.",
   "$Clear = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS', 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', 'NO_COLOR'",
   "foreach ($n in $Clear) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value, [EnvironmentVariableTarget]::Process) }",
