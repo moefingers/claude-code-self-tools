@@ -164,6 +164,23 @@ const OTHER_NAMING: ReadonlySet<string> = new Set([...ACCOUNT_COPY_RESOLVE, ...l
 const BLOCK_NAMED = /\$\{?\s*(?:\w+:)?(?:at|uuid)\b\}?/gi
 /** What sets a variable by its name in words: a -Variable cmdlet or parameter, their short names, the variable: drive. */
 const VARIABLE_BY_NAME = /-(?:\w*variable|[oepwi]v)\b|\b(?:sv|nv|clv|rv)[ \t]|\bvariable:|\bpsvariable\b/i
+/** The look's definition lines, and what is wrong in them: they call nothing but & $at, in $uuid. */
+const DEFINITIONS: ReadonlySet<string> = new Set(LOOK_BLOCKS.values())
+const DEFINITION_FAULTS = [...LOOK_BLOCKS]
+  .filter(([name, definition]) => /&|Start-Process|Invoke|\biex\b|(?:^|[\s;{(|])\.\s/i.test(name === 'uuid' ? definition.replace('& $at ', '') : definition))
+  .map(([name]) => 'the definition of $' + name + ' calls something')
+/** What one line names, worked out once for each: a launch's long packed lines are the same in every script. */
+const LINE_NAMES = new Map<string, { byName: boolean; named: { text: string; call: boolean }[] }>()
+function lineNames(line: string): { byName: boolean; named: { text: string; call: boolean }[] } {
+  const known = LINE_NAMES.get(line)
+  if (known !== undefined) return known
+  // A line with no $, no & and no word that sets a variable names neither.
+  const names = !/[$&]|variable|v\b/i.test(line)
+    ? { byName: false, named: [] }
+    : { byName: VARIABLE_BY_NAME.test(line), named: [...line.matchAll(BLOCK_NAMED)].map(named => ({ text: named[0], call: line.slice(0, named.index).endsWith('& ') })) }
+  LINE_NAMES.set(line, names)
+  return names
+}
 
 /**
  * Each call (&) a launch script may not make: any but claude-launch.ps1's and the window's own PowerShell's. The
@@ -175,36 +192,33 @@ const VARIABLE_BY_NAME = /-(?:\w*variable|[oepwi]v)\b|\b(?:sv|nv|clv|rv)[ \t]|\b
 function callFaults(script: string): string[] {
   const faults: string[] = []
   const lines = script.split(/\r?\n/)
-  const calls = (line: string): string[] => line.match(/&\s*(\$\{[^}\r\n]*\}|\$[\w:]+|'[^'\r\n]*'|"[^"\r\n]*")/g) ?? []
-  const called = new Set<string>()
-  // A line that says how to run it by hand is words, not a call.
-  for (const line of lines.filter(line => !line.includes('Write-Host'))) {
-    for (const call of calls(line)) {
-      if (call === '& $launchPath' || call === '& $ownShell') continue
-      const name = [...LOOK_BLOCKS.keys()].find(block => call === '& $' + block)
-      if (name === undefined) faults.push('a call: ' + call)
-      else called.add(name)
-    }
+  // A line that says how to run it by hand is words, not a call. The rest is read joined: a call may be split over two lines.
+  const code = lines.filter(line => !line.includes('Write-Host')).join('\n')
+  const calls: string[] = code.match(/&\s*(\$\{[^}\r\n]*\}|\$[\w:]+|'[^'\r\n]*'|"[^"\r\n]*")/g) ?? []
+  let blocks = 0
+  for (const call of calls) {
+    if (call === '& $launchPath' || call === '& $ownShell') continue
+    if (call.startsWith('& $') && LOOK_BLOCKS.has(call.slice(3))) blocks += 1
+    else faults.push('a call: ' + call)
   }
-  if (called.size === 0) return faults
-  const from = lines.findIndex((_, at) => LOOK.every((line, i) => lines[at + i]?.trim() === line))
+  if (blocks === 0) return faults
+  const trimmed = lines.map(line => line.trim())
+  const from = trimmed.findIndex((_, at) => LOOK.every((line, i) => trimmed[at + i] === line))
   if (from < 0) faults.push('the look is not whole, line for line')
+  faults.push(...DEFINITION_FAULTS)
   for (const [name, definition] of LOOK_BLOCKS) {
-    const at = lines.findIndex(line => line.trim() === definition)
-    const first = lines.findIndex(line => line.trim() !== definition && line.includes('& $' + name))
-    if (lines.filter(line => line.trim() === definition).length !== 1) faults.push('$' + name + ' is not defined once by the line in ACCOUNT_CHECK')
+    const at = trimmed.indexOf(definition)
+    const first = trimmed.findIndex(line => line !== definition && line.includes('& $' + name))
+    if (at < 0 || trimmed.indexOf(definition, at + 1) >= 0) faults.push('$' + name + ' is not defined once by the line in ACCOUNT_CHECK')
     if (first >= 0 && first < at) faults.push('$' + name + ' is called before its definition')
-    const outside = name === 'uuid' ? definition.replace('& $at ', '') : definition
-    if (/&|Start-Process|Invoke|\biex\b|(?:^|[\s;{(|])\.\s/i.test(outside)) faults.push('the definition of $' + name + ' calls something')
   }
-  for (const [i, line] of lines.entries()) {
-    if (VARIABLE_BY_NAME.test(line)) faults.push('a variable set by its name: ' + line.trim().slice(0, 80))
-    if ([...LOOK_BLOCKS.values()].includes(line.trim())) continue
+  for (const [i, line] of trimmed.entries()) {
+    const { byName, named } = lineNames(lines[i] ?? '')
+    if (byName) faults.push('a variable set by its name: ' + line.slice(0, 80))
+    if (DEFINITIONS.has(line)) continue
     const inLook = from >= 0 && i >= from && i < from + LOOK.length
-    for (const named of line.matchAll(BLOCK_NAMED)) {
-      const call = line.slice(0, named.index).endsWith('& ')
-      const plain = LOOK_BLOCKS.has(named[0].slice(1))
-      if (!plain || call !== inLook || (!inLook && !OTHER_NAMING.has(line.trim()))) faults.push(named[0] + ' in a line not its own: ' + line.trim().slice(0, 80))
+    for (const { text, call } of named) {
+      if (!LOOK_BLOCKS.has(text.slice(1)) || call !== inLook || (!inLook && !OTHER_NAMING.has(line))) faults.push(text + ' in a line not its own: ' + line.slice(0, 80))
     }
   }
   return faults
@@ -269,8 +283,21 @@ describe('launch(): one powershellCall, the script on standard input', () => {
   test('the account look\'s own script blocks are the only other calls: any other call, a block with no definition, another definition or another value for either name is a fault', () => {
     // Both blocks, or a look that has neither.
     expect([0, 2]).toContain(LOOK_BLOCKS.size)
-    const script = SCRIPTS[0]?.[1] ?? ''
-    for (const call of ['& $other', '&$other', '& ${at}', '& $script:at', '& $At $x', "& 'claude'", '& "claude"']) expect([call, callFaults(script + '\r\n' + call).length > 0]).toEqual([call, true])
+    const full = SCRIPTS[0]?.[1] ?? ''
+    // A short script stands for the full one: its first lines, its own calls, every other line that names either, and the look whole.
+    const lines = full.split('\r\n')
+    const script = [...lines.slice(0, 3), ...lines.filter(line => line.includes('& $launchPath') || line.includes('& $ownShell')), ...[...OTHER_NAMING].filter(line => lineNames(line).named.length > 0), ...ACCOUNT_CHECK].join('\r\n')
+    expect(callFaults(script)).toEqual([])
+    expect(script).toContain('& $launchPath')
+    for (const name of LOOK_BLOCKS.keys()) expect([name, script.includes(' = & $' + name + ' ')]).toEqual([name, true])
+    // And the full script itself, for a few of the rows.
+    const inFull: [string, string][] = [
+      ['& $other', full + '\r\n& $other'],
+      ['a call split over two lines', full + '\r\n&\r\n$other'],
+      ...[...LOOK_BLOCKS].map(([name, definition]): [string, string] => ['another value for $' + name + ' in the look', full.replace(definition, () => definition + '\r\n$' + name + ' = { }')]),
+    ]
+    for (const [what, text] of inFull) expect([what, text !== full, callFaults(text).length > 0]).toEqual([what, true, true])
+    for (const call of ['& $other', '&$other', '&\r\n$other', '& \r\n"claude"', '& ${at}', '& $script:at', '& $At $x', "& 'claude'", '& "claude"']) expect([call, callFaults(script + '\r\n' + call).length > 0]).toEqual([call, true])
     // With neither name defined, neither may be called.
     const bare = script.split('\r\n').filter(line => !LOOK.includes(line.trim())).join('\r\n')
     expect(callFaults(bare)).toEqual([])
