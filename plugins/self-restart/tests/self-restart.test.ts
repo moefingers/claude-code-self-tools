@@ -1,4 +1,4 @@
-import { describe, expect, mock, test } from 'claude-code/testing'
+import { describe, expect, type Engine, mock, test } from 'claude-code/testing'
 import type { AgentInfo, AgentStatus, On } from 'claude-code'
 import { GO_IDLE, idleWords } from '../hooks/at-idle'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
@@ -16,6 +16,9 @@ const HOUR = 60 * 60 * 1000
 const ID = '0f8fad5b-d9cb-469f-a165-70867728950e'
 const POWERSHELL = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
 const WINDOWS = { OS: 'Windows_NT', SystemRoot: 'C:\\Windows', LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local', USERPROFILE: 'C:\\Users\\u' }
+
+/** A path as these fakes compare it. */
+const slashed = (path: string): string => path.replace(/\\/g, '/').toLowerCase()
 
 /** The claim a launch script names (`$by`): a fresh launch's each time. */
 const claimOf = (script: string): string => /^\$by = '(launch:[0-9a-f-]{36})'$/m.exec(script)?.[1] ?? 'none'
@@ -63,6 +66,20 @@ type Options = {
   readMs?: number
   /** This session's own claude.exe command line, as the model read finds it; absent: none. */
   commandLine?: string
+  /** The marker in the git folder of another linked worktree, C:/work/side; absent: git finds no repository. */
+  pausedElsewhere?: string
+  /** How many such worktrees: C:/work/side, side2, side3 and on. */
+  sides?: number
+  /** What `$.session.info()` says of this load: `first`, no input yet in the process; `later`, some. Absent: it can't be read. */
+  process?: 'first' | 'later'
+  /** Plugin session state the load finds, by `<plugin>/<key>`: what an earlier load left. Absent: the kit's own. */
+  state?: Record<string, unknown>
+  /** A folder that is gone, and one that can't be read. */
+  gone?: string
+  unreadable?: string
+  /** What `$.session.root()` reads, and `$.session.cwd()`. */
+  root?: string
+  cwd?: string
 }
 
 /** Base64 back to text, as PowerShell reads an -EncodedCommand: UTF-16LE. */
@@ -121,7 +138,8 @@ const listed = (a: { description: string; status: AgentStatus }, i: number): Age
 })
 
 /** The engine beneath the plugin: its environment, session id, store and agents; and what it was asked to run. */
-function engine(on: On, { env = WINDOWS, id = ID, launcher = 'opens', exit = 'exits', agents = [], store = {}, launchMs = 0, readMs = 0, commandLine }: Options = {}) {
+function engine(on: On, { env = WINDOWS, id = ID, launcher = 'opens', exit = 'exits', agents = [], store = {}, launchMs = 0, readMs = 0, commandLine, pausedElsewhere, sides = 1, root, cwd = 'C:\\work\\repo', process: load, state: held0, gone, unreadable }: Options = {}) {
+  const linked = ['side', ...Array.from({ length: sides - 1 }, (_, i) => `side${i + 2}`)]
   const runs: Run[] = []
   /** The scripts that read this session's own command line. */
   const reads: string[] = []
@@ -151,9 +169,29 @@ function engine(on: On, { env = WINDOWS, id = ID, launcher = 'opens', exit = 'ex
   on('session.id', () => ({ value: world.id }))
   on('tool.list', () => ({ value: [] }))
   // This conversation's transcript, under the repo's project folder: the start folder holds it.
-  on('fs.exists', (_, e) => ({ value: TRANSCRIPT.test(e.path) }))
+  on('fs.exists', (_, e) => ({ value: TRANSCRIPT.test(e.path) || (pausedElsewhere !== undefined && slashed(e.path).endsWith('/.git/worktrees')) }))
+  if (pausedElsewhere !== undefined) {
+    on('fs.stat', (_, e) => {
+      if (gone !== undefined && slashed(e.path) === slashed(gone)) return { deny: `$.fs.stat failed: ENOENT` }
+      if (unreadable !== undefined && slashed(e.path) === slashed(unreadable)) return { deny: `$.fs.stat failed: EACCES` }
+      return { value: { kind: 'dir' as const, size: 0, mtimeMs: 1, isLink: false } }
+    })
+    const entry = (name: string, kind: 'dir' | 'file') => ({ name, kind, size: 0, mtimeMs: 0, isLink: false })
+    on('fs.list', (_, e) => ({ value: slashed(e.path).endsWith('/.git/worktrees') ? linked.map(name => entry(name, 'dir')) : /\/worktrees\/side\d*$/.test(slashed(e.path)) ? [entry(pausedElsewhere, 'file')] : [] }))
+    on('fs.read', (_, e) => {
+      const name = /\/worktrees\/(side\d*)\/gitdir$/.exec(slashed(e.path))?.[1]
+      return name === undefined ? { deny: `ENOENT: ${e.path}` } : { value: `C:/work/${name}/.git\n` }
+    })
+  }
   on('command.register', (_, e) => ({ value: { command: e.name } }))
-  on('session.cwd', () => ({ value: 'C:\\work\\repo' }))
+  on('session.cwd', () => ({ value: cwd }))
+  if (root !== undefined) on('session.root', () => ({ value: root }))
+  if (load !== undefined) on('session.info', () => ({ value: { transcriptPath: '', ...(load === 'first' ? {} : { promptId: '5d0c4f7e-1a2b-4c3d-9e8f-001122334455' }) } }))
+  const state = new Map<string, unknown>(Object.entries(held0 ?? {}))
+  if (held0 !== undefined) {
+    on('state.get', (_, e) => ({ value: { value: state.get(`${e.plugin}/${e.key}`), version: 1 } }))
+    on('state.set', (_, e) => (state.set(`${e.plugin}/${e.key}`, e.value ?? null), { value: { isSet: true, version: 2 } }))
+  }
   on('tool.register', (_, e) => (described.push(String(e.description)), { value: { tool: TOOL } }))
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', (_, e) => {
@@ -180,6 +218,15 @@ function engine(on: On, { env = WINDOWS, id = ID, launcher = 'opens', exit = 'ex
   on('process.run', async (_, e) => {
     // The safe point's reads before the launch, answered as a machine at rest and kept out of `runs`,
     // which are the launcher's: git finds no repository, and the probe finds nothing under the session.
+    if (e.argv[0] === 'git' && pausedElsewhere !== undefined) {
+      const at = slashed(String(e.argv[e.argv.indexOf('-C') + 1]))
+      // git fails in a folder that is gone too: a gone folder that were still asked would block.
+      if ([unreadable, gone].some(f => f !== undefined && at === slashed(f))) return { value: { exitCode: 128, stdout: '', stderr: 'fatal: cannot change to the folder', isStdoutTruncated: false, isStderrTruncated: false } }
+      if (at === 'c:/elsewhere') return { value: { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository', isStdoutTruncated: false, isStderrTruncated: false } }
+      const side = /^c:\/work\/(side\d*)$/.exec(at)?.[1]
+      const said = e.argv.includes('--git-common-dir') ? 'C:/work/repo/.git' : e.argv.includes('--git-dir') ? `C:/work/repo/.git${side === undefined ? '' : `/worktrees/${side}`}` : side === undefined ? 'C:/work/repo' : `C:/work/${side}`
+      return { value: { exitCode: 0, stdout: `${said}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     if (e.argv[0] === 'git') return { value: { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository (or any of the parent directories): .git', isStdoutTruncated: false, isStderrTruncated: false } }
     if (String(e.init?.stdin ?? '').includes('$ids = @(')) return { value: { exitCode: 0, stdout: AT_REST, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     // This session's own command line, read for the model it was started with (modelReadScript): answered apart, kept out of `runs`.
@@ -205,7 +252,7 @@ function engine(on: On, { env = WINDOWS, id = ID, launcher = 'opens', exit = 'ex
     if (exit === 'exits') await clock.sleep(HOUR)
     return {}
   })
-  return { runs, reads, commands, prompts, toasts, logs, described, clock, session, world, held }
+  return { runs, reads, commands, prompts, toasts, logs, described, clock, session, world, held, state }
 }
 
 const start = { cwd: 'C:\\work\\repo', surface: 'terminal', isInteractive: true } as const
@@ -312,6 +359,142 @@ test('the window opens in the folder the session started in, though the session 
   await clock.advance(1000)
   expect(runs).toHaveLength(1)
   expect(runs[0]?.init?.cwd).toBe('C:\\work\\repo')
+})
+
+/** Where the session started is known from this process's own startup, not only from the plugin's start. */
+async function started($: Engine, cwd: string = start.cwd): Promise<void> {
+  await $.session.start({ ...start, cwd })
+  await $.classic.SessionStart({ source: 'startup', session_id: ID })
+}
+const LEFT = 'Left paused, in a worktree this session neither started in nor works in: a merge in C:/work/side. If this session paused it, finish it there.'
+
+async function restarted($: Engine, clock: { advance: (ms: number) => Promise<void> }): Promise<void> {
+  await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+}
+
+test("a merge paused in another linked worktree doesn't hold the restart, and the line naming it is logged and kept for the restarted session", async ($, on) => {
+  const { runs, logs, held, clock } = engine(on, { pausedElsewhere: 'MERGE_HEAD' })
+  await started($)
+  await restarted($, clock)
+  expect(runs).toHaveLength(1)
+  expect(logs).toContain(LEFT)
+  expect((held.get('restarts') as Record<string, { paused?: string }>)[ID]?.paused).toBe(LEFT)
+})
+
+test('an index.lock in another linked worktree holds the restart', async ($, on) => {
+  const { runs, clock } = engine(on, { pausedElsewhere: 'index.lock' })
+  await started($)
+  await restarted($, clock)
+  expect(runs).toEqual([])
+})
+
+test("the folder the session started in is its own though the transcript is another's: its paused merge holds", async ($, on) => {
+  const { runs, clock } = engine(on, { pausedElsewhere: 'MERGE_HEAD', root: 'C:\\work\\repo', cwd: 'C:\\elsewhere' })
+  await started($, 'C:\\work\\side')
+  await restarted($, clock)
+  expect(runs).toEqual([])
+})
+
+/** What a restart that was refused says, wherever it says it. */
+const said = (...heard: readonly (readonly unknown[])[]): string => heard.flat().map(String).join('\n')
+const SIDE = /MERGE_HEAD in C:\/work\/repo\/\.git\/worktrees\/side/
+
+// A process with no SessionStart of a startup: its first start is what confirms the folder it started in.
+const LOADS: [string, (($: Engine) => Promise<unknown>) | undefined, Record<string, unknown>][] = [
+  ['resumed', $ => $.classic.SessionStart({ source: 'resume', session_id: ID }), {}],
+  ['restarted', $ => $.classic.SessionStart({ source: 'resume', session_id: ID }), { restarts: { [ID]: { at: 999_000, reason: 'Switched accounts.' } } }],
+  ['with no classic hook', undefined, {}],
+]
+for (const [name, classic, store] of LOADS) {
+  test(`a ${name} process leaves another lane's paused merge be`, async ($, on) => {
+    const { runs, clock } = engine(on, { pausedElsewhere: 'MERGE_HEAD', process: 'first', store })
+    await $.session.start(start)
+    await classic?.($)
+    await restarted($, clock)
+    expect(runs).toHaveLength(1)
+  })
+
+  test(`a ${name} process holds on its own start folder's paused merge`, async ($, on) => {
+    const { runs, toasts, prompts, logs, clock } = engine(on, { pausedElsewhere: 'MERGE_HEAD', process: 'first', store, root: 'C:\\work\\repo', cwd: 'C:\\elsewhere' })
+    await $.session.start({ ...start, cwd: 'C:\\work\\side' })
+    await classic?.($)
+    await restarted($, clock)
+    expect(runs).toEqual([])
+    expect(said(toasts, prompts, logs)).toMatch(SIDE)
+  })
+}
+
+test('a reload, after input, leaves the start folder unconfirmed: nothing paused is left be', async ($, on) => {
+  const { runs, state, clock } = engine(on, { pausedElsewhere: 'MERGE_HEAD', process: 'later', state: {} })
+  await $.session.start(start)
+  await restarted($, clock)
+  expect(runs).toEqual([])
+  expect(state.get('self-restart/startConfirmed')).toBeUndefined()
+})
+
+test('a second reload after a wipe finds the folder without its word, and stays unconfirmed', async ($, on) => {
+  const { runs, clock } = engine(on, { pausedElsewhere: 'MERGE_HEAD', process: 'first', state: { 'self-restart/folder': 'C:\\work\\repo' } })
+  await $.session.start(start)
+  await restarted($, clock)
+  expect(runs).toEqual([])
+})
+
+test('a reload of a confirmed start reads it from the session state', async ($, on) => {
+  const { runs, clock } = engine(on, { pausedElsewhere: 'MERGE_HEAD', process: 'later', state: { 'self-restart/folder': 'C:\\work\\repo', 'self-restart/startConfirmed': true } })
+  await $.session.start(start)
+  await restarted($, clock)
+  expect(runs).toHaveLength(1)
+})
+
+test("a start folder that is gone doesn't block the restart, and nothing paused is its own to leave", async ($, on) => {
+  const removed = { process: 'first' as const, root: 'C:\\work\\repo', gone: 'C:\\work\\removed' }
+  const { runs, toasts, prompts, logs, clock } = engine(on, { pausedElsewhere: 'MERGE_HEAD', ...removed })
+  await $.session.start({ ...start, cwd: removed.gone })
+  await restarted($, clock)
+  // Unconfirmed, so the paused merge holds; the folder that is gone is not asked, so it is no blocker of its own.
+  expect(runs).toEqual([])
+  expect(said(toasts, prompts, logs)).toMatch(SIDE)
+  expect(said(toasts, prompts, logs)).not.toContain("git's state can't be read")
+})
+
+test('a removed start folder alone never blocks the restart', async ($, on) => {
+  const { runs, clock } = engine(on, { pausedElsewhere: 'HEAD', process: 'first', root: 'C:\\work\\repo', gone: 'C:\\work\\removed' })
+  await $.session.start({ ...start, cwd: 'C:\\work\\removed' })
+  await restarted($, clock)
+  expect(runs).toHaveLength(1)
+})
+
+test("a start folder that can't be read holds the restart", async ($, on) => {
+  const { runs, toasts, prompts, logs, clock } = engine(on, { pausedElsewhere: 'MERGE_HEAD', process: 'first', root: 'C:\\work\\repo', unreadable: 'C:\\work\\locked' })
+  await $.session.start({ ...start, cwd: 'C:\\work\\locked' })
+  await restarted($, clock)
+  expect(runs).toEqual([])
+  expect(said(toasts, prompts, logs)).toContain("git's state can't be read")
+})
+
+test('a list too long for the line is cut with a count, and the log has it whole', async ($, on) => {
+  const { runs, logs, held, clock } = engine(on, { pausedElsewhere: 'MERGE_HEAD', sides: 25 })
+  await started($)
+  await restarted($, clock)
+  // 25 worktrees are many awaits: step on until the launch ran, within a bound.
+  for (let i = 0; i < 20 && runs.length === 0; i++) await clock.advance(100)
+  expect(runs).toHaveLength(1)
+  const left = (held.get('restarts') as Record<string, { paused?: string }>)[ID]?.paused ?? ''
+  expect(left.length).toBeLessThanOrEqual(600)
+  expect(left).toMatch(/; and \d+ more\. If this session paused it, finish it there\.$/)
+  expect(logs.some(line => line.includes('a merge in C:/work/side25. If this session'))).toBe(true)
+})
+
+test('a restart that stood down keeps what it left paused in its record', async ($, on) => {
+  const { runs, held, clock } = engine(on, { pausedElsewhere: 'MERGE_HEAD', launchMs: 2000 })
+  await started($)
+  await restarted($, clock)
+  expect(runs).toHaveLength(1)
+  await $.turn.start({ text: 'one more thing', turnId: 't2' })
+  await clock.advance(60_000)
+  expect((held.get('restarts') as Record<string, { stood?: true; paused?: string }>)[ID]).toMatchObject({ stood: true, paused: LEFT })
 })
 
 test('a second restart within 2 minutes of the first is refused: no restart loop', async ($, on) => {
