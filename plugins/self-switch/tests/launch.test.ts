@@ -351,10 +351,10 @@ describe('launch(): one powershellCall, the script on standard input', () => {
       expect(branch).toContain('if ($by -ne "") { Release-Claim }')
       expect(branch).toContain('Read-Host "Press Enter to close this window" | Out-Null')
       expect(branch.trimEnd().endsWith('exit $code\n}')).toBe(true)
-      // After a move resumed here, the lines name the last conversation, and an early end's record is never the first one's.
+      // After a move resumed here, the lines name the last conversation, and the exit-2 record is never the first one's.
       expect(inner).toContain('if ($null -ne $last -and $last.resume -is [string]')
       expect(inner).toContain('{ $id = $last.resume; $folder = $last.dir; $resumedHere = $true }')
-      expect(inner).toContain('if ($code -ne 0 -and -not $resumedHere -and')
+      expect(inner).toContain('if ($code -eq 2 -and -not $resumedHere -and')
     }
     // A start's window: once it resumed a conversation, the line says to resume that one, not to start it again.
     expect(innerOf(SCRIPTS[3]?.[1] ?? '')).toContain(`Write-Host ("If the session did not " + $(if ($resumedHere) { "resume" } else { "start" }) + " here, do it yourself: " + $(if ($resumedHere) { "& '" + $handPath + "' -Resume " + $id + " -Dir '" + $folder + "'" } else { "& '" + $handPath + "' -Start " + $id + " -Name " + $name + " -Dir '" + $folder + "'" }))`)

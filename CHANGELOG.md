@@ -2,6 +2,12 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-23: the slot runner's refusals, cap and wait go back: self-switch 0.9.3, self-restart 0.6.4, self-check 0.3.7, self-chrome 0.5.15, self-color 0.1.19, self-exit 0.2.15, self-wake 0.5.15
+
+- **What goes back** to self-switch 0.8.1 and self-restart 0.6.0: a refusal is written to `refused\<conversation>.json` alone, the cap counts and refuses as it did, a resume at the cap doesn't wait, and `launch_sessions` neither checks a resume's folder first nor tells of a tab that refuses after its answer. Nothing reads the other files 0.9.0 and 0.9.1 left in `refused\`; they can be deleted.
+- **What stays:** a restart from a pane that runs another slot runner than the shipped one goes to the tab or window `placement.json` names for restarts; a restart from a pane that runs the shipped one stays there; a slot passed over is explained; and a new window has 15 seconds to begin.
+- **Update.** The slot runner and the layout script are version 6. self-switch places them at its next start; restart each slot pane after that. Update the seven plugins together.
+
 ## 2026-12-23: a restart from a slot pane stays in its pane, and a refused one says why the slot wasn't used: self-switch 0.9.1, self-restart 0.6.2, self-check 0.3.5, self-chrome 0.5.13, self-color 0.1.17, self-exit 0.2.13, self-wake 0.5.13
 
 - **A restart reads the slot runner's own state file.** Its look at the session's processes is given the state folder, so a pane that runs the shipped slot runner is used as a slot again. `runProbe` takes that folder as a field its caller can't leave out (`ProbeTarget`): `null` for a look that judges no slot.
