@@ -227,7 +227,9 @@ import {
   quoted,
   readGate,
   readGit,
+  readRefused,
   readWake,
+  refusedPath,
   sameFolder,
   RELEASED,
   releaseScript,
@@ -2058,12 +2060,17 @@ const LAUNCH_TOOL = 'mcp__self-switch__launch_sessions'
 /** Between two launches of one call, as the layout script waits between tabs: Windows Terminal creates a window by name asynchronously. */
 const LAUNCH_PAUSE_MS = 2000
 
+/** After the answer, how often the tabs a call opened are looked at for a refusal of their own, and for how long: past the 60 seconds a resume waits at the cap. */
+const TAB_LOOK_MS = 5000
+const TAB_WATCH_MS = 2 * 60 * 1000
+
 const LAUNCH_DESCRIPTION = [
   "Opens Windows Terminal windows and tabs on the person's screen, each session of `sessions` where placement.json's grid puts it: a window whose `tabs` name the session (its fixed slot); else a free cell, one window each, in the list's order; past the free cells, as further tabs in them, in turn.",
   "Each session is `{ name, id?, folder, prompt?, remoteControl?, color?, model? }`: with `id` it resumes that conversation; without one it starts a new session; `name` is the session's name either way (claude --name: its prompt box, its terminal title and its tab's title) and its Remote Control name, Remote Control coming on under it from the first connect unless `remoteControl` is false; `folder` is the conversation's own; `prompt` is a first prompt the session gets once; `color` is its prompt bar color, which self-color sets at its start; `model` is the model its claude starts with (claude --model; kept by a later restart), as restart_after_turn takes it: switch only when the person asks, or a brief names the model, since the new model reads the whole context once on its first turn, at its own price. A resume of a conversation another account started skips Claude Code's account prompt.",
   "A window that isn't open yet opens at the grid's rectangle (its first tab places it) or maximized; one open already gains a tab.",
   '`plan: true` opens nothing: it answers what it would open, one line per session.',
   'Every launch takes its own look first, and one refused never stops the rest: a conversation open elsewhere, too little free memory, the cap of sessions, or the person typing refuses it (with no input for 5 seconds it goes ahead; else it listens to the keyboard for 3 seconds, and a key pressed refuses it; the mouse never does). It answers once every launch has run, one line per session.',
+  "A resume whose `folder` isn't the conversation's own opens no tab, and its line says where the conversation is. A tab that opens takes its own last look, up to a minute later when it waits for room under the cap: one that then refuses is told to you in a message of its own, within about 2 minutes of the answer.",
   "Launches the input check refused give the person one go for all of them, and the answer says how they give it: in a prompt of their own, never through a tool. Once they have, `go` with its code opens those sessions with that one check waived, every other check made as ever: all at once or in several calls, each session once.",
   'Windows only, with Windows Terminal 1.19 or later and the slot runner copied at its pinned hash; never from a subagent.',
 ].join(' ')
@@ -2115,6 +2122,64 @@ function whereWords(run: RunStep, place: PlaceSaid | undefined): string {
 }
 
 /**
+ * Why a tab opened in `folder` would refuse to resume `s`, or undefined: no transcript of it under the folder's project in
+ * `config`, the config folder a tab's claude uses, which is the one place the slot runner looks (Test-Project). It names
+ * where the conversation is, when one of `configDirs` holds it. A look that fails says nothing: the tab looks itself.
+ */
+async function notItsFolder($: EngineInterface, s: GridSession, configDirs: readonly string[]): Promise<string | undefined> {
+  if (s.id === undefined) return undefined
+  const checked = await checkTranscript($, s.folder, s.id, configDirs.slice(0, 1))
+  if ('error' in checked || checked.holds) return undefined
+  const project = await findTranscript($, s.id, configDirs)
+  return `${s.folder} isn't conversation ${s.id}'s own folder: no transcript of it is under that folder's project in ${configDirs[0] ?? 'the config folder'}. ${project === undefined ? 'None was found in any other project either' : `Its transcript is in ${project}`}`
+}
+
+/** A tab a call opened, watched for a refusal of its own: its session's name, its conversation, and its launch's claim. */
+type OpenedTab = { readonly name: string; readonly id: string; readonly claim: string }
+
+/** What the tab's own refusal says (the slot runner's record at refusedPath, naming this launch's claim); undefined when there is none. */
+async function tabRefusal($: EngineInterface, state: string, tab: OpenedTab): Promise<string | undefined> {
+  try {
+    const text = await $.fs.read(refusedPath(state, tab.id))
+    const record = typeof text === 'string' ? readRefused(text) : undefined
+    return record?.by === tab.claim ? record.why : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Looks at the tabs a call opened every TAB_LOOK_MS for TAB_WATCH_MS, after its answer, and sends the session a line for
+ * each that refused: such a refusal is otherwise said in that tab alone. A tab whose session arrived (its ticket gone) is
+ * watched no more.
+ */
+function watchTabs($: EngineInterface, state: string, tabs: readonly OpenedTab[]): void {
+  let left = [...tabs]
+  let looks = 0
+  const look = async (): Promise<void> => {
+    looks += 1
+    let kept: Record<string, Ticket> | undefined
+    try {
+      kept = await tickets($)
+    } catch {
+      kept = undefined
+    }
+    const still: OpenedTab[] = []
+    for (const tab of left) {
+      const said = await tabRefusal($, state, tab)
+      if (said !== undefined) await sendLine($, `self-switch: launch_sessions: ${tab.name}'s tab did not run conversation ${tab.id}: ${quoted(said)}`)
+      else if (kept === undefined || kept[tab.id]?.by === tab.claim) still.push(tab)
+    }
+    left = still
+    next()
+  }
+  const next = (): void => {
+    if (left.length > 0 && looks < TAB_WATCH_MS / TAB_LOOK_MS) $.clock.after(TAB_LOOK_MS, () => void look())
+  }
+  next()
+}
+
+/**
  * One step of a grid launch: one run of the shared launcher, a tab in the step's window running the slot runner, under
  * a claim of its own, with the checks a launch of another process makes (the floor, the input check, and NOT LIVE for a
  * resume or a new id for a start), and the window's place on its first tab alone. With the person's go (input-go.ts),
@@ -2122,9 +2187,9 @@ function whereWords(run: RunStep, place: PlaceSaid | undefined): string {
  * the session's name is its --name, a start's and a resume's alike, and Remote Control comes on under it unless the
  * session says `remoteControl: false`, whatever the setting for all sessions; its `color`, when given, is left for
  * self-color. Its outcome, as one line (its tab stays as an idle slot when the session ends), whether it answered
- * `launched`, and the launcher's refusal code when it refused.
+ * `launched` (then the tab it opened, for watchTabs), and the launcher's refusal code when it refused.
  */
-async function launchStep($: EngineInterface, at: { readonly powershell: string; readonly state: string }, configDirs: readonly string[], heavySlotRoot: string | null, maxSessions: number, run: RunStep, go: InputGo | undefined, own: string): Promise<StepOutcome & { readonly refused?: string }> {
+async function launchStep($: EngineInterface, at: { readonly powershell: string; readonly state: string }, configDirs: readonly string[], heavySlotRoot: string | null, maxSessions: number, run: RunStep, go: InputGo | undefined, own: string): Promise<StepOutcome & { readonly refused?: string; readonly tab?: OpenedTab }> {
   const s = run.step.session
   const claim = `launch:${crypto.randomUUID()}`
   const id = s.id ?? crypto.randomUUID()
@@ -2175,7 +2240,7 @@ async function launchStep($: EngineInterface, at: { readonly powershell: string;
   }
   if ('placed' in tried) {
     const waived = go === undefined ? '' : ` (${goUsedWords(go)})`
-    return { line: `${s.name}: ${whereWords(run, tried.place)}; its tab ${s.name} ${s.id === undefined ? `starts new session ${id}` : `resumes ${id}`}, after its own last look${waived}; the tab stays as an idle slot when the session ends.`, launched: true }
+    return { line: `${s.name}: ${whereWords(run, tried.place)}; its tab ${s.name} ${s.id === undefined ? `starts new session ${id}` : `resumes ${id}`}, after its own last look${waived}; the tab stays as an idle slot when the session ends.`, launched: true, tab: { name: s.name, id, claim } }
   }
   // A run that ended without a clean answer may have taken its claim: given back now, and once more a moment later.
   if (tried.unclean) {
@@ -2231,6 +2296,14 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
   const heavy = settings.heavySlotRoot
   if (heavy !== '' && heavy !== undefined && !isSafeFolder(heavy)) return { deny: `Nothing opened: the heavySlotRoot setting reads ${JSON.stringify(heavy)}, not an absolute folder without quotes.` }
   const heavySlotRoot = isSafeFolder(heavy) ? heavy.replace(/\\+$/, '') : null
+  // A resume in a folder that isn't the conversation's own is a tab that would refuse: said here, and none is opened.
+  const sessions: GridSession[] = []
+  const misplaced: string[] = []
+  for (const s of asked.sessions) {
+    const said = await notItsFolder($, s, dirs.configDirs)
+    if (said === undefined) sessions.push(s)
+    else misplaced.push(`${s.name}: not opened: ${said}.`)
+  }
   // Windows Terminal as a tab's launch reads it, before anything else runs: its version, then wt.exe; never by running wt.
   const versionFault = await wtRead($, at.powershell, wtVersionScript(), wtVersionFault)
   if (versionFault !== undefined) return { deny: `Nothing opened: ${versionFault}.` }
@@ -2252,11 +2325,11 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
   if (open === undefined) return { deny: "Nothing opened: the slot runners couldn't be read, so the windows already open couldn't be read, and a free cell open already could be given a second session. Try again." }
   let plan: ReturnType<typeof planGrid>
   try {
-    plan = planGrid(asked.sessions, grid, open)
+    plan = planGrid(sessions, grid, open)
   } catch (err) {
     return { deny: `Nothing opened: ${why(err)}.` }
   }
-  const refusedLines = plan.refused.map(r => `${r.session.name}: not opened: ${r.why}.`)
+  const refusedLines = [...misplaced, ...plan.refused.map(r => `${r.session.name}: not opened: ${r.why}.`)]
   const notes = plan.notes.map(note => `Note: ${note}.`)
   if (input.plan === true) {
     return { result: [`Plan only: nothing was opened. In this order, ${plan.steps.length} of the ${asked.sessions.length} sessions would open:`, ...plan.steps.map(gridPlanLine), ...refusedLines, ...notes].join('\n') }
@@ -2269,6 +2342,7 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
   const go = held === undefined || plan.steps.length === 0 ? undefined : await spendGo($, held, plan.steps.map(s => s.session))
   if (go === null) return { deny: 'Nothing opened: the go changed while this call read it: another call used it, or a newer refusal replaced it.' }
   const refusedForInput: GridSession[] = []
+  const tabs: OpenedTab[] = []
   const outcomes = await runGridSteps({
     steps: plan.steps,
     grid,
@@ -2278,9 +2352,11 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
     launch: async run => {
       const outcome = await launchStep($, at, dirs.configDirs, heavySlotRoot, maxSessions, run, go, own)
       if (outcome.refused === 'input') refusedForInput.push(run.step.session)
+      if (outcome.tab !== undefined) tabs.push(outcome.tab)
       return outcome
     },
   })
+  watchTabs($, at.state, tabs)
   const goLines = refusedForInput.length === 0 ? [] : [await offerGo($, own, refusedForInput)]
   return { result: [`Ran ${plan.steps.length} launches of the ${asked.sessions.length} sessions asked for, one at a time, in this order:`, ...outcomes, ...refusedLines, ...notes, ...goLines].join('\n') }
 }

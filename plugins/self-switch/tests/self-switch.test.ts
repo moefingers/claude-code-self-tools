@@ -5,7 +5,7 @@ import { confirmation, GO_IDLE, idleWords, MAY_CONTINUE, WHY_IDLE } from '../hoo
 import { go } from '../hooks/go'
 import type { AgentInfo, AgentStatus, On, PromptOrigin } from 'claude-code'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
-import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, lanesPath, launchScriptText, launchShellsPath, placementPath, readShellOrder, shellOrderText, skipOwnersOf, skipOwnersPath, skipOwnersText, skipOwnersValue, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
+import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, lanesPath, launchScriptText, launchShellsPath, placementPath, readShellOrder, refusedPath, shellOrderText, skipOwnersOf, skipOwnersPath, skipOwnersText, skipOwnersValue, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
 import { PLACED_SCRIPTS, shippedCopyNote } from '../hooks/register'
 import { placedVersion } from '../hooks/place'
 import { decode, ELSEWHERE, elsewhere, entry, ft, inSlot, LAUNCH, leftExit, machine, NOW, OTHER, PERMISSION_FLAGS, PROJECT, type RawProbe, REPO, T, under, W, X } from './fixtures'
@@ -171,6 +171,8 @@ type Options = {
   rc?: { readonly state: 'connected' | 'not connected'; readonly forAll?: boolean }
   /** #126: what the `claude --cloud` start check's run answers (cloud-start.ts): its word, or a refused run; `session` by default. */
   cloud?: 'cloud' | 'session' | 'unknown' | 'fails'
+  /** The one project folder that holds transcripts, by its name; left out, every project folder asked about holds them. */
+  transcriptsAt?: string
 }
 
 /**
@@ -254,6 +256,7 @@ function engine(
     titleFails,
     rc,
     cloud = 'session',
+    transcriptsAt,
   }: Options = {},
 ) {
   const runs: Run[] = []
@@ -434,7 +437,7 @@ function engine(
   // Each file hook reads the path the plugin asked for (asked): on Linux the kit hands it a C:\... path prefixed with the plugin's folder.
   on('fs.exists', (_, e) => {
     const path = asked(e.path)
-    return answer({ value: path === GATE ? world.gate !== undefined : path === MARKER ? world.wake.marker !== undefined : files.has(path) || TRANSCRIPT.test(path) })
+    return answer({ value: path === GATE ? world.gate !== undefined : path === MARKER ? world.wake.marker !== undefined : files.has(path) || (TRANSCRIPT.test(path) && (transcriptsAt === undefined || path.includes(`\\projects\\${transcriptsAt}\\`))) })
   })
   on('fs.read', (_, e) => {
     const path = asked(e.path)
@@ -459,7 +462,10 @@ function engine(
   })
   // An untracked file's stat is one of a fingerprint's reads: a hash still to come stays to come.
   on('fs.stat', (_, e) => ({ value: { kind: 'file', size: e.path.length, mtimeMs: world.untrackedTime, isLink: links.some(link => asked(link) === asked(e.path)) } }))
-  on('fs.list', () => answer({ value: [...(git.names ?? []), 'HEAD', 'config'].map(name => ({ name, kind: 'file', size: 1, mtimeMs: NOW, isLink: false })) }))
+  on('fs.list', (_, e) => {
+    if (transcriptsAt !== undefined && /\\projects$/.test(asked(e.path))) return answer({ value: [{ name: transcriptsAt, kind: 'dir', size: 0, mtimeMs: NOW, isLink: false }] })
+    return answer({ value: [...(git.names ?? []), 'HEAD', 'config'].map(name => ({ name, kind: 'file', size: 1, mtimeMs: NOW, isLink: false })) })
+  })
   const ok = (stdout: string, exitCode = 0) => ({ value: { exitCode, stdout, stderr: exitCode === 0 ? '' : 'failed', isStdoutTruncated: false, isStderrTruncated: false } })
   on('process.run', (_, e) => {
     // #126: the `claude --cloud` start check (cloud-start.ts), answered apart and never among `runs`: its command line's word.
@@ -3752,6 +3758,60 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     await $.session.start(start)
     await launchNow($, refused.clock, { sessions: SESSIONS })
     expect(refused.tickets()).toEqual({})
+  })
+
+  test("a resume whose folder isn't the conversation's own opens no tab: its line says where the conversation is, plan or not; the others open", async ($, on) => {
+    const { files, runs, clock } = engine(on, { probe: stamped, transcriptsAt: 'C--work-other' })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    const line = `alpha: not opened: ${REPO} isn't conversation ${T}'s own folder: no transcript of it is under that folder's project in ${CONFIG}. Its transcript is in ${CONFIG}\\projects\\C--work-other.`
+    const planned = String((await launchNow($, clock, { sessions: SESSIONS, plan: true })).result).split('\n')
+    expect(planned[0]).toBe('Plan only: nothing was opened. In this order, 2 of the 3 sessions would open:')
+    expect(planned).toContain(line)
+    const said = String((await launchNow($, clock, { sessions: SESSIONS })).result).split('\n')
+    expect(said[0]).toBe('Ran 2 launches of the 3 sessions asked for, one at a time, in this order:')
+    expect(said).toContain(line)
+    expect(lines(runs)).toHaveLength(2)
+    for (const wt of lines(runs)) expect(wt).not.toContain('-Resume')
+  })
+
+  test("a tab that refuses after the answer: its record, naming that launch's claim, is told to the session once, in a prompt of its own; another launch's record is not", async ($, on) => {
+    const { files, runs, clock, prompts } = engine(on, { probe: stamped })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    const refusal = (by: string): string => JSON.stringify({ v: 1, id: T, kind: 'resume', by, at: String(NOW), folder: REPO, why: "This tab did not run what it was opened for: 15 Claude Codes are running, at this slot's cap of 15." })
+    files.set(refusedPath(STATE, T), refusal('launch:00000000-0000-4000-a000-000000000009'))
+    await launchNow($, clock, { sessions: SESSIONS })
+    await clock.advance(10_000)
+    expect(prompts).toEqual([])
+    const claim = /^\$by = '(launch:[0-9a-f-]{36})'$/m.exec(runs.find(r => r.kind === 'launcher')?.script ?? '')?.[1] ?? ''
+    files.set(refusedPath(STATE, T), refusal(claim))
+    await clock.advance(5000)
+    const told = `self-switch: launch_sessions: alpha's tab did not run conversation ${T}: \u00abThis tab did not run what it was opened for: 15 Claude Codes are running, at this slot's cap of 15.\u00bb`
+    expect(submitted(prompts)).toEqual([told])
+    for (let i = 0; i < 30; i++) await clock.advance(5000)
+    expect(submitted(prompts)).toEqual([told])
+  })
+
+  test('a tab whose session arrived (its ticket gone) is watched no more, and none is after about 2 minutes', async ($, on) => {
+    const { files, runs, clock, prompts, held, tickets } = engine(on, { probe: stamped })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    await launchNow($, clock, { sessions: SESSIONS })
+    const launched = runs.filter(r => r.kind === 'launcher').map(r => ({ id: /^\$id = '([0-9a-f-]{36})'$/m.exec(r.script ?? '')?.[1] ?? '', by: /^\$by = '(launch:[0-9a-f-]{36})'$/m.exec(r.script ?? '')?.[1] ?? '' }))
+    const record = (at: number): void => {
+      const { id, by } = launched[at] ?? { id: '', by: '' }
+      files.set(refusedPath(STATE, id), JSON.stringify({ v: 1, id, kind: 'start', by, at: String(NOW), folder: REPO, why: 'ended' }))
+    }
+    const rest = { ...tickets() }
+    delete rest[launched[0]?.id ?? '']
+    held.set('switches', rest)
+    await clock.advance(5000)
+    record(0)
+    for (let i = 0; i < 25; i++) await clock.advance(5000)
+    record(1)
+    for (let i = 0; i < 5; i++) await clock.advance(5000)
+    expect(prompts).toEqual([])
   })
 
   test("a window's first tab refused: the next tab for it opens it, with its place, and says opened (Medium 1)", async ($, on) => {

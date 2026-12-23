@@ -1,8 +1,8 @@
-# claude-slot version 4
+# claude-slot version 5
 # claude-slot.ps1: a Windows Terminal pane that runs Claude Code, and runs it again here when told to.
 #
 # Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-slot.ps1). Slot runner
-# version 4. self-switch places it at %LOCALAPPDATA%\claude-self-tools\claude-slot.ps1 at each start, from
+# version 5. self-switch places it at %LOCALAPPDATA%\claude-self-tools\claude-slot.ps1 at each start, from
 # the copy it ships, when that copy is missing or does not have a higher version line. Give a Windows
 # Terminal profile this command line (the layout script, claude-layout.ps1, makes such tabs too):
 #
@@ -79,12 +79,13 @@
 # - Its own floor and cap, whatever a record or an argument says: before a start, or a -Resume, free
 #   memory of at least limits.minFreeGb (default 5) and fewer Claude Codes running than
 #   limits.maxSessions (default 12), from placement.json beside this script; before a `resume` record
-#   (a switch, which replaces a process), the cap only.
+#   (a switch, which replaces a process), the cap only. A resume at the cap looks again for up to 60 seconds, since the
+#   process it replaces may still be closing: never past its record's 120 seconds or its claim, and a key ends it.
 # - A refusal is printed here, with the line to run by hand, and the claim it holds is given back, so the
 #   conversation doesn't read as held for 15 minutes on nothing. The launcher refusing (its exit 2), ending
 #   non-zero or throwing gives a tab's claim back too, and says that line. A record's only on a throw, saying
 #   it too: a session that ran in this pane and restarted holds that same claim, and its record, waiting
-#   here, needs it.
+#   here, needs it. Each refusal, and each end within a minute with a code other than 0, is also recorded in refused\.
 # - With no record it waits: Enter starts a new Claude Code here, and a record that arrives meanwhile is
 #   honoured (it looks every 200 ms). Ctrl+C leaves the slot, at a PowerShell prompt.
 #
@@ -108,6 +109,7 @@ $Whole = '^\d{1,16}\z'
 $Sha256 = '^[0-9a-f]{64}\z'
 $LaunchClaim = '^launch:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z'
 $MaxAgeMs = 120000
+$CapWaitMs = 60000
 $WaitSeconds = 600
 $DefaultMinFreeGb = 5
 $DefaultMaxSessions = 12
@@ -159,12 +161,27 @@ function Wait-Gone($processId, $created, $seconds) {
 }
 
 # The record of a refusal, for whoever comes looking: this tab may be the only place it is said, and nobody may be
-# watching it (a refused restart otherwise tells no one). <state>\refused\<conversation>.json: the coordinator
-# reads it; a person, by hand. Whole, and it never throws.
+# watching it (a refused restart otherwise tells no one). <state>\refused\<conversation>.json is the latest; each also
+# has a file of its own beside it that no later one replaces (KEEP_REFUSED in the plugins' machine code, line for
+# line). Whole, and it never throws.
 function Write-Refused($id, $by, $kind, $folder, $said) {
   try {
     $final = Join-Path $state ('refused\' + $id + '.json')
-    $text = [ordered]@{ v = 1; id = $id; kind = $kind; by = $by; at = [string][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); folder = [string]$folder; why = [string]$said } | ConvertTo-Json -Compress
+    $at = [string][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $text = [ordered]@{ v = 1; id = $id; kind = $kind; by = $by; at = $at; folder = [string]$folder; why = [string]$said } | ConvertTo-Json -Compress
+    try {
+      [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($final))
+      $base = $final.Substring(0, $final.Length - 5)
+      $read = ""
+      try { $read = [IO.File]::ReadAllText($base + ".seen") } catch { $read = "" }
+      $unread = 0
+      foreach ($f in [IO.Directory]::GetFiles([IO.Path]::GetDirectoryName($final), [IO.Path]::GetFileName($base) + ".*.json")) {
+        if ($f -cnotmatch "\.\d{1,16}-[0-9a-f]{8}\.json\z") { continue }
+        if ($read.Contains([IO.Path]::GetFileName($f))) { try { [IO.File]::Delete($f) } catch { } } else { $unread++ }
+      }
+      $kept = $base + "." + $at + "-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
+      if ($unread -lt 20) { [IO.File]::WriteAllText($kept + ".tmp", $text); [IO.File]::Move($kept + ".tmp", $kept + ".json") }
+    } catch { }
     $temp = $final + '.' + [guid]::NewGuid().ToString() + '.tmp'
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($final))
     [IO.File]::WriteAllText($temp, $text)
@@ -310,9 +327,23 @@ function Get-Cli($p) {
   if ("$($p.Name)".ToLowerInvariant() -ne "claude.exe") { return $false }
   if ("$($p.CommandLine)" -notmatch '^\s*("[^"]*"|\S+)\s*(?<rest>.*)$') { return $false }
   $rest = $Matches["rest"]
+  if ($rest -match '^--ant-search-server\s*$') { return $true }
   if ($rest -notmatch '^(plugin|mcp|doctor|update|install|config|auth|--version|-v|--help|-h)(\s|$)') { return $false }
   if ($rest -match '(^|\s)(--resume|-r|--session-id|--continue|-c|-p|--print)(\s|=|$)') { return $false }
   return $true
+}
+
+# Get-OneShot in the plugins' machine code, line for line: a -p run a Claude Code started, itself or through a shell,
+# is part of that session and doesn't count as one.
+function Get-OneShot($p, $table) {
+  if (("$($p.CommandLine)" -replace '"[^"]*"', '""') -notmatch '\s(-p|--print)(\s|=|$)') { return $false }
+  for ($i = 0; $i -lt 32; $i++) {
+    $above = $table[[int]$p.ParentProcessId]
+    if ($null -eq $above -or $above.CreationDate -gt $p.CreationDate) { return $false }
+    if ($above.Name -eq "claude.exe") { return $true }
+    $p = $above
+  }
+  return $false
 }
 
 # The limits this runner holds a start to: placement.json's, each value checked as readPlacement checks
@@ -334,8 +365,9 @@ function Get-Limits {
 
 # Why this runner won't start a session now, or $null: its own floor (free memory, when $memory: a new
 # process) and cap (Claude Codes running, Claude Code's own commands left out, each counted once), read
-# through Win32. Anything it can't read refuses.
+# through Win32. Anything it can't read refuses. $script:atCap: whether the cap is what refused.
 function Get-FloorWhy($memory) {
+  $script:atCap = $false
   $limits = Get-Limits
   try {
     if ($memory) {
@@ -348,11 +380,12 @@ function Get-FloorWhy($memory) {
     foreach ($p in $all.Values) {
       # A Claude Code that has exited and is on its way out of the table is no session: it would refuse at the cap for nothing.
       if ($p.Name -ne 'claude.exe' -or (Get-Cli $p) -or (Test-Exited $p)) { continue }
+      if (Get-OneShot $p $all) { continue }
       $up = $all[[int]$p.ParentProcessId]
       if ($null -ne $up -and $up.Name -eq 'claude.exe' -and $up.CreationDate -le $p.CreationDate) { continue }
       $count++
     }
-    if ($count -ge $limits.maxSessions) { return ($count.ToString() + ' Claude Codes are running, at this slot''s cap of ' + $limits.maxSessions) }
+    if ($count -ge $limits.maxSessions) { $script:atCap = $true; return ($count.ToString() + ' Claude Codes are running, at this slot''s cap of ' + $limits.maxSessions) }
   } catch { return 'the free memory or the Claude Codes running could not be read (' + $_.Exception.Message + ')' }
   return $null
 }
@@ -398,6 +431,24 @@ function Test-KeyPending { try { return [Console]::KeyAvailable } catch { return
 
 # Keys typed while a tab waited, read off: they were never for its Enter.
 function Clear-Keys { try { while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) } } catch { } }
+
+# A resume refused at the cap ($why): it looks again about every 2 seconds, for $CapWaitMs and never past $until (in
+# milliseconds). A key typed here, or a claim that no longer names $by, ends it. $null once there is room, else why not.
+function Wait-Cap($id, $by, $until, $memory, $why) {
+  Write-Host ($why + '. Looking again for up to ' + [int]($CapWaitMs / 1000) + ' seconds, in case one is still closing; a key typed here stops it.')
+  $capClock = [Diagnostics.Stopwatch]::StartNew()
+  while ($true) {
+    for ($i = 0; $i -lt 10; $i++) { if (Test-KeyPending) { return 'you were typing here while it waited for room under the cap' }; Start-Sleep -Milliseconds 200 }
+    $claimSays = Get-ClaimSays $id $by
+    if ($claimSays -eq 'gone' -or $claimSays -eq 'other') { return 'the claim lock on that conversation no longer names this pane: the move was taken back, or its time ran out' }
+    $again = Get-FloorWhy $memory
+    if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $until) { return 'it is more than 120 seconds old, after a wait at the cap' }
+    if ($null -eq $again -and (Test-KeyPending)) { return 'you were typing here while it waited for room under the cap' }
+    if (-not $script:atCap) { return $again }
+    $why = $again
+    if ($capClock.ElapsedMilliseconds -ge $CapWaitMs) { return $why }
+  }
+}
 
 # Gives the claim back while it names $by: RELEASE_CLAIM in the plugins' machine code, line for line.
 function Release-Claim {
@@ -502,7 +553,11 @@ function Get-Next($keyed) {
   # The model, when the move names one: the record's `model`, a model alias or id, handed to the launcher alone.
   if ($null -eq $why -and $null -ne $record.model -and ($record.model -isnot [string] -or $record.model -cnotmatch $ModelName)) { $why = 'its model is not a model alias or id' }
   # Its own floor and cap: a start adds a process; a resume record replaces one.
+  $script:atCap = $false
   if ($null -eq $why) { $why = Get-FloorWhy $isStart }
+  # Running while it waits, so no launch takes this pane for an idle slot.
+  $waited = $script:atCap -and -not $isStart
+  if ($waited) { Write-Beacon 'running'; $why = Wait-Cap $id ('slot:' + $slotId) ([double]$record.at + $MaxAgeMs) $false $why }
   $dirs = Join-Dirs $(if ($null -ne $record) { @($record.configDirs) } else { @() })
   if ($null -eq $why -and -not (Test-Claim $id ('slot:' + $slotId))) { $why = 'the claim lock on that conversation does not name this slot' }
   if ($null -eq $why) {
@@ -517,6 +572,7 @@ function Get-Next($keyed) {
   }
   if ($null -ne $why) {
     Refuse-Record $text ('A record to run a conversation in this pane was not used: ' + $why + '.')
+    if ($waited) { Write-Beacon 'idle' }
     return $null
   }
   $run = @{ Launcher = $record.launcher; Claim = ('slot:' + $slotId); Dir = $record.folder }
@@ -621,7 +677,9 @@ function Get-Asked {
       }
     }
   }
+  $script:atCap = $false
   if ($null -eq $why) { $why = Get-FloorWhy $true }
+  if ($script:atCap -and $Resume) { $why = Wait-Cap $id $Claim ([double]::MaxValue) $true $why; if ($null -ne $why) { Clear-Keys } }
   if ($null -eq $why -and -not (Test-Claim $id $Claim)) { $why = 'the claim lock on that conversation does not name this tab''s launch' }
   $here = (Get-Location).ProviderPath
   if ($null -eq $why -and $Resume -and -not (Test-Project $here $id)) { $why = 'this folder is not that conversation''s own: no transcript of it under the folder''s project' }
@@ -706,7 +764,7 @@ function Start-Claude($run) {
   if ($actual -cne $sha) {
     if ($run.ContainsKey('Resume')) { Give-Back $run.Resume $held } elseif ($run.ContainsKey('Start')) { Give-Back $run.Start $held }; if ($run.ContainsKey('Resume') -or $run.ContainsKey('Start')) { Write-Refused $(if ($run.ContainsKey('Start')) { $run.Start } else { $run.Resume }) $held $(if ($run.ContainsKey('Start')) { 'start' } else { 'resume' }) $run.Dir ('claude-launch.ps1 is missing at ' + $launcherPath + ', or does not have the SHA-256 ' + $sha) }
     Write-Host ('Nothing started: ' + $launcherPath + ' does not have the SHA-256 ' + $sha + '. It is missing, or it changed after a launch put it there. Launch it again: a launch puts it back.')
-    if ($run.ContainsKey('Resume')) { Say-ByHand $run.Resume $null $run.Dir } elseif ($run.ContainsKey('Start')) { Say-ByHand $run.Start $run.Name $run.Dir }
+    if ($run.ContainsKey('Resume')) { Say-ByHand $run.Resume $null $run.Dir } elseif ($run.ContainsKey('Start')) { Say-ByHand $run.Start $run.Name $run.Dir }; Write-Beacon 'idle'
     if ($run.ContainsKey('PromptFile')) { Remove-Prompt $run.PromptFile }; return
   }
   Write-Beacon 'running'; Set-SlotTitle $run
@@ -726,7 +784,10 @@ function Start-Claude($run) {
   # A redirect moved the claim to the copy resumed: that copy's claim is the one given back, when it is a uuid.
   $givenId = if ($global:ClaudeLaunchRedirect -is [string] -and $global:ClaudeLaunchRedirect -cmatch $SessionId) { $global:ClaudeLaunchRedirect } else { $heldId }
   if ($gaveBack) { Give-Back $givenId $held }
-  if ($null -ne $heldId -and ($null -ne $threw -or ($code -eq 2 -and ((Get-Date) - $ranFrom).TotalSeconds -lt 60))) { Write-Refused $heldId $held $(if ($run.ContainsKey('Start')) { 'start' } else { 'resume' }) $run.Dir $(if ($null -ne $threw) { 'claude-launch.ps1 stopped on an error: ' + $threw } else { 'claude-launch.ps1 ended within a minute with exit code 2: its last look refused the conversation (open elsewhere, or no way to tell), or Claude Code could not start' }) }
+  # An end within a minute with any code but 0 is recorded: nobody may be watching this pane. Not when a record waits here
+  # and the code isn't the launcher's own 2: the session ran, and a restart or a switch ended it.
+  $early = $code -ne 0 -and ((Get-Date) - $ranFrom).TotalSeconds -lt 60 -and ($code -eq 2 -or -not (Test-Path -LiteralPath $recordPath -PathType Leaf))
+  if ($null -ne $heldId -and ($null -ne $threw -or $early)) { Write-Refused $heldId $held $(if ($run.ContainsKey('Start')) { 'start' } else { 'resume' }) $run.Dir $(if ($null -ne $threw) { 'claude-launch.ps1 stopped on an error: ' + $threw } elseif ($code -eq 4) { 'claude-launch.ps1 refused the first prompt, and started nothing (exit code 4)' } elseif ($code -ne 2) { 'claude-launch.ps1 ended within a minute with exit code ' + $code + ', so the conversation may not be running' } else { 'claude-launch.ps1 ended within a minute with exit code 2: its last look refused the conversation (open elsewhere, or no way to tell), or Claude Code could not start' }) }
   if ($null -ne $threw) { Write-Host ('claude-launch.ps1 stopped on an error, so Claude Code may not have started here: ' + $threw) }
   if ($gaveBack) { Say-ByHand $heldId $(if ($run.ContainsKey('Start')) { $run.Name } else { $null }) $run.Dir }
   Set-SlotTitle $run

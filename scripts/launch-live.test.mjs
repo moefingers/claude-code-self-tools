@@ -759,6 +759,15 @@ describe('S3: the window waits for the old process by its handle, keeps waiting,
     const inner = threw.inner.split('  & $launchPath -Resume').join("  throw 'claude.exe is locked by an update'; & $launchPath -Resume")
     await runWindow(inner, threw.dirs)
     assert.match(machine.readRefused(readFileSync(machine.refusedPath(threw.dirs.state, threw.input.id), 'utf8'))?.why ?? '', /stopped on an error: claude\.exe is locked by an update/)
+    // An early end with a code of its own, not the launcher's 2: recorded too, with the code.
+    const ended = windowLab()
+    await runWindow(ended.inner, ended.dirs, { STUB_EXIT: '9' })
+    assert.match(machine.readRefused(readFileSync(machine.refusedPath(ended.dirs.state, ended.input.id), 'utf8'))?.why ?? '', /ended within a minute with exit code 9, so the conversation may not be running/)
+    // Each also in a file of its own, the same record.
+    const names = readdirSync(join(ended.dirs.state, 'refused'))
+    const own = machine.unreadRefused(names, ended.input.id, '')
+    assert.equal(own.length, 1, names.join(', '))
+    assert.equal(readFileSync(join(ended.dirs.state, 'refused', own[0]), 'utf8'), readFileSync(machine.refusedPath(ended.dirs.state, ended.input.id), 'utf8'))
     const fine = windowLab()
     await runWindow(fine.inner, fine.dirs)
     assert.ok(!existsSync(machine.refusedPath(fine.dirs.state, fine.input.id)), 'none for a run that resumed')
