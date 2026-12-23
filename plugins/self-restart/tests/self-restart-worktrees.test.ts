@@ -79,6 +79,7 @@ async function read(world: World, at: { start?: string; cwd?: string; trees?: re
 }
 
 const OTHER = 'C:/work/elsewhere/spot'
+const SLOW = `reading git's state took more than ${SPARE_MS / 1000} seconds`
 const other = (markers: readonly string[], extra: Partial<Linked> = {}): Linked => ({ name: 'feature-1', path: OTHER, markers, ...extra })
 const held = (w: Linked, marker: string): string => `${marker} in ${gitDirOf(w)}`
 const PAUSED = [['MERGE_HEAD', 'a merge'], ['rebase-merge', 'a rebase'], ['rebase-apply', 'a rebase'], ['CHERRY_PICK_HEAD', 'a cherry-pick'], ['REVERT_HEAD', 'a revert'], ['BISECT_LOG', 'a bisect']] as const
@@ -147,15 +148,21 @@ describe('what holds in any worktree', () => {
   test('once something holds, no other worktree is asked about', async () => {
     const asked: string[] = []
     const w = other(['MERGE_HEAD'])
-    expect(await read({ linked: [w], main: ['MERGE_HEAD'], asked })).toEqual({ markers: [`MERGE_HEAD in ${COMMON}`, held(w, 'MERGE_HEAD')], spared: [] })
+    expect(await read({ linked: [w], main: ['MERGE_HEAD'], asked })).toEqual({ markers: [`MERGE_HEAD in ${COMMON}`, `not checked (something else already holds): ${held(w, 'MERGE_HEAD')}`], spared: [] })
     expect(asked.filter(run => run.includes('--git-dir'))).toEqual([])
   })
 
-  test('past the time cap nothing more is asked, and the marker holds', async () => {
+  test('past the time cap nothing more is asked, and the read holds, saying so', async () => {
     const asked: string[] = []
     const w = other(['MERGE_HEAD'])
-    expect(await read({ linked: [w], slow: SPARE_MS + 1, asked })).toEqual({ markers: [held(w, 'MERGE_HEAD')], spared: [] })
+    expect(await read({ linked: [w], slow: SPARE_MS + 1, asked })).toEqual({ markers: [`not checked (${SLOW}): ${held(w, 'MERGE_HEAD')}`], spared: [] })
     expect(asked).toHaveLength(1)
+  })
+
+  test('a later repository past the time cap keeps what was already found', async () => {
+    const unread = `${SLOW}, so not every repository was read`
+    expect(await read({ linked: [], main: ['MERGE_HEAD'], slow: SPARE_MS + 1 }, { cwd: `${MAIN}/src` })).toEqual({ markers: [`MERGE_HEAD in ${COMMON}`, unread], spared: [] })
+    expect(await read({ linked: [], slow: SPARE_MS + 1 }, { cwd: `${MAIN}/src` })).toEqual({ markers: [unread], spared: [] })
   })
 
   test("git not answering for the session's own folder makes the state unreadable", async () => {

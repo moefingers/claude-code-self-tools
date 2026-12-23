@@ -129,11 +129,12 @@ import { launch as buildLaunch, parseLaunch, powershellPath, RELEASED, releaseSc
 import type { AgentLike, LaunchInput, LaunchWhere, Pane, PendingKind, Placement, Probe } from './machine'
 import { goAnswer, goRun, MODEL_DEFAULT, MODEL_NAME, modelAsked, modelOfRead, modelReadScript, paneModel, agentsHeld, agentsWayOut, blockersText, claimOf, exitBlockers, idLag, isBusyAgent, isSafeFolder, isWindowName, LAUNCH_DEADLINE_MS, LAUNCH_RETRY_MS, LAUNCH_RUN_MS, launchFolderFault, launchFolderSaid, loadPlacement, markPending, movesConversation, oneLine, paneAfter, paneFallback, paneRemote, placeAfter, paneTicketPath, pickLaunchTransport, plainOutput, powershellCall, quoted, readExit, readGit, readPane, readRemoteControl, remoteAtMove, remoteTitle, resumeTitle, runProbe, safePoint, SLOT_SCRIPT_SHA256, idPathOrNone, TAB_LABEL } from './machine'
 import { checkTranscript, findTranscript, isProjectOf, type Transcript, transcriptFolder } from './start-folder'
-import { type ClassicIo, classicSeen, configureClassic, keepClassic, type Move, moveBegins, moveLook, movePending, startPartner, startTaken, takeOwedStart } from './classic'
+import { type ClassicIo, classicSeen, configureClassic, firstStart, keepClassic, type Move, moveBegins, moveLook, movePending, startPartner, startTaken, takeOwedStart } from './classic'
 import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './update-check'
 
 const queued = { plugin: 'self-restart', key: 'queued' } as const
 const folder = { plugin: 'self-restart', key: 'folder' } as const
+const confirmedRef = { plugin: 'self-restart', key: 'startConfirmed' } as const
 const cancelsKey = { plugin: 'self-restart', key: 'cancels' } as const
 /** The not-done line a restart armed in memory owes while its run is under way (types: OwedLine). */
 const owedKey = { plugin: 'self-restart', key: 'owedLine' } as const
@@ -226,6 +227,12 @@ let startFolder: string | undefined
  * empty and saw no startup, a reload after Claude Code emptied it, which sets it from wherever the session is.
  */
 let startFolderFrom: 'state' | 'startup' | 'reset' | undefined
+/**
+ * Whether the start folder is known to be where this process started, so a paused operation elsewhere may be left
+ * be: set at the process's first start (firstStart) or its SessionStart of a startup, and kept in `$.state` beside
+ * the folder. Missing there, it reads as unconfirmed, so a reload after a wipe never confirms what it set.
+ */
+let startConfirmed = false
 /** Whether this module saw the main loop's SessionStart of a startup: this process's first start. */
 let sawStartup = false
 /** Whether this module saw the main loop's SessionStart of a clear or a resume: Claude Code emptied `$.state` then. */
@@ -460,26 +467,39 @@ async function exitMore($: EngineInterface, id: string | undefined): Promise<{ r
   return id !== undefined && isSafeFolder(local) ? { wake: { state: stateFolder(local), id } } : {}
 }
 
+/** Whether `folder` is plainly gone: `$.fs.stat` fails with ENOENT for a missing path alone, never for a refusal. */
+async function isGone($: EngineInterface, folder: string): Promise<boolean> {
+  try {
+    await $.fs.stat(folder)
+    return false
+  } catch (err) {
+    return /\bENOENT\b/.test(why(err))
+  }
+}
+
 /**
- * The folders this session is known by besides where it resumes and works: the one it started in and its project
- * root, each when it reads. `started`: whether the start folder is truly known; one set again after a wipe
- * (`reset`) is only where the plugin started again, and without it nothing paused is left be.
+ * The folders this session is known by besides where it resumes: `cwd`, the one it started in and its project root,
+ * each when it reads and isn't gone (one that can't be read stays, so git's read of it holds). `started`: whether
+ * the start folder is confirmed (startConfirmed) and there; without it nothing paused is left be.
  */
-async function sessionFolders($: EngineInterface): Promise<{ readonly folders: readonly string[]; readonly started: boolean }> {
+async function sessionFolders($: EngineInterface, cwd: string): Promise<{ readonly folders: readonly string[]; readonly started: boolean }> {
   const folders: string[] = []
+  const add = async (folder: string): Promise<boolean> => {
+    if (folder === '' || (await isGone($, folder))) return false
+    folders.push(folder)
+    return true
+  }
+  await add(cwd)
   let started = false
   try {
     const start = await startFolderOf($)
-    if (start !== undefined) {
-      folders.push(start)
-      started = startFolderFrom !== 'reset'
-    }
+    if (start !== undefined) started = (await add(start)) && startConfirmed
   } catch {
     // Unknown: nothing paused is left be.
   }
   try {
     const root = await $.session.root()
-    if (typeof root === 'string' && root !== '') folders.push(root)
+    if (typeof root === 'string') await add(root)
   } catch {
     // One folder fewer to count as the session's.
   }
@@ -492,7 +512,7 @@ type PausedLines = { readonly said: string; readonly full: string }
 function pausedLines(spared: readonly string[]): PausedLines {
   const line = (shown: number): string => {
     const more = spared.length - shown
-    const named = shown === 0 ? `${more} paused operations, named in the log` : `${spared.slice(0, shown).join('; ')}${more === 0 ? '' : `; and ${more} more`}`
+    const named = shown === 0 ? `${more === 1 ? '1 paused operation' : `${more} paused operations`}, named in the log` : `${spared.slice(0, shown).join('; ')}${more === 0 ? '' : `; and ${more} more`}`
     return oneLine(`Left paused, in a worktree this session neither started in nor works in: ${named}. If this session paused it, finish it there.`, Number.MAX_SAFE_INTEGER)
   }
   let shown = spared.length
@@ -521,8 +541,8 @@ async function notSafe($: EngineInterface, launch: { powershell: string; id: str
   } catch (err) {
     return { unsafe: `this session's folder can't be read, so git's state there is unknown (${why(err)})` }
   }
-  const known = await sessionFolders($)
-  const git = await readGit($, { start: launch.cwd, folders: [cwd, ...known.folders], dirty: false, sparePaused: known.started })
+  const known = await sessionFolders($, cwd)
+  const git = await readGit($, { start: launch.cwd, folders: known.folders, dirty: false, sparePaused: known.started })
   // The probe and the agents were read whole above, or the pre-check would have held.
   const safe = safePoint(read.busy ?? 'it was not run', git, read.agents)
   if (safe.verdict !== 'clear') return { unsafe: `this session isn't at a safe point (${safe.reasons.join('; ')})` }
@@ -630,9 +650,11 @@ async function startFolderOf($: EngineInterface): Promise<string | undefined> {
   if (startFolder === undefined && kept !== undefined) {
     startFolder = kept
     startFolderFrom = 'state'
+    startConfirmed = (await $.state.get(confirmedRef)).value === true
   }
   else if (kept === undefined && startFolder !== undefined) {
     await $.state.set(folder, startFolder)
+    if (startConfirmed) await $.state.set(confirmedRef, true)
     // #53: the wipe took the word that classic hooks reach this process too: it goes back with the folder (classic.ts).
     await keepClassic($, classicIo($))
   }
@@ -642,6 +664,7 @@ async function startFolderOf($: EngineInterface): Promise<string | undefined> {
 /** The start folder back in `$.state` from the module's copy, with a plain set: at a /clear's or a /resume's SessionStart, which may come before the wipe or after it. */
 async function restoreFolder($: EngineInterface): Promise<void> {
   if (startFolder !== undefined) await $.state.set(folder, startFolder)
+  if (startFolder !== undefined && startConfirmed) await $.state.set(confirmedRef, true)
   // #53: and the word that classic hooks reach this process, which the wipe takes too (classic.ts).
   await keepClassic($, classicIo($))
 }
@@ -1508,8 +1531,14 @@ export const register: Register = (on, options) => {
     if (startFolder === undefined) {
       startFolder = kept ?? e.cwd
       startFolderFrom = kept !== undefined ? 'state' : sawStartup ? 'startup' : 'reset'
+      // Read here, before anything else can count as input: a resumed or restarted process has no SessionStart of
+      // a startup, and its first start is what says `e.cwd` is where it started.
+      startConfirmed = kept !== undefined ? (await $.state.get(confirmedRef)).value === true : sawStartup || (await firstStart($))
     }
-    if (kept === undefined) await $.state.set(folder, startFolder)
+    if (kept === undefined) {
+      await $.state.set(folder, startFolder)
+      if (startConfirmed) await $.state.set(confirmedRef, true)
+    }
     // The trampoline's command: registered whichever way GO_VIA says, so its hook answers a person's
     // typing or a stale entry, and validate sees it as a hook that answers its own command.
     try {
@@ -1580,7 +1609,15 @@ export const register: Register = (on, options) => {
     // This process's own startup: a start folder set from its session.start is where it started.
     if (e.agent_id === undefined && e.source === 'startup') {
       sawStartup = true
-      if (startFolderFrom === 'reset') startFolderFrom = 'startup'
+      if (startFolderFrom === 'reset') {
+        startFolderFrom = 'startup'
+        startConfirmed = true
+        try {
+          await $.state.set(confirmedRef, true)
+        } catch {
+          // A reload then reads it as unconfirmed, which only holds more.
+        }
+      }
     }
     if (e.agent_id === undefined && (e.source === 'clear' || e.source === 'resume')) {
       sawMove = true

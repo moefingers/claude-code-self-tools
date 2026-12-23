@@ -6,7 +6,7 @@ Each entry names a plugin and its version, as `version` in `plugins/<name>/.clau
 
 - **`restart_after_turn` leaves be a merge, rebase, cherry-pick, revert or bisect paused in a linked worktree** that holds neither the folder the session started in nor the one it works in: the same conversation comes back, and the files stay as they are. The restarted session's first message names the worktree and what is paused there, in case it was this session's.
 - **Held as before:** all of these in the session's own worktrees, `index.lock` in every worktree, everything in the repository's common git folder (the main checkout's own state), a `git am`, a git folder whose worktree git can't confirm, anything that can't be read, and a git process under the session. A switch reads as before.
-- **Bounds.** Nothing is left be when the folder the session started in isn't known; reading git's state past 15 seconds holds; a long list is cut with a count, and the log has it whole.
+- **Bounds.** A new, resumed or restarted process knows the folder it started in from its first start; nothing is left be when that folder isn't known or no longer exists; reading git's state past 15 seconds holds; a long list is cut with a count, and the log has it whole; a refusal lists paused operations it didn't ask about apart, as not checked.
 - **Versions.** Seven plugins above carry the changed machine code; self-hierarchy's reference says the exception.
 - **What ran.** No local test suite, type check or build ran: the Windows check is the gate. What ran locally: the sync check, `claude plugin validate --strict` for each changed plugin, and the control-character scan.
 

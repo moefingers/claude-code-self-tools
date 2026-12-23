@@ -40,7 +40,8 @@ export type OwedLine = { line: string; at: number }
  * The plugin's session state. #53, shared/hooks/classic.ts: `classic`, true once a classic hook reached this process
  * (Claude Code's built-in guard isn't loaded here); `started`, the conversation whose start this process took up,
  * so a reload doesn't take it again. `owedLine`: the not-done line of a restart armed in memory, while its run is under
- * way (OwedLine).
+ * way (OwedLine). `startConfirmed`: true where the folder under `folder` is known to be where this process started;
+ * absent, it isn't.
  *
  * And the one value of another plugin's this plugin reads, never writes: self-remote-control's `title`, the
  * session's custom title as the last SessionStart or UserPromptSubmit carried it (null: none), which a restart
@@ -48,7 +49,7 @@ export type OwedLine = { line: string; at: number }
  */
 declare module 'claude-code' {
   interface PluginState {
-    'self-restart': { queued: Queued | null; folder: Folder; cancels: Cancels | null; classic: boolean | null; started: string | null; owedLine: OwedLine | null }
+    'self-restart': { queued: Queued | null; folder: Folder; cancels: Cancels | null; classic: boolean | null; started: string | null; owedLine: OwedLine | null; startConfirmed: boolean | null }
     'self-remote-control': { title: string | null }
   }
 }
