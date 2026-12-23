@@ -2805,7 +2805,7 @@ const GET_CREATED = ['function Get-Created($p) { if ($null -eq $p.CreationDate) 
  * never Get-FileHash: in a Windows Terminal tab whose PSModulePath puts PowerShell 7's folders first,
  * Windows PowerShell 5.1 loads 7's Utility module, which has no Get-FileHash. A file over 64 KB isn't
  * read: it is no slot runner, and its hash error says so. `live` is whether its own beacon, in the state folder
- * (`$state`), says the shipped hash too (one that isn't there or can't be read is read once more, 250 ms later: its runner may be writing it); with no `$state`, or a beacon that is there and can't be read, it is false and
+ * (`$state`), says the shipped hash too; with no `$state`, or a beacon that is there and can't be read, it is false and
  * `liveError` says why. So a caller that judges a slot by the answer gives the state folder. `$slotSeen`: the parent runs claude-slot.ps1
  * some other way (a pwsh.exe elsewhere than its standard path or Store package, -f, a path the match doesn't take), so it is
  * no slot this code uses, and the fallback says so. Needs SLOT_SHELL.
@@ -2829,7 +2829,7 @@ const FIND_SLOT = [
   '  if ($slotOk) {',
   '    $slotLook = $null',
   '    $slotLookWhy = $null',
-  '    if ($null -eq $state) { $slotLookWhy = "the look was given no state folder" } else { for ($slotTry = 1; $slotTry -le 2 -and $null -eq $slotLook; $slotTry++) { if ($slotTry -eq 2) { Start-Sleep -Milliseconds 250 }; $slotLookWhy = $null; try { $slotLook = Get-Beacon ([IO.File]::ReadAllText((Join-Path $state ("slots\\" + $slot["id"] + ".state.json")), [Text.Encoding]::UTF8) | ConvertFrom-Json) } catch [IO.FileNotFoundException] { $slotLook = $null } catch { $slotLook = $null; $slotLookWhy = "its state file could not be read: $($_.Exception.Message)"; if ($slotLookWhy.Length -gt 300) { $slotLookWhy = $slotLookWhy.Substring(0, 300) } } } }',
+  '    if ($null -eq $state) { $slotLookWhy = "the look was given no state folder" } else { try { $slotLook = Get-Beacon ([IO.File]::ReadAllText((Join-Path $state ("slots\\" + $slot["id"] + ".state.json")), [Text.Encoding]::UTF8) | ConvertFrom-Json) } catch [IO.FileNotFoundException] { $slotLook = $null } catch { $slotLook = $null; $slotLookWhy = "its state file could not be read: $($_.Exception.Message)"; if ($slotLookWhy.Length -gt 300) { $slotLookWhy = $slotLookWhy.Substring(0, 300) } } }',
   '    if ($null -ne $slotLookWhy) { $slot["liveError"] = $slotLookWhy }',
   `    if ($null -eq $slotLook -or $slotLook["sha256"] -cne '${SLOT_SCRIPT_SHA256}') { $slotOk = $false; $slotStale = $true }`,
   '  }',
@@ -5410,7 +5410,7 @@ export const LAUNCH_REFUSED = /^refused ([a-z]{1,20}) (.{1,1000}?)\s*$/m
 /** The line naming the claim a launch took: `claim <by>`. */
 export const CLAIMED = /^claim ((?:slot|launch):[0-9a-f-]{1,40})\s*$/m
 
-/** The line a launch adds when it found this pane's slot runner but opened a window, or was refused on the way to one: why. */
+/** The line a launch adds when it found this pane's slot runner but opened a window: why. */
 export const FALLBACK = /^fallback (.{1,1000}?)\s*$/m
 
 /** The line a tab's launch adds when its tab places its own window (#91): placed, unplaced (its pane says why), or unconfirmed (no word by the bound), and why. */
@@ -5650,18 +5650,18 @@ export function placeAfter(legs: readonly LaunchWhere[], n: number, code: string
 /** A launch's answer, read from the launch script's output. */
 export type LaunchAnswer =
   | { readonly launched: { readonly transport: 'pane' | 'slot' | 'window' | 'tab'; readonly label: string; readonly pid?: number }; readonly claim?: string; readonly fallback?: string; readonly place?: PlaceSaid; readonly host?: HostSaid }
-  | { readonly refused: { readonly code: string; readonly why: string }; readonly claim?: string; readonly fallback?: string }
+  | { readonly refused: { readonly code: string; readonly why: string }; readonly claim?: string }
   | { readonly error: string; readonly claim?: string }
 
 /** The launch script's answer: launched, refused, or neither (`error`); with the claim it took, if it printed one. */
 export function parseLaunch(stdout: string): LaunchAnswer {
   const claim = CLAIMED.exec(stdout)?.[1]
   const withClaim = claim === undefined ? {} : { claim }
-  const fallback = FALLBACK.exec(stdout)?.[1]
   const refused = LAUNCH_REFUSED.exec(stdout)
-  if (refused !== null) return { refused: { code: refused[1] as string, why: oneLine(refused[2] as string, 1000) }, ...withClaim, ...(fallback === undefined ? {} : { fallback: oneLine(fallback, 1000) }) }
+  if (refused !== null) return { refused: { code: refused[1] as string, why: oneLine(refused[2] as string, 1000) }, ...withClaim }
   const launched = LAUNCH_ANSWER.exec(stdout)
   if (launched === null) return { error: 'the launch script printed no answer', ...withClaim }
+  const fallback = FALLBACK.exec(stdout)?.[1]
   const place = PLACE_SAID.exec(stdout)
   const host = HOST_SAID.exec(stdout)
   return {
@@ -5708,12 +5708,12 @@ export const inputCheckMs = (checks: LaunchChecks | undefined): number => (check
  * clock's now (each INPUT_CHECK_MS more for a launch that makes the input check, so the two stay 10 s apart): nothing is claimed past the deadline, so the window starts at about the deadline at the latest;
  * the watch ends at this bound or at the deadline, whichever comes first (a window that began after the
  * deadline would be withdrawn as late in any case); ending a window that hadn't begun waits at most 2 s for
- * it to go, giving the claim back takes at most half a second, and the two readings of the load at most 2 s each. So such a
- * run ends by about the deadline + 6.5 s = 26.5 s, 3.5 s inside LAUNCH_RUN_MS. That sum assumes
+ * it to go, and the two readings of the load at most 2 s each. So such a run ends by about the deadline + 6 s = 26 s,
+ * 4 s inside LAUNCH_RUN_MS. That sum assumes
  * the work between the deadline's check and Start-Process (the sweep, the file's write and move, the event,
  * the process's start) is fast: an antivirus scanning the new file or the new process can push it later, and
  * the run is then still bounded by its caller's timeout, which takes back a run it gave up on. A launch with
- * no deadline watches for this bound alone: at most 15 + 6.5 = 21.5 s past its Start-Process.
+ * no deadline watches for this bound alone: at most 15 + 6 = 21 s past its Start-Process.
  */
 export const WINDOW_START_MS = 15_000
 
@@ -7477,7 +7477,7 @@ const LOAD_SAID = [
  * that took the id. A window that couldn't be ended (no handle, a Kill that failed, one not gone after the
  * wait), if it begins after all, finds no signal and its claim given back, so its own claim check resumes
  * nothing. Both the ended and the unbegun window throw, the words saying what happened, "ended" only when it
- * has gone, and the machine's load then (LOAD_SAID), read once the claim is given back, so a retry never waits for it: the place's catch deletes the file if it is there and refuses `place`, and
+ * has gone, and the machine's load then (LOAD_SAID): the place's catch deletes the file if it is there and refuses `place`, its claim given back, and
  * the caller's session goes on. `$windowHeld` is whether the window's Handle was read, taken at once so its
  * end and exit code are its own, never a later process's. A cmd window (the shell order's cmd host) can set no
  * event: its first act creates its start marker, `$windowBegan` (windowBeganPath, a file this run made sure was not
@@ -7499,7 +7499,6 @@ function watchWindowStart(deadline: number | undefined): string[] {
     '    $windowSecs = [math]::Round($windowWatch.Elapsed.TotalSeconds, 1)',
     '    $windowGone = $false',
     '    if ($windowHeld) { try { $window.Kill() } catch { }; try { [void]$window.WaitForExit(2000) } catch { }; try { $windowGone = $true -eq $window.HasExited } catch { $windowGone = $false } }',
-    '    Release-Claim; $taken = $false',
     '    if ($windowGone) { throw ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", so it was ended; the session goes on here, and trying again is reasonable") }',
     '    throw ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", and could not be ended; its claim is given back, so it resumes nothing; the session goes on here, and trying again is reasonable")',
     '  }',
@@ -7796,8 +7795,6 @@ export function launchScriptText(input: LaunchInput): string {
     ...FIND_SLOT,
     '$slotFallback = $null',
     'if ($null -ne $slot -and -not $slotOk) { if ($null -ne $slotHashError) { $slotFallback = "slot hash unreadable: " + $slotHashError } elseif ($slotStale) { $slotFallback = "this pane" + [char]39 + "s slot runner does not say it reads records at the shipped hash: it was left with Ctrl+C, or it runs an older copy (restart the pane)" } else { $slotFallback = "this pane" + [char]39 + "s claude-slot.ps1 has another SHA-256 than the one shipped" } }',
-    // A state file that couldn't be read is said as that, never as an older runner (slotFallback's words).
-    'if ($slotStale -and $null -ne $slot["liveError"]) { $slotFallback = "whether this pane" + [char]39 + "s slot runner reads records is unknown: " + $slot["liveError"] }',
     'if ($slotSeen) { $slotFallback = "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, or PowerShell 7 at its standard path or in its Store package, with -File and the script" + [char]39 + "s absolute path), so it is no slot" }',
     ...(input.kind === 'start'
       ? []
@@ -7862,12 +7859,10 @@ export function launchScriptText(input: LaunchInput): string {
     // A cmd window's start marker, once this run has named it (the shell order's cmd host): what the watch looks for.
     ...(usesWindow ? ['$windowBegan = $null', ...LOAD_SAID] : []),
     ...RELEASE_CLAIM,
-    // A refusal: the lock this run took given back first, then one line, and nothing else but, for 'auto' on its way to
-    // the window, why this pane's slot was passed over (FALLBACK).
+    // A refusal: the lock this run took given back first, then one line, and nothing else.
     'function Refuse($code, $why) {',
     '  if ($taken) { Release-Claim }',
     ...(v.prompt === undefined ? [] : ['  if ($null -ne $promptMade) { try { [IO.File]::Delete($promptMade) } catch { } }']),
-    ...(transport === 'auto' ? ['  if ($transport -ceq "window" -and $null -ne $slotFallback) { [Console]::Out.WriteLine("fallback " + (("" + $slotFallback) -split "\\r?\\n")[0]) }'] : []),
     '  [Console]::Out.WriteLine("refused " + $code + " " + (("" + $why) -split "\\r?\\n")[0])',
     '  exit 0',
     '}',
