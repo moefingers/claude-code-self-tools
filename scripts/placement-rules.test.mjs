@@ -1127,7 +1127,7 @@ const CHECKS = {
     assert.ok(s.includes(`try { $cmdAccount = Test-AccountPrompt $id 'C:\\work\\my repo' '${CONFIG}' } catch { $cmdAccount = $false }`), 'the account look on the first config folder, the folder as Claude Code names its project')
     const start = m.launchScriptText(launchInput({ kind: 'start', id: FRESH, name: 'lane-x', claim: `launch:${FRESH}`, waitForExit: undefined, checks: { ...FLOOR_CHECKS, fresh: true } }))
     assert.ok(!start.includes('Test-AccountPrompt') && start.includes('$cmdText = '), 'a start makes no account look')
-    // The look waits up to 6 s for its files: only where cmd hosts the window; before the live check, so what that check read
+    // The look waits up to 2 s for its files: only where cmd hosts the window; before the live check, so what that check read
     // is no older at the claim for it; and before the deadline's check and the claim, so the run's sums past the deadline
     // (WINDOW_START_MS) hold none of it.
     const due = m.launchScriptText(launchInput({ claim: `launch:${FRESH}`, deadline: NOW, waitForExit: undefined, checks: { ...FLOOR_CHECKS, live: true } }))

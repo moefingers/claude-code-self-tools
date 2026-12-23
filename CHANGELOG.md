@@ -2,6 +2,12 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-23: the account-prompt look goes back: self-switch 0.9.4, self-restart 0.6.5, self-check 0.3.8, self-chrome 0.5.16, self-color 0.1.20, self-exit 0.2.16, self-wake 0.5.16
+
+- **What goes back** to self-switch 0.9.1: how the look finds the login in `.claude.json` and the owner in the transcript, its one line for a `.claude.json` it couldn't read or that names no signed-in account, and one limit of 2 seconds for its files together.
+- **What stays:** a restart from a slot pane stays in its pane, and a slot passed over is explained; the second read of a slot runner's state file; the launch's own reason in a refused restart; a cmd window's look before the check that the conversation is open nowhere else; a late launch's words; and a window that didn't begin giving its claim back before the load is read.
+- **Update.** `claude-launch.ps1` is version 24, so its copy for use by hand is replaced; the claude wrapper's copy goes with it. The slot runner and the layout script are unchanged: no pane needs a restart for this. Update the seven plugins together.
+
 ## 2026-12-23: the account-prompt look reads the login wherever `.claude.json` holds it, and says which of two things stopped it: self-switch 0.9.2, self-restart 0.6.3, self-check 0.3.6, self-chrome 0.5.14, self-color 0.1.18, self-exit 0.2.14, self-wake 0.5.14
 
 - **The look reads the file's own top-level `oauthAccount`.** An object nested in it, a brace or an escaped quote in one of its strings, and an `oauthAccount` nested elsewhere in the file are each read as what they are. The skip still needs both accounts proved against your list; anything the look can't tell skips nothing. It covers the file's top level and the account's own: a key there twice, a key written with a `\u` escape, a comment, a comma too many or too few, or a word that is no value.

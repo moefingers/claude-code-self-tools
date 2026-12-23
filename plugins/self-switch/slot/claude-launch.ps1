@@ -1,7 +1,7 @@
 # claude-launch.ps1: starts Claude Code as a top-level session. The one script in
 # claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the
 # coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.
-# claude-launch version 23
+# claude-launch version 24
 #
 # Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody
 # copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\claude-self-tools
@@ -137,7 +137,7 @@ $Set = [ordered]@{ CLAUDE_CODE_FORCE_SESSION_PERSISTENCE = '1'; CLAUDE_CODE_DISA
 $Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'
 $AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'
 # The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.
-$WrapperSha256 = 'ce771b81d1b0befe4b4039fa548fae2664a44463af78b14d157dcc33d9a02bee'
+$WrapperSha256 = '6baed6271b6a8b95d0fcbb361902c697486dbdc630d18cd04614f978f2c4edf3'
 
 function Stop-Launch($why) {
   Write-Host ('claude-launch: ' + $why + ' Nothing was started.')
@@ -233,20 +233,14 @@ function Test-Left($id, $configDirs, $leftSize, $leftMtime, $leftExitAt) {
 
 # Whether to skip Claude Code's account prompt for a resume of conversation $id in $folder: ACCOUNT_CHECK in the plugins'
 # machine code, line for line. The conversation's first session-owner row (in its first 2000 lines) against the login in
-# .claude.json (its own top-level oauthAccount) and its remembered pairs (approvedAccountMoves), each read by a pattern; a key
-# there twice, or an own key with a \u escape, names no account; and,
+# .claude.json and its remembered pairs (approvedAccountMoves), each read by a pattern, never the whole file parsed; and,
 # when the prompt would show, only if both accounts hash (SHA-256, first 10 hex digits) to entries of skip-owners.json,
 # the person's own list, or it holds `*`. No list file is an empty list: nothing is read, waited for or said. A file
-# missing, locked, empty or half-written is read again, for 2 seconds each, beside a writer; one still unread is
+# missing, locked, empty or half-written is read again, for 2 seconds in all, beside a writer; one still unread is
 # $false, and $global:AccountSkipWhy names it (no account id).
 function Test-AccountPrompt($id, $folder, $config) {
   try {
     $acctId = '[A-Za-z0-9-]{8,64}'
-    $str = '"[^"\\]*(?:\\.[^"\\]*)*"'
-    $any = '(?>[{\[](?>[^{}\[\]"]+|' + $str + '|(?<d>[{\[])|(?<-d>[}\]]))*(?(d)(?!))[}\]])'
-    $own = '\A\{\s*(?>(?:(?<k>' + $str + ')\s*:\s*(?<v>' + $str + '|' + $any + '|true|false|null|-?\d[\d.eE+-]*)\s*(?:,\s*(?=")|(?=\})))*)\}\z'
-    $at = { param([string]$json, $key) $m = [regex]::Match($json, $own); if (-not $m.Success) { return }; $k = @($m.Groups['k'].Captures | ForEach-Object { $_.Value }); if (@($k -cmatch '\\u').Count -eq 0 -and @($k -ceq $key).Count -eq 1) { $m.Groups['v'].Captures[[array]::IndexOf($k, $key)].Value } else { '' } }
-    $uuid = { param($json, $key) [regex]::Match("$(& $at $json $key)", '\A"(' + $acctId + ')"\z') }
     $tx = Join-Path $config ('projects\' + ($folder -replace '[^A-Za-z0-9]', '-') + '\' + $id + '.jsonl')
     $global:AccountSkipWhy = $null
     $list = Join-Path $env:LOCALAPPDATA 'claude-self-tools\skip-owners.json'
@@ -260,33 +254,31 @@ function Test-AccountPrompt($id, $folder, $config) {
         try {
           if ($stream.Length -gt 0) { [void]$stream.Seek(-1, [IO.SeekOrigin]::End); $whole = $stream.ReadByte() -eq 10; $stream.Position = 0 }
           $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)
-          for ($n = 0; $n -lt 2000; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row -cmatch '"session-owner"' -and (& $at $row '"type"') -ceq '"session-owner"') { $a = & $uuid $row '"accountUuid"'; $o = & $uuid $row '"organizationUuid"'; if ($a.Success -and $o.Success) { $owner = @($a.Groups[1].Value, $o.Groups[1].Value) } else { $owner = '' }; break } }
+          for ($n = 0; $n -lt 2000 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row -match '"type"\s*:\s*"session-owner"') { $a = [regex]::Match($row, '"accountUuid"\s*:\s*"(' + $acctId + ')"'); $o = [regex]::Match($row, '"organizationUuid"\s*:\s*"(' + $acctId + ')"'); if ($a.Success -and $o.Success) { $owner = @($a.Groups[1].Value, $o.Groups[1].Value) } } }
         } finally { $stream.Dispose() }
       } catch { $whole = $false }
       if ($null -ne $owner -or $whole -or $clock.ElapsedMilliseconds -ge 2000) { break }
       Start-Sleep -Milliseconds 200
     }
-    if (-not $owner) { if ($null -ne $owner) { $global:AccountSkipWhy = 'the conversation''s first owner row names no single account' } elseif (-not $whole) { $global:AccountSkipWhy = 'the conversation''s transcript could not be read whole' }; return $false }
+    if ($null -eq $owner) { if (-not $whole) { $global:AccountSkipWhy = 'the conversation''s transcript could not be read whole' }; return $false }
     $accountFile = $(if ($env:CLAUDE_CONFIG_DIR) { Join-Path $env:CLAUDE_CONFIG_DIR '.claude.json' } else { Join-Path $env:USERPROFILE '.claude.json' })
-    $clock.Restart()
     while ($true) {
       $text = ''
       try {
         $stream = [IO.File]::Open($accountFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
         try { $text = (New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)).ReadToEnd().Trim() } finally { $stream.Dispose() }
       } catch { $text = '' }
-      $login = & $at $text '"oauthAccount"'
-      $a = & $uuid $login '"accountUuid"'
-      $o = & $uuid $login '"organizationUuid"'
-      $whole = $null -ne $login
-      if ($whole -and $a.Success -and $o.Success) { break }
-      if ($clock.ElapsedMilliseconds -ge 2000) { $global:AccountSkipWhy = $(if ($whole) { '.claude.json names no single signed-in account' } else { '.claude.json could not be read whole' }); return $false }
+      $login = [regex]::Match($text, '"oauthAccount"\s*:\s*\{[^{}]*\}')
+      $a = [regex]::Match($login.Value, '"accountUuid"\s*:\s*"(' + $acctId + ')"')
+      $o = [regex]::Match($login.Value, '"organizationUuid"\s*:\s*"(' + $acctId + ')"')
+      $bare = [regex]::Replace($text, '"[^"\\]*(?:\\.[^"\\]*)*"', '')
+      if ($text -cmatch '^\{' -and $text -cmatch '\}\z' -and $bare.Split('{').Count -eq $bare.Split('}').Count -and $a.Success -and $o.Success) { break }
+      if ($clock.ElapsedMilliseconds -ge 2000) { $global:AccountSkipWhy = '.claude.json could not be read whole, or names no signed-in account'; return $false }
       Start-Sleep -Milliseconds 200
     }
     if ($a.Groups[1].Value -ceq $owner[0] -and $o.Groups[1].Value -ceq $owner[1]) { return $false }
     $pair = 'login:' + $owner[0] + ':' + $owner[1] + '>login:' + $a.Groups[1].Value + ':' + $o.Groups[1].Value
     if ([regex]::IsMatch($text, '"' + [regex]::Escape($pair) + '"\s*:\s*true')) { return $false }
-    $clock.Restart()
     while ($true) {
       $doc = $null
       try {
