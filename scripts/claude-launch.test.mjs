@@ -49,6 +49,20 @@ test('the hash the plugins pin is the script\'s own, and the script is plain ASC
   assert.ok(!bytes.includes(13), 'committed with LF line ends (.gitattributes), so the hash is of that')
 })
 
+// Every reader hashes an embedded script through Get-Sha256, or reads the hand copy's version line, only up to 64 KB:
+// past it, the launch refuses its own copy. Wrappers, slot runners and older releases still running keep that limit,
+// so the script shrinks; the limit never grows.
+test('each embedded script is under its readers\' size limit, with 1024 bytes to spare', () => {
+  const limit = 65536
+  assert.ok(machine.GET_SHA256.join('\n').includes(`.Length -gt ${limit}) { return $null }`), 'Get-Sha256 reads up to the limit this test holds')
+  assert.ok(machine.INSTALL_HAND_COPY.join('\n').includes(`.Length -le ${limit} `), 'the hand copy is read up to the same limit')
+  for (const path of [LAUNCH, join(ROOT, 'plugins', 'self-switch', 'slot', 'claude-slot.ps1'), join(ROOT, 'plugins', 'self-switch', 'slot', 'claude-layout.ps1'), WRAPPER]) {
+    const size = statSync(path).size
+    const name = relative(ROOT, path).split('\\').join('/')
+    assert.ok(size <= limit - 1024, `${name} is ${size} bytes; its readers refuse over ${limit}, and it must leave 1024 to spare. Fix: shorten ${name} to ${limit - 1024} bytes or less (tighten comments, then repeated code), then run node scripts/embed-launch.mjs; never raise the limit.`)
+  }
+})
+
 test('the copy the machine code carries (LAUNCH_SCRIPT_TEXT) is the script, byte for byte, and travels whole in base64', () => {
   assert.equal(machine.LAUNCH_SCRIPT_TEXT, script, 'run `node scripts/embed-launch.mjs` after an edit to claude-launch.ps1')
   assert.equal(createHash('sha256').update(machine.LAUNCH_SCRIPT_TEXT).digest('hex'), machine.LAUNCH_SCRIPT_SHA256)
