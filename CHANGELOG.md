@@ -2,6 +2,13 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-22: a restart goes ahead past a merge or rebase paused in another worktree, and names it: self-restart 0.6.0, self-switch 0.8.1, self-check 0.3.3, self-chrome 0.5.11, self-color 0.1.15, self-exit 0.2.11, self-wake 0.5.11
+
+- **`restart_after_turn` leaves be a merge, rebase, cherry-pick, revert or bisect paused in a linked worktree** that holds neither the folder the session started in nor the one it works in: the same conversation comes back, and the files stay as they are. The restarted session's first message names the worktree and what is paused there, in case it was this session's.
+- **Held as before:** all of these in the session's own worktrees, `index.lock` in every worktree, everything in the repository's common git folder (the main checkout's own state), a `git am`, a git folder whose worktree git can't confirm, anything that can't be read, and a git process under the session. A switch reads as before.
+- **Versions.** The seven plugins above carry the changed machine code.
+- **What ran.** No local test suite, type check or build ran: the Windows check is the gate. What ran locally: the sync check, `claude plugin validate --strict` for each changed plugin, and the control-character scan.
+
 ## 2026-12-22: launch_sessions takes a model per session; the account-prompt look waits for a busy file and says when it can't read one: self-switch 0.8.0, self-restart 0.5.11, self-check 0.3.2, self-chrome 0.5.10, self-color 0.1.14, self-exit 0.2.10, self-wake 0.5.10
 
 - **`launch_sessions` takes `model` for each session,** for a new one and a resume: an alias or an id, optionally followed by `[1m]`, checked by the function `restart_after_turn` checks its own with; `default`, or none, launches as before. A model of another shape refuses the whole call, naming the session, before anything opens. The plan's line names the model. A later restart keeps it. The new model reads the whole context once on its first turn, at its own price.

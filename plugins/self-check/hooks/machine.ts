@@ -4697,10 +4697,11 @@ export type TreeState = {
 /**
  * Git's state where the session works: what's in flight in every worktree of its repos (S2), and each
  * tree S11 reads. Unreadable, it holds; `check` names the check a refusal belongs to (S11 for a named
- * tree that isn't a worktree of the start folder's repository; S2 otherwise).
+ * tree that isn't a worktree of the start folder's repository; S2 otherwise). `spared`: what readGit's
+ * `sparePaused` left out of `markers`, each as "a merge in <worktree>".
  */
 export type GitState =
-  | { readonly isReadable: true; readonly markers: readonly string[]; readonly trees: readonly TreeState[] }
+  | { readonly isReadable: true; readonly markers: readonly string[]; readonly trees: readonly TreeState[]; readonly spared?: readonly string[] }
   | { readonly isReadable: false; readonly why: string; readonly check?: 'S2' | 'S11' }
 
 /**
@@ -4827,6 +4828,57 @@ function s11(tree: TreeState, baseline: Baseline | undefined): string | undefine
 
 /** The files and folders in a git folder that say an operation is in flight. */
 const IN_FLIGHT = ['index.lock', 'rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG']
+
+/**
+ * The markers of an operation paused on disk, which no process is running: what readGit's `sparePaused` may leave out, in
+ * another worktree's git folder, and what each is called. index.lock is never among them.
+ */
+const PAUSED = new Map([['MERGE_HEAD', 'a merge'], ['rebase-merge', 'a rebase'], ['rebase-apply', 'a rebase'], ['CHERRY_PICK_HEAD', 'a cherry-pick'], ['REVERT_HEAD', 'a revert'], ['BISECT_LOG', 'a bisect']])
+
+/** A path with forward slashes and its `.` and `..` parts folded. */
+function foldPath(path: string): string {
+  const parts: string[] = []
+  for (const part of path.replace(/\\/g, '/').split('/')) {
+    if (part === '..') parts.pop()
+    else if (part !== '.') parts.push(part)
+  }
+  return parts.join('/')
+}
+
+/**
+ * The git folder and the top of each of a session's own folders, as git answers in each; a folder outside any repository
+ * has neither. `why` when git can't say for one.
+ */
+async function ownWorktrees($: EngineInterface, folders: readonly string[]): Promise<{ readonly gitDirs: readonly string[]; readonly folders: readonly string[] } | { readonly why: string }> {
+  const gitDirs: string[] = []
+  const own = [...folders]
+  for (const folder of new Set(folders)) {
+    for (const [ask, into] of [['--git-dir', gitDirs], ['--show-toplevel', own]] as const) {
+      const run = await gitIn($, folder, ['rev-parse', '--path-format=absolute', ask])
+      if (run.exitCode === 0 && run.stdout.trim() !== '') into.push(run.stdout.trim())
+      else if (!/not a git repository/i.test(run.stderr)) return { why: `git rev-parse ${ask} in ${folder} exited ${run.exitCode}` }
+    }
+  }
+  return { gitDirs, folders: own }
+}
+
+/**
+ * The worktree a linked git folder (`<common>/worktrees/<name>`, never told by its name) belongs to: its `gitdir` file
+ * names `<worktree>/.git` (from the git folder, when git writes relative paths), and git, asked in that worktree, must
+ * answer with this git folder again. Undefined when any of it can't be read or doesn't agree.
+ */
+async function worktreeOf($: EngineInterface, gitDir: string): Promise<string | undefined> {
+  try {
+    const said = (await $.fs.read(`${gitDir}/gitdir`)).trim()
+    const file = foldPath(/^([A-Za-z]:|[\\/])/.test(said) ? said : `${gitDir}/${said}`)
+    if (!file.endsWith('/.git')) return undefined
+    const tree = file.slice(0, -'/.git'.length)
+    const run = await gitIn($, tree, ['rev-parse', '--path-format=absolute', '--git-dir'])
+    return run.exitCode === 0 && sameFolder(run.stdout.trim(), gitDir) ? tree : undefined
+  } catch {
+    return undefined
+  }
+}
 
 /** Git by fixed argv in `folder`, with a 5-second bound. */
 function gitIn($: EngineInterface, folder: string, args: readonly string[]): Promise<ProcessRunResult> {
@@ -4963,17 +5015,25 @@ async function treeState($: EngineInterface, path: string, role: TreeState['role
  *   a named tree that is the start folder reads as named.
  * A folder outside any repo has nothing in flight and nothing dirty. Anything that can't be read
  * makes the state unreadable, which holds.
+ *
+ * `sparePaused` (off by default; only a restart's own check passes it, since the same conversation comes back): an
+ * operation paused (PAUSED) in a linked worktree that holds none of `start`, `cwd`, `folders` and the named trees goes to
+ * `spared`, not `markers`. Kept in `markers` all the same: index.lock anywhere, everything in a common git folder, a
+ * git folder whose worktree can't be told (worktreeOf), and a `git am` (rebase-apply without its `rebasing` file).
  */
 export async function readGit(
   $: EngineInterface,
-  opts: { readonly start: string; readonly trees?: readonly string[]; readonly cwd?: string; readonly folders?: readonly string[]; readonly dirty: boolean },
+  opts: { readonly start: string; readonly trees?: readonly string[]; readonly cwd?: string; readonly folders?: readonly string[]; readonly dirty: boolean; readonly sparePaused?: boolean },
 ): Promise<GitState> {
   const git = (folder: string, args: readonly string[]) => gitIn($, folder, args)
   const markers: string[] = []
+  const spared: string[] = []
   const commons = new Set<string>()
   try {
     const checked = await checkTrees($, opts.start, opts.trees ?? [])
     if ('refusal' in checked) return { isReadable: false, why: checked.refusal, check: 'S11' }
+    /** The session's own worktrees (ownWorktrees), read at the first paused operation in a linked one. */
+    let own: Awaited<ReturnType<typeof ownWorktrees>> | undefined
     for (const folder of new Set([opts.start, ...checked.trees, ...(opts.folders ?? [])])) {
       const run = await git(folder, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
       if (run.exitCode !== 0) {
@@ -4989,7 +5049,22 @@ export async function readGit(
       }
       for (const dir of gitDirs) {
         const names = new Set((await $.fs.list(dir)).map(entry => entry.name))
-        for (const name of IN_FLIGHT) if (names.has(name)) markers.push(`${name} in ${dir}: a git operation is in flight there`)
+        const found = IN_FLIGHT.filter(name => names.has(name))
+        // The worktree of a linked git folder that isn't the session's own, asked only where there is something to leave be.
+        let other: string | undefined
+        if (opts.sparePaused === true && dir !== common && found.some(name => PAUSED.has(name))) {
+          own ??= await ownWorktrees($, [opts.start, ...checked.trees, ...(opts.folders ?? []), ...(opts.cwd === undefined ? [] : [opts.cwd])])
+          if ('why' in own) return { isReadable: false, why: own.why }
+          const tree = own.gitDirs.some(mine => sameFolder(mine, dir)) ? undefined : await worktreeOf($, dir)
+          if (tree !== undefined && !own.folders.some(mine => sameFolder(mine, tree) || foldPath(mine).toLowerCase().startsWith(`${tree.toLowerCase()}/`))) other = tree
+        }
+        for (const name of found) {
+          let paused = other === undefined ? undefined : PAUSED.get(name)
+          // `git am` keeps its state in rebase-apply too, and isn't one of these.
+          if (paused !== undefined && name === 'rebase-apply' && !(await $.fs.list(`${dir}/rebase-apply`)).some(entry => entry.name === 'rebasing')) paused = undefined
+          if (paused === undefined) markers.push(`${name} in ${dir}: a git operation is in flight there`)
+          else spared.push(`${paused} in ${other}`)
+        }
       }
     }
     const reads: { path: string; role: TreeState['role'] }[] = []
@@ -5018,7 +5093,7 @@ export async function readGit(
       if ('why' in state) return { isReadable: false, why: state.why, ...(state.check === undefined ? {} : { check: state.check }) }
       trees.push(state)
     }
-    return { isReadable: true, markers, trees }
+    return { isReadable: true, markers, trees, ...(spared.length === 0 ? {} : { spared: [...new Set(spared)] }) }
   } catch (err) {
     return { isReadable: false, why: err instanceof Error && err.message.trim() !== '' ? err.message.trim() : 'git did not answer' }
   }

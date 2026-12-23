@@ -177,12 +177,16 @@ const CONFIRMED = confirmation('self-restart', 'restarted')
 /** The not-done line every path of a restart that didn't go ahead ends with, saying why. */
 const notRestarted = (why: string): string => notDoneLine('self-restart', 'not restarted', why)
 
+/** The longest line naming what a restart left paused. */
+const PAUSED_MAX = 600
+
 const DESCRIPTION = [
   "Restarts this session once the current turn ends: when Claude Code was started through the claude wrapper (the `claude` function from claude-code-self-tools in the person's PowerShell profile), it restarts in this same terminal tab; otherwise it opens a new terminal window in the folder this session started in. This session exits, and the tab or the window resumes this same conversation (claude --resume <this session's id>) once this process has gone.",
   "Call it when a restart is the fix: the person switched accounts, changed a setting that takes effect at startup, or a plugin won't reload (try reload_plugins_after_turn first, if it is available). Only at a finished break: never mid-merge, mid-push or mid-task. Windows only, in a session run in a terminal.",
   '`reason` (required) is recorded in the transcript. `resume` follows the confirmation in the restarted session\'s first message: what to check or do next.',
   "`model` (optional) switches the session's model by restarting, with no /model confirmation prompt: a model alias (opus, sonnet, haiku, opusplan) or an id (claude-opus-5-6), optionally followed by [1m]; \"default\" drops the model the session was started with, so it comes back on the settings' default. Left out, the restarted session keeps the model this one was started with. Switch only when the person asks, or a brief names the model: the new model reads the whole context once on its first turn, at its own price.",
   'It refuses unless the session is at a safe point, naming each blocker with how to stop it: a session cron (CronDelete), a subagent still running, a pending wake_after (cancel_wake), anything running under this session (a background job, git, a build, a dev server, a heavy-slot job), a git operation in flight, or any of that unreadable. It refuses a second restart within 2 minutes of the last.',
+  "One thing is left be, since this same conversation comes back: a merge, rebase, cherry-pick, revert or bisect paused in a linked worktree this session neither started in nor works in. The restart goes ahead, and the restarted session's first message names the worktree and what is paused there, in case it was this session's.",
   "Remote Control ends with this process; when it is on, the resumed session connects it again under the session's own title, when that title is a session name.",
   'It runs only once the session is idle, and a turn that starts first cancels it.',
   idleWords(CONFIRMED),
@@ -463,9 +467,10 @@ async function exitMore($: EngineInterface, id: string | undefined): Promise<{ r
  * config folder, no claim) and git's state where the session started and works: git, a dev server or
  * a heavy-slot job under this claude.exe, or git in flight, holds it too. Anything that can't be read
  * holds it. At a safe point, the probe it judged on: its process table says whether this claude.exe
- * runs right under the claude wrapper's tab.
+ * runs right under the claude wrapper's tab; and `paused`, the line naming what git's read left be: an
+ * operation paused in a worktree that isn't this session's (readGit's sparePaused, a restart's alone).
  */
-async function notSafe($: EngineInterface, launch: { powershell: string; id: string; cwd: string }): Promise<{ readonly unsafe: string } | { readonly probe: Probe }> {
+async function notSafe($: EngineInterface, launch: { powershell: string; id: string; cwd: string }): Promise<{ readonly unsafe: string } | { readonly probe: Probe; readonly paused?: string }> {
   const read = await readExit($, launch, await exitMore($, launch.id))
   const found = exitBlockers(read)
   if (found.length > 0) return { unsafe: blockersText(found) }
@@ -475,11 +480,13 @@ async function notSafe($: EngineInterface, launch: { powershell: string; id: str
   } catch (err) {
     return { unsafe: `this session's folder can't be read, so git's state there is unknown (${why(err)})` }
   }
-  const git = await readGit($, { start: launch.cwd, folders: [cwd], dirty: false })
+  const git = await readGit($, { start: launch.cwd, folders: [cwd], dirty: false, sparePaused: true })
   // The probe and the agents were read whole above, or the pre-check would have held.
   const safe = safePoint(read.busy ?? 'it was not run', git, read.agents)
   if (safe.verdict !== 'clear') return { unsafe: `this session isn't at a safe point (${safe.reasons.join('; ')})` }
-  return typeof read.busy === 'object' ? { probe: read.busy } : { unsafe: 'the machine probe was not run, so what runs under this session is unknown' }
+  if (typeof read.busy !== 'object') return { unsafe: 'the machine probe was not run, so what runs under this session is unknown' }
+  const paused = git.isReadable && git.spared !== undefined ? oneLine(`Left paused, in a worktree this session neither started in nor works in: ${git.spared.join('; ')}.`, PAUSED_MAX) : undefined
+  return { probe: read.busy, ...(paused === undefined ? {} : { paused }) }
 }
 
 /**
@@ -764,6 +771,7 @@ async function restarts($: EngineInterface, now: number): Promise<Record<string,
       ...(typeof value.claim === 'string' ? { claim: value.claim } : {}),
       ...(value.stood === true ? { stood: true as const } : {}),
       ...(typeof value.model === 'string' && MODEL_NAME.test(value.model) ? { model: value.model } : {}),
+      ...(typeof value.paused === 'string' ? { paused: oneLine(value.paused, PAUSED_MAX) } : {}),
     }
   }
   return kept
@@ -965,6 +973,8 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
   }
   // A turn that started while the checks above ran has taken it back, and said so.
   if (armed !== value) return
+  const paused = judged.paused
+  if (paused !== undefined) $.ui.log(paused)
   // Remote Control under the session's own name in the process the restart places, from its first connect, when it is on.
   const remote = await remoteOf($)
   const rcName = 'name' in remote ? remote.name : undefined
@@ -979,7 +989,7 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
   const tabFallback = pane !== undefined && 'fallback' in pane ? oneLine(pane.fallback, 300) : undefined
   // Kept before the window opens: the process it starts reads it once this one has exited. This process has taken its
   // own start up: a reload of the plugin here never takes the record for a restart that arrived (#53, classic.ts).
-  const kept: Restart = { at: await $.clock.now(), reason: value.reason, ...(value.resume === undefined ? {} : { resume: value.resume }), ...(model === undefined ? {} : { model }) }
+  const kept: Restart = { at: await $.clock.now(), reason: value.reason, ...(value.resume === undefined ? {} : { resume: value.resume }), ...(model === undefined ? {} : { model }), ...(paused === undefined ? {} : { paused }) }
   await startTaken(classicIo($), launch.id)
   await keep($, launch.id, kept)
   let opened: string | undefined
@@ -1316,15 +1326,16 @@ async function modelNow($: EngineInterface): Promise<string | undefined> {
 
 /**
  * The restart's first prompt, sent: the confirmation word for word, then, when the restart named or kept a model
- * (`named`) and this session's model reads, `Model now: <model>` on a line of its own, then the resume text.
+ * (`named`) and this session's model reads, `Model now: <model>` on a line of its own, then `paused` (notSafe) on its
+ * own, then the resume text.
  */
-async function sendFirst($: EngineInterface, resume: string | undefined, named: boolean): Promise<void> {
+async function sendFirst($: EngineInterface, resume: string | undefined, named: boolean, paused: string | undefined): Promise<void> {
   const model = named ? await modelNow($) : undefined
-  if (model === undefined) {
+  if (model === undefined && paused === undefined) {
     await sendLine($, followedBy(CONFIRMED, 'Resume', resume))
     return
   }
-  const head = `${CONFIRMED}\nModel now: ${model}`
+  const head = [CONFIRMED, ...(model === undefined ? [] : [`Model now: ${model}`]), ...(paused === undefined ? [] : [paused])].join('\n')
   await sendLine($, resume === undefined ? head : `${head}\nResume: ${resume}`)
 }
 
@@ -1358,12 +1369,12 @@ async function welcome($: EngineInterface, id: unknown): Promise<void> {
     // not-done line and went on, so nothing waits for this. The confirmation goes as a note, read with the next
     // message, never a turn of its own.
     if (found.stood === true) {
-      await tellModel($, `${CONFIRMED} The restart had stood down before its exit; the session exited later, and resumed here.`)
+      await tellModel($, `${CONFIRMED} The restart had stood down before its exit; the session exited later, and resumed here.${found.paused === undefined ? '' : ` ${found.paused}`}`)
       return
     }
     // The confirmation, always, the resume after it. Later, not awaited: a prompt submitted from the start's hook would
     // wait on that hook.
-    $.clock.after(SETTLE_MS, () => void sendFirst($, found.resume, found.model !== undefined))
+    $.clock.after(SETTLE_MS, () => void sendFirst($, found.resume, found.model !== undefined, found.paused))
   } finally {
     welcoming.delete(id)
   }

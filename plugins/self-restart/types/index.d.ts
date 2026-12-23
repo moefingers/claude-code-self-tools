@@ -15,7 +15,7 @@ export type Queued = { reason: string; resume?: string; model?: string }
  * `model`: the model the restart named or kept (`--model`), which the restarted session's first message names again as
  * the model it runs on (absent: none was named or kept, and the message names none).
  */
-export type Restart = { at: number; reason: string; resume?: string; claim?: string; stood?: true; model?: string }
+export type Restart = { at: number; reason: string; resume?: string; claim?: string; stood?: true; model?: string; paused?: string }
 
 /**
  * The folder the session started in, as the first session.start of this process gave it: where

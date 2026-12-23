@@ -17,6 +17,9 @@ const ID = '0f8fad5b-d9cb-469f-a165-70867728950e'
 const POWERSHELL = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
 const WINDOWS = { OS: 'Windows_NT', SystemRoot: 'C:\\Windows', LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local', USERPROFILE: 'C:\\Users\\u' }
 
+/** A path as these fakes compare it. */
+const slashed = (path: string): string => path.replace(/\\/g, '/').toLowerCase()
+
 /** The claim a launch script names (`$by`): a fresh launch's each time. */
 const claimOf = (script: string): string => /^\$by = '(launch:[0-9a-f-]{36})'$/m.exec(script)?.[1] ?? 'none'
 
@@ -63,6 +66,8 @@ type Options = {
   readMs?: number
   /** This session's own claude.exe command line, as the model read finds it; absent: none. */
   commandLine?: string
+  /** The marker in the git folder of another linked worktree, C:/work/side; absent: git finds no repository. */
+  pausedElsewhere?: string
 }
 
 /** Base64 back to text, as PowerShell reads an -EncodedCommand: UTF-16LE. */
@@ -121,7 +126,7 @@ const listed = (a: { description: string; status: AgentStatus }, i: number): Age
 })
 
 /** The engine beneath the plugin: its environment, session id, store and agents; and what it was asked to run. */
-function engine(on: On, { env = WINDOWS, id = ID, launcher = 'opens', exit = 'exits', agents = [], store = {}, launchMs = 0, readMs = 0, commandLine }: Options = {}) {
+function engine(on: On, { env = WINDOWS, id = ID, launcher = 'opens', exit = 'exits', agents = [], store = {}, launchMs = 0, readMs = 0, commandLine, pausedElsewhere }: Options = {}) {
   const runs: Run[] = []
   /** The scripts that read this session's own command line. */
   const reads: string[] = []
@@ -151,7 +156,12 @@ function engine(on: On, { env = WINDOWS, id = ID, launcher = 'opens', exit = 'ex
   on('session.id', () => ({ value: world.id }))
   on('tool.list', () => ({ value: [] }))
   // This conversation's transcript, under the repo's project folder: the start folder holds it.
-  on('fs.exists', (_, e) => ({ value: TRANSCRIPT.test(e.path) }))
+  on('fs.exists', (_, e) => ({ value: TRANSCRIPT.test(e.path) || (pausedElsewhere !== undefined && slashed(e.path).endsWith('/.git/worktrees')) }))
+  if (pausedElsewhere !== undefined) {
+    const entry = (name: string, kind: 'dir' | 'file') => ({ name, kind, size: 0, mtimeMs: 0, isLink: false })
+    on('fs.list', (_, e) => ({ value: slashed(e.path).endsWith('/.git/worktrees') ? [entry('side', 'dir')] : slashed(e.path).endsWith('/worktrees/side') ? [entry(pausedElsewhere, 'file')] : [] }))
+    on('fs.read', (_, e) => (slashed(e.path).endsWith('/worktrees/side/gitdir') ? { value: 'C:/work/side/.git\n' } : { deny: `ENOENT: ${e.path}` }))
+  }
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('session.cwd', () => ({ value: 'C:\\work\\repo' }))
   on('tool.register', (_, e) => (described.push(String(e.description)), { value: { tool: TOOL } }))
@@ -180,6 +190,11 @@ function engine(on: On, { env = WINDOWS, id = ID, launcher = 'opens', exit = 'ex
   on('process.run', async (_, e) => {
     // The safe point's reads before the launch, answered as a machine at rest and kept out of `runs`,
     // which are the launcher's: git finds no repository, and the probe finds nothing under the session.
+    if (e.argv[0] === 'git' && pausedElsewhere !== undefined) {
+      const inSide = slashed(String(e.argv[e.argv.indexOf('-C') + 1])) === 'c:/work/side'
+      const said = e.argv.includes('--git-common-dir') ? 'C:/work/repo/.git' : e.argv.includes('--git-dir') ? `C:/work/repo/.git${inSide ? '/worktrees/side' : ''}` : 'C:/work/repo'
+      return { value: { exitCode: 0, stdout: `${said}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     if (e.argv[0] === 'git') return { value: { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository (or any of the parent directories): .git', isStdoutTruncated: false, isStderrTruncated: false } }
     if (String(e.init?.stdin ?? '').includes('$ids = @(')) return { value: { exitCode: 0, stdout: AT_REST, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     // This session's own command line, read for the model it was started with (modelReadScript): answered apart, kept out of `runs`.
@@ -312,6 +327,27 @@ test('the window opens in the folder the session started in, though the session 
   await clock.advance(1000)
   expect(runs).toHaveLength(1)
   expect(runs[0]?.init?.cwd).toBe('C:\\work\\repo')
+})
+
+test("a merge paused in another linked worktree doesn't hold the restart, and the line naming it is logged and kept for the restarted session", async ($, on) => {
+  const { runs, logs, held, clock } = engine(on, { pausedElsewhere: 'MERGE_HEAD' })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  const line = 'Left paused, in a worktree this session neither started in nor works in: a merge in C:/work/side.'
+  expect(runs).toHaveLength(1)
+  expect(logs).toContain(line)
+  expect((held.get('restarts') as Record<string, { paused?: string }>)[ID]?.paused).toBe(line)
+})
+
+test('an index.lock in another linked worktree holds the restart', async ($, on) => {
+  const { runs, clock } = engine(on, { pausedElsewhere: 'index.lock' })
+  await $.session.start(start)
+  await $.tool.call({ tool: TOOL, reason: 'Switched accounts.' })
+  await $.turn.complete(answered)
+  await clock.advance(1000)
+  expect(runs).toEqual([])
 })
 
 test('a second restart within 2 minutes of the first is refused: no restart loop', async ($, on) => {
