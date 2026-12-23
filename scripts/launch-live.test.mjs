@@ -1481,7 +1481,7 @@ describe('the launch shell order and Group Policy: read for the shell the window
     const launched = await launchWindow(dirs, id, {}, script => windowsOnly({})(withoutFloor(script)), { waitForExit: undefined, checks: { live: true, floor: true, input: { waivedBy: 'test' } }, heavySlotRoot: null, maxSessions: 12 })
     assertCmdWindow(launched, dirs, 'no newer copy')
     const batch = readFileSync(machine.windowCmdPath(dirs.state, launched.input.claim.slice('launch:'.length)), 'utf8')
-    assert.ok(batch.includes('\r\nsetlocal\r\necho Whether to skip the account prompt is unknown, so it is not skipped: .claude.json could not be read whole, or names no signed-in account.\r\n'), batch)
+    assert.ok(batch.includes('\r\nsetlocal\r\necho Whether to skip the account prompt is unknown, so it is not skipped: .claude.json could not be read whole.\r\n'), batch)
   })
 
   test('a restart under an order that puts cmd first: Windows PowerShell all the same while it can run the window (cmd hosts a move that replaces its caller only when no PowerShell can); a first prompt cmd would host refused policy, its why naming cmd\'s reason, nothing written', async () => {

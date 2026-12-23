@@ -451,7 +451,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
     ] as const) {
       const lines = script.split('\r\n').map(line => line.trim())
       const named = lines.findIndex(line => line.startsWith('$windowSignalName = '))
-      expect(lines.slice(named, named + 32)).toEqual([
+      expect(lines.slice(named, named + 33)).toEqual([
         `$windowSignalName = '${windowSignalName(claim.slice('launch:'.length))}'`,
         '$windowSignalNew = $false',
         '$windowSignal = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, $windowSignalName, [ref]$windowSignalNew)',
@@ -477,6 +477,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
         '$windowSecs = [math]::Round($windowWatch.Elapsed.TotalSeconds, 1)',
         '$windowGone = $false',
         'if ($windowHeld) { try { $window.Kill() } catch { }; try { [void]$window.WaitForExit(2000) } catch { }; try { $windowGone = $true -eq $window.HasExited } catch { $windowGone = $false } }',
+        'Release-Claim; $taken = $false',
         'if ($windowGone) { throw ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", so it was ended; the session goes on here, and trying again is reasonable") }',
         'throw ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", and could not be ended; its claim is given back, so it resumes nothing; the session goes on here, and trying again is reasonable")',
         '}',
@@ -902,6 +903,7 @@ describe('parseLaunch', () => {
     })
     // A refusal after the claim was taken (and given back) still names it.
     expect(parseLaunch(`claim ${LAUNCH}\r\nrefused place the launch could not be placed: denied\r\n`)).toEqual({ refused: { code: 'place', why: 'the launch could not be placed: denied' }, claim: LAUNCH })
+    expect(parseLaunch(`claim ${LAUNCH}\r\nfallback slot hash unreadable: denied\r\nrefused place denied\r\n`)).toEqual({ refused: { code: 'place', why: 'denied' }, claim: LAUNCH, fallback: 'slot hash unreadable: denied' })
     expect(parseLaunch('')).toEqual({ error: 'the launch script printed no answer' })
     expect(parseLaunch('launched elsewhere x\r\n')).toEqual({ error: 'the launch script printed no answer' })
   })

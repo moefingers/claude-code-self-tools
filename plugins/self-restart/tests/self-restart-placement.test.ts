@@ -310,6 +310,16 @@ test("a slot runner passed over, and the window refused too: the not-restarted l
   expect(logs.some(line => line.startsWith(`this pane's slot runner isn't used: ${SLOT_NOT_LIVE}. The restart was refused elsewhere too: `))).toBe(true)
 })
 
+test("a slot the probe took and the launch's own look passed over, then the window refused: the launch's reason is said", async ($, on) => {
+  const { commands, toasts, logs, prompts, clock } = engine(on, { probe: slotted(true), refuses: () => `fallback ${SLOT_NOT_LIVE}\r\nrefused place self-restart: the launch could not be placed: ${NOT_BEGUN}` })
+  await $.session.start(start)
+  await restart($, clock)
+  expect(commands).toEqual([])
+  expect(prompts).toHaveLength(1)
+  for (const said of [prompts[0] ?? '', toasts.join('\n')]) expect(said).toContain(`; and this pane's slot wasn't used: ${SLOT_NOT_LIVE}`)
+  expect(logs.some(line => line.startsWith(`this pane's slot runner isn't used: ${SLOT_NOT_LIVE}. The restart was refused elsewhere too: `))).toBe(true)
+})
+
 test('no slot runner over the session, and the window refused: nothing is said of a slot', async ($, on) => {
   const { prompts, logs, clock } = engine(on, { refuses: () => `refused place self-restart: the launch could not be placed: ${NOT_BEGUN}` })
   await $.session.start(start)

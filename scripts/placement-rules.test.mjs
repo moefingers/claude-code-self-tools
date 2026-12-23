@@ -921,6 +921,12 @@ const CHECKS = {
     assert.ok(script.indexOf('function Get-Beacon') < script.indexOf('$slotLook = Get-Beacon'), 'defined before it is called')
     const auto = m.launchScriptText(launchInput({ where: 'auto' }))
     assert.ok(auto.includes('elseif ($slotStale) { $slotFallback ='), 'auto: a window, saying why')
+    for (const text of [script, auto]) assert.ok(text.includes('for ($slotTry = 1; $slotTry -le 2 -and $null -eq $slotLook; $slotTry++) { if ($slotTry -eq 2) { Start-Sleep -Milliseconds 250 }; $slotLookWhy = $null; try { $slotLook = Get-Beacon'), 'a beacon not read is read once more, and only then given up on')
+    assert.ok(auto.includes('if ($slotStale -and $null -ne $slot["liveError"]) { $slotFallback = "whether this pane" + [char]39 + "s slot runner reads records is unknown: " + $slot["liveError"] }'), 'auto: an unread beacon said as that')
+    // Why the slot was passed over goes before a refusal too, and only for 'auto' on its way to the window.
+    const told = 'if ($transport -ceq "window" -and $null -ne $slotFallback) { [Console]::Out.WriteLine("fallback " + '
+    assert.ok(auto.includes(told) && auto.indexOf(told) < auto.indexOf('[Console]::Out.WriteLine("refused " + $code'), 'the reason, then the refusal')
+    assert.ok(!m.launchScriptText(launchInput()).includes(told), 'a plain window looks at no slot')
     assert.ok(auto.indexOf('function Get-Beacon') < auto.indexOf('$slotLook = Get-Beacon'), 'defined before it is called')
     // A slot elsewhere: its beacon says what it runs, or it is passed over.
     const place = placementOf(m)
@@ -1121,6 +1127,17 @@ const CHECKS = {
     assert.ok(s.includes(`try { $cmdAccount = Test-AccountPrompt $id 'C:\\work\\my repo' '${CONFIG}' } catch { $cmdAccount = $false }`), 'the account look on the first config folder, the folder as Claude Code names its project')
     const start = m.launchScriptText(launchInput({ kind: 'start', id: FRESH, name: 'lane-x', claim: `launch:${FRESH}`, waitForExit: undefined, checks: { ...FLOOR_CHECKS, fresh: true } }))
     assert.ok(!start.includes('Test-AccountPrompt') && start.includes('$cmdText = '), 'a start makes no account look')
+    // The look waits up to 6 s for its files: only where cmd hosts the window; before the live check, so what that check read
+    // is no older at the claim for it; and before the deadline's check and the claim, so the run's sums past the deadline
+    // (WINDOW_START_MS) hold none of it.
+    const due = m.launchScriptText(launchInput({ claim: `launch:${FRESH}`, deadline: NOW, waitForExit: undefined, checks: { ...FLOOR_CHECKS, live: true } }))
+    const looked = due.indexOf('  try { $cmdAccount = Test-AccountPrompt $id ')
+    assert.ok(due.includes("$cmdAccount = $false\r\nif ($windowHost -ceq 'cmd') {\r\n  function Test-AccountPrompt($id, $folder, $config) {\r\n"), 'only for a window cmd hosts')
+    assert.ok(looked > due.indexOf("$windowHost = 'cmd'; $pwshOk = $false }") && looked < due.indexOf("Refuse 'late' ($tool + ': the launch came past its deadline") && looked < due.indexOf('$taken = New-Claim $claimPath $claimText'), 'after the host is chosen, before the deadline and the claim')
+    const live = due.indexOf("\r\n$live = $null\r\ntry {\r\n")
+    assert.ok(live > looked && live < due.indexOf("Refuse 'live' $live") && due.indexOf("Refuse 'live' $live") < due.indexOf('$taken = New-Claim $claimPath $claimText'), 'before the live check')
+    assert.ok(due.includes("': the launch came past its deadline, so nothing was started; it can be tried again')"), 'a late launch says it can be tried again')
+    assert.equal(due.split('Test-AccountPrompt $id ').length, 2, 'looked at once')
     // A look that couldn't read a file says so in the window, under setlocal.
     const unread = "if ($global:AccountSkipWhy) { $cmdText = $cmdText.Replace('' + [char]13 + [char]10 + 'setlocal' + [char]13 + [char]10, '' + [char]13 + [char]10 + 'setlocal' + [char]13 + [char]10 + 'echo Whether to skip the account prompt is unknown, so it is not skipped: ' + $global:AccountSkipWhy + '.' + [char]13 + [char]10) }"
     assert.ok(s.includes(unread) && s.indexOf(unread) > s.indexOf('$cmdText = ') && !start.includes(unread))
@@ -1193,14 +1210,15 @@ const CHECKS = {
     const placed = lines.indexOf('$placed = "window - " + $window.Id')
     assert.ok(start > 0 && held === start + 2 && limit > held && capped === limit + 1 && ended > capped && signal === ended + 1 && thrown === signal + 1 && bound === thrown + 1 && lines[bound + 2] === '$windowGone = $false' && kill === bound + 3 && wait > kill && placed > wait, 'the handle at once; the bound, capped at the deadline; at each look its end, then the signal, then the throw, then the bound; at the bound the Kill, then whether it has gone; a wait on the signal; placed after')
     // R2-I-2: "ended" only once it has gone; else (no handle, a Kill that failed, not gone after the wait) refused all the same, saying it could not be ended.
-    assert.ok(lines[kill + 1].startsWith('if ($windowGone) { throw ("the window had not begun ') && lines[kill + 1].includes('" s after it started" + (Get-LoadSaid) + ", so it was ended;'), 'said ended only once gone, with the load then')
-    assert.ok(lines[kill + 2].startsWith('throw ("the window had not begun ') && lines[kill + 2].includes('" s after it started" + (Get-LoadSaid) + ", and could not be ended; its claim is given back, so it resumes nothing;'), 'else refused all the same, saying it could not be ended')
+    assert.equal(lines[kill + 1], 'Release-Claim; $taken = $false', 'the claim given back before the load is read, and only once: Refuse gives back a claim still taken')
+    assert.ok(lines[kill + 2].startsWith('if ($windowGone) { throw ("the window had not begun ') && lines[kill + 2].includes('" s after it started" + (Get-LoadSaid) + ", so it was ended;'), 'said ended only once gone, with the load then')
+    assert.ok(lines[kill + 3].startsWith('throw ("the window had not begun ') && lines[kill + 3].includes('" s after it started" + (Get-LoadSaid) + ", and could not be ended; its claim is given back, so it resumes nothing;'), 'else refused all the same, saying it could not be ended')
     assert.ok(!late.includes('Start-Sleep -Milliseconds 100'), 'between looks it waits on the signal, not a sleep')
     assert.ok(!m.launchScriptText(launchInput({ claim: `launch:${FRESH}` })).includes('[math]::Min($windowLimit'), 'no deadline: the bound alone')
     assert.ok(lines.indexOf('function Get-LoadSaid {') >= 0 && lines.indexOf('function Get-LoadSaid {') < start, 'defined before the watch')
     assert.equal((late.match(/-OperationTimeoutSec 2\b/g) ?? []).length, 2, 'each reading of the load has a limit of its own')
-    // The wait for a killed window, then the two readings: all inside the caller's run, past the deadline.
-    assert.ok(m.WINDOW_START_MS >= 1000 && m.WINDOW_START_MS < m.LAUNCH_DEADLINE_MS && m.LAUNCH_DEADLINE_MS + 6000 < m.LAUNCH_RUN_MS, 'seconds, inside the deadline')
+    // The wait for a killed window, the claim given back, then the two readings: all inside the caller's run, past the deadline.
+    assert.ok(m.WINDOW_START_MS >= 1000 && m.WINDOW_START_MS < m.LAUNCH_DEADLINE_MS && m.LAUNCH_DEADLINE_MS + 6500 < m.LAUNCH_RUN_MS, 'seconds, inside the deadline')
   },
   leftAtLastLook(m) {
     // D1: every stat a window takes, claude-launch.ps1 takes.
@@ -1621,6 +1639,8 @@ const FAULTS = [
   ['F3: a caller naming no workspace held to one', 'workspaceTabs', 'return opts.workspace !== undefined && tag !== undefined && tag !== opts.workspace', 'return tag !== undefined && tag !== opts.workspace'],
   ["F4: this pane's slot by the file's hash alone", 'slotLive', 'slot.sha256 === SLOT_SCRIPT_SHA256 && slot.live === true', 'slot.sha256 === SLOT_SCRIPT_SHA256'],
   ["the process probe sent without the state folder it was given", 'slotLive', '...(target.state === null ? {} : { stateDir: target.state })', ''],
+  ['a beacon given up on at its first read', 'slotLive', '$slotTry -le 2', '$slotTry -le 1'],
+  ["a refusal that loses why the slot was passed over", 'slotLive', "    ...(transport === 'auto' ? ['  if ($transport -ceq", "    ...(transport === 'never' ? ['  if ($transport -ceq"],
   ["F4: this pane's slot by the file's hash alone, in the script", 'slotLive', "$slotOk = $false; $slotStale = $true }`", "$slotStale = $true }`"],
   ['F4: a slot elsewhere running older code', 'slotLive', " || beacon.sha256 !== SLOT_SCRIPT_SHA256) return false", ') return false'],
   ['F4: a slot elsewhere running older code, in the script', 'slotLive', "if ($slotBeacon['sha256'] -cne '${SLOT_SCRIPT_SHA256}') { Refuse 'slot'", "if ($false) { Refuse 'slot'"],
@@ -1685,6 +1705,8 @@ const FAULTS = [
   ['the claim not checked in the batch', 'cmdWindow', "    'if errorlevel 1 goto unclaimed',\n", ''],
   ['tasklist failing read as gone', 'cmdWindow', "          'if not errorlevel 1 goto gone',\n", "          'goto gone',\n"],
   ['the account prompt skipped whatever the look says', 'cmdWindow', "$(if ($cmdAccount) { ${literal(cmdParts.account)} } else { '' })", '${literal(cmdParts.account)}'],
+  ['the account look left out for a cmd window', 'cmdWindow', '    ...cmdLook,\n', ''],
+  ['the account look made after the live check', 'cmdWindow', "    ...cmdLook,\n    ...(v.checks.live === true\n      ? [\n          '$live = $null',\n", "    ...(v.checks.live === true\n      ? [\n          '$live = $null',\n          ...cmdLook,\n"],
   ['the launch environment left out of the batch', 'cmdWindow', '    ...[...LAUNCH_ENV_CLEAR, ...LAUNCH_ENV_DROP].map(name => `set "${name}="`),\n', '    ...LAUNCH_ENV_DROP.map(name => `set "${name}="`),\n'],
   ['a % let into the batch file', 'cmdWindow', '    if (CMD_UNSAFE.test(value)) throw', '    if (false) throw'],
   ["a % folder's launch writing a batch all the same", 'cmdWindow', 'windowed === undefined || cmdValueFault !== undefined || v.promptFile !== undefined', 'windowed === undefined || v.promptFile !== undefined'],
@@ -1702,6 +1724,8 @@ const FAULTS = [
   ['WF-M-2: a window not begun by the bound placed anyway', 'windowStart', 'throw ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", so it was ended', 'break; ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", so it was ended'],
   ['R2-I-2: "ended" said without reading that the window has gone', 'windowStart', 'try { $windowGone = $true -eq $window.HasExited } catch { $windowGone = $false }', '$windowGone = $true'],
   ['R2-I-2: a window that could not be ended placed anyway', 'windowStart', `'    throw ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", and could not be ended;`, `'    break; ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", and could not be ended;`],
+  ['the load read while the claim is still held', 'windowStart', "    '    Release-Claim; $taken = $false',\n    '    if ($windowGone)", "    '    if ($windowGone)"],
+  ['the claim given back early, and again by the refusal', 'windowStart', "'    Release-Claim; $taken = $false',", "'    Release-Claim',"],
   ['WF-M-2: a watch with no bound', 'windowStart', "    '  if ($windowWatch.ElapsedMilliseconds -ge $windowLimit) {',\n", ''],
   ['WF-M-2: the watch not ended at the deadline (a run that could outlast LAUNCH_RUN_MS)', 'windowStart', '[math]::Min($windowLimit, [math]::Max(0, ${deadline} - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))', '$windowLimit'],
   ["WF-M-2: the window's handle not taken at once (its end and exit code may be another process's)", 'windowStart', "    'try { $windowHeld = $null -ne $window.Handle } catch { $windowHeld = $false }',\n", ''],

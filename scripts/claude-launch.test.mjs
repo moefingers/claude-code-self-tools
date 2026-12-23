@@ -160,7 +160,7 @@ test('-Lane: the conversation and the folder from the entry, never from the name
   const named = script.split('\n').filter(line => line.includes('.jsonl') && !line.trimStart().startsWith('#') && !line.includes('Write-Host'))
   const allowed = new Set([`    ${machine.LEFT_RECHECK[1]}`, ...machine.ACCOUNT_CHECK, ...machine.ACCOUNT_COPY_RESOLVE, ...machine.ACCOUNT_COPY_RENAME])
   assert.deepEqual(named.filter(line => !allowed.has(line)), [])
-  assert.ok(named.includes(machine.ACCOUNT_CHECK[3]) && named.includes(`    ${machine.LEFT_RECHECK[1]}`))
+  assert.ok(named.includes(machine.ACCOUNT_CHECK.find(line => line.startsWith('    $tx = '))) &&named.includes(`    ${machine.LEFT_RECHECK[1]}`))
   assert.ok(!/Get-Content[^\n]*\$tx|ReadAll\w*\(\$tx/.test(script))
   assert.ok(script.includes("if ($Dir) { Stop-Launch '-Lane takes its folder from lanes.json: give no -Dir.' }"))
   // It says which conversation the name resolved to.
@@ -811,11 +811,67 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
         }
       })
 
-      test("the account look reads beside a writer and reads again for 2 seconds: a file locked and freed skips; one locked for good, half-written or empty doesn't, and the file is named; no list file is silent", async () => {
+      test("the account look reads beside a writer and reads each file again for 2 seconds: a file locked and freed skips; one locked for good, half-written or empty doesn't, and the file is named; no list file is silent", async () => {
         const dirs = lab()
         const driver = join(dirs.root, 'look.ps1')
         const row = (owner, org) => `${JSON.stringify({ type: 'session-owner', accountUuid: owner, organizationUuid: org })}\n`
         const account = JSON.stringify({ oauthAccount: { accountUuid: 'cccccccc-0000', organizationUuid: 'dddddddd-0000' } })
+        const hash10 = text => createHash('sha256').update(text).digest('hex').slice(0, 10)
+        const real = '"oauthAccount":{"accountUuid":"cccccccc-0000","organizationUuid":"dddddddd-0000"}'
+        const other = '"oauthAccount":{"accountUuid":"eeeeeeee-0000","organizationUuid":"ffffffff-0000"}'
+        const none = '.claude.json names no single signed-in account'
+        const torn = '.claude.json could not be read whole'
+        /** What .claude.json holds, and what the look then says ('' is a skip). */
+        const shapes = [
+          ['another object with an oauthAccount before it', `{"cache":{${other}},${real}}`, ''],
+          ['another object with an oauthAccount after it', `{${real},"cache":{${other}}}`, ''],
+          ['the words in a string before it', `{"note":"\\"oauthAccount\\":{\\"accountUuid\\":\\"eeeeeeee-0000\\"}",${real}}`, ''],
+          ['an object in the account', '{"oauthAccount":{"flags":{},"accountUuid":"cccccccc-0000","more":{"a":{"b":1}},"organizationUuid":"dddddddd-0000"}}', ''],
+          ['another accountUuid in an object of the account, first', '{"oauthAccount":{"was":{"accountUuid":"eeeeeeee-0000","organizationUuid":"ffffffff-0000"},"accountUuid":"cccccccc-0000","organizationUuid":"dddddddd-0000"}}', ''],
+          ['a brace in a name', '{"oauthAccount":{"displayName":"a } b {{","accountUuid":"cccccccc-0000","organizationUuid":"dddddddd-0000"}}', ''],
+          ['a quote and a backslash in a name', '{"oauthAccount":{"displayName":"a \\" } b \\\\","accountUuid":"cccccccc-0000","organizationUuid":"dddddddd-0000"}}', ''],
+          ['a list of objects before it', `{"list":[{"x":1},{${other}}],${real}}`, ''],
+          ['only another object has one', `{"cache":{${other}}}`, none],
+          ['the words in a string alone', '{"note":"oauthAccount"}', none],
+          ['no account', '{"oauthAccount":null}', none],
+          ['torn after the account', `{${real},"projects":{"a":{`, torn],
+          ['torn in a string that holds a brace', `{${real},"note":"a }`, torn],
+          ['something after the object', `{${real}}}`, torn],
+          // A parse takes the last of two keys, and reads an escape in a key: either names no single account.
+          ['a second account after it', `{"oauthAccount":{"accountUuid":"cccccccc-0000","organizationUuid":"dddddddd-0000","more":{}},${other}}`, none],
+          ['a later null', `{${real},"oauthAccount":null}`, none],
+          ['a later key with an escape', `{${real},${other.replace('oauthA', '\\u006fauthA')}}`, none],
+          ['any own key with an escape', `{${real},"caf\\u00e9":1}`, none],
+          ['the account id twice', '{"oauthAccount":{"accountUuid":"cccccccc-0000","organizationUuid":"dddddddd-0000","accountUuid":"eeeeeeee-0000"}}', none],
+          ['the organization id twice', '{"oauthAccount":{"accountUuid":"cccccccc-0000","organizationUuid":"dddddddd-0000","organizationUuid":"ffffffff-0000"}}', none],
+          ['a key of the account with an escape', '{"oauthAccount":{"accountUuid":"cccccccc-0000","organizationUuid":"dddddddd-0000","\\u0061ccountUuid":"eeeeeeee-0000"}}', none],
+          ['an escape in a value, and in a key further in', `{"n":"\\u0041","cache":{"\\u0041":1},${real}}`, ''],
+          ['a key that differs only in case', `{${other.replace('oauthA', 'OauthA')},${real}}`, ''],
+          ['every kind of value, with white space', `{ "a" : null , "b" : -1.5e+3 , "c" : [ ] , "d" : true , ${real} }`, ''],
+          ['an empty object', '{}', none],
+          // Not JSON at the top level, or in the account: not whole.
+          ['a comment', `{/* */${real}}`, torn],
+          ['a comment that holds an account', `{// ${other},\n${real}}`, torn],
+          ['a comment in the account', '{"oauthAccount":{/* */"accountUuid":"cccccccc-0000","organizationUuid":"dddddddd-0000"}}', none],
+          ['a comma at the end', `{${real},}`, torn],
+          ['no comma between two keys', `{"a":1 ${real}}`, torn],
+          ['a word that is no value', `{"a":undefined,${real}}`, torn],
+          ['a list', `[{${real}}]`, torn],
+        ]
+        /** The look's three copies, each its file's own text: this machine code's, claude-launch.ps1's and the claude wrapper's. */
+        const textIn = (text, from, to) => { const at = text.indexOf(from); assert.ok(at >= 0); return text.slice(at + 1, text.indexOf(to, at) + to.length) }
+        const copies = [
+          ['machine.ts', machine.ACCOUNT_CHECK.join('\n')],
+          ['claude-launch.ps1', textIn(script, '\nfunction Test-AccountPrompt(', '\n}\n')],
+          ['claude-wrapper.ps1', textIn(wrapperBytes.toString('utf8'), '\n  function Test-AccountPrompt(', '\n  }\n')],
+        ]
+        /** What the transcript's owner row holds, and what the look then says ('' is a skip): read as the login is, and the first one alone. */
+        const unowned = "the conversation's first owner row names no single account"
+        const owners = [
+          ['the owner after other rows', '{"type":"user","m":{"type":"session-owner","accountUuid":"eeeeeeee-0000","organizationUuid":"ffffffff-0000"}}\n{"type":"session-owner","accountUuid":"aaaaaaaa-0000","organizationUuid":"bbbbbbbb-0000"}', ''],
+          ['the owner id twice', '{"type":"session-owner","accountUuid":"aaaaaaaa-0000","organizationUuid":"bbbbbbbb-0000","accountUuid":"eeeeeeee-0000"}', unowned],
+          ['a first owner row with no id, then one with both', '{"type":"session-owner","accountUuid":null,"organizationUuid":"bbbbbbbb-0000"}\n{"type":"session-owner","accountUuid":"aaaaaaaa-0000","organizationUuid":"bbbbbbbb-0000"}', unowned],
+        ]
         const lines = [
           "$ErrorActionPreference = 'Stop'",
           ...machine.ACCOUNT_CHECK,
@@ -841,12 +897,23 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           "Reset; [IO.File]::WriteAllText($tx, '{\"type\":\"user\"}' + [char]10); Say 'whole, no owner row'",
           "Reset; [IO.File]::WriteAllText($list, '{\"v\":1,\"owners\":[]}'); Say 'empty list'",
           "Reset; $w = [IO.File]::Open($account, 'Open', 'ReadWrite', 'ReadWrite'); Say 'a writer beside'; $w.Dispose()",
+          // Each file has 2 seconds of its own: one held through most of them leaves the next its whole time.
+          "Reset; $h2 = Hold $account 2900; $h = Hold $tx 1700; Say 'the transcript held, then the login'; Free $h; Free $h2",
+          "Reset; $h2 = Hold $list 2900; $h = Hold $account 1700; Say 'the login held, then the list'; Free $h; Free $h2",
+          // The list names the two accounts, and no other: a login read off anything but the file's own key skips nothing. For
+          // each copy of the look, its text from its own file; nothing is held here, so each waits 300 ms, not 2 seconds.
+          ...copies.flatMap(([copy, text]) => [
+            text.replaceAll('-ge 2000)', '-ge 300)'),
+            ...owners.map(([name, rows]) => `Reset; [IO.File]::WriteAllText($list, '{"v":1,"owners":["${hash10('aaaaaaaa-0000')}","${hash10('cccccccc-0000')}"]}'); [IO.File]::WriteAllText($tx, '${rows}' + [char]10); Say '${copy}: ${name}'`),
+            ...shapes.map(([name, text]) => `Reset; [IO.File]::WriteAllText($list, '{"v":1,"owners":["${hash10('aaaaaaaa-0000')}","${hash10('cccccccc-0000')}"]}'); [IO.File]::WriteAllText($account, '${text}'); Say '${copy}: ${name}'`),
+          ]),
         ]
+        for (const [copy, text] of copies) assert.equal(text.split('-ge 2000)').length, 4, `${copy}: a limit for each of the three files`)
         writeFileSync(driver, lines.join('\n'))
-        const result = await run(shell, dirs, [], { script: driver, timeoutMs: 180_000 })
+        const result = await run(shell, dirs, [], { script: driver, timeoutMs: 300_000 })
         const got = result.stdout.split(/\r?\n/).filter(line => line.startsWith('ROW ')).map(line => line.slice(4))
         const tx = '11111111-2222-4333-8444-555555555555.jsonl'
-        const unread = { [tx]: "the conversation's transcript could not be read whole", '.claude.json': '.claude.json could not be read whole, or names no signed-in account', 'skip-owners.json': 'skip-owners.json could not be read' }
+        const unread = { [tx]: "the conversation's transcript could not be read whole", '.claude.json': torn, 'skip-owners.json': 'skip-owners.json could not be read' }
         const files = Object.keys(unread)
         assert.deepEqual(got, [
           ...files.map(f => `freed ${f}|True|`),
@@ -860,6 +927,12 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           'whole, no owner row|False|',
           'empty list|False|',
           'a writer beside|True|',
+          'the transcript held, then the login|True|',
+          'the login held, then the list|True|',
+          ...copies.flatMap(([copy]) => [
+            ...owners.map(([name, , why]) => `${copy}: ${name}|${why === '' ? 'True' : 'False'}|${why}`),
+            ...shapes.map(([name, , why]) => `${copy}: ${name}|${why === '' ? 'True' : 'False'}|${why}`),
+          ]),
         ], result.stdout)
       })
 

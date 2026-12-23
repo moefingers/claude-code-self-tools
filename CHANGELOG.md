@@ -2,6 +2,16 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-23: the account-prompt look reads the login wherever `.claude.json` holds it, and says which of two things stopped it: self-switch 0.9.2, self-restart 0.6.3, self-check 0.3.6, self-chrome 0.5.14, self-color 0.1.18, self-exit 0.2.14, self-wake 0.5.14
+
+- **The look reads the file's own top-level `oauthAccount`.** An object nested in it, a brace or an escaped quote in one of its strings, and an `oauthAccount` nested elsewhere in the file are each read as what they are. The skip still needs both accounts proved against your list; anything the look can't tell skips nothing. It covers the file's top level and the account's own: a key there twice, a key written with a `\u` escape, a comment, a comma too many or too few, or a word that is no value.
+- **Its line says which it was:** `.claude.json` could not be read whole, or a whole one names no single signed-in account. It also says when the transcript's first owner row, read by the same rule, names no single account. No account id is printed. Each of the three files has 2 seconds of its own to be read again. For a cmd window the look comes before the check that the conversation is open nowhere else, and before the claim, so its waits leave no gap between those two. They count toward the launch's deadline, and a launch refused as late says nothing was started and that it can be tried again.
+- **A slot runner's state file gets a second read,** 250 ms after a first that failed, before the slot is passed over.
+- **A refused restart gives the launch's own reason for passing over the slot,** when the launch, looking again, passed over one the restart's look had taken.
+- **A window that didn't begin gives its claim back before the load is read,** so a retry never waits for that reading, and gives it back once.
+- **Update.** `claude-launch.ps1` is version 23, and the claude wrapper's copy goes with it. Each launch puts its own release's copy at that copy's hash, so a session that hasn't reloaded yet goes on using the one it carries, and neither refuses for the other. The slot runner and the layout script are unchanged: no pane needs a restart for this. Update the seven plugins together.
+- **What ran.** No local test suite, type check or build ran: the Windows check is the gate. What ran locally: the scripts' pure tests, one file at a time, the look on made-up files in both PowerShells, the sync check, `claude plugin validate --strict` for each changed plugin, and the control-character scan.
+
 ## 2026-12-23: a restart from a slot pane stays in its pane, and a refused one says why the slot wasn't used: self-switch 0.9.1, self-restart 0.6.2, self-check 0.3.5, self-chrome 0.5.13, self-color 0.1.17, self-exit 0.2.13, self-wake 0.5.13
 
 - **A restart reads the slot runner's own state file.** Its look at the session's processes is given the state folder, so a pane that runs the shipped slot runner is used as a slot again. `runProbe` takes that folder as a field its caller can't leave out (`ProbeTarget`): `null` for a look that judges no slot.

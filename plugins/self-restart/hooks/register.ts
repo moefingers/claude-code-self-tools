@@ -1067,8 +1067,8 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
   let withdrawn = false
   let slot: string | undefined
   let fallback: string | undefined
-  /** Why the slot runner found over this session isn't used, by the probe that judged: said whatever the restart then did. */
-  const passedSlot = slotPassed(judged.probe)
+  /** Why the slot runner found over this session isn't used, by the probe that judged, or by the launch's own later look: said whatever the restart then did. */
+  let passedSlot = slotPassed(judged.probe)
   let tab = false
   /** The place tried last was this tab's ticket (a hosted window tries placement.json's places first). */
   let triedTab = pane !== undefined && 'token' in pane
@@ -1157,6 +1157,8 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
         if (run.exitCode !== 0 || !('launched' in answer)) {
           unclean = run.exitCode !== 0 || !('refused' in answer)
           refusedFor = 'refused' in answer ? answer.refused.code : undefined
+          // 'auto' looks at this pane's slot for itself: why it passed over one the probe took.
+          if (where === 'auto' && 'refused' in answer && answer.fallback !== undefined) passedSlot = oneLine(answer.fallback, 300)
           if (run.stderr.trim() !== '') $.ui.log(`the launcher's error output: ${oneLine(run.stderr, 2000)}`, { to: 'debug' })
           const said = 'refused' in answer ? answer.refused.why : plainOutput(`${run.stdout} ${run.stderr}`)
           const nothing = triedTab ? "the ticket for this tab wasn't written" : "the launcher didn't place the restart"
