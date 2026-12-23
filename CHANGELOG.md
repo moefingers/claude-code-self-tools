@@ -8,9 +8,9 @@ Each entry names a plugin and its version, as `version` in `plugins/<name>/.clau
 - **Update.** `claude-launch.ps1`, the claude wrapper, the slot runner and the layout script are unchanged, so no pane needs a restart for this. Update the seven plugins together.
 - **What ran.** No local test suite, type check or build ran: the Windows check is the gate. What ran locally: the sync check, `claude plugin validate --strict` for each changed plugin, and a comparison of every file with the release before.
 
-## 2026-12-23: a slot runner's state file gets a second read, a refused restart gives the launch's own reason, and a window that didn't begin gives its claim back once: self-switch 0.9.5, self-restart 0.6.6, self-check 0.3.9, self-chrome 0.5.17, self-color 0.1.21, self-exit 0.2.17, self-wake 0.5.17
+## 2026-12-23: this pane's slot runner's state file gets a second read, a refused restart gives the launch's own reason, and a window that didn't begin gives its claim back once: self-switch 0.9.5, self-restart 0.6.6, self-check 0.3.9, self-chrome 0.5.17, self-color 0.1.21, self-exit 0.2.17, self-wake 0.5.17
 
-- **A slot runner's state file gets a second read,** 250 ms after a first that failed, before the slot is passed over.
+- **This pane's slot runner's state file gets a second read,** 250 ms after a first that failed, before the slot is passed over.
 - **A refused restart gives the launch's own reason for passing over the slot,** when the launch, looking again, passed over one the restart's look had taken. A state file the launch couldn't read is named as that, not as an older runner.
 - **A window that didn't begin gives its claim back before the load is read,** so a retry never waits for that reading, and gives it back once.
 - **Update.** `claude-launch.ps1`, the claude wrapper, the slot runner and the layout script are unchanged, so no pane needs a restart for this. Update the seven plugins together.
