@@ -248,10 +248,13 @@ export const SLOT_ID = /^\d{1,10}-\d{1,20}$/
 /** A launch's own id, the uuid of its claim (`launch:<uuid>`): a lowercase UUID. */
 export const LAUNCH_ID = SESSION_ID
 
+/** One refusal's own id: its conversation, when it was refused (milliseconds), and 8 hex digits of its own (KEEP_REFUSED). */
+export const REFUSED_OWN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.\d{1,16}-[0-9a-f]{8}$/
+
 /**
  * Every file named by an id, its folder under the state folder and its ending. Each folder takes ids
  * of one shape: a conversation (SESSION_ID), a tab's token (PANE_TOKEN), a slot runner (SLOT_ID), or a
- * launch (LAUNCH_ID).
+ * launch (LAUNCH_ID); `refused` also takes one refusal's own (REFUSED_OWN).
  */
 const ID_FILES = {
   claim: { folder: 'claims', ending: '.lock', shape: SESSION_ID },
@@ -263,6 +266,8 @@ const ID_FILES = {
   selfcheck: { folder: 'selfcheck', ending: '.json', shape: SESSION_ID },
   gate: { folder: 'gate', ending: '.json', shape: SESSION_ID },
   refused: { folder: 'refused', ending: '.json', shape: SESSION_ID },
+  refusedOwn: { folder: 'refused', ending: '.json', shape: REFUSED_OWN },
+  refusedSeen: { folder: 'refused', ending: '.seen', shape: SESSION_ID },
   color: { folder: 'colors', ending: '.json', shape: SESSION_ID },
   pane: { folder: 'panes', ending: '.json', shape: PANE_TOKEN },
   paneTicket: { folder: 'panes', ending: '.next.json', shape: PANE_TOKEN },
@@ -444,10 +449,42 @@ export const wakePath = (state: string, id: string): string => idPath(state, 'wa
 /**
  * A refused launch's record: `<state>\refused\<conversation>.json`, what a window or a slot runner writes when it
  * refuses after the process that asked for it has gone, so the refusal reaches someone other than that window.
- * `{ v: 1, id, kind: 'resume' | 'start', by, at (milliseconds, a string), folder, why }`. The coordinator reads it;
- * until then a person, by hand (the README says how).
+ * `{ v: 1, id, kind: 'resume' | 'start', by, at (milliseconds, a string), folder, why }`. This file is the
+ * conversation's latest refusal; each refusal also has a file of its own (refusedOwnPath).
  */
 export const refusedPath = (state: string, id: string): string => idPath(state, 'refused', id)
+
+/** The most refusals of one conversation kept unread, each in a file of its own; past it only the latest is written (refusedPath). */
+export const REFUSED_UNREAD_MAX = 20
+
+/**
+ * One refusal's own file, by its id (REFUSED_OWN): the same record as refusedPath's, that no later refusal replaces. One
+ * whose time is still to come stands for a resume that is waiting at the cap: the slot runner deletes it when the wait
+ * ends, so it is a refusal only once its time has passed, its pane having closed meanwhile. refusedPath never holds that one.
+ */
+export const refusedOwnPath = (state: string, own: string): string => idPath(state, 'refusedOwn', own)
+
+/**
+ * What a reader marks as read for conversation `id`: the names of its refusals' own files it has read (refusedSeenText).
+ * The next refusal of that conversation deletes those files alone, so one nobody has read is never deleted.
+ */
+export const refusedSeenPath = (state: string, id: string): string => idPath(state, 'refusedSeen', id)
+
+/** refusedSeenPath's text: the file names read, one a line. Those the marker held and that are still there go in again. */
+export const refusedSeenText = (read: readonly string[]): string => read.map(name => `${name}\n`).join('')
+
+/**
+ * The names, among `names` (the refused folder's listing), of the own files of conversation `id`'s refusals that `seen`
+ * (the marker's text, empty when there is none) doesn't hold, oldest first; never one whose time is after `now`, in
+ * milliseconds: that resume is still waiting, and may go ahead. Pure.
+ */
+export function unreadRefused(names: readonly string[], id: string, seen: string, now: number): string[] {
+  const read = new Set(seen.split(/\r?\n/))
+  const at = (name: string): number => Number(/\.(\d+)-/.exec(name)?.[1] ?? 0)
+  return names
+    .filter(name => name.startsWith(`${id}.`) && name.endsWith('.json') && REFUSED_OWN.test(name.slice(0, -'.json'.length)) && !read.has(name) && at(name) <= now)
+    .sort((a, b) => at(a) - at(b) || (a < b ? -1 : 1))
+}
 
 /** A refused record, checked; undefined when it isn't one. Each field is the script's, and this file is trusted no further than its shape. */
 export type RefusedRecord = { readonly id: string; readonly kind: 'resume' | 'start'; readonly by: string; readonly at: number; readonly folder: string; readonly why: string }
@@ -673,13 +710,13 @@ export const REGISTRY_VERSION_MARKERS = ['v', 'schema', 'schemaVersion', 'format
 export const LAUNCH_LINE_TRUSTED_AFTER_MS = 60_000
 
 /** The SHA-256 of plugins/self-switch/slot/claude-slot.ps1, as it is committed. */
-export const SLOT_SCRIPT_SHA256 = '70c14bb5df85058ea6a1a29561d4bb6514f24031d1b9365d074c7120cbbdf995'
+export const SLOT_SCRIPT_SHA256 = '0ab2c1546b07c8a21771a04af0998d3181d9b5c5472fab8d76c374b2b251dd66'
 
 /**
  * The SHA-256 of plugins/self-switch/slot/claude-layout.ps1, as it is committed: a release pin, tested and
  * printed in the README for the person to compare. Nothing runs that script but the person, by hand.
  */
-export const LAYOUT_SCRIPT_SHA256 = '229a90de49aa08291a6ba46407dd1b2b4b5e38cd43751e9a3c531ef61c301532'
+export const LAYOUT_SCRIPT_SHA256 = 'e881b54d9d032161871cddbb50990aefbae6c13b71c66a0e553b80afd9e4edc7'
 
 /**
  * The input check of a launch of another process (PM2), so its new window never opens under someone typing: the whole
@@ -3011,7 +3048,8 @@ export type ProcessClass = (typeof PROCESS_CLASSES)[number]
  * Whether a process is a claude.exe running a Claude Code command (`claude plugin ...`, `mcp`,
  * `doctor`, `update`, `install`, `config`, `auth`, `--version`, `--help`): its arguments start
  * with one, and name no conversation anywhere (no --resume, -r, --session-id, --continue, -c, -p or
- * --print). Such a run holds no conversation and has no registry entry: liveness counts it, and the
+ * --print); or Claude Code's own search helper, whose one argument is `--ant-search-server` and which can outlive the
+ * session it served by a moment. Such a run holds no conversation and has no registry entry: liveness counts it, and the
  * claude.exe it starts, as accounted. Only the answer leaves the script, never the command line.
  */
 export const GET_CLI = [
@@ -3019,6 +3057,7 @@ export const GET_CLI = [
   '  if ("$($p.Name)".ToLowerInvariant() -ne "claude.exe") { return $false }',
   String.raw`  if ("$($p.CommandLine)" -notmatch '^\s*("[^"]*"|\S+)\s*(?<rest>.*)$') { return $false }`,
   '  $rest = $Matches["rest"]',
+  String.raw`  if ($rest -match '^--ant-search-server\s*$') { return $true }`,
   String.raw`  if ($rest -notmatch '^(plugin|mcp|doctor|update|install|config|auth|--version|-v|--help|-h)(\s|$)') { return $false }`,
   String.raw`  if ($rest -match '(^|\s)(--resume|-r|--session-id|--continue|-c|-p|--print)(\s|=|$)') { return $false }`,
   '  return $true',
@@ -3343,15 +3382,34 @@ const READ_HEAVY = [
 ]
 
 /**
- * The sessions running: every claude.exe but one running a Claude Code command (Get-Cli), and but one
- * another claude.exe started (a helper of its own, or what a command started). `$room`. Needs `$table`,
- * Get-Parent and Get-Cli.
+ * Get-OneShot: a `claude -p` run (or `--print`, outside any quotes) with a claude.exe above it in `$table`, through a shell
+ * or not, each parent older than its child: a one-shot run of that session's, no session of its own. One that a person or a
+ * scheduled task starts has none above it, and counts. The slot runner carries these lines.
+ */
+export const GET_ONE_SHOT = [
+  'function Get-OneShot($p, $table) {',
+  String.raw`  if (("$($p.CommandLine)" -replace '"[^"]*"', '""') -notmatch '\s(-p|--print)(\s|=|$)') { return $false }`,
+  '  for ($i = 0; $i -lt 32; $i++) {',
+  '    $above = $table[[int]$p.ParentProcessId]',
+  '    if ($null -eq $above -or $above.CreationDate -gt $p.CreationDate) { return $false }',
+  '    if ($above.Name -eq "claude.exe") { return $true }',
+  '    $p = $above',
+  '  }',
+  '  return $false',
+  '}',
+]
+
+/**
+ * The sessions running: every claude.exe but one running a Claude Code command or serving its search (Get-Cli), one
+ * another claude.exe started (a helper of its own, or what a command started), and a session's own one-shot run
+ * (Get-OneShot). `$room`. Needs `$table`, Get-Parent and Get-Cli.
  */
 const COUNT_SESSIONS = [
   '$room = 0',
   TEST_EXITED,
+  ...GET_ONE_SHOT,
   // A claude.exe that has exited and is on its way out of the table is no session: it would refuse at the cap for nothing.
-  'foreach ($p in @($table.Values)) { if ($p.Name -ne "claude.exe" -or (Get-Cli $p) -or (Test-Exited $p)) { continue }; $above = Get-Parent $p; if ($null -ne $above -and $above.Name -eq "claude.exe") { continue }; $room++ }',
+  'foreach ($p in @($table.Values)) { if ($p.Name -ne "claude.exe" -or (Get-Cli $p) -or (Test-Exited $p) -or (Get-OneShot $p $table)) { continue }; $above = Get-Parent $p; if ($null -ne $above -and $above.Name -eq "claude.exe") { continue }; $room++ }',
 ]
 
 /** The fields of a beacon a reader takes, each checked; `$null` for one not of its shape. */
@@ -6515,10 +6573,10 @@ export const TEST_GONE = [
 ]
 
 /**
- * How soon claude-launch.ps1's exit code 2 counts as its own refusal, in seconds: its last look, under load (the
- * process table, then up to 3 reads 250 ms apart of each registry file it can't read), can take tens of seconds;
- * a Claude Code session that ends with 2 after longer is no refusal. Only a marker of the launcher's own (a later
- * version) tells them apart for sure.
+ * How soon an end of claude-launch.ps1 with a code other than 0 is recorded as a refusal, in seconds: its last look,
+ * which refuses with 2, can take tens of seconds under load (the process table, then up to 3 reads 250 ms apart of each
+ * registry file it can't read), and a Claude Code that can't start ends at once with a code of its own. After longer, the
+ * session ran. Only a marker of the launcher's own would tell its refusal from Claude Code's exit for sure.
  */
 export const LAUNCH_REFUSED_SECONDS = 60
 
@@ -6538,14 +6596,38 @@ export const CLAIM_UNREAD_LOOKS = 10
 export const WAIT_POLL_SECONDS = 30
 
 /**
- * Writes the refused record of `$id` (read back by readRefused) to `$refusedPath`, whole: never throws, so what its
- * caller says next is said. Needs `$id`, `$by`, `$folder`, `$refusedPath`, `$refusedKind`.
+ * Keeps the refusal `$text`, made at `$at`, in a file of its own beside `$final` (the conversation's latest, refusedPath),
+ * whole and under a name no other takes (refusedOwnPath). First it deletes that conversation's own files the marker names
+ * as read (refusedSeenPath); with REFUSED_UNREAD_MAX still unread it adds none, and deletes none of them. The slot runner
+ * carries these lines.
+ */
+export const KEEP_REFUSED = [
+  '[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($final))',
+  '$base = $final.Substring(0, $final.Length - 5)',
+  '$read = ""',
+  'try { $read = [IO.File]::ReadAllText($base + ".seen") } catch { $read = "" }',
+  '$unread = 0',
+  'foreach ($f in [IO.Directory]::GetFiles([IO.Path]::GetDirectoryName($final), [IO.Path]::GetFileName($base) + ".*.json")) {',
+  String.raw`  if ($f -cnotmatch "\.\d{1,16}-[0-9a-f]{8}\.json\z") { continue }`,
+  '  if ($read.Contains([IO.Path]::GetFileName($f))) { try { [IO.File]::Delete($f) } catch { } } else { $unread++ }',
+  '}',
+  '$kept = $base + "." + $at + "-" + [guid]::NewGuid().ToString("N").Substring(0, 8)',
+  `if ($unread -lt ${REFUSED_UNREAD_MAX}) { [IO.File]::WriteAllText($kept + ".tmp", $text); [IO.File]::Move($kept + ".tmp", $kept + ".json") }`,
+]
+
+/**
+ * Writes the refused record of `$id` (read back by readRefused) to a file of its own (KEEP_REFUSED) and to
+ * `$refusedPath`, whole: never throws, so what its caller says next is said. Needs `$id`, `$by`, `$folder`, `$refusedPath`, `$refusedKind`.
  */
 const WRITE_REFUSED = [
   'function Write-Refused($why) {',
   '  try {',
   '    $final = $refusedPath',
-  '    $text = [ordered]@{ v = 1; id = $id; kind = $refusedKind; by = $by; at = [string][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); folder = $folder; why = [string]$why } | ConvertTo-Json -Compress',
+  '    $at = [string][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()',
+  '    $text = [ordered]@{ v = 1; id = $id; kind = $refusedKind; by = $by; at = $at; folder = $folder; why = [string]$why } | ConvertTo-Json -Compress',
+  '    try {',
+  ...KEEP_REFUSED.map(line => `      ${line}`),
+  '    } catch { }',
   ...WRITE_WHOLE.map(line => `    ${line}`),
   '  } catch { }',
   '}',
@@ -6988,9 +7070,9 @@ function windowScript(v: { id: string; kind: 'resume' | 'start'; name?: string; 
     '}',
     // An error, or an end within seconds: the resume didn't take. Say how to resume by hand, and wait.
     `if ($code -ne 0 -or ((Get-Date) - $started).TotalSeconds -lt ${SHORT_RUN_SECONDS}) {`,
-    // The launcher refused (its exit 2: its last look found the conversation open elsewhere, or no claude.exe): recorded.
-    // Never once a conversation was resumed here: the launcher refuses only before its first claude.
-    `  if ($code -eq 2 -and -not $resumedHere -and ((Get-Date) - $started).TotalSeconds -lt ${LAUNCH_REFUSED_SECONDS}) { Write-Refused "claude-launch.ps1 ended within a minute with exit code 2: its last look refused the conversation (open elsewhere, or no way to tell), or Claude Code could not start" }`,
+    // An early end with any code but 0 is recorded: the launcher refused (its exit 2: its last look found the conversation
+    // open elsewhere, or no claude.exe), or Claude Code couldn't run. Never once a conversation was resumed here: it ran.
+    `  if ($code -ne 0 -and -not $resumedHere -and ((Get-Date) - $started).TotalSeconds -lt ${LAUNCH_REFUSED_SECONDS}) { Write-Refused $(if ($code -eq 2) { "claude-launch.ps1 ended within a minute with exit code 2: its last look refused the conversation (open elsewhere, or no way to tell), or Claude Code could not start" } else { "claude-launch.ps1 ended within a minute with exit code $code, so the conversation may not be running" }) }`,
     '  Write-Host "Claude Code ended (exit code $code)."',
     `  Write-Host ("If the session did not " + ${verbAfter('resume', 'start')} + " here, do it yourself: " + ${byHandAfter})`,
     // The launcher refused (its exit 2: nothing ran), or what ran has ended: this launch's own claim, so no one else's.

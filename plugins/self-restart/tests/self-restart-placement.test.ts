@@ -5,7 +5,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { go } from '../hooks/go'
-import { goAnswer, GO_NOTHING, GO_VIA, placementPath, wakeMarker, wakePath } from '../hooks/machine'
+import { goAnswer, GO_NOTHING, GO_VIA, placementPath, SLOT_NOT_LIVE, SLOT_SCRIPT_SHA256, wakeMarker, wakePath } from '../hooks/machine'
 
 const TOOL = 'mcp__self-restart__restart_after_turn'
 /** A transcript under the repo's project folder, in any config folder: where `claude --resume` finds the session. */
@@ -44,9 +44,15 @@ const PROBE = `${JSON.stringify({
   errors: [],
 })}\r\n`
 
-type Options = { env?: Record<string, string>; placement?: string; refuses?: (script: string) => string | undefined; wake?: string | null; exit?: 'exits' | 'stays'; busyFrom?: number }
+const SLOT = '20-134062345678901240'
+/** The same, its PowerShell 20 a slot runner whose script on disk has the shipped hash; `live`, whether its own beacon says so too. */
+const slotted = (live: boolean): string =>
+  PROBE.replace('"slot":null', `"slot":${JSON.stringify({ pid: 20, created: '134062345678901240', id: SLOT, path: `${STATE}\\claude-slot.ps1`, sha256: SLOT_SCRIPT_SHA256, live })}`)
 
-function engine(on: On, { env = {}, placement, refuses = () => undefined, wake, exit = 'stays', busyFrom }: Options = {}) {
+/** `answers`: what the launcher's run prints, given its claim, in place of the window or the tab it would name; undefined takes that. */
+type Options = { env?: Record<string, string>; placement?: string; probe?: string; answers?: (by: string) => string; refuses?: (script: string) => string | undefined; wake?: string | null; exit?: 'exits' | 'stays'; busyFrom?: number }
+
+function engine(on: On, { env = {}, placement, probe = PROBE, answers, refuses = () => undefined, wake, exit = 'stays', busyFrom }: Options = {}) {
   let probeCount = 0
   let releaseCount = 0
   const scripts: string[] = []
@@ -115,7 +121,7 @@ function engine(on: On, { env = {}, placement, refuses = () => undefined, wake, 
     if (script.includes('-Property ProcessId, CreationDate, CommandLine')) return ok('none\r\n')
     if (script.includes('$ids = @(')) {
       probeCount += 1
-      if (busyFrom === undefined || probeCount < busyFrom) return ok(PROBE)
+      if (busyFrom === undefined || probeCount < busyFrom) return ok(probe)
       const raw = JSON.parse(PROBE) as { procs: unknown[] }
       raw.procs.push({ pid: 500, ppid: 100, created: '134062355668901241', name: 'bash.exe', cls: 'shell' })
       return ok(`${JSON.stringify(raw)}\r\n`)
@@ -128,6 +134,7 @@ function engine(on: On, { env = {}, placement, refuses = () => undefined, wake, 
     const by = /^\$by = '((?:launch|slot):[0-9a-f-]{1,40})'$/m.exec(script)?.[1] ?? 'none'
     const refused = refuses(script)
     if (refused !== undefined) return ok(`${refused}\r\n`)
+    if (answers !== undefined) return ok(answers(by))
     if (script.includes('Start-Process $wtExe') && !script.includes('Start-Process -FilePath')) return ok(`claim ${by}\r\nlaunched tab claude-1\r\n`)
     if (script.includes('Start-Process $wtExe')) return ok(`claim ${by}\r\nlaunched window claude-overflow\r\n`)
     return ok(`claim ${by}\r\nlaunched window - 17716\r\n`)
@@ -217,6 +224,56 @@ test('no placement.json: today\'s window', async ($, on) => {
   await restart($, clock)
   expect(scripts[0]).not.toContain('Start-Process $wtExe')
   expect(scripts[0]).toContain('$window = Start-Process -FilePath')
+})
+
+// A pane keeps the runner it started with. Once a newer one is on disk, the file's hash is the shipped one while the
+// process there runs an older copy: its beacon tells, and such a pane is no slot.
+const AUTO = 'if ($slotOk) { $by = "slot:" + $slot["id"]; $transport = "slot" } else { $transport = "window" }'
+
+test("a pane still running an older slot runner, the shipped one on disk, a restart tab named: the restart goes to that tab", async ($, on) => {
+  const { scripts, commands, toasts, clock } = engine(on, { env: STAMP, placement: FILE, probe: slotted(false) })
+  await $.session.start(start)
+  await restart($, clock)
+  expect(scripts).toHaveLength(1)
+  expect(scripts[0]).toContain('-w claude-1 nt')
+  expect(scripts[0]).not.toContain(AUTO)
+  expect(commands).toEqual([{ command: 'exit' }])
+  expect(toasts.join(' ')).toContain('a new tab in window claude-1 resumes this session')
+})
+
+for (const [name, placement] of [
+  ['no placement.json', undefined],
+  ['a placement.json that names no place for a restart', JSON.stringify({ v: 1, layout: [] })],
+] as const) {
+  test(`a pane still running an older slot runner, ${name}: a plain window, and the restart says why`, async ($, on) => {
+    const { scripts, commands, toasts, logs, clock } = engine(on, {
+      env: STAMP,
+      ...(placement === undefined ? {} : { placement }),
+      probe: slotted(false),
+      answers: by => `claim ${by}\r\nlaunched window - 17716\r\nfallback ${SLOT_NOT_LIVE}\r\n`,
+    })
+    await $.session.start(start)
+    await restart($, clock)
+    expect(scripts).toHaveLength(1)
+    expect(scripts[0]).toContain(AUTO)
+    expect(scripts[0]).not.toContain('Start-Process $wtExe')
+    // The launch's own look at the beacon gives that reason.
+    expect(scripts[0]).toContain('} elseif ($slotStale) { $slotFallback = ')
+    expect(commands).toEqual([{ command: 'exit' }])
+    expect(toasts).toContain(`Restarting: a new window resumes this session once it has exited, not this pane's slot (${SLOT_NOT_LIVE}). Testing.`)
+    expect(logs).toContain(`this pane's slot runner isn't used: ${SLOT_NOT_LIVE}. A new window resumes the session.`)
+  })
+}
+
+test('a pane running the shipped slot runner keeps its place, whatever tab placement.json names', async ($, on) => {
+  const { scripts, commands, toasts, clock } = engine(on, { env: STAMP, placement: FILE, probe: slotted(true), answers: () => `claim slot:${SLOT}\r\nlaunched slot ${SLOT}\r\n` })
+  await $.session.start(start)
+  await restart($, clock)
+  expect(scripts).toHaveLength(1)
+  expect(scripts[0]).toContain(AUTO)
+  expect(scripts[0]).not.toContain('Start-Process $wtExe')
+  expect(commands).toEqual([{ command: 'exit' }])
+  expect(toasts.join(' ')).toContain("this pane's slot resumes this session")
 })
 
 test('a bad file means no placement: today\'s window, said once in the log', async ($, on) => {

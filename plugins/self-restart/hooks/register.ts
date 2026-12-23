@@ -127,7 +127,7 @@ import { configureCloudStart, isCloudStart } from './cloud-start'
 import { go } from './go'
 import { launch as buildLaunch, parseLaunch, powershellPath, RELEASED, releaseScript, SESSION_ID, stateFolder, SYSTEM_ROOT } from './launcher'
 import type { AgentLike, LaunchInput, LaunchWhere, Pane, PendingKind, Placement, Probe } from './machine'
-import { goAnswer, goRun, MODEL_DEFAULT, MODEL_NAME, modelAsked, modelOfRead, modelReadScript, paneModel, agentsHeld, agentsWayOut, blockersText, claimOf, exitBlockers, idLag, isBusyAgent, isSafeFolder, isWindowName, LAUNCH_DEADLINE_MS, LAUNCH_RETRY_MS, LAUNCH_RUN_MS, launchFolderFault, launchFolderSaid, loadPlacement, markPending, movesConversation, oneLine, paneAfter, paneFallback, paneRemote, placeAfter, paneTicketPath, pickLaunchTransport, plainOutput, powershellCall, quoted, readExit, readGit, readPane, readRemoteControl, remoteAtMove, remoteTitle, resumeTitle, runProbe, safePoint, SLOT_SCRIPT_SHA256, idPathOrNone, TAB_LABEL } from './machine'
+import { goAnswer, goRun, MODEL_DEFAULT, MODEL_NAME, modelAsked, modelOfRead, modelReadScript, paneModel, agentsHeld, agentsWayOut, blockersText, claimOf, exitBlockers, idLag, isBusyAgent, isSafeFolder, isWindowName, LAUNCH_DEADLINE_MS, LAUNCH_RETRY_MS, LAUNCH_RUN_MS, launchFolderFault, launchFolderSaid, loadPlacement, markPending, movesConversation, oneLine, paneAfter, paneFallback, paneRemote, placeAfter, paneTicketPath, pickLaunchTransport, plainOutput, powershellCall, quoted, readExit, readGit, readPane, readRemoteControl, remoteAtMove, remoteTitle, resumeTitle, runProbe, safePoint, SLOT_SCRIPT_SHA256, slotVerified, idPathOrNone, TAB_LABEL } from './machine'
 import { checkTranscript, findTranscript, isProjectOf, type Transcript, transcriptFolder } from './start-folder'
 import { type ClassicIo, classicSeen, configureClassic, firstStart, keepClassic, type Move, moveBegins, moveLook, movePending, startPartner, startTaken, takeOwedStart } from './classic'
 import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './update-check'
@@ -1186,8 +1186,9 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
     if (opened !== undefined && !unclean && claim === ours) await release($, launch.id, ours)
     if (opened !== undefined && unclean) {
       const ticket = pane !== undefined && 'token' in pane ? paneTicketPath(site.state, pane.token) : undefined
-      // 'auto' may have gone to this pane's slot (verified on the probe that judged): its record, and the
-      // slot's claim the script took on this conversation, taken back too.
+      // 'auto' may have gone to this pane's slot: its record, and the slot's claim the script took on this
+      // conversation, taken back too. By the hash on disk alone, not slotVerified: the script reads the beacon for
+      // itself, later than the probe, and what isn't this launch's is left be either way.
       const autoSlot = ticket === undefined && judged.probe.slot !== null && judged.probe.slot.sha256 === SLOT_SCRIPT_SHA256 ? judged.probe.slot.id : undefined
       const autoRecord = autoSlot === undefined ? undefined : idPathOrNone(site.state, 'slotRecord', autoSlot)
       const given = ours
@@ -1335,9 +1336,10 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
 
 /**
  * The places a restart tries, in turn: this tab's claude wrapper, when it runs this claude.exe; else this
- * pane's slot, verified on the probe that judged ('auto' decides it in the script); else placement.json's
+ * pane's slot, verified on the probe that judged (slotVerified: the shipped hash on disk alone isn't enough, as the
+ * process there may run an older copy; 'auto' decides it in the script); else placement.json's
  * `restart.prefer` (a tab in this tab's own window, by its stamp, or the placement's window), then 'auto',
- * today's window. A hand-started tab has no stamp, and falls through. In a window a launch opened (its
+ * today's window, which says why the slot wasn't used. A hand-started tab has no stamp, and falls through. In a window a launch opened (its
  * wrapper hosted), placement.json's places come first when it names any, then that window again
  * (pickLaunchTransport): a session there only because its tab was refused goes back to it.
  */
@@ -1351,7 +1353,7 @@ async function restartLegs($: EngineInterface, state: string, probe: Probe, laun
     const placed = pickLaunchTransport(probe, placement, { replacing: true, using: 'restart', configCount: 1, needsLeft: false, remoteControl, model, stamp, title: stamp.tab ?? resumeTitle(launch.id), folder: launch.cwd, pane: { token: pane.token, pane: pane.pane } })
     return 'wait' in placed ? [here] : [placed.where, ...(placed.then ?? [])]
   }
-  if (probe.slot !== null && probe.slot.sha256 === SLOT_SCRIPT_SHA256) return ['auto']
+  if (slotVerified(probe.slot)) return ['auto']
   const placement = await placementOf($, state)
   if (placement === null) return ['auto']
   const stamp = await stampOf($)

@@ -341,7 +341,7 @@ describe('the slot runner, run for real against the stub', { skip: !isWindows &&
       record(dirs, slot, { v: 1, resume: old, folder: dirs.folder, at: Date.now() })
       await until(() => runsOf(dirs).some(run => run.args[1] === old), `the resume\n${runner.out()}`)
       await until(() => beaconOf(dirs, slot).state === 'idle', 'idle again')
-      // A cap of one, with the holder and whatever else this machine runs: at the cap.
+      // A cap of one, with the holder and whatever else this machine runs: at the cap, where a resume first waits.
       placement(dirs, { minFreeGb: 1, maxSessions: 1 })
       const again = randomUUID()
       transcript(dirs, again)
@@ -846,6 +846,266 @@ describe('the slot runner, run for real against the stub', { skip: !isWindows &&
       assert.equal(runsOf(whole).length, 0)
     } finally {
       top.stop()
+    }
+  })
+})
+
+describe('the cap and the refusals: a runner whose session count reads a process table of the test\'s own', { skip: !isWindows && 'Windows only', concurrency: 3 }, () => {
+  /** A claude.exe's row, or another program's, as the count reads one. No parent of these ids runs. */
+  const row = (pid, args, { ppid = 970_000, name = 'claude.exe', created = 200 } = {}) => `[pscustomobject]@{ ProcessId = ${pid}; ParentProcessId = ${ppid}; Name = '${name}'; CreationDate = [long]${created}; CommandLine = '"C:\\x\\${name}" ${args}' }`
+  const SEARCH = row(980_001, '--ant-search-server')
+  /** Session 900001's shell, and the `claude -p` that shell started. */
+  const ONE_SHOT = [row(960_001, '-c x', { ppid: 900_001, name: 'bash.exe' }), row(960_002, '-p --model haiku', { ppid: 960_001, created: 300 })]
+  const freedFile = dirs => join(dirs.root, 'freed')
+  /** The shipped runner, its count reading `sessions` sessions (one fewer once freedFile is there) and `more` rows, at a cap of 15; `edits` change its text. */
+  function counting(dirs, { sessions, more = [], waitMs = 60_000, edits = [] }) {
+    placement(dirs, { minFreeGb: 1, maxSessions: 15 })
+    let text = readFileSync(RUNNER, 'utf8')
+    const swap = (from, to) => {
+      assert.equal(text.split(from).length, 2, `once in the runner: ${from}`)
+      text = text.split(from).join(to)
+    }
+    const running = `@(1..$(if (Test-Path -LiteralPath '${freedFile(dirs)}') { ${sessions - 1} } else { ${sessions} }) | ForEach-Object { [pscustomobject]@{ ProcessId = 900000 + $_; ParentProcessId = 970000; Name = 'claude.exe'; CreationDate = [long]100; CommandLine = '"C:\\x\\claude.exe" --resume' } })`
+    for (const [from, to] of edits) swap(from, to)
+    swap('(Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId, Name, CreationDate, CommandLine)', `(${running} + @(${more.join('; ')}))`)
+    // These ids are no process's, so each would read as one that has exited.
+    swap(' -or (Get-Cli $p) -or (Test-Exited $p)) { continue }', ' -or (Get-Cli $p)) { continue }')
+    swap('$CapWaitMs = 60000', `$CapWaitMs = ${waitMs}`)
+    const script = join(dirs.root, 'edited', 'claude-slot.ps1')
+    mkdirSync(join(dirs.root, 'edited'), { recursive: true })
+    writeFileSync(script, text)
+    return startRunner({ ...dirs, script }, ['-Idle'])
+  }
+  /** A valid resume record for `runner`'s pane, its claim and transcript with it. */
+  async function ask(dirs, runner, id = randomUUID(), at = Date.now()) {
+    await until(() => runner.id() !== undefined, 'the beacon')
+    transcript(dirs, id)
+    claim(dirs, id, `slot:${runner.id()}`)
+    record(dirs, runner.id(), { v: 1, resume: id, folder: dirs.folder, at })
+    return id
+  }
+  const refusals = dirs => (existsSync(join(dirs.state, 'refused')) ? readdirSync(join(dirs.state, 'refused')) : [])
+  const latest = (dirs, id) => machine.readRefused(readFileSync(machine.refusedPath(dirs.state, id), 'utf8'))
+  /** The own files a reader finds for `id` at `now`: a wait's, whose time is to come, only at a later one. */
+  const unread = (dirs, id, now = Date.now()) => machine.unreadRefused(refusals(dirs), id, '', now)
+  const refusedTimes = (runner, n) => until(() => (runner.out().match(/was not used: /g) ?? []).length === n, () => `refusal ${n}\n${runner.out()}`)
+
+  for (const [name, more, edit] of [
+    ['a search helper its session left behind', [SEARCH], ["  if ($rest -match '^--ant-search-server\\s*$') { return $true }\n", '']],
+    ["a session's own claude -p, through its shell", ONE_SHOT, ['      if (Get-OneShot $p $all) { continue }\n', '']],
+  ]) {
+    test(`a cap of 15, 14 sessions and ${name}: a valid resume record runs; a runner that counts it refuses`, async () => {
+      const counted = lab()
+      const before = counting(counted, { sessions: 14, more, waitMs: 1000, edits: [edit] })
+      try {
+        await ask(counted, before)
+        await until(() => /was not used: 15 Claude Codes are running, at this slot's cap of 15/.test(before.out()), () => `the refusal\n${before.out()}`)
+        assert.equal(runsOf(counted).length, 0)
+      } finally {
+        before.stop()
+      }
+      const dirs = lab()
+      const runner = counting(dirs, { sessions: 14, more, waitMs: 1000 })
+      try {
+        const id = await ask(dirs, runner)
+        await until(() => runsOf(dirs).length === 1, () => `the run\n${runner.out()}`)
+        assert.deepEqual(runsOf(dirs)[0].args, ['--resume', id])
+        assert.doesNotMatch(runner.out(), /Looking again/)
+      } finally {
+        runner.stop()
+      }
+    })
+  }
+
+  for (const [name, more] of [
+    ['a claude -p with no claude.exe above it', [row(960_002, '-p --model haiku')]],
+    // Through its shell: one started directly by a claude.exe is left out whatever its command line says.
+    ["a session another one's shell started, its first prompt holding a quoted -p", [ONE_SHOT[0], row(960_002, '--resume "a -p b"', { ppid: 960_001, created: 300 })]],
+  ]) {
+    test(`${name} counts: at the cap`, async () => {
+      const dirs = lab()
+      const runner = counting(dirs, { sessions: 14, more, waitMs: 1000 })
+      try {
+        await ask(dirs, runner)
+        await refusedTimes(runner, 1)
+        assert.match(runner.out(), /was not used: 15 Claude Codes are running, at this slot's cap of 15/)
+        assert.equal(runsOf(dirs).length, 0)
+      } finally {
+        runner.stop()
+      }
+    })
+  }
+
+  test("a wait's record that can't be deleted: the resume is refused though there is room, never run with a refusal kept", async () => {
+    const dirs = lab()
+    const runner = counting(dirs, { sessions: 15, edits: [['try { [IO.File]::Delete($file); break }', "try { throw 'held' }"]] })
+    try {
+      const id = await ask(dirs, runner)
+      await until(() => /Looking again/.test(runner.out()), () => `the wait\n${runner.out()}`)
+      writeFileSync(freedFile(dirs), '')
+      await refusedTimes(runner, 1)
+      assert.match(latest(dirs, id).why, /the record its wait at the cap kept could not be deleted/)
+      assert.equal(runsOf(dirs).length, 0)
+    } finally {
+      runner.stop()
+    }
+  })
+
+  test('a runner killed while a resume waits at the cap: the refusal it kept is no refusal until its time, then says so; only in a file of its own', async () => {
+    const dirs = lab()
+    const runner = counting(dirs, { sessions: 15 })
+    const asked = Date.now()
+    let id
+    try {
+      id = await ask(dirs, runner)
+      await until(() => refusals(dirs).some(name => name.endsWith('.json')), () => `the record of the wait\n${runner.out()}`)
+      await until(() => /Looking again/.test(runner.out()), () => `the wait\n${runner.out()}`)
+    } finally {
+      const ended = new Promise(resolve => runner.child.once('exit', resolve))
+      runner.stop()
+      await ended
+    }
+    assert.equal(runsOf(dirs).length, 0)
+    assert.deepEqual(unread(dirs, id), [], 'the resume could still have gone ahead')
+    const [kept, ...rest] = unread(dirs, id, Date.now() + 90_000)
+    assert.deepEqual(rest, [])
+    const said = machine.readRefused(readFileSync(join(dirs.state, 'refused', kept), 'utf8'))
+    assert.equal(said.id, id)
+    assert.equal(said.kind, 'resume')
+    assert.match(said.by, /^slot:\d+-\d+$/)
+    assert.equal(said.folder, dirs.folder)
+    assert.match(said.why, /This pane closed while the conversation waited here for room under the cap/)
+    assert.ok(said.at >= asked + 90_000, 'due once the wait and the looks after it are over')
+    assert.ok(!existsSync(machine.refusedPath(dirs.state, id)), 'never the latest, which every reader takes for a refusal')
+  })
+
+  test('at the cap, a resume waits, its pane saying running; a session that closes meanwhile makes room, and it resumes', async () => {
+    const dirs = lab()
+    const runner = counting(dirs, { sessions: 15 })
+    try {
+      const id = await ask(dirs, runner)
+      await until(() => /Looking again for up to 60 seconds/.test(runner.out()), () => `the wait\n${runner.out()}`)
+      assert.equal(beaconOf(dirs, runner.id()).state, 'running')
+      assert.equal(runsOf(dirs).length, 0)
+      writeFileSync(freedFile(dirs), '')
+      await until(() => runsOf(dirs).length === 1, () => `the run\n${runner.out()}`)
+      assert.deepEqual(runsOf(dirs)[0].args, ['--resume', id])
+      assert.deepEqual(refusals(dirs), [])
+      await until(() => beaconOf(dirs, runner.id()).state === 'idle', 'idle again')
+    } finally {
+      runner.stop()
+    }
+  })
+
+  test('a start at the cap is refused at once, with no wait', async () => {
+    const dirs = lab()
+    const runner = counting(dirs, { sessions: 15 })
+    try {
+      await until(() => runner.id() !== undefined, 'the beacon')
+      const id = randomUUID()
+      claim(dirs, id, `slot:${runner.id()}`)
+      record(dirs, runner.id(), { v: 1, start: id, name: 'lane-x', folder: dirs.folder, at: Date.now() })
+      await refusedTimes(runner, 1)
+      assert.doesNotMatch(runner.out(), /Looking again/)
+    } finally {
+      runner.stop()
+    }
+  })
+
+  test("the wait never outlives the claim, nor the record's 120 seconds", async () => {
+    const dirs = lab()
+    const runner = counting(dirs, { sessions: 15 })
+    try {
+      const id = await ask(dirs, runner)
+      await until(() => /Looking again/.test(runner.out()), () => `the wait\n${runner.out()}`)
+      rmSync(machine.claimPath(dirs.state, id))
+      await refusedTimes(runner, 1)
+      assert.match(latest(dirs, id).why, /no longer names this pane: the move was taken back/)
+      assert.equal(unread(dirs, id, Number.MAX_SAFE_INTEGER).length, 1, "the wait's own record is taken back: one refusal, not two")
+      const old = await ask(dirs, runner, randomUUID(), Date.now() - 112_000)
+      await refusedTimes(runner, 2)
+      assert.match(latest(dirs, old).why, /it is more than 120 seconds old/)
+      assert.equal(runsOf(dirs).length, 0)
+    } finally {
+      runner.stop()
+    }
+  })
+
+  test('each refusal of a conversation keeps a file of its own beside the latest; one a reader marked is deleted at the next, never an unread one; at 20 unread no more are added; the pane is idle again', async () => {
+    const dirs = lab()
+    const runner = counting(dirs, { sessions: 15, waitMs: 500 })
+    try {
+      const id = await ask(dirs, runner)
+      await refusedTimes(runner, 1)
+      await until(() => beaconOf(dirs, runner.id()).state === 'idle', 'idle again')
+      const [first] = unread(dirs, id)
+      const said = machine.readRefused(readFileSync(join(dirs.state, 'refused', first), 'utf8'))
+      assert.equal(said.id, id)
+      assert.equal(said.by, `slot:${runner.id()}`)
+      assert.match(said.why, /was not used: 15 Claude Codes are running/)
+      assert.deepEqual(latest(dirs, id), said)
+      await ask(dirs, runner, id)
+      await refusedTimes(runner, 2)
+      const two = unread(dirs, id)
+      assert.equal(two.length, 2)
+      assert.equal(two[0], first, 'the first is still there')
+      writeFileSync(machine.refusedSeenPath(dirs.state, id), machine.refusedSeenText([first]))
+      await ask(dirs, runner, id)
+      await refusedTimes(runner, 3)
+      const after = unread(dirs, id)
+      assert.equal(after.length, 2)
+      assert.ok(!after.includes(first) && after.includes(two[1]), 'the one read is gone, the unread one is not')
+      assert.deepEqual(latest(dirs, id), machine.readRefused(readFileSync(join(dirs.state, 'refused', after[1]), 'utf8')))
+      assert.ok(!refusals(dirs).some(name => name.endsWith('.tmp')))
+      const full = randomUUID()
+      for (let i = 0; i < machine.REFUSED_UNREAD_MAX; i += 1) writeFileSync(machine.refusedOwnPath(dirs.state, `${full}.${1000 + i}-0000000a`), 'unread')
+      await ask(dirs, runner, full)
+      await refusedTimes(runner, 4)
+      assert.equal(unread(dirs, full, Number.MAX_SAFE_INTEGER).length, machine.REFUSED_UNREAD_MAX)
+      assert.match(latest(dirs, full).why, /15 Claude Codes are running/)
+    } finally {
+      runner.stop()
+    }
+  })
+
+  test('the launcher ending early with any code but 0 leaves a refusal record, for a tab and for a record; a normal end leaves none, nor does a session a waiting record ended', async () => {
+    const dirs = lab()
+    const failing = launcherDoing(dirs, 1001, 'exit 9')
+    const normal = launcherDoing(dirs, 1002, 'exit 0')
+    const id = randomUUID()
+    const by = `launch:${randomUUID()}`
+    claim(dirs, id, by)
+    const opened = startRunner(dirs, ['-Start', id, '-Name', 'lane-x', '-Claim', by, '-Launcher', failing])
+    try {
+      await until(() => existsSync(machine.refusedPath(dirs.state, id)), () => `the tab's record\n${opened.out()}`)
+      assert.match(latest(dirs, id).why, /claude-launch\.ps1 ended within a minute with exit code 9, so the conversation may not be running/)
+      assert.equal(latest(dirs, id).by, by)
+      assert.equal(latest(dirs, id).kind, 'start')
+    } finally {
+      opened.stop()
+    }
+    const runner = startRunner(dirs, ['-Idle'])
+    const prompts = () => (runner.out().match(/Enter starts a new session here/g) ?? []).length
+    try {
+      await until(() => runner.id() !== undefined && prompts() >= 1, 'the beacon')
+      const slot = runner.id()
+      const run = async launcher => {
+        const next = randomUUID()
+        const before = prompts()
+        transcript(dirs, next)
+        claim(dirs, next, `slot:${slot}`)
+        record(dirs, slot, { v: 1, resume: next, folder: dirs.folder, at: Date.now(), launcher })
+        await until(() => prompts() > before, () => `it goes on\n${runner.out()}`)
+        return next
+      }
+      assert.match(latest(dirs, await run(failing)).why, /exit code 9/)
+      assert.ok(!existsSync(machine.refusedPath(dirs.state, await run(normal))), 'a normal end')
+      // The session left a record for this pane and ended, whatever its code: a restart, not a refusal.
+      const restarting = launcherDoing(dirs, 1003, `[IO.File]::WriteAllText('${machine.slotRecordPath(dirs.state, slot)}', '{"v":1,"cancelled":true}')\nexit 9`)
+      assert.ok(!existsSync(machine.refusedPath(dirs.state, await run(restarting))), 'a record waiting')
+      assert.match(runner.out(), /The launch that left this record was withdrawn/)
+    } finally {
+      runner.stop()
     }
   })
 })
