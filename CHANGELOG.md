@@ -2,6 +2,12 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-23: the release below is taken back: self-switch 0.9.6, self-restart 0.6.7, self-check 0.3.10, self-chrome 0.5.18, self-color 0.1.22, self-exit 0.2.18, self-wake 0.5.18
+
+- **Everything is as in self-switch 0.9.1 and self-restart 0.6.2** and the plugins released with them, under new version numbers.
+- **Update.** `claude-launch.ps1`, the claude wrapper, the slot runner and the layout script are unchanged, so no pane needs a restart for this. Update the seven plugins together.
+- **What ran.** No local test suite, type check or build ran: the Windows check is the gate. What ran locally: the sync check, `claude plugin validate --strict` for each changed plugin, and a comparison of every file with the release before.
+
 ## 2026-12-23: a slot runner's state file gets a second read, a refused restart gives the launch's own reason, and a window that didn't begin gives its claim back once: self-switch 0.9.5, self-restart 0.6.6, self-check 0.3.9, self-chrome 0.5.17, self-color 0.1.21, self-exit 0.2.17, self-wake 0.5.17
 
 - **A slot runner's state file gets a second read,** 250 ms after a first that failed, before the slot is passed over.
