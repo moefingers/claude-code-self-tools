@@ -46,7 +46,7 @@ Claude sees each tool as `mcp__<plugin>__<tool>`.
 - Inputs: `reason` (required, recorded in the transcript), `resume` (optional: the first prompt after the restart).
 - A fresh process on the same conversation (`claude --resume <id>`). The context stays.
 - Windows only, in a terminal. It resumes in the same tab through the `claude` wrapper, in a slot pane when the session runs in one, or else in a new window.
-- It needs a safe point. It refuses while anything runs under the session (a background job, git, a build, a test or a lint, a dev server, a heavy job), while a git operation is in flight in the repository, while a session cron is set, while a subagent hasn't ended, and while a wake-up is pending. Each refusal names what holds it and how to stop it.
+- It needs a safe point. It refuses while anything runs under the session (a background job, git, a build, a test or a lint, a dev server, a heavy job), while a git operation is in flight in the repository (a restart alone goes past a merge, rebase, cherry-pick, revert or bisect paused in a linked worktree the session neither started in nor works in, and names it), while a session cron is set, while a subagent hasn't ended, and while a wake-up is pending. Each refusal names what holds it and how to stop it.
 - It refuses a second restart within 2 minutes of the last.
 - In a hierarchy: the usual repair for a dead tool, and the way to load a new plugin version with a clean process. The coordinator asks a lane to restart at its next finished break.
 

@@ -14,6 +14,8 @@ export type Queued = { reason: string; resume?: string; model?: string }
  * had its not-done line and went on), so the process that resumes it says the confirmation as a note, not a turn.
  * `model`: the model the restart named or kept (`--model`), which the restarted session's first message names again as
  * the model it runs on (absent: none was named or kept, and the message names none).
+ * `paused`: the line naming what the restart left paused in a worktree that isn't the session's (a merge, a rebase
+ * and the like), which the first message, or the note of a restart that stood down, says (absent: nothing was left).
  */
 export type Restart = { at: number; reason: string; resume?: string; claim?: string; stood?: true; model?: string; paused?: string }
 

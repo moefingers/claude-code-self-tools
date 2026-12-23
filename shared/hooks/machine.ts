@@ -4835,6 +4835,11 @@ const IN_FLIGHT = ['index.lock', 'rebase-merge', 'rebase-apply', 'MERGE_HEAD', '
  */
 const PAUSED = new Map([['MERGE_HEAD', 'a merge'], ['rebase-merge', 'a rebase'], ['rebase-apply', 'a rebase'], ['CHERRY_PICK_HEAD', 'a cherry-pick'], ['REVERT_HEAD', 'a revert'], ['BISECT_LOG', 'a bisect']])
 
+/** The longest readGit's `sparePaused` takes, in milliseconds: past it, the read stops and holds. */
+export const SPARE_MS = 15_000
+
+const SPARE_LATE = `reading git's state took more than ${SPARE_MS / 1000} seconds`
+
 /** A path with forward slashes and its `.` and `..` parts folded. */
 function foldPath(path: string): string {
   const parts: string[] = []
@@ -4847,13 +4852,14 @@ function foldPath(path: string): string {
 
 /**
  * The git folder and the top of each of a session's own folders, as git answers in each; a folder outside any repository
- * has neither. `why` when git can't say for one.
+ * has neither. `why` when git can't say for one, or when `late` says the time is up.
  */
-async function ownWorktrees($: EngineInterface, folders: readonly string[]): Promise<{ readonly gitDirs: readonly string[]; readonly folders: readonly string[] } | { readonly why: string }> {
+async function ownWorktrees($: EngineInterface, folders: readonly string[], late: () => Promise<boolean>): Promise<{ readonly gitDirs: readonly string[]; readonly folders: readonly string[] } | { readonly why: string }> {
   const gitDirs: string[] = []
   const own = [...folders]
   for (const folder of new Set(folders)) {
     for (const [ask, into] of [['--git-dir', gitDirs], ['--show-toplevel', own]] as const) {
+      if (await late()) return { why: SPARE_LATE }
       const run = await gitIn($, folder, ['rev-parse', '--path-format=absolute', ask])
       if (run.exitCode === 0 && run.stdout.trim() !== '') into.push(run.stdout.trim())
       else if (!/not a git repository/i.test(run.stderr)) return { why: `git rev-parse ${ask} in ${folder} exited ${run.exitCode}` }
@@ -5020,6 +5026,7 @@ async function treeState($: EngineInterface, path: string, role: TreeState['role
  * operation paused (PAUSED) in a linked worktree that holds none of `start`, `cwd`, `folders` and the named trees goes to
  * `spared`, not `markers`. Kept in `markers` all the same: index.lock anywhere, everything in a common git folder, a
  * git folder whose worktree can't be told (worktreeOf), and a `git am` (rebase-apply without its `rebasing` file).
+ * Once anything holds, no further worktree is asked about; past SPARE_MS the read holds.
  */
 export async function readGit(
   $: EngineInterface,
@@ -5030,11 +5037,14 @@ export async function readGit(
   const spared: string[] = []
   const commons = new Set<string>()
   try {
+    const began = opts.sparePaused === true ? await $.clock.now() : 0
+    const late = async (): Promise<boolean> => opts.sparePaused === true && (await $.clock.now()) - began > SPARE_MS
     const checked = await checkTrees($, opts.start, opts.trees ?? [])
     if ('refusal' in checked) return { isReadable: false, why: checked.refusal, check: 'S11' }
     /** The session's own worktrees (ownWorktrees), read at the first paused operation in a linked one. */
     let own: Awaited<ReturnType<typeof ownWorktrees>> | undefined
     for (const folder of new Set([opts.start, ...checked.trees, ...(opts.folders ?? [])])) {
+      if (await late()) return { isReadable: false, why: SPARE_LATE }
       const run = await git(folder, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
       if (run.exitCode !== 0) {
         if (/not a git repository/i.test(run.stderr)) continue
@@ -5052,10 +5062,11 @@ export async function readGit(
         const found = IN_FLIGHT.filter(name => names.has(name))
         // The worktree of a linked git folder that isn't the session's own, asked only where there is something to leave be.
         let other: string | undefined
-        if (opts.sparePaused === true && dir !== common && found.some(name => PAUSED.has(name))) {
-          own ??= await ownWorktrees($, [opts.start, ...checked.trees, ...(opts.folders ?? []), ...(opts.cwd === undefined ? [] : [opts.cwd])])
+        // Nothing is asked where the restart holds already, here or before, or once the time is up: the marker stays.
+        if (opts.sparePaused === true && dir !== common && markers.length === 0 && !found.includes('index.lock') && found.some(name => PAUSED.has(name)) && !(await late())) {
+          own ??= await ownWorktrees($, [opts.start, ...checked.trees, ...(opts.folders ?? []), ...(opts.cwd === undefined ? [] : [opts.cwd])], late)
           if ('why' in own) return { isReadable: false, why: own.why }
-          const tree = own.gitDirs.some(mine => sameFolder(mine, dir)) ? undefined : await worktreeOf($, dir)
+          const tree = own.gitDirs.some(mine => sameFolder(mine, dir)) || (await late()) ? undefined : await worktreeOf($, dir)
           if (tree !== undefined && !own.folders.some(mine => sameFolder(mine, tree) || foldPath(mine).toLowerCase().startsWith(`${tree.toLowerCase()}/`))) other = tree
         }
         for (const name of found) {

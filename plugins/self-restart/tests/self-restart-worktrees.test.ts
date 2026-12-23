@@ -2,7 +2,7 @@
 // holds, and what it doesn't. A repository of fakes: no git, no disk.
 import { describe, expect, test } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
-import { readGit } from '../hooks/machine'
+import { readGit, SPARE_MS } from '../hooks/machine'
 
 const MAIN = 'C:/work/repo'
 const COMMON = `${MAIN}/.git`
@@ -21,19 +21,23 @@ type Linked = {
   /** Its git folder can't be listed. */
   readonly unlistable?: true
 }
-/** `silent`: a folder where git can't say its git folder. */
-type World = { readonly linked: readonly Linked[]; readonly main?: readonly string[]; readonly silent?: string }
+/** `silent`: a folder where git can't say its git folder. `slow`: how long each git run takes. `asked`: each run's arguments. */
+type World = { readonly linked: readonly Linked[]; readonly main?: readonly string[]; readonly silent?: string; readonly slow?: number; readonly asked?: string[] }
 
 const slashed = (path: string): string => path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 const gitDirOf = (w: Linked): string => `${COMMON}/worktrees/${w.name}`
 
-function fake({ linked, main = [], silent }: World): EngineInterface {
+function fake({ linked, main = [], silent, slow = 0, asked }: World): EngineInterface {
+  let now = 0
   const ran = (stdout: string, exitCode = 0, stderr = '') => ({ exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false })
   const worktrees = [{ path: MAIN, gitDir: COMMON }, ...linked.map(w => ({ path: w.path, gitDir: gitDirOf(w) }))]
   const linkedAt = (dir: string): Linked | undefined => linked.find(w => slashed(gitDirOf(w)) === slashed(dir))
   return {
+    clock: { now: async () => now },
     process: {
       run: async (argv: readonly string[]) => {
+        now += slow
+        asked?.push(argv.join(' '))
         const folder = slashed(argv[argv.indexOf('-C') + 1] ?? '')
         if (folder === silent?.toLowerCase() && argv.includes('--git-dir')) return ran('', 1, 'fatal: something else')
         if (linked.some(w => w.gone === true && slashed(w.path) === folder)) throw new Error('ENOENT: no such folder')
@@ -108,9 +112,10 @@ describe("the session's own worktrees hold: where it started, where it works, an
 })
 
 describe('what holds in any worktree', () => {
-  test('index.lock, beside a paused merge that is left be', async () => {
-    const w = other(['index.lock', 'MERGE_HEAD'])
-    expect(await read({ linked: [w] })).toEqual({ markers: [held(w, 'index.lock')], spared: [`a merge in ${OTHER}`] })
+  test('index.lock, with a paused merge elsewhere left be', async () => {
+    const lock: Linked = { name: 'busy', path: 'C:/work/busy', markers: ['index.lock'] }
+    const w = other(['MERGE_HEAD'])
+    expect(await read({ linked: [w, lock] })).toEqual({ markers: [held(lock, 'index.lock')], spared: [`a merge in ${OTHER}`] })
   })
 
   test('everything in the common git folder: the main checkout mid-merge while the session is in a linked one', async () => {
@@ -137,6 +142,20 @@ describe('what holds in any worktree', () => {
 
   test('a git folder that cannot be listed makes the state unreadable', async () => {
     expect(await read({ linked: [other(['MERGE_HEAD'], { unlistable: true })] })).toMatchObject({ why: expect.stringContaining('EACCES') })
+  })
+
+  test('once something holds, no other worktree is asked about', async () => {
+    const asked: string[] = []
+    const w = other(['MERGE_HEAD'])
+    expect(await read({ linked: [w], main: ['MERGE_HEAD'], asked })).toEqual({ markers: [`MERGE_HEAD in ${COMMON}`, held(w, 'MERGE_HEAD')], spared: [] })
+    expect(asked.filter(run => run.includes('--git-dir'))).toEqual([])
+  })
+
+  test('past the time cap nothing more is asked, and the marker holds', async () => {
+    const asked: string[] = []
+    const w = other(['MERGE_HEAD'])
+    expect(await read({ linked: [w], slow: SPARE_MS + 1, asked })).toEqual({ markers: [held(w, 'MERGE_HEAD')], spared: [] })
+    expect(asked).toHaveLength(1)
   })
 
   test("git not answering for the session's own folder makes the state unreadable", async () => {

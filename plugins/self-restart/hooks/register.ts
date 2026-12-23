@@ -461,16 +461,57 @@ async function exitMore($: EngineInterface, id: string | undefined): Promise<{ r
 }
 
 /**
+ * The folders this session is known by besides where it resumes and works: the one it started in and its project
+ * root, each when it reads. `started`: whether the start folder is truly known; one set again after a wipe
+ * (`reset`) is only where the plugin started again, and without it nothing paused is left be.
+ */
+async function sessionFolders($: EngineInterface): Promise<{ readonly folders: readonly string[]; readonly started: boolean }> {
+  const folders: string[] = []
+  let started = false
+  try {
+    const start = await startFolderOf($)
+    if (start !== undefined) {
+      folders.push(start)
+      started = startFolderFrom !== 'reset'
+    }
+  } catch {
+    // Unknown: nothing paused is left be.
+  }
+  try {
+    const root = await $.session.root()
+    if (typeof root === 'string' && root !== '') folders.push(root)
+  } catch {
+    // One folder fewer to count as the session's.
+  }
+  return { folders, started }
+}
+
+/** What a restart left paused, as the first message says it (`said`, at most PAUSED_MAX) and as the log does (`full`). */
+type PausedLines = { readonly said: string; readonly full: string }
+
+function pausedLines(spared: readonly string[]): PausedLines {
+  const line = (shown: number): string => {
+    const more = spared.length - shown
+    const named = shown === 0 ? `${more} paused operations, named in the log` : `${spared.slice(0, shown).join('; ')}${more === 0 ? '' : `; and ${more} more`}`
+    return oneLine(`Left paused, in a worktree this session neither started in nor works in: ${named}. If this session paused it, finish it there.`, Number.MAX_SAFE_INTEGER)
+  }
+  let shown = spared.length
+  while (shown > 0 && line(shown).length > PAUSED_MAX) shown -= 1
+  return { said: line(shown), full: line(spared.length) }
+}
+
+/**
  * Why this session isn't at a safe point to exit, or undefined when it is. First the pre-check
  * (exitBlockers: a session cron, a background job under the session, a subagent, each with how to
  * stop it); then the shared safePoint, on the same probe of the process tree (this session's id, no
  * config folder, no claim) and git's state where the session started and works: git, a dev server or
  * a heavy-slot job under this claude.exe, or git in flight, holds it too. Anything that can't be read
  * holds it. At a safe point, the probe it judged on: its process table says whether this claude.exe
- * runs right under the claude wrapper's tab; and `paused`, the line naming what git's read left be: an
- * operation paused in a worktree that isn't this session's (readGit's sparePaused, a restart's alone).
+ * runs right under the claude wrapper's tab; and `paused`, the lines naming what git's read left be: an
+ * operation paused in a worktree that isn't this session's (readGit's sparePaused, a restart's alone, and only
+ * when the folder the session started in is known).
  */
-async function notSafe($: EngineInterface, launch: { powershell: string; id: string; cwd: string }): Promise<{ readonly unsafe: string } | { readonly probe: Probe; readonly paused?: string }> {
+async function notSafe($: EngineInterface, launch: { powershell: string; id: string; cwd: string }): Promise<{ readonly unsafe: string } | { readonly probe: Probe; readonly paused?: PausedLines }> {
   const read = await readExit($, launch, await exitMore($, launch.id))
   const found = exitBlockers(read)
   if (found.length > 0) return { unsafe: blockersText(found) }
@@ -480,12 +521,13 @@ async function notSafe($: EngineInterface, launch: { powershell: string; id: str
   } catch (err) {
     return { unsafe: `this session's folder can't be read, so git's state there is unknown (${why(err)})` }
   }
-  const git = await readGit($, { start: launch.cwd, folders: [cwd], dirty: false, sparePaused: true })
+  const known = await sessionFolders($)
+  const git = await readGit($, { start: launch.cwd, folders: [cwd, ...known.folders], dirty: false, sparePaused: known.started })
   // The probe and the agents were read whole above, or the pre-check would have held.
   const safe = safePoint(read.busy ?? 'it was not run', git, read.agents)
   if (safe.verdict !== 'clear') return { unsafe: `this session isn't at a safe point (${safe.reasons.join('; ')})` }
   if (typeof read.busy !== 'object') return { unsafe: 'the machine probe was not run, so what runs under this session is unknown' }
-  const paused = git.isReadable && git.spared !== undefined ? oneLine(`Left paused, in a worktree this session neither started in nor works in: ${git.spared.join('; ')}.`, PAUSED_MAX) : undefined
+  const paused = git.isReadable && git.spared !== undefined ? pausedLines(git.spared) : undefined
   return { probe: read.busy, ...(paused === undefined ? {} : { paused }) }
 }
 
@@ -973,8 +1015,8 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
   }
   // A turn that started while the checks above ran has taken it back, and said so.
   if (armed !== value) return
-  const paused = judged.paused
-  if (paused !== undefined) $.ui.log(paused)
+  const paused = judged.paused?.said
+  if (judged.paused !== undefined) $.ui.log(judged.paused.full)
   // Remote Control under the session's own name in the process the restart places, from its first connect, when it is on.
   const remote = await remoteOf($)
   const rcName = 'name' in remote ? remote.name : undefined
@@ -1169,7 +1211,7 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
     // resumes it releases it. Not the first prompt: the session went on, and it may be out of date. Marked `stood`: the
     // session already had its not-done line and went on, so a process that resumes it later reads the confirmation as a
     // note, never a turn of its own (welcome).
-    await keep($, launch.id, claimed === undefined ? null : { at: kept.at, reason: kept.reason, claim: claimed, stood: true })
+    await keep($, launch.id, claimed === undefined ? null : { at: kept.at, reason: kept.reason, claim: claimed, stood: true, ...(kept.paused === undefined ? {} : { paused: kept.paused }) })
     if (spot !== undefined) {
       await refuse(
         $,

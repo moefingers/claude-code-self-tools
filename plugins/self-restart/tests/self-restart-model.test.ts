@@ -67,7 +67,7 @@ test('a restart that named or kept a model: the confirmation, then `Model now:` 
 })
 
 test('what a restart left paused is on its own line, after the model and before the resume', async ($, on) => {
-  const paused = 'Left paused, in a worktree this session neither started in nor works in: a merge in C:/work/side.'
+  const paused = 'Left paused, in a worktree this session neither started in nor works in: a merge in C:/work/side. If this session paused it, finish it there.'
   expect(await firstMessage($, on, { ...RESTART, paused }, 'claude-opus-5-5')).toEqual([`${CONFIRMED}\n${paused}\nResume: Go on with the review.`])
 })
 
