@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { freemem, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
@@ -919,6 +919,88 @@ describe("the probe's slots mode, and the launch's own run, against a running ru
       }
     })
   }
+
+  // The whole of a restart's move into its own pane: the look runProbe sends, then the 'auto' launch, both under the
+  // stub claude the runner started, and each script as shipped, but for noWindow's guard on the window it must not take.
+  test("a restart's 'auto' launch, its own run, under a running slot runner, with a placement that prefers a plain window at a rect: this pane's slot, its claim, and the conversation resumed there once, only after the session has gone", async () => {
+    const dirs = lab()
+    const id = randomUUID()
+    transcript(dirs, id)
+    writeFileSync(machine.placementPath(dirs.state), JSON.stringify({ v: 1, layout: [], restart: { prefer: ['window'], window: { rect: [-1600, 120, 1200, 800] } }, limits: { minFreeGb: 1, maxSessions: 40 } }))
+    const { placement: placed, errors } = machine.readPlacement(readFileSync(machine.placementPath(dirs.state), 'utf8'))
+    assert.equal(errors, undefined)
+    const child = mkdtempSync(join(work, 'child-'))
+    const at = name => join(child, name)
+    const calls = []
+    const $ = { process: { run: async (argv, init) => (calls.push({ argv, stdin: init.stdin }), { exitCode: 1, stdout: '', stderr: 'taken, not run' }) } }
+    await machine.runProbe($, { powershell: WINDOWS_POWERSHELL, id: randomUUID(), state: dirs.state })
+    const [{ argv, stdin }] = calls
+    // The stub's one child runs each script handed to it, in turn, as Claude Code would: Windows PowerShell with the
+    // same arguments, the script on standard input. The stub then ends once told to. The resumed run finds `began`, and does nothing.
+    const driver = [
+      "$ErrorActionPreference = 'Stop'",
+      `if ([IO.File]::Exists('${at('began')}')) { exit 0 }`,
+      `[IO.File]::WriteAllText('${at('began')}', '')`,
+      `function Wait-File($path) { for ($i = 0; $i -lt 1200 -and -not [IO.File]::Exists($path) -and -not [IO.File]::Exists('${at('go')}'); $i++) { Start-Sleep -Milliseconds 50 } }`,
+      `foreach ($run in '${at('look')}', '${at('launch')}') {`,
+      "  Wait-File ($run + '.ps1')",
+      "  if (-not [IO.File]::Exists($run + '.ps1')) { exit 0 }",
+      `  Start-Process -FilePath '${argv[0]}' -ArgumentList '${argv.slice(1).join(' ')}' -NoNewWindow -Wait -RedirectStandardInput ($run + '.ps1') -RedirectStandardOutput ($run + '.tmp') -RedirectStandardError ($run + '.err')`,
+      "  [IO.File]::Move(($run + '.tmp'), ($run + '.out'))",
+      '}',
+      `Wait-File '${at('go')}'`,
+    ].join('\r\n')
+    writeFileSync(at('driver.ps1'), driver)
+    /** Hands the stub's child one script, whole, by a move; its answer. */
+    const ran = async (name, script, runner) => {
+      writeFileSync(at(`${name}.new`), script)
+      renameSync(at(`${name}.new`), at(`${name}.ps1`))
+      await until(() => existsSync(at(`${name}.out`)), () => `the ${name}\n${runner.out()}\n${existsSync(at('driver.err')) ? readFileSync(at('driver.err'), 'utf8') : ''}`, 60_000)
+      return { stdout: readFileSync(at(`${name}.out`), 'utf8'), stderr: readFileSync(at(`${name}.err`), 'utf8') }
+    }
+    const runner = startRunner(dirs, [], { env: { STUB_SELF: at('self.json'), STUB_CHILD_EXE: argv[0], STUB_CHILD_ARGS: argv.slice(1).join(' '), STUB_CHILD_STDIN: at('driver.ps1'), STUB_CHILD_OUT: at('driver.out'), STUB_CHILD_ERR: at('driver.err') } })
+    try {
+      await until(() => existsSync(at('self.json')), () => `the session\n${runner.out()}`)
+      const self = JSON.parse(readFileSync(at('self.json'), 'utf8'))
+      // The resumed run writes its own there.
+      rmSync(at('self.json'))
+      const looked = await ran('look', stdin, runner)
+      const probe = machine.parseProbe(looked.stdout)
+      assert.ok(!('error' in probe), JSON.stringify(probe) + looked.stderr)
+      assert.ok(machine.slotVerified(probe.slot), JSON.stringify(probe.slot))
+      const slot = runner.id()
+      assert.equal(probe.slot.id, slot)
+      assert.deepEqual(machine.pickLaunchTransport(probe, placed, { replacing: true, using: 'restart', configCount: 1, needsLeft: false, folder: dirs.folder }), { where: { slot } }, 'the slot before the window the placement prefers')
+
+      const now = Date.now()
+      const input = { powershell: WINDOWS_POWERSHELL, kind: 'resume', id, folder: dirs.folder, claim: `launch:${randomUUID()}`, configDirs: [dirs.config], stateDir: dirs.state, where: 'auto', waitForExit: { pid: self.pid, created: self.created }, now, tool: 'self-restart', deadline: now + 60_000 }
+      const launched = await ran('launch', noWindow(machine.launchScriptText(input)), runner)
+      const answer = machine.parseLaunch(launched.stdout)
+      assert.deepEqual(answer.launched, { transport: 'slot', label: slot }, launched.stdout + launched.stderr)
+      assert.ok(launched.stdout.split(/\r?\n/).includes(`launched slot ${slot}`), launched.stdout)
+      assert.equal(answer.fallback, undefined)
+      assert.equal(answer.claim, `slot:${slot}`)
+      assert.equal(JSON.parse(readFileSync(machine.claimPath(dirs.state, id), 'utf8')).by, `slot:${slot}`)
+      assert.ok(!existsSync(join(dirs.state, 'windows')), 'no window script')
+      // The session still runs: its record waits, and nothing is resumed.
+      assert.equal(JSON.parse(readFileSync(machine.slotRecordPath(dirs.state, slot), 'utf8')).resume, id)
+      assert.equal(runsOf(dirs).length, 0)
+
+      writeFileSync(at('go'), '')
+      await until(() => runsOf(dirs).length === 2, () => `the resume\n${runner.out()}`, 60_000)
+      await until(() => beaconOf(dirs, slot).state === 'idle', () => `idle again\n${runner.out()}`)
+      await new Promise(resolve => setTimeout(resolve, 1500))
+      const runs = runsOf(dirs)
+      assert.deepEqual(runs.map(run => run.args), [[], ['--resume', id]], runner.out())
+      assert.equal(runs[1].cwd, dirs.folder)
+      assert.equal(runs[1].parent.pid, runner.child.pid, 'in the same pane')
+      assert.ok(!existsSync(machine.slotRecordPath(dirs.state, slot)), 'the record is used once')
+    } finally {
+      // So that the stub ends too, whatever failed.
+      writeFileSync(at('go'), '')
+      runner.stop()
+    }
+  })
 
   // The tab runs the runner in the PowerShell the rule chooses here (TAB_SHELL), by -File: skipped, saying why, where this
   // machine's own Group Policy for that PowerShell would stop that file. Its launch reads Group Policy from the test's own
