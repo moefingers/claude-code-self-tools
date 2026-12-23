@@ -765,7 +765,7 @@ describe('S3: the window waits for the old process by its handle, keeps waiting,
     assert.match(machine.readRefused(readFileSync(machine.refusedPath(ended.dirs.state, ended.input.id), 'utf8'))?.why ?? '', /ended within a minute with exit code 9, so the conversation may not be running/)
     // Each also in a file of its own, the same record.
     const names = readdirSync(join(ended.dirs.state, 'refused'))
-    const own = machine.unreadRefused(names, ended.input.id, '')
+    const own = machine.unreadRefused(names, ended.input.id, '', Date.now())
     assert.equal(own.length, 1, names.join(', '))
     assert.equal(readFileSync(join(ended.dirs.state, 'refused', own[0]), 'utf8'), readFileSync(machine.refusedPath(ended.dirs.state, ended.input.id), 'utf8'))
     const fine = windowLab()

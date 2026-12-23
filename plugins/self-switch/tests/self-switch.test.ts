@@ -5,7 +5,7 @@ import { confirmation, GO_IDLE, idleWords, MAY_CONTINUE, WHY_IDLE } from '../hoo
 import { go } from '../hooks/go'
 import type { AgentInfo, AgentStatus, On, PromptOrigin } from 'claude-code'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
-import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, lanesPath, launchScriptText, launchShellsPath, placementPath, readShellOrder, refusedPath, shellOrderText, skipOwnersOf, skipOwnersPath, skipOwnersText, skipOwnersValue, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
+import { claimPath, gatePath, goAnswer, GO_NOTHING, GO_VIA, INPUT_REFUSALS, lanesPath, launchScriptText, launchShellsPath, placementPath, readShellOrder, refusedOwnPath, refusedPath,shellOrderText, skipOwnersOf, skipOwnersPath, skipOwnersText, skipOwnersValue, type LaunchInput, leftPath, MAX_UNTRACKED, paneNoLeft, panePath, paneTicketPath, quoted, SLOT_NOT_RECOGNISED, SLOT_SCRIPT_SHA256, slotRecordPath, STDIN_BOOTSTRAP, wakeMarker, wakePath } from '../hooks/machine'
 import { PLACED_SCRIPTS, shippedCopyNote } from '../hooks/register'
 import { placedVersion } from '../hooks/place'
 import { decode, ELSEWHERE, elsewhere, entry, ft, inSlot, LAUNCH, leftExit, machine, NOW, OTHER, PERMISSION_FLAGS, PROJECT, type RawProbe, REPO, T, under, W, X } from './fixtures'
@@ -464,6 +464,7 @@ function engine(
   on('fs.stat', (_, e) => ({ value: { kind: 'file', size: e.path.length, mtimeMs: world.untrackedTime, isLink: links.some(link => asked(link) === asked(e.path)) } }))
   on('fs.list', (_, e) => {
     if (transcriptsAt !== undefined && /\\projects$/.test(asked(e.path))) return answer({ value: [{ name: transcriptsAt, kind: 'dir', size: 0, mtimeMs: NOW, isLink: false }] })
+    if (/\\refused$/.test(asked(e.path))) return answer({ value: [...files.keys()].filter(path => path.startsWith(`${asked(e.path)}\\`)).map(path => ({ name: path.slice(asked(e.path).length + 1), kind: 'file', size: 1, mtimeMs: NOW, isLink: false })) })
     return answer({ value: [...(git.names ?? []), 'HEAD', 'config'].map(name => ({ name, kind: 'file', size: 1, mtimeMs: NOW, isLink: false })) })
   })
   const ok = (stdout: string, exitCode = 0) => ({ value: { exitCode, stdout, stderr: exitCode === 0 ? '' : 'failed', isStdoutTruncated: false, isStderrTruncated: false } })
@@ -3812,6 +3813,74 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     record(1)
     for (let i = 0; i < 5; i++) await clock.advance(5000)
     expect(prompts).toEqual([])
+  })
+
+  /** Each launch so far of conversation T, by its claim, in order; and a refused record of T naming one. */
+  const claimsOnT = (runs: readonly Run[]): string[] => runs.filter(r => r.kind === 'launcher' && (r.script ?? '').includes(`$id = '${T}'`)).map(r => /^\$by = '(launch:[0-9a-f-]{36})'$/m.exec(r.script ?? '')?.[1] ?? '')
+  const refusalOfT = (by: string, at: number, said: string): string => JSON.stringify({ v: 1, id: T, kind: 'resume', by, at: String(at), folder: REPO, why: said })
+  const toldOfT = (said: string): string => `self-switch: launch_sessions: alpha's tab did not run conversation ${T}: \u00ab${said}\u00bb`
+
+  test('a tab that refused gives its ticket up, so a second launch of the conversation keeps its own, and its refusal is told too', async ($, on) => {
+    const { files, runs, clock, prompts, tickets } = engine(on, { probe: stamped })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    await launchNow($, clock, { sessions: SESSIONS.slice(0, 1) })
+    const [first = ''] = claimsOnT(runs)
+    expect(tickets()[T]?.by).toBe(first)
+    files.set(refusedPath(STATE, T), refusalOfT(first, NOW, 'one'))
+    await clock.advance(5000)
+    expect(submitted(prompts)).toEqual([toldOfT('one')])
+    expect(tickets()[T]).toBeUndefined()
+    await launchNow($, clock, { sessions: SESSIONS.slice(0, 1) })
+    const second = claimsOnT(runs)[1] ?? ''
+    expect(second).not.toBe(first)
+    expect(tickets()[T]?.by).toBe(second)
+    await clock.advance(10_000)
+    files.set(refusedPath(STATE, T), refusalOfT(second, NOW, 'two'))
+    await clock.advance(5000)
+    expect(submitted(prompts)).toEqual([toldOfT('one'), toldOfT('two')])
+  })
+
+  test("a launch that kept no ticket, another's being there, is watched all the same, and leaves that ticket be", async ($, on) => {
+    const { files, runs, clock, prompts, held, tickets } = engine(on, { probe: stamped })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    const other = { at: NOW, from: W, by: 'launch:00000000-0000-4000-a000-000000000009', transport: 'window', reason: '', notes: '', launched: true }
+    held.set('switches', { [T]: other })
+    await launchNow($, clock, { sessions: SESSIONS.slice(0, 1) })
+    await clock.advance(10_000)
+    expect(prompts).toEqual([])
+    files.set(refusedPath(STATE, T), refusalOfT(claimsOnT(runs)[0] ?? '', NOW, 'full'))
+    await clock.advance(5000)
+    expect(submitted(prompts)).toEqual([toldOfT('full')])
+    expect(tickets()[T]?.by).toBe(other.by)
+  })
+
+  test('a session that is another conversation by now (a /clear, a /resume) is told nothing, then or later', async ($, on) => {
+    const world = engine(on, { probe: stamped })
+    world.files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    await launchNow($, world.clock, { sessions: SESSIONS.slice(0, 1) })
+    world.world.id = X
+    world.files.set(refusedPath(STATE, T), refusalOfT(claimsOnT(world.runs)[0] ?? '', NOW, 'full'))
+    for (let i = 0; i < 3; i++) await world.clock.advance(5000)
+    world.world.id = W
+    for (let i = 0; i < 30; i++) await world.clock.advance(5000)
+    expect(world.prompts.filter(p => p.text.includes('did not run conversation'))).toEqual([])
+  })
+
+  test("a tab waiting at the cap: the refusal it kept for later isn't told before its time, and is told then, its pane having closed", async ($, on) => {
+    const { files, runs, clock, prompts } = engine(on, { probe: stamped })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    await launchNow($, clock, { sessions: SESSIONS.slice(0, 1) })
+    // launchNow moved the clock 20 seconds on: due in 60.
+    const due = NOW + 80_000
+    files.set(refusedOwnPath(STATE, `${T}.${due}-0a1b2c3d`), refusalOfT(claimsOnT(runs)[0] ?? '', due, 'closed'))
+    for (let i = 0; i < 11; i++) await clock.advance(5000)
+    expect(prompts).toEqual([])
+    for (let i = 0; i < 3; i++) await clock.advance(5000)
+    expect(submitted(prompts)).toEqual([toldOfT('closed')])
   })
 
   test("a window's first tab refused: the next tab for it opens it, with its place, and says opened (Medium 1)", async ($, on) => {

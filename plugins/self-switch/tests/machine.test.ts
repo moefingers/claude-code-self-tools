@@ -352,9 +352,11 @@ describe('liveness', () => {
     const third = `${own(T, 1000, 'bbbbbbbb')}.json`
     // The latest, the marker, a file being written and another conversation's are none of them.
     const names = [third, `${T}.json`, `${T}.seen`, `${own(T, 1, 'cccccccc')}.tmp`, `${own(W, 1, 'cccccccc')}.json`, second, first]
-    expect(unreadRefused(names, T, '')).toEqual([first, second, third])
-    expect(unreadRefused(names, T, refusedSeenText([first, third]))).toEqual([second])
-    expect(unreadRefused(names, T, `${first}\r\n${second}\r\n${third}`)).toEqual([])
+    expect(unreadRefused(names, T, '', 1000)).toEqual([first, second, third])
+    expect(unreadRefused(names, T, refusedSeenText([first, third]), 1000)).toEqual([second])
+    expect(unreadRefused(names, T, `${first}\r\n${second}\r\n${third}`, 1000)).toEqual([])
+    // One whose time is still to come is a resume that waits, not a refusal yet.
+    expect(unreadRefused(names, T, '', 999)).toEqual([first])
   })
 
   test('a nested claude.exe under an accounted session is not unknown, but under a younger "parent" it is', () => {

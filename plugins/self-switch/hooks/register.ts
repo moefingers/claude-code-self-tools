@@ -229,6 +229,7 @@ import {
   readGit,
   readRefused,
   readWake,
+  refusedOwnPath,
   refusedPath,
   sameFolder,
   RELEASED,
@@ -238,6 +239,7 @@ import {
   slotRecordPath,
   stateFolder,
   SYSTEM_ROOT,
+  unreadRefused,
   wakeHold,
   MODEL_DEFAULT,
   modelAsked,
@@ -827,6 +829,15 @@ async function keepTicket($: EngineInterface, id: string, value: Ticket | null):
   delete all[id]
   const rest = Object.entries(all).slice(-(MAX_KEPT - 1))
   await $.store.set(SWITCHES, Object.fromEntries(value === null ? rest : [...rest, [id, value]]))
+}
+
+/** Takes back the ticket for `id` while it names `by`, for a launch that didn't run it. Never throws: left there, the ticket runs out in 15 minutes (pruneTickets) and releases nothing that isn't that launch's claim. */
+async function dropTicket($: EngineInterface, id: string, by: string): Promise<void> {
+  try {
+    if ((await tickets($))[id]?.by === by) await keepTicket($, id, null)
+  } catch {
+    // It runs out by itself.
+  }
 }
 
 /**
@@ -2134,26 +2145,52 @@ async function notItsFolder($: EngineInterface, s: GridSession, configDirs: read
   return `${s.folder} isn't conversation ${s.id}'s own folder: no transcript of it is under that folder's project in ${configDirs[0] ?? 'the config folder'}. ${project === undefined ? 'None was found in any other project either' : `Its transcript is in ${project}`}`
 }
 
-/** A tab a call opened, watched for a refusal of its own: its session's name, its conversation, and its launch's claim. */
-type OpenedTab = { readonly name: string; readonly id: string; readonly claim: string }
+/**
+ * A tab a call opened, watched for a refusal of its own: its session's name, its conversation, its launch's claim, and
+ * whether that launch kept an arrival ticket (another's for the same conversation is never written over).
+ */
+type OpenedTab = { readonly name: string; readonly id: string; readonly claim: string; readonly ticketKept: boolean }
 
-/** What the tab's own refusal says (the slot runner's record at refusedPath, naming this launch's claim); undefined when there is none. */
-async function tabRefusal($: EngineInterface, state: string, tab: OpenedTab): Promise<string | undefined> {
+/** What the refused record at `path` says, when it names `claim`; undefined for any other, or none. */
+async function refusalAt($: EngineInterface, path: string, claim: string): Promise<string | undefined> {
   try {
-    const text = await $.fs.read(refusedPath(state, tab.id))
+    const text = await $.fs.read(path)
     const record = typeof text === 'string' ? readRefused(text) : undefined
-    return record?.by === tab.claim ? record.why : undefined
+    return record?.by === claim ? record.why : undefined
   } catch {
     return undefined
   }
 }
 
 /**
- * Looks at the tabs a call opened every TAB_LOOK_MS for TAB_WATCH_MS, after its answer, and sends the session a line for
- * each that refused: such a refusal is otherwise said in that tab alone. A tab whose session arrived (its ticket gone) is
- * watched no more.
+ * What the tab's own refusal says, by its launch's claim; undefined when there is none. The conversation's latest
+ * (refusedPath) has one the tab made itself. One the tab kept before it closed during its wait at the cap is only in a
+ * file of its own, read once its time has passed (unreadRefused).
  */
-function watchTabs($: EngineInterface, state: string, tabs: readonly OpenedTab[]): void {
+async function tabRefusal($: EngineInterface, state: string, tab: OpenedTab): Promise<string | undefined> {
+  const latest = refusedPath(state, tab.id)
+  const said = await refusalAt($, latest, tab.claim)
+  if (said !== undefined) return said
+  try {
+    const names = (await $.fs.list(latest.slice(0, latest.lastIndexOf('\\')))).map(entry => entry.name)
+    for (const name of unreadRefused(names, tab.id, '', await $.clock.now()).reverse()) {
+      const own = await refusalAt($, refusedOwnPath(state, name.slice(0, -'.json'.length)), tab.claim)
+      if (own !== undefined) return own
+    }
+  } catch {
+    // No refused folder yet, or it can't be listed: nothing is known of this tab now.
+  }
+  return undefined
+}
+
+/**
+ * Looks at the tabs a call opened every TAB_LOOK_MS for TAB_WATCH_MS, after its answer, and sends the session a line for
+ * each that refused: such a refusal is otherwise said in that tab alone. Its ticket goes then, so a later launch of the
+ * conversation keeps one of its own. A tab whose session arrived (its ticket gone) is watched no more; one whose launch
+ * kept no ticket is watched until the time runs out. Only `own`, the conversation that asked, is told: the watch ends
+ * when the session is another by now (a /clear, a /resume), and a look whose session can't be read tells nothing.
+ */
+function watchTabs($: EngineInterface, state: string, own: string, tabs: readonly OpenedTab[]): void {
   let left = [...tabs]
   let looks = 0
   const look = async (): Promise<void> => {
@@ -2167,8 +2204,13 @@ function watchTabs($: EngineInterface, state: string, tabs: readonly OpenedTab[]
     const still: OpenedTab[] = []
     for (const tab of left) {
       const said = await tabRefusal($, state, tab)
-      if (said !== undefined) await sendLine($, `self-switch: launch_sessions: ${tab.name}'s tab did not run conversation ${tab.id}: ${quoted(said)}`)
-      else if (kept === undefined || kept[tab.id]?.by === tab.claim) still.push(tab)
+      // Read for each tab, right before its line goes.
+      const session = await sessionId($)
+      if (session !== undefined && session !== own) return
+      if (said !== undefined && session === own) {
+        await dropTicket($, tab.id, tab.claim)
+        await sendLine($, `self-switch: launch_sessions: ${tab.name}'s tab did not run conversation ${tab.id}: ${quoted(said)}`)
+      } else if (said !== undefined || kept === undefined || !tab.ticketKept || kept[tab.id]?.by === tab.claim) still.push(tab)
     }
     left = still
     next()
@@ -2231,16 +2273,10 @@ async function launchStep($: EngineInterface, at: { readonly powershell: string;
   }
   const tried = await placeLaunch($, input, s.folder)
   // A launch that didn't place gives its claim back (the launcher does, on a refusal), so no ticket stays for it.
-  if (ticketKept && !('placed' in tried)) {
-    try {
-      if ((await tickets($))[id]?.by === claim) await keepTicket($, id, null)
-    } catch {
-      // The ticket runs out in 15 minutes (pruneTickets) and releases nothing that isn't this launch's claim.
-    }
-  }
+  if (ticketKept && !('placed' in tried)) await dropTicket($, id, claim)
   if ('placed' in tried) {
     const waived = go === undefined ? '' : ` (${goUsedWords(go)})`
-    return { line: `${s.name}: ${whereWords(run, tried.place)}; its tab ${s.name} ${s.id === undefined ? `starts new session ${id}` : `resumes ${id}`}, after its own last look${waived}; the tab stays as an idle slot when the session ends.`, launched: true, tab: { name: s.name, id, claim } }
+    return { line: `${s.name}: ${whereWords(run, tried.place)}; its tab ${s.name} ${s.id === undefined ? `starts new session ${id}` : `resumes ${id}`}, after its own last look${waived}; the tab stays as an idle slot when the session ends.`, launched: true, tab: { name: s.name, id, claim, ticketKept } }
   }
   // A run that ended without a clean answer may have taken its claim: given back now, and once more a moment later.
   if (tried.unclean) {
@@ -2356,7 +2392,7 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
       return outcome
     },
   })
-  watchTabs($, at.state, tabs)
+  watchTabs($, at.state, own, tabs)
   const goLines = refusedForInput.length === 0 ? [] : [await offerGo($, own, refusedForInput)]
   return { result: [`Ran ${plan.steps.length} launches of the ${asked.sessions.length} sessions asked for, one at a time, in this order:`, ...outcomes, ...refusedLines, ...notes, ...goLines].join('\n') }
 }

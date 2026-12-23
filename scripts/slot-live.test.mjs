@@ -886,6 +886,8 @@ describe('the cap and the refusals: a runner whose session count reads a process
   }
   const refusals = dirs => (existsSync(join(dirs.state, 'refused')) ? readdirSync(join(dirs.state, 'refused')) : [])
   const latest = (dirs, id) => machine.readRefused(readFileSync(machine.refusedPath(dirs.state, id), 'utf8'))
+  /** The own files a reader finds for `id` at `now`: a wait's, whose time is to come, only at a later one. */
+  const unread = (dirs, id, now = Date.now()) => machine.unreadRefused(refusals(dirs), id, '', now)
   const refusedTimes = (runner, n) => until(() => (runner.out().match(/was not used: /g) ?? []).length === n, () => `refusal ${n}\n${runner.out()}`)
 
   for (const [name, more, edit] of [
@@ -915,16 +917,49 @@ describe('the cap and the refusals: a runner whose session count reads a process
     })
   }
 
-  test('a claude -p with no claude.exe above it counts: at the cap', async () => {
+  for (const [name, more] of [
+    ['a claude -p with no claude.exe above it', row(960_002, '-p --model haiku')],
+    ["a session another one started, its first prompt holding a quoted -p", row(960_002, '--resume "a -p b"', { ppid: 900_001, created: 300 })],
+  ]) {
+    test(`${name} counts: at the cap`, async () => {
+      const dirs = lab()
+      const runner = counting(dirs, { sessions: 14, more: [more], waitMs: 1000 })
+      try {
+        await ask(dirs, runner)
+        await refusedTimes(runner, 1)
+        assert.equal(runsOf(dirs).length, 0)
+      } finally {
+        runner.stop()
+      }
+    })
+  }
+
+  test('a runner killed while a resume waits at the cap: the refusal it kept is no refusal until its time, then says so; only in a file of its own', async () => {
     const dirs = lab()
-    const runner = counting(dirs, { sessions: 14, more: [row(960_002, '-p --model haiku')], waitMs: 1000 })
+    const runner = counting(dirs, { sessions: 15 })
+    const asked = Date.now()
+    let id
     try {
-      await ask(dirs, runner)
-      await refusedTimes(runner, 1)
-      assert.equal(runsOf(dirs).length, 0)
+      id = await ask(dirs, runner)
+      await until(() => refusals(dirs).some(name => name.endsWith('.json')), () => `the record of the wait\n${runner.out()}`)
+      await until(() => /Looking again/.test(runner.out()), () => `the wait\n${runner.out()}`)
     } finally {
+      const ended = new Promise(resolve => runner.child.once('exit', resolve))
       runner.stop()
+      await ended
     }
+    assert.equal(runsOf(dirs).length, 0)
+    assert.deepEqual(unread(dirs, id), [], 'the resume could still have gone ahead')
+    const [kept, ...rest] = unread(dirs, id, Date.now() + 90_000)
+    assert.deepEqual(rest, [])
+    const said = machine.readRefused(readFileSync(join(dirs.state, 'refused', kept), 'utf8'))
+    assert.equal(said.id, id)
+    assert.equal(said.kind, 'resume')
+    assert.match(said.by, /^slot:\d+-\d+$/)
+    assert.equal(said.folder, dirs.folder)
+    assert.match(said.why, /This pane closed while the conversation waited here for room under the cap/)
+    assert.ok(said.at >= asked + 90_000, 'due once the wait and the looks after it are over')
+    assert.ok(!existsSync(machine.refusedPath(dirs.state, id)), 'never the latest, which every reader takes for a refusal')
   })
 
   test('at the cap, a resume waits, its pane saying running; a session that closes meanwhile makes room, and it resumes', async () => {
@@ -969,6 +1004,7 @@ describe('the cap and the refusals: a runner whose session count reads a process
       rmSync(machine.claimPath(dirs.state, id))
       await refusedTimes(runner, 1)
       assert.match(latest(dirs, id).why, /no longer names this pane: the move was taken back/)
+      assert.equal(unread(dirs, id, Number.MAX_SAFE_INTEGER).length, 1, "the wait's own record is taken back: one refusal, not two")
       const old = await ask(dirs, runner, randomUUID(), Date.now() - 112_000)
       await refusedTimes(runner, 2)
       assert.match(latest(dirs, old).why, /it is more than 120 seconds old/)
@@ -985,7 +1021,7 @@ describe('the cap and the refusals: a runner whose session count reads a process
       const id = await ask(dirs, runner)
       await refusedTimes(runner, 1)
       await until(() => beaconOf(dirs, runner.id()).state === 'idle', 'idle again')
-      const [first] = machine.unreadRefused(refusals(dirs), id, '')
+      const [first] = unread(dirs, id)
       const said = machine.readRefused(readFileSync(join(dirs.state, 'refused', first), 'utf8'))
       assert.equal(said.id, id)
       assert.equal(said.by, `slot:${runner.id()}`)
@@ -993,13 +1029,13 @@ describe('the cap and the refusals: a runner whose session count reads a process
       assert.deepEqual(latest(dirs, id), said)
       await ask(dirs, runner, id)
       await refusedTimes(runner, 2)
-      const two = machine.unreadRefused(refusals(dirs), id, '')
+      const two = unread(dirs, id)
       assert.equal(two.length, 2)
       assert.equal(two[0], first, 'the first is still there')
       writeFileSync(machine.refusedSeenPath(dirs.state, id), machine.refusedSeenText([first]))
       await ask(dirs, runner, id)
       await refusedTimes(runner, 3)
-      const after = machine.unreadRefused(refusals(dirs), id, '')
+      const after = unread(dirs, id)
       assert.equal(after.length, 2)
       assert.ok(!after.includes(first) && after.includes(two[1]), 'the one read is gone, the unread one is not')
       assert.deepEqual(latest(dirs, id), machine.readRefused(readFileSync(join(dirs.state, 'refused', after[1]), 'utf8')))
@@ -1008,7 +1044,7 @@ describe('the cap and the refusals: a runner whose session count reads a process
       for (let i = 0; i < machine.REFUSED_UNREAD_MAX; i += 1) writeFileSync(machine.refusedOwnPath(dirs.state, `${full}.${1000 + i}-0000000a`), 'unread')
       await ask(dirs, runner, full)
       await refusedTimes(runner, 4)
-      assert.equal(machine.unreadRefused(refusals(dirs), full, '').length, machine.REFUSED_UNREAD_MAX)
+      assert.equal(unread(dirs, full, Number.MAX_SAFE_INTEGER).length, machine.REFUSED_UNREAD_MAX)
       assert.match(latest(dirs, full).why, /15 Claude Codes are running/)
     } finally {
       runner.stop()

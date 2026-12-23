@@ -162,11 +162,20 @@ function runnerProblems(text) {
   // The cap: who it counts, and a resume's wait there. Never a start's; never past the record's time, its claim or a key.
   need(has('      if (Get-OneShot $p $all) { continue }\n'), "the cap counts no session's own one-shot run")
   need(has("{ $script:atCap = $true; return ($count.ToString() + ' Claude Codes are running") && has('function Get-FloorWhy($memory) {\n  $script:atCap = $false\n'), 'the cap says it is what refused, and nothing else does')
-  need(has("  $waited = $script:atCap -and -not $isStart\n  if ($waited) { Write-Beacon 'running'; $why = Wait-Cap $id ('slot:' + $slotId) ([double]$record.at + $MaxAgeMs) $false $why }\n"), "a resume record at the cap waits, saying running, never past its time")
+  need(has("  $waited = $script:atCap -and -not $isStart\n  if ($waited) { Write-Beacon 'running'; $why = Wait-Cap $id ('slot:' + $slotId) ([double]$record.at + $MaxAgeMs) $false $record.folder $why }\n"), "a resume record at the cap waits, saying running, never past its time")
   need(text.indexOf('$why = Wait-Cap $id (') > 0 && text.indexOf('$why = Wait-Cap $id (') < text.indexOf("(Test-Claim $id ('slot:' + $slotId))"), 'the claim and the last look come after the wait')
-  need(has('  if ($script:atCap -and $Resume) { $why = Wait-Cap $id $Claim ([double]::MaxValue) $true $why; if ($null -ne $why) { Clear-Keys } }\n'), "a tab's -Resume at the cap waits; its -Start doesn't")
-  need(has("    if ($waited) { Write-Beacon 'idle' }\n"), 'a record refused after the wait leaves the pane idle')
-  const wait = text.slice(text.indexOf('function Wait-Cap('), text.indexOf('# Gives the claim back while it names $by'))
+  need(has('  if ($script:atCap -and $Resume) { $why = Wait-Cap $id $Claim ([double]::MaxValue) $true $here $why; if ($null -ne $why) { Clear-Keys } }\n'), "a tab's -Resume at the cap waits; its -Start doesn't")
+  need(has("    if ($waited) { Clear-Keys; Write-Beacon 'idle' }\n    return $null\n") && has('function Clear-Keys { try { while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) } } catch { } }'), 'a record refused after the wait leaves the pane idle, and the keys typed meanwhile start nothing')
+  // A wait keeps a refusal due after it and its last looks, for a pane that closes meanwhile; it is taken back before the
+  // resume goes ahead, and by the refusal that takes its place.
+  need(has("  $script:waitEnds = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + $CapWaitMs + $CapLookMs\n  Write-Refused $id $by 'resume' $folder 'This pane closed ") && text.indexOf('  Write-Refused $id $by ') < text.indexOf('  $capClock = '), 'a wait keeps a refusal first, due once it is over')
+  need(has("    if ($ends) { if ($kept -and [IO.File]::Exists($kept + '.json')) { $script:waiting = $kept + '.json' }; return }\n    $temp = $final"), "a wait's refusal in a file of its own alone")
+  need(has('  try {\n    [void](End-Wait)\n    $final = '), "a refusal takes the wait's place")
+  const goes = [text.indexOf('  $run = @{ Launcher = $record.launcher;'), text.indexOf('  $run = @{ Launcher = $Launcher;')]
+  need(goes.every(at => at > 0 && /\n {2}if \(\$null -eq \$why\) \{ \$why = End-Wait \}\n {2}if \(\$null -ne \$why\) \{\n(?: {4}.*\n)+ {2}\}\n$/.test(text.slice(0, at))), "a wait's refusal taken back last, before the resume goes ahead")
+  const ends = text.slice(text.indexOf('function End-Wait {'), text.indexOf('function End-Wait {') + 700)
+  need(ends.includes('[IO.File]::Delete($file)') && ends.includes('if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $script:waitEnds) { return '), "no resume goes ahead once its wait's refusal was due")
+  const wait =text.slice(text.indexOf('function Wait-Cap('), text.indexOf('# Gives the claim back while it names $by'))
   need(has('$CapWaitMs = 60000\n') && wait.includes('if ($capClock.ElapsedMilliseconds -ge $CapWaitMs) { return $why }') && wait.includes('if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $until) { return '), 'the wait ends at 60 seconds, or when the record is too old')
   need(wait.includes('for ($i = 0; $i -lt 10; $i++) { if (Test-KeyPending) { return ') && wait.includes('if ($null -eq $again -and (Test-KeyPending)) { return '), 'a key typed during the wait ends it')
   need(wait.includes("if ($claimSays -eq 'gone' -or $claimSays -eq 'other') { return "), 'a claim given back during the wait ends it')
@@ -282,6 +291,11 @@ for (const [name, from, to, expect] of [
   ['a resume refused at the cap at once', '$waited = $script:atCap -and -not $isStart', '$waited = $false', /resume record at the cap waits/],
   ['a pane that waits at the cap saying idle', "if ($waited) { Write-Beacon 'running'; $why", 'if ($waited) { $why', /saying running/],
   ['a start waiting at the cap', 'if ($script:atCap -and $Resume) {', 'if ($script:atCap) {', /its -Start doesn't/],
+  ['a pane closed during its wait telling no one', "  Write-Refused $id $by 'resume' $folder", '  # $id', /keeps a refusal first/],
+  ["a wait's refusal written as the latest", "$script:waiting = $kept + '.json' }; return }", "$script:waiting = $kept + '.json' } }", /file of its own alone/],
+  ["a record's resume going ahead with its wait's refusal kept", "  if ($null -eq $why) { $why = End-Wait }\n  if ($null -ne $why) {\n    Refuse-Record", "  if ($null -ne $why) {\n    Refuse-Record", /taken back last/],
+  ["a resume going ahead once its wait's refusal was due", '-ge $script:waitEnds) {', '-ge [double]::MaxValue) {', /was due/],
+  ['an Enter typed during a wait starting a session', 'if ($waited) { Clear-Keys; ', 'if ($waited) { ', /start nothing/],
   ["a wait past the record's time", '-ge $until) {', '-ge [double]::MaxValue) {', /too old/],
   ['a wait at the cap a key does not end', 'for ($i = 0; $i -lt 10; $i++) { if (Test-KeyPending) {', 'for ($i = 0; $i -lt 10; $i++) { if ($false) {', /a key typed during the wait/],
   ['a wait at the cap that outlives its claim', "    if ($claimSays -eq 'gone' -or $claimSays -eq 'other') { return '", "    if ($false) { return '", /given back during the wait/],

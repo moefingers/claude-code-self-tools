@@ -457,7 +457,11 @@ export const refusedPath = (state: string, id: string): string => idPath(state, 
 /** The most refusals of one conversation kept unread, each in a file of its own; past it only the latest is written (refusedPath). */
 export const REFUSED_UNREAD_MAX = 20
 
-/** One refusal's own file, by its id (REFUSED_OWN): the same record as refusedPath's, that no later refusal replaces. */
+/**
+ * One refusal's own file, by its id (REFUSED_OWN): the same record as refusedPath's, that no later refusal replaces. One
+ * whose time is still to come stands for a resume that is waiting at the cap: the slot runner deletes it when the wait
+ * ends, so it is a refusal only once its time has passed, its pane having closed meanwhile. refusedPath never holds that one.
+ */
 export const refusedOwnPath = (state: string, own: string): string => idPath(state, 'refusedOwn', own)
 
 /**
@@ -471,13 +475,14 @@ export const refusedSeenText = (read: readonly string[]): string => read.map(nam
 
 /**
  * The names, among `names` (the refused folder's listing), of the own files of conversation `id`'s refusals that `seen`
- * (the marker's text, empty when there is none) doesn't hold, oldest first. Pure.
+ * (the marker's text, empty when there is none) doesn't hold, oldest first; never one whose time is after `now`, in
+ * milliseconds: that resume is still waiting, and may go ahead. Pure.
  */
-export function unreadRefused(names: readonly string[], id: string, seen: string): string[] {
+export function unreadRefused(names: readonly string[], id: string, seen: string, now: number): string[] {
   const read = new Set(seen.split(/\r?\n/))
   const at = (name: string): number => Number(/\.(\d+)-/.exec(name)?.[1] ?? 0)
   return names
-    .filter(name => name.startsWith(`${id}.`) && name.endsWith('.json') && REFUSED_OWN.test(name.slice(0, -'.json'.length)) && !read.has(name))
+    .filter(name => name.startsWith(`${id}.`) && name.endsWith('.json') && REFUSED_OWN.test(name.slice(0, -'.json'.length)) && !read.has(name) && at(name) <= now)
     .sort((a, b) => at(a) - at(b) || (a < b ? -1 : 1))
 }
 
@@ -705,13 +710,13 @@ export const REGISTRY_VERSION_MARKERS = ['v', 'schema', 'schemaVersion', 'format
 export const LAUNCH_LINE_TRUSTED_AFTER_MS = 60_000
 
 /** The SHA-256 of plugins/self-switch/slot/claude-slot.ps1, as it is committed. */
-export const SLOT_SCRIPT_SHA256 = 'beba47515321749e5519cabe928a017df75cd829bc48a12ffb9bdaaf94db5739'
+export const SLOT_SCRIPT_SHA256 = '630222cd846da9e183509df2d39ef75325cb39678e4eec1277cd98b2871f0be9'
 
 /**
  * The SHA-256 of plugins/self-switch/slot/claude-layout.ps1, as it is committed: a release pin, tested and
  * printed in the README for the person to compare. Nothing runs that script but the person, by hand.
  */
-export const LAYOUT_SCRIPT_SHA256 = '717cc42b9be93dbe1d6cde7a105a0b73e06c52117a0793f19e8ff55efe04de90'
+export const LAYOUT_SCRIPT_SHA256 = 'a211b22620d1252e9e851e3aa36e0cff98303f6364cc61c59faba58dded63dd1'
 
 /**
  * The input check of a launch of another process (PM2), so its new window never opens under someone typing: the whole
