@@ -237,6 +237,8 @@ import {
   stateFolder,
   SYSTEM_ROOT,
   wakeHold,
+  MODEL_DEFAULT,
+  modelAsked,
 } from './machine'
 import { checkTranscript, findTranscript } from './start-folder'
 import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './update-check'
@@ -2058,7 +2060,7 @@ const LAUNCH_PAUSE_MS = 2000
 
 const LAUNCH_DESCRIPTION = [
   "Opens Windows Terminal windows and tabs on the person's screen, each session of `sessions` where placement.json's grid puts it: a window whose `tabs` name the session (its fixed slot); else a free cell, one window each, in the list's order; past the free cells, as further tabs in them, in turn.",
-  "Each session is `{ name, id?, folder, prompt?, remoteControl?, color? }`: with `id` it resumes that conversation; without one it starts a new session; `name` is the session's name either way (claude --name: its prompt box, its terminal title and its tab's title) and its Remote Control name, Remote Control coming on under it from the first connect unless `remoteControl` is false; `folder` is the conversation's own; `prompt` is a first prompt the session gets once; `color` is its prompt bar color, which self-color sets at its start. A resume of a conversation another account started skips Claude Code's account prompt.",
+  "Each session is `{ name, id?, folder, prompt?, remoteControl?, color?, model? }`: with `id` it resumes that conversation; without one it starts a new session; `name` is the session's name either way (claude --name: its prompt box, its terminal title and its tab's title) and its Remote Control name, Remote Control coming on under it from the first connect unless `remoteControl` is false; `folder` is the conversation's own; `prompt` is a first prompt the session gets once; `color` is its prompt bar color, which self-color sets at its start; `model` is the model its claude starts with (claude --model; kept by a later restart), as restart_after_turn takes it: switch only when the person asks, or a brief names the model, since the new model reads the whole context once on its first turn, at its own price. A resume of a conversation another account started skips Claude Code's account prompt.",
   "A window that isn't open yet opens at the grid's rectangle (its first tab places it) or maximized; one open already gains a tab.",
   '`plan: true` opens nothing: it answers what it would open, one line per session.',
   'Every launch takes its own look first, and one refused never stops the rest: a conversation open elsewhere, too little free memory, the cap of sessions, or the person typing refuses it (with no input for 5 seconds it goes ahead; else it listens to the keyboard for 3 seconds, and a key pressed refuses it; the mouse never does). It answers once every launch has run, one line per session.',
@@ -2070,12 +2072,12 @@ const SUBAGENT_LAUNCH = "A subagent can't open sessions on the person's screen. 
 
 /** The sessions asked for, each checked as the shared launcher checks its own (a name, an id, a folder, a prompt); or why not. */
 function sessionsOf(raw: unknown): { readonly sessions: GridSession[] } | { readonly why: string } {
-  if (!Array.isArray(raw) || raw.length < 1 || raw.length > GRID_SESSIONS_MAX) return { why: `\`sessions\` is a list of 1 to ${GRID_SESSIONS_MAX} sessions, each { name, id?, folder, prompt?, remoteControl?, color? }` }
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > GRID_SESSIONS_MAX) return { why: `\`sessions\` is a list of 1 to ${GRID_SESSIONS_MAX} sessions, each { name, id?, folder, prompt?, remoteControl?, color?, model? }` }
   const out: GridSession[] = []
   for (const [at, value] of raw.entries()) {
     const here = `sessions[${at}]`
     if (!isRecord(value)) return { why: `${here} is not an object` }
-    for (const key of Object.keys(value)) if (!['name', 'id', 'folder', 'prompt', 'remoteControl', 'color'].includes(key)) return { why: `${here} has an unknown key ${key}: a session is { name, id?, folder, prompt?, remoteControl?, color? }` }
+    for (const key of Object.keys(value)) if (!['name', 'id', 'folder', 'prompt', 'remoteControl', 'color', 'model'].includes(key)) return { why: `${here} has an unknown key ${key}: a session is { name, id?, folder, prompt?, remoteControl?, color?, model? }` }
     const { name, id, folder, prompt, remoteControl, color } = value
     if (remoteControl !== undefined && typeof remoteControl !== 'boolean') return { why: `${here}.remoteControl is true or false` }
     if (color !== undefined && !(COLORS as readonly unknown[]).includes(color)) return { why: `${here}.color is one /color takes: ${COLORS.join(', ')}` }
@@ -2085,9 +2087,13 @@ function sessionsOf(raw: unknown): { readonly sessions: GridSession[] } | { read
     if (fault !== undefined) return { why: `${here}.folder ${JSON.stringify(folder)} ${fault}, so no tab takes it` }
     const promptFault = prompt === undefined ? undefined : promptTextFault(prompt)
     if (promptFault !== undefined) return { why: `${here}.prompt ${promptFault}` }
+    // The model, checked as restart_after_turn checks its own (modelAsked): "default" names none.
+    const asked = modelAsked(value.model)
+    if ('refusal' in asked) return { why: `${here} (${name}): ${asked.refusal}` }
+    const model = asked.model === MODEL_DEFAULT ? undefined : asked.model
     if (out.some(s => s.name === name)) return { why: `${here}.name ${name} is in the list twice` }
     if (id !== undefined && out.some(s => s.id === id)) return { why: `${here}.id ${String(id)} is in the list twice` }
-    out.push({ name, folder: folder as string, ...(id === undefined ? {} : { id: id as string }), ...(prompt === undefined ? {} : { prompt: prompt as string }), ...(remoteControl === undefined ? {} : { remoteControl: remoteControl as boolean }), ...(color === undefined ? {} : { color: color as LaunchColor }) })
+    out.push({ name, folder: folder as string, ...(id === undefined ? {} : { id: id as string }), ...(prompt === undefined ? {} : { prompt: prompt as string }), ...(remoteControl === undefined ? {} : { remoteControl: remoteControl as boolean }), ...(color === undefined ? {} : { color: color as LaunchColor }), ...(model === undefined ? {} : { model }) })
   }
   return { sessions: out }
 }
@@ -2144,6 +2150,7 @@ async function launchStep($: EngineInterface, at: { readonly powershell: string;
     // Remote Control under the session's own name from its first connect, on unless the session turns it off.
     ...(s.remoteControl === false ? {} : { remoteControl: true as const }),
     ...(s.color === undefined ? {} : { color: s.color }),
+    ...(s.model === undefined ? {} : { model: s.model }),
   }
   // The arrival ticket, kept before the launch runs: the session it opens gives the claim back when it arrives (arrive).
   // Another ticket for the conversation (a switch under way) is never overwritten.
@@ -2640,6 +2647,11 @@ export const register: Register = (on, options) => {
                 prompt: { type: 'string', description: 'A first prompt the session gets once, as its first message. Optional.' },
                 remoteControl: { type: 'boolean', description: 'Remote Control on under the session\'s name from its first connect (default true); false leaves it to the setting for all sessions.' },
                 color: { type: 'string', enum: [...COLORS], description: 'The prompt bar color self-color sets at the session\'s start, as /color does. Optional; a resumed conversation keeps its own without it.' },
+                model: {
+                  type: 'string',
+                  description:
+                    'The model its claude starts with (claude --model), for a new session and a resume: an alias (opus, sonnet, haiku, opusplan) or an id (claude-opus-5-6), lowercase letters, digits, dots and hyphens, the first a letter, at most 63 characters, optionally followed by [1m]; "default" names none. Optional: without one the session launches as ever. A later restart keeps it. Switch only when the person asks, or a brief names the model: the new model reads the whole context once on its first turn, at its own price.',
+                },
               },
               required: ['name', 'folder'],
               additionalProperties: false,

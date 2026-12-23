@@ -3663,6 +3663,46 @@ describe("launch_sessions (#91): a list of sessions where placement.json's grid 
     expect(settingReads).toHaveLength(0)
   })
 
+  // Every form a model takes, for a resume (alpha) and for a new session (beta, delta): [asked, on the tab's line].
+  const models: [string, string | undefined][][] = [
+    [['opus', 'opus'], ['claude-opus-5-6', 'claude-opus-5-6'], ['claude-sonnet-5-5[1m]', 'claude-sonnet-5-5[1m]']],
+    [['haiku[1m]', 'haiku[1m]'], ['default', undefined], ['opusplan', 'opusplan']],
+  ]
+  for (const [n, asked] of models.entries()) {
+    test(`a session's model goes on its tab's line as -Model, for a resume and a new session; default names none (${n + 1})`, async ($, on) => {
+      const { files, runs, clock } = engine(on, { probe: stamped })
+      files.set(placementPath(STATE), PLACED)
+      await $.session.start(start)
+      const answer = await launchNow($, clock, { sessions: SESSIONS.map((s, i) => ({ ...s, model: asked[i]?.[0] })) })
+      expect(answer.deny).toBeUndefined()
+      const got = lines(runs).map(line => / -Model "?([^" ]+)"?/.exec(line)?.[1])
+      expect(got).toEqual(asked.map(a => a[1]))
+    })
+  }
+
+  test('a session that names no model has no -Model on its line', async ($, on) => {
+    const { files, runs, clock } = engine(on, { probe: stamped })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    await launchNow($, clock, { sessions: SESSIONS })
+    const got = lines(runs)
+    expect(got).toHaveLength(3)
+    for (const line of got) expect(line).not.toContain('-Model')
+  })
+
+  test('a model of the wrong shape opens nothing, naming the session, for a resume and a new session', async ($, on) => {
+    const { files, runs, clock } = engine(on, { probe: stamped })
+    files.set(placementPath(STATE), PLACED)
+    await $.session.start(start)
+    for (const model of ['Opus', '--print', 'opus sonnet', '1opus', '', 'opus[2m]', `a${'b'.repeat(63)}`, 5]) {
+      for (const i of [0, 1]) {
+        const answer = await launchNow($, clock, { sessions: SESSIONS.map((s, k) => (k === i ? { ...s, model } : s)) })
+        expect(String(answer.deny)).toMatch(new RegExp(`^Nothing opened: sessions\\[${i}\\] \\(${SESSIONS[i]?.name}\\): \`model\` is `))
+      }
+    }
+    expect(runs.filter(r => r.kind === 'launcher' || r.kind === 'probe')).toEqual([])
+  })
+
   test('remoteControl: false leaves a session without -RemoteControl; a color is left for self-color; a bad value for either opens nothing', async ($, on) => {
     const { files, runs, clock } = engine(on, { probe: stamped })
     files.set(placementPath(STATE), PLACED)
