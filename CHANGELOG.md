@@ -2,6 +2,14 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-23: a restart from a slot pane stays in its pane, and a refused one says why the slot wasn't used: self-switch 0.9.1, self-restart 0.6.2, self-check 0.3.5, self-chrome 0.5.13, self-color 0.1.17, self-exit 0.2.13, self-wake 0.5.13
+
+- **A restart reads the slot runner's own state file.** Its look at the session's processes is given the state folder, so a pane that runs the shipped slot runner is used as a slot again. `runProbe` takes that folder as a field its caller can't leave out (`ProbeTarget`): `null` for a look that judges no slot.
+- **A slot passed over is always explained.** When the restart or the switch is then refused elsewhere too, the not-done line, the toast and the log give the slot's reason beside the other. A restart that goes to a tab or a named window says it as well. A state file that can't be read is named as that, not as an older runner.
+- **A new window has 15 seconds to begin,** or until the launch's deadline when that comes first. The refusal says the free memory and the CPU's load at that moment.
+- **Update.** The scripts are unchanged, so no pane needs a restart for this. Update the seven plugins together.
+- **What ran.** No local test suite, type check or build ran: the Windows check is the gate. What ran locally: the scripts' pure tests, one file at a time, the sync check, `claude plugin validate --strict` for each changed plugin, and the control-character scan.
+
 ## 2026-12-23: a slot's refusals are kept and told, and its cap counts sessions alone: self-switch 0.9.0, self-restart 0.6.1, self-check 0.3.4, self-chrome 0.5.12, self-color 0.1.16, self-exit 0.2.12, self-wake 0.5.12
 
 - **Each refusal has a file of its own** in `refused\`, beside `<conversation>.json`, which stays the latest. A reader names the files it has read in `<conversation>.seen`, and that conversation's next refusal deletes those alone. With 20 unread, a further one is written to the latest alone (`unreadRefused`, `refusedOwnPath`, `refusedSeenPath`, `refusedSeenText`).

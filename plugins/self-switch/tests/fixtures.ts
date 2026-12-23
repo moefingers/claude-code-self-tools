@@ -35,7 +35,7 @@ export type RawProbe = {
   v: 1
   self: number
   session: { pid: number; created: string } | null
-  slot: { pid: number; created: string; id: string; path: string; sha256: string | null; hashError?: string; live?: boolean } | null
+  slot: { pid: number; created: string; id: string; path: string; sha256: string | null; hashError?: string; live?: boolean; liveError?: string } | null
   slotSeen?: true
   procs: RawProcess[]
   registry: RawRegistry[]
