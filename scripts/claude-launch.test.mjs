@@ -183,8 +183,11 @@ test('its account look is ACCOUNT_CHECK, line for line, as the claude wrapper ta
   assert.ok(script.includes(`$Colors = ${machine.COLORS.map(c => `'${c}'`).join(', ')}\n`))
   // Set after the environment is cleared, right before claude, and for a resume alone.
   const cleared = script.indexOf('foreach ($n in $Clear)')
-  const skip = script.indexOf('if ($Resume -and $null -ne $config -and (Test-AccountPrompt $Resume (Get-Location).ProviderPath $config)) {')
+  const skip = script.indexOf('if ($skipPrompt) {')
   assert.ok(cleared > 0 && skip > cleared && skip < script.indexOf('& $exe @claudeArgs'))
+  // The look itself comes before the last look for the conversation open elsewhere.
+  const looked = script.indexOf('$skipPrompt = $Resume -and $null -ne $config -and (Test-AccountPrompt $Resume (Get-Location).ProviderPath $config)\n')
+  assert.ok(looked > 0 && looked < script.indexOf('  $why = Get-Live $lookId $lookIn'))
 })
 
 test('its last look is RECHECK and LEFT_RECHECK, line for line, as the window and the claude wrapper take it (F1, S1-3)', () => {
@@ -789,12 +792,12 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           assert.ok(!result.stdout.includes(ownerHash) && !result.stdout.includes(owner.account) && !result.stdout.includes(login.account), `${c.what}: no account id or hash is printed`)
           // What the look couldn't read is said, by the file's name; a look that decided says nothing of it.
           const unread = /so it is not skipped: (.*?)\./.exec(result.stdout)?.[0] ?? ''
-          const names = { 'another account, not remembered, no list file': 'skip-owners.json', 'a file that is not JSON': 'skip-owners.json', 'no login read, both in the list': '.claude.json' }
+          const names = { 'a file that is not JSON': 'skip-owners.json', 'no login read, both in the list': '.claude.json' }
           assert.ok(names[c.what] === undefined ? unread === '' : result.stdout.includes(`so it is not skipped: ${names[c.what]} could not be read`), `${c.what}: ${unread || 'nothing said'}`)
         }
       })
 
-      test("the account look reads beside a writer and reads again for 2 seconds: a file locked and freed skips; one locked for good, half-written, empty or missing doesn't, and the file is named", async () => {
+      test("the account look reads beside a writer and reads again for 2 seconds: a file locked and freed skips; one locked for good, half-written or empty doesn't, and the file is named; no list file is silent", async () => {
         const dirs = lab()
         const driver = join(dirs.root, 'look.ps1')
         const row = (owner, org) => `${JSON.stringify({ type: 'session-owner', accountUuid: owner, organizationUuid: org })}\n`
@@ -811,7 +814,7 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           "$account = Join-Path $env:CLAUDE_CONFIG_DIR '.claude.json'",
           "$list = Join-Path $env:LOCALAPPDATA 'claude-self-tools\\skip-owners.json'",
           `function Reset { [IO.File]::WriteAllText($tx, '${row('aaaaaaaa-0000', 'bbbbbbbb-0000').trim()}' + [char]10); [IO.File]::WriteAllText($account, '${account}'); [IO.File]::WriteAllText($list, '{"v":1,"owners":["*"]}') }`,
-          "function Hold($path, $ms) { $ps = [PowerShell]::Create().AddScript({ param($p, $ms) $s = [IO.File]::Open($p, 'Open', 'ReadWrite', 'None'); Start-Sleep -Milliseconds $ms; $s.Dispose() }).AddArgument($path).AddArgument($ms); $at = $ps.BeginInvoke(); Start-Sleep -Milliseconds 200; return @{ ps = $ps; at = $at } }",
+          "function Hold($path, $ms) { $ps = [PowerShell]::Create().AddScript({ param($p, $ms) $s = $null; for ($i = 0; $i -lt 500 -and $null -eq $s; $i++) { try { $s = [IO.File]::Open($p, 'Open', 'ReadWrite', 'None') } catch { Start-Sleep -Milliseconds 10 } }; Start-Sleep -Milliseconds $ms; $s.Dispose() }).AddArgument($path).AddArgument($ms); $at = $ps.BeginInvoke(); $until = [DateTime]::UtcNow.AddSeconds(20); while ($true) { try { [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite').Dispose() } catch { break }; if ([DateTime]::UtcNow -gt $until) { throw ('never seen locked: ' + $path) }; Start-Sleep -Milliseconds 10 }; return @{ ps = $ps; at = $at } }",
           'function Free($h) { [void]$h.ps.EndInvoke($h.at); $h.ps.Dispose() }',
           "function Say($name) { $got = Test-AccountPrompt $id $folder $env:CLAUDE_CONFIG_DIR; Write-Host ('ROW ' + $name + '|' + $got + '|' + $global:AccountSkipWhy) }",
           "foreach ($f in @($tx, $account, $list)) { Reset; $h = Hold $f 800; Say ('freed ' + (Split-Path $f -Leaf)); Free $h }",
@@ -838,7 +841,8 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           `half login|False|${unread['.claude.json']}`,
           `half list|False|${unread['skip-owners.json']}`,
           `empty list file|False|${unread['skip-owners.json']}`,
-          ...files.map(f => `missing ${f}|False|${unread[f]}`),
+          // No list file is an empty list: nothing to say.
+          ...files.map(f => `missing ${f}|False|${f === 'skip-owners.json' ? '' : unread[f]}`),
           'whole, no owner row|False|',
           'empty list|False|',
           'a writer beside|True|',

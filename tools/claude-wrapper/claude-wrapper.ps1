@@ -181,7 +181,8 @@ function claude {
 
   # Whether to skip Claude Code's account prompt for the resume: claude-launch.ps1's Test-AccountPrompt (ACCOUNT_CHECK in
   # the plugins' machine code), line for line: only when the prompt would show and both accounts are in the person's own
-  # list (skip-owners.json). A file that is missing, locked, empty or half-written is read again, for 2 seconds in all.
+  # list (skip-owners.json). With no list file nothing is read or said. Else a file that is missing, locked, empty or
+  # half-written is read again, for 2 seconds in all.
   # Anything it still can't read answers $false, no skip, with the file named in $global:AccountSkipWhy; so does an empty list.
   function Test-AccountPrompt($id, $folder, $config) {
     $ErrorActionPreference = 'Stop'
@@ -189,6 +190,8 @@ function claude {
       $acctId = '[A-Za-z0-9-]{8,64}'
       $tx = Join-Path $config ('projects\' + ($folder -replace '[^A-Za-z0-9]', '-') + '\' + $id + '.jsonl')
       $global:AccountSkipWhy = $null
+      $list = Join-Path $env:LOCALAPPDATA 'claude-self-tools\skip-owners.json'
+      if (-not (Test-Path -LiteralPath $list -PathType Leaf)) { return $false }
       $clock = [Diagnostics.Stopwatch]::StartNew()
       $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
       while ($true) {
@@ -226,7 +229,7 @@ function claude {
       while ($true) {
         $doc = $null
         try {
-          $stream = [IO.File]::Open((Join-Path $env:LOCALAPPDATA 'claude-self-tools\skip-owners.json'), [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+          $stream = [IO.File]::Open($list, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
           try { $doc = (New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)).ReadToEnd() | ConvertFrom-Json } finally { $stream.Dispose() }
         } catch { $doc = $null }
         if ($null -ne $doc -or $clock.ElapsedMilliseconds -ge 2000) { break }
@@ -513,6 +516,8 @@ function claude {
         $superseded = @($copy.superseded)
       }
       if ($null -eq $why) {
+        # Whether to skip the account prompt, looked before the last look: it may wait 2 seconds for a file.
+        $skipPrompt = Test-AccountPrompt $resumeId $t.dir $config
         $lookIn = @($config)
         if ($null -ne $t.configDirs) { foreach ($dir in @($t.configDirs)) { if (@($lookIn | Where-Object { $_.TrimEnd('\') -eq $dir.TrimEnd('\') }).Count -eq 0) { $lookIn += $dir } } }
         $why = Get-Live $resumeId $lookIn
@@ -550,7 +555,7 @@ function claude {
       foreach ($name in $launchSet.Keys) { Set-Item -LiteralPath "Env:$name" -Value $launchSet[$name] }
       Set-Location -LiteralPath $t.dir
       # The account prompt Claude Code would stop this resume at, for two accounts of the person's own list: skipped for this claude and what it starts, and said.
-      if (Test-AccountPrompt $resumeId $t.dir $config) {
+      if ($skipPrompt) {
         Set-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -Value '1'
         Write-Host "claude: $resumeId was started on another account or organization than this login, $($global:AccountSkipBy); its account prompt is skipped for this run (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1)."
       }

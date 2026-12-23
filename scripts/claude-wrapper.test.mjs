@@ -745,7 +745,9 @@ describe('the claude wrapper, in each PowerShell', { skip: !isWindows && 'Window
     const gone = text.indexOf("      Remove-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -ErrorAction SilentlyContinue\n")
     assert.ok(machine.SESSION_MARKERS.includes(machine.ACCOUNT_SKIP_VAR))
     assert.ok(strip > 0 && skip > strip && gone > text.indexOf('& $exe --resume $resumeId'), 'stripped, then set, then removed after its claude')
-    assert.ok(text.includes('      if (Test-AccountPrompt $resumeId $t.dir $config) {\n'), 'set only by the account look (the pair is not remembered and both accounts are in the list)')
+    const looked = text.indexOf('        $skipPrompt = Test-AccountPrompt $resumeId $t.dir $config\n')
+    assert.ok(looked > 0 && text.includes('      if ($skipPrompt) {\n'), 'set only by the account look (the pair is not remembered and both accounts are in the list)')
+    assert.ok(looked < text.indexOf('        $why = Get-Live $resumeId $lookIn\n'), 'the account look before the last look')
     // The redirect's resolver, the cache and the claim lock the renamer holds: the launcher's, line for line (the machine code's blocks, above).
     assert.ok(text.includes("        $moved = Rename-Superseded $old $t.dir $config $lookIn $resumeId\n"))
     // L-1: a copy resumed takes the claim and color (Move-Redirect) after the last look and before the renames, and a copy another launch

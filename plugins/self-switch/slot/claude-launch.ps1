@@ -1,7 +1,7 @@
 # claude-launch.ps1: starts Claude Code as a top-level session. The one script in
 # claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the
 # coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.
-# claude-launch version 20
+# claude-launch version 21
 #
 # Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody
 # copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\claude-self-tools,
@@ -168,7 +168,7 @@ $Set = [ordered]@{ CLAUDE_CODE_FORCE_SESSION_PERSISTENCE = '1'; CLAUDE_CODE_DISA
 $Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'
 $AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'
 # The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.
-$WrapperSha256 = 'daec1b853439b0cfa7a48f50fd3a7ed0e56071dadb367f4cf4e3c0f317f0712b'
+$WrapperSha256 = 'e42d13b9d47580c90aac77f7c95d23a61c0fa7c9297d5afd9cf7151404e352d6'
 
 function Stop-Launch($why) {
   Write-Host ('claude-launch: ' + $why + ' Nothing was started.')
@@ -266,8 +266,8 @@ function Test-Left($id, $configDirs, $leftSize, $leftMtime, $leftExitAt) {
 # machine code, line for line. The conversation's first session-owner row (in its first 2000 lines) against the login in
 # .claude.json (CLAUDE_CONFIG_DIR's, else the profile's) and the pairs remembered there (approvedAccountMoves), each read
 # by a pattern, never the whole file parsed; and, when the prompt would show, only if the conversation's account and the
-# login's both hash (SHA-256, first 10 hex digits) to entries of skip-owners.json, the person's own list, or the list holds `*` (every account). The three files
-# are read beside a writer (FileShare ReadWrite and Delete), and one that is missing, locked, empty or half-written is read again,
+# login's both hash (SHA-256, first 10 hex digits) to entries of skip-owners.json, the person's own list, or the list holds `*` (every account). With no list
+# file the list is empty, and nothing is read, waited for or said. Else the three files are read beside a writer (FileShare ReadWrite and Delete), and one that is missing, locked, empty or half-written is read again,
 # for 2 seconds in all. Anything it still can't read is $false, no skip, and $global:AccountSkipWhy names the file (no account id);
 # an empty list is $false too, with nothing to say.
 function Test-AccountPrompt($id, $folder, $config) {
@@ -275,6 +275,8 @@ function Test-AccountPrompt($id, $folder, $config) {
     $acctId = '[A-Za-z0-9-]{8,64}'
     $tx = Join-Path $config ('projects\' + ($folder -replace '[^A-Za-z0-9]', '-') + '\' + $id + '.jsonl')
     $global:AccountSkipWhy = $null
+    $list = Join-Path $env:LOCALAPPDATA 'claude-self-tools\skip-owners.json'
+    if (-not (Test-Path -LiteralPath $list -PathType Leaf)) { return $false }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
     while ($true) {
@@ -312,7 +314,7 @@ function Test-AccountPrompt($id, $folder, $config) {
     while ($true) {
       $doc = $null
       try {
-        $stream = [IO.File]::Open((Join-Path $env:LOCALAPPDATA 'claude-self-tools\skip-owners.json'), [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+        $stream = [IO.File]::Open($list, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
         try { $doc = (New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)).ReadToEnd() | ConvertFrom-Json } finally { $stream.Dispose() }
       } catch { $doc = $null }
       if ($null -ne $doc -or $clock.ElapsedMilliseconds -ge 2000) { break }
@@ -733,6 +735,9 @@ if ($Resume -and $null -ne $config) {
   $superseded = @($copy.superseded)
 }
 
+# Whether to skip the account prompt, looked before the last look: it may wait 2 seconds for a file.
+$skipPrompt = $Resume -and $null -ne $config -and (Test-AccountPrompt $Resume (Get-Location).ProviderPath $config)
+
 # 4. The last look, right before the environment and claude.
 if ($Resume -or $Start) {
   $lookId = $Resume
@@ -762,7 +767,7 @@ foreach ($n in $Clear) { [Environment]::SetEnvironmentVariable($n, [NullString]:
 foreach ($n in $Drop) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value, [EnvironmentVariableTarget]::Process) }
 foreach ($n in $Set.Keys) { [Environment]::SetEnvironmentVariable($n, $Set[$n], [EnvironmentVariableTarget]::Process) }
 # A resume Claude Code's account prompt would stop, for two accounts of the person's own list: the variable that skips it, for this claude and what it starts, and said.
-if ($Resume -and $null -ne $config -and (Test-AccountPrompt $Resume (Get-Location).ProviderPath $config)) {
+if ($skipPrompt) {
   [Environment]::SetEnvironmentVariable($AccountSkip, '1', [EnvironmentVariableTarget]::Process)
   Write-Host ('claude-launch: conversation ' + $Resume + ' was started on another account or organization than this login, ' + $global:AccountSkipBy + ', and that pair is not one Claude Code was told not to ask about again; its account prompt is skipped for this run (' + $AccountSkip + '=1).')
 }
