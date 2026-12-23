@@ -4,6 +4,8 @@
 // runs claude-launch.ps1 against a stub claude.exe.
 import { describe, expect, test } from 'claude-code/testing'
 import {
+  ACCOUNT_CHECK,
+  ACCOUNT_COPY_RESOLVE,
   ACCOUNT_SKIP_VAR,
   cmdWindowParts,
   LAUNCH_ENV_CLEAR,
@@ -149,6 +151,65 @@ function innerOf(script: string): string {
   return script.slice(from, end).split("''").join("'")
 }
 
+/** The account look's lines, indented as they may be in a script. */
+const LOOK: readonly string[] = ACCOUNT_CHECK.map(line => line.trim())
+/** The look's own script blocks, by name: the very lines ACCOUNT_CHECK defines them with (none where it has none). */
+const LOOK_BLOCKS = new Map(['at', 'uuid'].flatMap(name => LOOK.filter(line => line.startsWith('$' + name + ' = {')).map((line): [string, string] => [name, line])))
+/**
+ * The lines outside the look that may name either, for a value of their own: the copy resolver's, and those a launch with no
+ * look has too (a start's). The look is a function that sets both names itself before it calls them, so these reach neither.
+ */
+const OTHER_NAMING: ReadonlySet<string> = new Set([...ACCOUNT_COPY_RESOLVE, ...launchScriptText(START).split('\r\n')].map(line => line.trim()))
+/** Every way a script names $at or $uuid: any case, any scope, in braces or not. */
+const BLOCK_NAMED = /\$\{?\s*(?:\w+:)?(?:at|uuid)\b\}?/gi
+/** What sets a variable by its name in words: a -Variable cmdlet or parameter, their short names, the variable: drive. */
+const VARIABLE_BY_NAME = /-(?:\w*variable|[oepwi]v)\b|\b(?:sv|nv|clv|rv)[ \t]|\bvariable:|\bpsvariable\b/i
+
+/**
+ * Each call (&) a launch script may not make: any but claude-launch.ps1's and the window's own PowerShell's. The
+ * account look's own script blocks are no fault where the script holds the look whole, line for line, defines each block once,
+ * by ACCOUNT_CHECK's own line, before its first call, and calls them nowhere outside the look; where the two lines
+ * themselves call nothing but & $at, in $uuid; and where nothing else names either, by any spelling, but OTHER_NAMING's
+ * lines, outside the look and as the plain variable.
+ */
+function callFaults(script: string): string[] {
+  const faults: string[] = []
+  const lines = script.split(/\r?\n/)
+  const calls = (line: string): string[] => line.match(/&\s*(\$\{[^}\r\n]*\}|\$[\w:]+|'[^'\r\n]*'|"[^"\r\n]*")/g) ?? []
+  const called = new Set<string>()
+  // A line that says how to run it by hand is words, not a call.
+  for (const line of lines.filter(line => !line.includes('Write-Host'))) {
+    for (const call of calls(line)) {
+      if (call === '& $launchPath' || call === '& $ownShell') continue
+      const name = [...LOOK_BLOCKS.keys()].find(block => call === '& $' + block)
+      if (name === undefined) faults.push('a call: ' + call)
+      else called.add(name)
+    }
+  }
+  if (called.size === 0) return faults
+  const from = lines.findIndex((_, at) => LOOK.every((line, i) => lines[at + i]?.trim() === line))
+  if (from < 0) faults.push('the look is not whole, line for line')
+  for (const [name, definition] of LOOK_BLOCKS) {
+    const at = lines.findIndex(line => line.trim() === definition)
+    const first = lines.findIndex(line => line.trim() !== definition && line.includes('& $' + name))
+    if (lines.filter(line => line.trim() === definition).length !== 1) faults.push('$' + name + ' is not defined once by the line in ACCOUNT_CHECK')
+    if (first >= 0 && first < at) faults.push('$' + name + ' is called before its definition')
+    const outside = name === 'uuid' ? definition.replace('& $at ', '') : definition
+    if (/&|Start-Process|Invoke|\biex\b|(?:^|[\s;{(|])\.\s/i.test(outside)) faults.push('the definition of $' + name + ' calls something')
+  }
+  for (const [i, line] of lines.entries()) {
+    if (VARIABLE_BY_NAME.test(line)) faults.push('a variable set by its name: ' + line.trim().slice(0, 80))
+    if ([...LOOK_BLOCKS.values()].includes(line.trim())) continue
+    const inLook = from >= 0 && i >= from && i < from + LOOK.length
+    for (const named of line.matchAll(BLOCK_NAMED)) {
+      const call = line.slice(0, named.index).endsWith('& ')
+      const plain = LOOK_BLOCKS.has(named[0].slice(1))
+      if (!plain || call !== inLook || (!inLook && !OTHER_NAMING.has(line.trim()))) faults.push(named[0] + ' in a line not its own: ' + line.trim().slice(0, 80))
+    }
+  }
+  return faults
+}
+
 describe('launch(): one powershellCall, the script on standard input', () => {
   test('its argv is the fixed bootstrap, never the script (never back on -EncodedCommand of the script itself)', () => {
     for (const where of [{ window: true } as const, { pane: { token: TOKEN } }, { slot: SLOT }, 'auto' as const]) {
@@ -195,17 +256,46 @@ describe('launch(): one powershellCall, the script on standard input', () => {
       // The one claude line of a cmd window: in its batch file's text, after the path the launch found.
       const claudeLines = script.split('\r\n').filter(line => / --(resume|session-id) /.test(line))
       expect([name, claudeLines.every(line => /^' \+ \[char\]34 \+ \$exe \+ \[char\]34 \+ ' --(resume|session-id) [0-9a-f-]{36}/.test(line))]).toEqual([name, true])
-      // A line that says how to run it by hand is words, not a call.
-      const code = script.split(/\r?\n/).filter(line => !line.includes('Write-Host')).join('\n')
-      const calls: string[] = code.match(/&\s+(\$\w+|'[^'\r\n]*'|"[^"\r\n]*")/g) ?? []
-      // And the window's own PowerShell once claude has ended cleanly: the slot runner, -Idle, never claude.
-      expect([name, calls.filter(call => call !== '& $launchPath' && call !== '& $ownShell')]).toEqual([name, []])
-      if (calls.includes('& $ownShell')) expect(script).toContain('& $ownShell -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File $slotScript -Idle')
+      // And the window's own PowerShell once claude has ended cleanly: the slot runner, -Idle, never claude. And the account look's own script blocks.
+      expect([name, callFaults(script)]).toEqual([name, []])
+      if (script.includes('& $ownShell')) expect(script).toContain('& $ownShell -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File $slotScript -Idle')
       // And no flag of claude's at all: claude-launch.ps1 takes -Resume/-Start, -Name and -Dir.
       expect(script).not.toMatch(/&\s+\$launchPath[^\r\n]*--/)
     }
     expect(launchScriptText(input())).toContain('& $launchPath -Resume $id -Dir $folder')
     expect(launchScriptText(START)).toContain('& $launchPath -Start $id -Name $name -Dir $folder')
+  })
+
+  test('the account look\'s own script blocks are the only other calls: any other call, a block with no definition, another definition or another value for either name is a fault', () => {
+    // Both blocks, or a look that has neither.
+    expect([0, 2]).toContain(LOOK_BLOCKS.size)
+    const script = SCRIPTS[0]?.[1] ?? ''
+    for (const call of ['& $other', '&$other', '& ${at}', '& $script:at', '& $At $x', "& 'claude'", '& "claude"']) expect([call, callFaults(script + '\r\n' + call).length > 0]).toEqual([call, true])
+    // With neither name defined, neither may be called.
+    const bare = script.split('\r\n').filter(line => !LOOK.includes(line.trim())).join('\r\n')
+    expect(callFaults(bare)).toEqual([])
+    for (const call of ['& $at $x', '& $uuid $x']) expect([call, callFaults(bare + '\r\n' + call).length > 0]).toEqual([call, true])
+    for (const [name, definition] of LOOK_BLOCKS) {
+      expect(script.split(definition)).toHaveLength(2)
+      const changed: [string, string][] = [
+        ['no definition', script.replace(definition, () => '')],
+        ['the definition a character off', script.replace(definition, () => definition.replace('param(', 'param( '))],
+        ['the definition twice', script.replace(definition, () => definition + '\r\n' + definition)],
+        ['the definition after its calls', script.replace(definition, () => '') + '\r\n' + definition],
+        ['a call outside the look', script + '\r\n& $' + name + ' $x'],
+        ['another value after the look, by a line no launch has', script + '\r\n$' + name + ' = 1'],
+        ["another line's own value inside the look", script.replace(definition, () => definition + '\r\n' + ([...OTHER_NAMING].find(line => line.startsWith('$' + name + ' = ')) ?? ''))],
+        ['a line of the look gone', script.replace('$clock.Restart()', () => '')],
+        ...[
+          '$NAME = { }', '$NAME = $null', '$NAME += 1', '$NAME.x = 1', '$x, $NAME = 1, 2', '$script:NAME = 1', '$Global:NAME = 1', '$variable:NAME = 1',
+          '${NAME} = 1', '${script:NAME} = 1', 'foreach ($NAME in 1) { }', '[ref]$NAME', 'function f($NAME) { }', 'Set-Variable NAME 1', 'set-variable -Name NAME -Value 1',
+          'New-Variable NAME 1', 'sv NAME 1', 'Set-Item variable:NAME 1', 'Get-Date -OutVariable NAME', 'Get-Date -ov NAME', '1 | Tee-Object -Variable NAME',
+        ]
+          .flatMap(line => [line.replace('NAME', name), line.replace('NAME', name.toUpperCase())])
+          .flatMap((line): [string, string][] => [['in the look: ' + line, script.replace(definition, () => definition + '\r\n' + line)], ['after it: ' + line, script + '\r\n' + line]]),
+      ]
+      for (const [what, text] of changed) expect([name, what, text !== script, callFaults(text).length > 0]).toEqual([name, what, true, true])
+    }
   })
 
   test('the window hands claude-launch.ps1 every config folder it read and the left record\'s stat, so its own last look is the same (F1)', () => {
