@@ -902,7 +902,7 @@ async function windowRun({ programFiles = 'real', restricted = false, copy = 'ok
     [other, otherFolder],
   ]) {
     mkdirSync(join(dirs.config, 'projects', machine.projectName(folder)), { recursive: true })
-    writeFileSync(join(dirs.config, 'projects', machine.projectName(folder), `${conversation}.jsonl`), '')
+    writeFileSync(join(dirs.config, 'projects', machine.projectName(folder), `${conversation}.jsonl`), '{"type":"user"}\n')
   }
   const extra = restricted ? { PSExecutionPolicyPreference: 'Restricted' } : {}
   // 'none': the Windows folder, of the standard shape (a drive and one folder) and with no PowerShell 7 in

@@ -53,7 +53,7 @@
 #   launch environment, as claude-launch.ps1 sets it). WT_SESSION and WT_PROFILE_ID are left alone. When
 #   Claude Code's account prompt would stop the resume and both accounts are in the person's own list
 #   (Test-AccountPrompt, as claude-launch.ps1 takes it), CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 is set for that claude
-#   and what it starts, and said, and removed again once it returns.
+#   and what it starts, and said, and removed again once it returns. When the look can't read a file, it says which.
 # - When it returns, your environment and folder are as they were, and the pane file is gone.
 # - With no LOCALAPPDATA (an SSH or remoting shell), it just runs claude: no token, no pane file.
 
@@ -181,35 +181,64 @@ function claude {
 
   # Whether to skip Claude Code's account prompt for the resume: claude-launch.ps1's Test-AccountPrompt (ACCOUNT_CHECK in
   # the plugins' machine code), line for line: only when the prompt would show and both accounts are in the person's own
-  # list (skip-owners.json). Anything it can't read, and an empty list, answers $false: no skip.
+  # list (skip-owners.json). A file that is missing, locked, empty or half-written is read again, for 2 seconds in all.
+  # Anything it still can't read answers $false, no skip, with the file named in $global:AccountSkipWhy; so does an empty list.
   function Test-AccountPrompt($id, $folder, $config) {
     $ErrorActionPreference = 'Stop'
     try {
       $acctId = '[A-Za-z0-9-]{8,64}'
       $tx = Join-Path $config ('projects\' + ($folder -replace '[^A-Za-z0-9]', '-') + '\' + $id + '.jsonl')
-      if (-not (Test-Path -LiteralPath $tx -PathType Leaf)) { return $false }
-      $owner = $null
-      $reader = New-Object IO.StreamReader($tx, [Text.Encoding]::UTF8)
-      try { for ($n = 0; $n -lt 2000 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row -match '"type"\s*:\s*"session-owner"') { $a = [regex]::Match($row, '"accountUuid"\s*:\s*"(' + $acctId + ')"'); $o = [regex]::Match($row, '"organizationUuid"\s*:\s*"(' + $acctId + ')"'); if ($a.Success -and $o.Success) { $owner = @($a.Groups[1].Value, $o.Groups[1].Value) } } } } finally { $reader.Dispose() }
-      if ($null -eq $owner) { return $false }
+      $global:AccountSkipWhy = $null
+      $clock = [Diagnostics.Stopwatch]::StartNew()
+      $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+      while ($true) {
+        $owner = $null; $whole = $false
+        try {
+          $stream = [IO.File]::Open($tx, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+          try {
+            if ($stream.Length -gt 0) { [void]$stream.Seek(-1, [IO.SeekOrigin]::End); $whole = $stream.ReadByte() -eq 10; $stream.Position = 0 }
+            $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)
+            for ($n = 0; $n -lt 2000 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row -match '"type"\s*:\s*"session-owner"') { $a = [regex]::Match($row, '"accountUuid"\s*:\s*"(' + $acctId + ')"'); $o = [regex]::Match($row, '"organizationUuid"\s*:\s*"(' + $acctId + ')"'); if ($a.Success -and $o.Success) { $owner = @($a.Groups[1].Value, $o.Groups[1].Value) } } }
+          } finally { $stream.Dispose() }
+        } catch { $whole = $false }
+        if ($null -ne $owner -or $whole -or $clock.ElapsedMilliseconds -ge 2000) { break }
+        Start-Sleep -Milliseconds 200
+      }
+      if ($null -eq $owner) { if (-not $whole) { $global:AccountSkipWhy = 'the conversation''s transcript could not be read whole' }; return $false }
       $accountFile = $(if ($env:CLAUDE_CONFIG_DIR) { Join-Path $env:CLAUDE_CONFIG_DIR '.claude.json' } else { Join-Path $env:USERPROFILE '.claude.json' })
-      $text = [IO.File]::ReadAllText($accountFile, [Text.Encoding]::UTF8)
-      $login = [regex]::Match($text, '"oauthAccount"\s*:\s*\{[^{}]*\}')
-      if (-not $login.Success) { return $false }
-      $a = [regex]::Match($login.Value, '"accountUuid"\s*:\s*"(' + $acctId + ')"')
-      $o = [regex]::Match($login.Value, '"organizationUuid"\s*:\s*"(' + $acctId + ')"')
-      if (-not $a.Success -or -not $o.Success) { return $false }
+      while ($true) {
+        $text = ''
+        try {
+          $stream = [IO.File]::Open($accountFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+          try { $text = (New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)).ReadToEnd().Trim() } finally { $stream.Dispose() }
+        } catch { $text = '' }
+        $login = [regex]::Match($text, '"oauthAccount"\s*:\s*\{[^{}]*\}')
+        $a = [regex]::Match($login.Value, '"accountUuid"\s*:\s*"(' + $acctId + ')"')
+        $o = [regex]::Match($login.Value, '"organizationUuid"\s*:\s*"(' + $acctId + ')"')
+        $bare = [regex]::Replace($text, '"[^"\\]*(?:\\.[^"\\]*)*"', '')
+        if ($text.StartsWith('{') -and $text.EndsWith('}') -and $bare.Split('{').Count -eq $bare.Split('}').Count -and $a.Success -and $o.Success) { break }
+        if ($clock.ElapsedMilliseconds -ge 2000) { $global:AccountSkipWhy = '.claude.json could not be read whole, or names no signed-in account'; return $false }
+        Start-Sleep -Milliseconds 200
+      }
       if ($a.Groups[1].Value -ceq $owner[0] -and $o.Groups[1].Value -ceq $owner[1]) { return $false }
       $pair = 'login:' + $owner[0] + ':' + $owner[1] + '>login:' + $a.Groups[1].Value + ':' + $o.Groups[1].Value
       if ([regex]::IsMatch($text, '"' + [regex]::Escape($pair) + '"\s*:\s*true')) { return $false }
-      $doc = $null
-      try { $doc = [IO.File]::ReadAllText((Join-Path $env:LOCALAPPDATA 'claude-self-tools\skip-owners.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $false }
+      while ($true) {
+        $doc = $null
+        try {
+          $stream = [IO.File]::Open((Join-Path $env:LOCALAPPDATA 'claude-self-tools\skip-owners.json'), [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+          try { $doc = (New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)).ReadToEnd() | ConvertFrom-Json } finally { $stream.Dispose() }
+        } catch { $doc = $null }
+        if ($null -ne $doc -or $clock.ElapsedMilliseconds -ge 2000) { break }
+        Start-Sleep -Milliseconds 200
+      }
+      if ($null -eq $doc) { $global:AccountSkipWhy = 'skip-owners.json could not be read'; return $false }
       $listed = @($doc.owners)
       if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^([0-9a-f]{10}|\*)\z' }).Count -gt 0) { return $false }
       $hasher = [Security.Cryptography.SHA256]::Create()
       try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }
       $global:AccountSkipBy = if ($listed -ccontains '*') { 'the skip-owners list says every account (*)' } else { 'both accounts are in your skip-owners list' }; return ($listed -ccontains '*' -or ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1]))
-    } catch { return $false }
+    } catch { $global:AccountSkipWhy = 'the look stopped on an error'; return $false }
   }
 
   # Where a resume of conversation $id goes, and which transcripts it supersedes: ACCOUNT_COPY_RESOLVE in the plugins' machine code,
@@ -525,6 +554,7 @@ function claude {
         Set-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -Value '1'
         Write-Host "claude: $resumeId was started on another account or organization than this login, $($global:AccountSkipBy); its account prompt is skipped for this run (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1)."
       }
+      if ($global:AccountSkipWhy) { Write-Host "claude: ${resumeId}: whether to skip its account prompt is unknown, so it is not skipped: $($global:AccountSkipWhy)." }
       Write-Host "Resuming $resumeId here, in $($t.dir)."
       $runStart = [Diagnostics.Stopwatch]::GetTimestamp()
       # The session's name, when the ticket names it: --name beside --resume (measured on 2.1.352: the prompt box and

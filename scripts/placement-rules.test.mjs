@@ -1104,6 +1104,9 @@ const CHECKS = {
     assert.ok(s.includes(`try { $cmdAccount = Test-AccountPrompt $id 'C:\\work\\my repo' '${CONFIG}' } catch { $cmdAccount = $false }`), 'the account look on the first config folder, the folder as Claude Code names its project')
     const start = m.launchScriptText(launchInput({ kind: 'start', id: FRESH, name: 'lane-x', claim: `launch:${FRESH}`, waitForExit: undefined, checks: { ...FLOOR_CHECKS, fresh: true } }))
     assert.ok(!start.includes('Test-AccountPrompt') && start.includes('$cmdText = '), 'a start makes no account look')
+    // A look that couldn't read a file says so first in the window.
+    const unread = "if ($global:AccountSkipWhy) { $cmdText = $cmdText.Replace('@echo off' + [char]13 + [char]10, '@echo off' + [char]13 + [char]10 + 'echo Whether to skip the account prompt is unknown, so it is not skipped: ' + $global:AccountSkipWhy + '.' + [char]13 + [char]10) }"
+    assert.ok(s.includes(unread) && s.indexOf(unread) > s.indexOf('$cmdText = ') && !start.includes(unread))
     // Written as a window's script is, with no byte order mark; started by cmd.exe from System32; watched for its marker.
     assert.ok(s.includes('    [byte[]]$windowBytes = [Text.UTF8Encoding]::new($false).GetBytes($cmdText)') && s.includes('    [IO.File]::Move($windowTemp, $cmdPath)') && s.includes('    $windowFile = $cmdPath'))
     assert.ok(s.includes("$cmdExe = 'C:\\Windows\\System32\\cmd.exe'"))

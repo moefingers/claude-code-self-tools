@@ -69,8 +69,8 @@ function lab() {
   const by = `launch:${randomUUID()}`
   const project = machine.projectName(dirs.work)
   mkdirSync(join(dirs.config, 'projects', project), { recursive: true })
-  // Empty: the wrapper checks the transcript by its name, and never reads it.
-  writeFileSync(join(dirs.config, 'projects', project, `${id}.jsonl`), '')
+  // One whole row with no owner: the account look reads it once and has nothing to skip. An empty one it would read again for 2 seconds.
+  writeFileSync(join(dirs.config, 'projects', project, `${id}.jsonl`), '{"type":"user"}\n')
   const lock = join(dirs.local, 'claude-self-tools', 'claims', `${id}.lock`)
   mkdirSync(join(dirs.local, 'claude-self-tools', 'claims'), { recursive: true })
   writeFileSync(lock, JSON.stringify({ v: 1, by, pid: 4, created: '1', at: Date.now(), transport: 'pane' }))

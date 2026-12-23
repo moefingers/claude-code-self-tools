@@ -552,7 +552,7 @@ function ticketLab(dirs, tickets, at = '{NOW}') {
   const by = `launch:${randomUUID()}`
   const project = join(dirs.config, 'projects', machine.projectName(dirs.work))
   mkdirSync(project, { recursive: true })
-  writeFileSync(join(project, `${id}.jsonl`), '')
+  writeFileSync(join(project, `${id}.jsonl`), '{"type":"user"}\n')
   mkdirSync(join(dirs.local, 'claude-self-tools', 'claims'), { recursive: true })
   writeFileSync(join(dirs.local, 'claude-self-tools', 'claims', `${id}.lock`), JSON.stringify({ v: 1, by, pid: 4, created: '1', at: Date.now(), transport: 'pane' }))
   const plan = join(dirs.root, 'plan')
@@ -787,7 +787,62 @@ describe('claude-launch.ps1, run for real against the stub', { skip: !isWindows 
           assert.equal(/its account prompt is skipped/.test(result.stdout), c.skip, `${c.what}: said only when skipped`)
           if (c.said !== undefined) assert.ok(result.stdout.includes(c.said), `${c.what}: the reason says what the skip came from`)
           assert.ok(!result.stdout.includes(ownerHash) && !result.stdout.includes(owner.account) && !result.stdout.includes(login.account), `${c.what}: no account id or hash is printed`)
+          // What the look couldn't read is said, by the file's name; a look that decided says nothing of it.
+          const unread = /so it is not skipped: (.*?)\./.exec(result.stdout)?.[0] ?? ''
+          const names = { 'another account, not remembered, no list file': 'skip-owners.json', 'a file that is not JSON': 'skip-owners.json', 'no login read, both in the list': '.claude.json' }
+          assert.ok(names[c.what] === undefined ? unread === '' : result.stdout.includes(`so it is not skipped: ${names[c.what]} could not be read`), `${c.what}: ${unread || 'nothing said'}`)
         }
+      })
+
+      test("the account look reads beside a writer and reads again for 2 seconds: a file locked and freed skips; one locked for good, half-written, empty or missing doesn't, and the file is named", async () => {
+        const dirs = lab()
+        const driver = join(dirs.root, 'look.ps1')
+        const row = (owner, org) => `${JSON.stringify({ type: 'session-owner', accountUuid: owner, organizationUuid: org })}\n`
+        const account = JSON.stringify({ oauthAccount: { accountUuid: 'cccccccc-0000', organizationUuid: 'dddddddd-0000' } })
+        const lines = [
+          "$ErrorActionPreference = 'Stop'",
+          ...machine.ACCOUNT_CHECK,
+          "$folder = 'C:\\probe\\work'",
+          "$id = '11111111-2222-4333-8444-555555555555'",
+          "$project = Join-Path $env:CLAUDE_CONFIG_DIR ('projects\\' + ($folder -replace '[^A-Za-z0-9]', '-'))",
+          '[void][IO.Directory]::CreateDirectory($project)',
+          "[void][IO.Directory]::CreateDirectory((Join-Path $env:LOCALAPPDATA 'claude-self-tools'))",
+          "$tx = Join-Path $project ($id + '.jsonl')",
+          "$account = Join-Path $env:CLAUDE_CONFIG_DIR '.claude.json'",
+          "$list = Join-Path $env:LOCALAPPDATA 'claude-self-tools\\skip-owners.json'",
+          `function Reset { [IO.File]::WriteAllText($tx, '${row('aaaaaaaa-0000', 'bbbbbbbb-0000').trim()}' + [char]10); [IO.File]::WriteAllText($account, '${account}'); [IO.File]::WriteAllText($list, '{"v":1,"owners":["*"]}') }`,
+          "function Hold($path, $ms) { $ps = [PowerShell]::Create().AddScript({ param($p, $ms) $s = [IO.File]::Open($p, 'Open', 'ReadWrite', 'None'); Start-Sleep -Milliseconds $ms; $s.Dispose() }).AddArgument($path).AddArgument($ms); $at = $ps.BeginInvoke(); Start-Sleep -Milliseconds 200; return @{ ps = $ps; at = $at } }",
+          'function Free($h) { [void]$h.ps.EndInvoke($h.at); $h.ps.Dispose() }',
+          "function Say($name) { $got = Test-AccountPrompt $id $folder $env:CLAUDE_CONFIG_DIR; Write-Host ('ROW ' + $name + '|' + $got + '|' + $global:AccountSkipWhy) }",
+          "foreach ($f in @($tx, $account, $list)) { Reset; $h = Hold $f 800; Say ('freed ' + (Split-Path $f -Leaf)); Free $h }",
+          "foreach ($f in @($tx, $account, $list)) { Reset; $h = Hold $f 4000; Say ('held ' + (Split-Path $f -Leaf)); Free $h }",
+          "Reset; [IO.File]::WriteAllText($tx, '{\"type\":\"cus'); Say 'half transcript'",
+          `Reset; [IO.File]::WriteAllText($account, '${account.slice(0, -1)}'); Say 'half login'`,
+          "Reset; [IO.File]::WriteAllText($list, '{\"v\":1,'); Say 'half list'",
+          "Reset; [IO.File]::WriteAllText($list, ''); Say 'empty list file'",
+          'foreach ($f in @($tx, $account, $list)) { Reset; [IO.File]::Delete($f); Say (\'missing \' + (Split-Path $f -Leaf)) }',
+          "Reset; [IO.File]::WriteAllText($tx, '{\"type\":\"user\"}' + [char]10); Say 'whole, no owner row'",
+          "Reset; [IO.File]::WriteAllText($list, '{\"v\":1,\"owners\":[]}'); Say 'empty list'",
+          "Reset; $w = [IO.File]::Open($account, 'Open', 'ReadWrite', 'ReadWrite'); Say 'a writer beside'; $w.Dispose()",
+        ]
+        writeFileSync(driver, lines.join('\n'))
+        const result = await run(shell, dirs, [], { script: driver, timeoutMs: 180_000 })
+        const got = result.stdout.split(/\r?\n/).filter(line => line.startsWith('ROW ')).map(line => line.slice(4))
+        const tx = '11111111-2222-4333-8444-555555555555.jsonl'
+        const unread = { [tx]: "the conversation's transcript could not be read whole", '.claude.json': '.claude.json could not be read whole, or names no signed-in account', 'skip-owners.json': 'skip-owners.json could not be read' }
+        const files = Object.keys(unread)
+        assert.deepEqual(got, [
+          ...files.map(f => `freed ${f}|True|`),
+          ...files.map(f => `held ${f}|False|${unread[f]}`),
+          `half transcript|False|${unread[tx]}`,
+          `half login|False|${unread['.claude.json']}`,
+          `half list|False|${unread['skip-owners.json']}`,
+          `empty list file|False|${unread['skip-owners.json']}`,
+          ...files.map(f => `missing ${f}|False|${unread[f]}`),
+          'whole, no owner row|False|',
+          'empty list|False|',
+          'a writer beside|True|',
+        ], result.stdout)
       })
 
       test("F15, account copies: a resume goes to the conversation's newest copy on another account, through copies of copies, never a same-owner branch; the ones it supersedes renamed -old, never over a file, never while held", async () => {
