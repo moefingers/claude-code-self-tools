@@ -545,7 +545,7 @@ test('the tool reports a held run even where memory is plenty by then, and a hel
 test('a run Windows ended at its limit is named as that, by the command and the tool', async ($, on) => {
   engine(on, { check: INSTALLED, memory: SHORT, waits: [{ exit: 6 }, { exit: 6 }] })
   await $.session.start(START)
-  expect(CUT_OFF_WORDS).toBe("Windows ended the flush, most likely at the task's time limit, so it may not have finished. Typing /FlushFileCacheSetup update gives the task 15 minutes.")
+  expect(CUT_OFF_WORDS).toBe("Windows ended the flush, most likely at the task's time limit, so it may not have finished. /FlushFileCacheSetup update gives a task with a shorter limit 15 minutes; it refuses a setup made by hand, and the plugin's README has the steps for that case.")
   expect((await $.command.run(FLUSH_RUN)).text).toBe(CUT_OFF_WORDS)
   expect((await $.tool.call({ tool: TOOL })).result).toBe(CUT_OFF_WORDS)
 })
@@ -638,7 +638,10 @@ test('update over a matching setup that did not succeed says what stands now, on
     expect(await update(launch, INSTALLED)).toContain('The setup that was there still matches.')
     const changed = await update(launch, HAND_MADE)
     expect(changed).toContain("The setup that was there no longer matches: the task's command is ")
-    expect(changed).toContain('/FlushFileCacheSetup update tries again.')
+    // Exit code 12 has one way on: the undo lines it prints.
+    if (launch === 'exit 12') expect(changed).not.toContain('tries again')
+    else expect(changed).toContain('/FlushFileCacheSetup update tries again.')
+    if (launch === 'exit 12') expect(changed).toContain('To undo it,')
   }
   expect(await update('exit 0', HAND_MADE)).toContain('/FlushFileCacheSetup update tries again.')
 })
@@ -647,7 +650,7 @@ test('a setup not answered in its time says it may still finish, never that the 
   const world: World = { check: null, afterLaunch: null, launchRejects: 'the call was rejected', launchTakesMs: LAUNCH_TIMEOUT_MS }
   const { stand } = engine(on, world)
   await $.session.start(START)
-  const late =(await $.command.run(typed())).text
+  const late = (await $.command.run(typed())).text
   expect(late).toBe(NO_SETUP_ANSWER_WORDS)
   expect(late).not.toContain('pressed No')
   world.launchTakesMs = 1000

@@ -249,12 +249,16 @@ const HOW_TO_ADMIN = 'Win+X, then Terminal (Admin)'
 const notDone = (reason: string, line: string, isMaybeBlocked: boolean): string =>
   `${reason} To do the same by hand, open a terminal as administrator (${HOW_TO_ADMIN}) and paste this one line:\n${line}${isMaybeBlocked ? `\n${BY_HAND_WORDS}` : ''}`
 
-/** What stands after an `update` over a matching setup that didn't succeed; an unanswered setup may still change it. */
-function standsNow(after: Check | undefined, sid: string, isUnanswered: boolean): string {
+/**
+ * What stands after an `update` over a matching setup that didn't succeed; an unanswered setup may still change it. Where
+ * the way on is another (exit 12's undo lines), another try is not offered.
+ */
+function standsNow(after: Check | undefined, sid: string, isUnanswered: boolean, isTryAgain: boolean): string {
   if (after === undefined) return "What stands now couldn't be read."
   if (kindOf(after, sid, FLUSH_SCRIPT_SHA256) === 'same') return isUnanswered ? 'Right now the setup that was there still matches.' : 'The setup that was there still matches.'
   const found = differences(after, sid, FLUSH_SCRIPT_SHA256).join('; ')
-  return isUnanswered ? `Right now what stands doesn't match: ${found}.` : `The setup that was there no longer matches: ${found}. /FlushFileCacheSetup update tries again.`
+  if (isUnanswered) return `Right now what stands doesn't match: ${found}.`
+  return `The setup that was there no longer matches: ${found}.${isTryAgain ? ' /FlushFileCacheSetup update tries again.' : ''}`
 }
 
 /** What /FlushFileCacheSetup prints. */
@@ -314,7 +318,7 @@ async function setupCommand($: EngineInterface, args: string, origin: { readonly
     }
   }
   // Over a setup that matched, every end but a success says what stands now.
-  const stands = kind === 'same' ? ` ${standsNow(after, sid, isUnanswered)}` : ''
+  const stands = kind === 'same' ? ` ${standsNow(after, sid, isUnanswered, words.code !== 12)}` : ''
   if (isUnanswered) return { text: `${NO_SETUP_ANSWER_WORDS}${stands}` }
   const notSetUp = kind === 'same' ? 'Not set up again' : 'Not set up'
   if (!ran.ok || words.code === undefined) return { text: notDone(`${notSetUp}: ${words.words}.${stands}`, line, true) }

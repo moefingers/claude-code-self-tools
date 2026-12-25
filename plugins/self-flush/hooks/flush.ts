@@ -184,7 +184,7 @@ export function waitScript({ polls, seconds, since = '' }: { readonly polls: num
     '$unread = 0',
     // Whether a state was read at all in this wait: a task never read is watched through the log as one that never moved.
     '$isRead = $state -ne 0',
-    `for($poll = 1; $poll -le ${polls}; $poll++) {`,
+    `for ($poll = 1; $poll -le ${polls}; $poll++) {`,
     `  Start-Sleep -Milliseconds ${POLL_MS}`,
     '  $now = Get-FlushTask',
     '  $nowState = Get-State $now',
@@ -237,7 +237,7 @@ export function parseRunning(stdout: string): Running | undefined {
 }
 
 export const stillRunningWords = (at: string, again: string): string => `Still running since ${at}. ${again} again later to see the result.`
-export const CUT_OFF_WORDS = "Windows ended the flush, most likely at the task's time limit, so it may not have finished. Typing /FlushFileCacheSetup update gives the task 15 minutes."
+export const CUT_OFF_WORDS = "Windows ended the flush, most likely at the task's time limit, so it may not have finished. /FlushFileCacheSetup update gives a task with a shorter limit 15 minutes; it refuses a setup made by hand, and the plugin's README has the steps for that case."
 /** After the result of a held run, where the tool was asked for a flush. */
 export const NO_NEW_FLUSH_WORDS = 'No new flush was made: call flush_file_cache again to flush now.'
 /** How long the elevated setup is waited for, the person's answer to Windows' prompt included. */

@@ -402,6 +402,45 @@ test('the README\'s steps by hand carry setup.ps1\'s own values, its approval fi
   for (const found of [/GetTypeFromCLSID\('[^']+'\)/.exec(setup)[0], '[IO.Directory]::CreateDirectory($LogDir, $security)', 'SetSecurityDescriptorSddlForm']) assert.ok(section.includes(found), found)
 })
 
+/**
+ * What would let a block by hand go on past a failed command. A command that is a module's function (every ScheduledTasks
+ * one, and Windows PowerShell's Get-FileHash) doesn't see a block's own $ErrorActionPreference: each call says Stop itself.
+ */
+function stopProblems(section) {
+  const found = []
+  for (const line of section.split('\n')) {
+    const calls = (line.match(/\b(?:[A-Z][a-z]+-ScheduledTask[A-Za-z]*|Get-FileHash) -/g) ?? []).length
+    const stops = (line.match(/ -ErrorAction Stop\b/g) ?? []).length
+    if (calls > stops) found.push(`no -ErrorAction Stop: ${line.trim()}`)
+  }
+  return found
+}
+
+/** What the 15-minute block lacks to end with True only on a task that reads back with the limit, its descriptors set. */
+function readBackProblems(section) {
+  const block = section.slice(section.indexOf('#### To give the task 15 minutes, by hand'), section.indexOf('#### To redo a setup made by hand'))
+  const at = text => block.indexOf(text)
+  const back = at("-ErrorAction Stop).Settings.ExecutionTimeLimit -cne 'PT15M') { throw ")
+  const order = [at('Set-ScheduledTask -InputObject $task'), back, at("\n  'True'")]
+  const found = order.every((where, index) => where >= 0 && (index === 0 || where > order[index - 1])) ? [] : [`the limit is not read back between Set-ScheduledTask and True: ${order}`]
+  if (back >= 0 && block.lastIndexOf('SetSecurityDescriptor') > at("\n  'True'")) found.push('True comes before a descriptor is set')
+  return found
+}
+
+test('the README\'s blocks by hand stop at a ScheduledTasks command that fails, and the 15 minutes are read back', () => {
+  const readme = read('README.md').toString('utf8').replace(/\r/g, '')
+  const start = readme.indexOf('### By hand, where the setup is blocked')
+  const section = readme.slice(start, readme.indexOf('\n### ', start + 1))
+  assert.ok((section.match(/-ScheduledTask[A-Za-z]* -/g) ?? []).length >= 7, 'the calls are found at all')
+  assert.deepEqual(stopProblems(section), [])
+  assert.deepEqual(readBackProblems(section), [])
+  // Each fails with its fix taken out.
+  const calls = section.split('\n').filter(line => /-ScheduledTask[A-Za-z]* -|Get-FileHash -/.test(line))
+  for (const line of calls) assert.equal(stopProblems(section.replace(line, () => line.replace(' -ErrorAction Stop', ''))).length, 1, line)
+  const back = section.split('\n').find(line => line.includes('.Settings.ExecutionTimeLimit -cne'))
+  assert.equal(readBackProblems(section.replace(back, () => '')).length, 1)
+})
+
 test('Windows only: the platform is asked first, and the commands and the tool are registered after it, only on Windows', () => {
   const register = readFileSync(join(PLUGIN, 'hooks', 'register.ts'), 'utf8')
   const start = register.slice(register.indexOf("on('session.start'"))

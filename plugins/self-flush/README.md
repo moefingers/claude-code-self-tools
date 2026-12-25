@@ -19,7 +19,7 @@ A flush can take minutes on some PCs. The wait reads the task's state and the lo
 - A task that isn't running and has written no new line ends either wait: at once when it was seen running, else after a minute. A state that can't be read counts as unknown: the wait ends on 5 such reads in a row, or, where none was ever read, after watching the log for a minute.
 - A wait that ends with the task still running says `Still running since 20:41.` and to ask again later. The next call, command or tool, within an hour starts nothing: it waits for that run, or reports it when it has finished. The tool's answer then says that no new flush was made and to call again for one. (When a later run has already been cut off, or the PC's clock was set back, that report can be of another run.)
 - A call while the task runs, however it was started, joins that run and starts nothing. (The tool reads the memory first, so with plenty free and no run of its own to report it says it did not run.)
-- A run Windows ended with no log line (the task's last result 267014) is named: Windows ended the flush, most likely at the task's time limit, so it may not have finished. `/FlushFileCacheSetup update` gives a task with a shorter limit 15 minutes.
+- A run Windows ended with no log line (the task's last result 267014) is named: Windows ended the flush, most likely at the task's time limit, so it may not have finished. `/FlushFileCacheSetup update` gives a task with a shorter limit 15 minutes; it refuses a setup made by hand, and [By hand](#by-hand-where-the-setup-is-blocked) has the steps for that case.
 
 Not Windows (Linux, macOS, WSL, a hosted session): at each session start the plugin asks where the session runs first. Only on Windows does it register the two commands and the tool. A platform Claude Code doesn't name counts as Windows only when its `OS` variable says `Windows_NT`. Elsewhere it says, once per machine: "self-flush is for Windows only, so it adds nothing here. Linux and macOS hand this memory back by themselves. You can uninstall it." Each part that would start a process asks again, and refuses with the same words.
 
@@ -30,6 +30,7 @@ Not Windows (Linux, macOS, WSL, a hosted session): at each session start the plu
 1. It reads what stands, from outside the elevated side (Windows PowerShell as you): the task's action, its principal, its security descriptor, the installed script's SHA-256, and the owner and rights of the script's file and both folders. The same setup: without `update`, it says so and changes nothing.
 2. It asks you first, with the answers Continue and Stop: what is made (a task that runs a script with full system rights, where, and that it can be undone) and which prompt to press Yes to. Anything but Continue changes nothing and says so. After Continue it writes its setup script, `setup.ps1`, in the plugin's data folder, and asks Windows to run one command elevated.
 3. When the command has ended it reads the result from outside again: the task, its descriptor and owner, the script's hash, and the owner and rights of the script's file and both folders. It prints what was set up and where, and how to undo it.
+
 A setup with no answer after 3 minutes is said to be that, and may still finish; `/FlushFileCacheSetup` later shows what stands. An `update` over a matching setup that doesn't succeed says what stands now.
 
 4. If you press No, or the prompt can't show, it says so and prints the one line to paste in a terminal opened as administrator (Win+X, then Terminal (Admin)). That line is the same command. When the elevated side refuses, each refusal ends with an exit code of its own (3, 4 to 13, and 1 for any other error; a window closed before the end reads as that, not as No). Exit code 12 leaves a task that is not what was set, so the plugin prints the undo lines it points to. Refusals 6 and 7 can come after the first folder was made or closed: that folder stays, closed to users. The plugin says in plain words what it found and the way on (`REFUSALS` in `hooks/flush.ts`). No refusal is a dead end.
@@ -84,7 +85,7 @@ Paste each block whole. It stops at its first failure; go on only when it ends a
      if ($LASTEXITCODE -ne 0) { throw 'icacls failed: stop.' }
      C:\Windows\System32\icacls.exe $Script /reset
      if ($LASTEXITCODE -ne 0) { throw 'icacls failed: stop.' }
-     if ((Get-FileHash -LiteralPath $Script -Algorithm SHA256).Hash.ToLowerInvariant() -cne '2a15ab93ec855e296ad1a618d21710c3447a4d2fa1cdb2f06ea795f6f45a2832') { Remove-Item -LiteralPath $Script; throw 'The copy was not the shipped script, and was deleted: stop.' }
+     if ((Get-FileHash -LiteralPath $Script -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() -cne '2a15ab93ec855e296ad1a618d21710c3447a4d2fa1cdb2f06ea795f6f45a2832') { Remove-Item -LiteralPath $Script; throw 'The copy was not the shipped script, and was deleted: stop.' }
      'True'
    }
    ```
@@ -120,10 +121,10 @@ Paste each block whole. It stops at its first failure; go on only when it ends a
      if ($UserSid -notmatch '^S-1-(5-21|12-1)(-\d+){4}\z') { throw 'Put your SID from step 1 in $UserSid.' }
      $Shell = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
      $TaskArguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Program Files\MachineAdmin\flush-file-cache.ps1"'
-     $action = New-ScheduledTaskAction -Execute $Shell -Argument $TaskArguments
-     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -MultipleInstances IgnoreNew
-     [void](Register-ScheduledTask -TaskPath '\MachineAdmin\' -TaskName 'FlushFileCache' -Action $action -Principal $principal -Settings $settings -Description 'Empties the system file cache. Takes no input. Log: C:\ProgramData\MachineAdmin\flush-file-cache.log')
+     $action = New-ScheduledTaskAction -Execute $Shell -Argument $TaskArguments -ErrorAction Stop
+     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest -ErrorAction Stop
+     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -MultipleInstances IgnoreNew -ErrorAction Stop
+     [void](Register-ScheduledTask -TaskPath '\MachineAdmin\' -TaskName 'FlushFileCache' -Action $action -Principal $principal -Settings $settings -Description 'Empties the system file cache. Takes no input. Log: C:\ProgramData\MachineAdmin\flush-file-cache.log' -ErrorAction Stop)
      $service = [Activator]::CreateInstance([Type]::GetTypeFromCLSID('0F87369F-A4E5-4CFC-BD3E-73E6154572DD'))
      $service.Connect()
      $service.GetFolder('\MachineAdmin').GetTask('FlushFileCache').SetSecurityDescriptor(('O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;' + $UserSid + ')'), 0)
@@ -138,7 +139,7 @@ The two lines under [Files, and undoing it](#files-and-undoing-it) undo this too
 
 #### To give the task 15 minutes, by hand
 
-For a task that is there with a shorter limit, where `/FlushFileCacheSetup update` is blocked, or refuses. In Windows PowerShell as administrator, with your SID from step 1 in `$UserSid`. It raises the limit and changes neither the task's action nor who it runs as. Task Scheduler writes the task anew, so the block then sets the two descriptors again, as step 5 does.
+For a task that is there with a shorter limit, where `/FlushFileCacheSetup update` is blocked, or refuses. In Windows PowerShell as administrator, with your SID from step 1 in `$UserSid`. It raises the limit and changes neither the task's action nor who it runs as. Task Scheduler writes the task anew, so the block then sets the two descriptors again, as step 5 does: for the one account in `$UserSid`, so another account that could start the task no longer can. It ends with `True` only when the task reads back with 15 minutes.
 
 ```powershell
 & {
@@ -146,13 +147,14 @@ For a task that is there with a shorter limit, where `/FlushFileCacheSetup updat
   $env:PSModulePath = 'C:\Windows\System32\WindowsPowerShell\v1.0\Modules'
   $UserSid = 'S-1-5-21-...'
   if ($UserSid -notmatch '^S-1-(5-21|12-1)(-\d+){4}\z') { throw 'Put your SID from step 1 in $UserSid.' }
-  $task = Get-ScheduledTask -TaskPath '\MachineAdmin\' -TaskName 'FlushFileCache'
+  $task = Get-ScheduledTask -TaskPath '\MachineAdmin\' -TaskName 'FlushFileCache' -ErrorAction Stop
   $task.Settings.ExecutionTimeLimit = 'PT15M'
-  [void](Set-ScheduledTask -InputObject $task)
+  [void](Set-ScheduledTask -InputObject $task -ErrorAction Stop)
   $service = [Activator]::CreateInstance([Type]::GetTypeFromCLSID('0F87369F-A4E5-4CFC-BD3E-73E6154572DD'))
   $service.Connect()
   $service.GetFolder('\MachineAdmin').GetTask('FlushFileCache').SetSecurityDescriptor(('O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;' + $UserSid + ')'), 0)
   $service.GetFolder('\MachineAdmin').SetSecurityDescriptor(('O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;' + $UserSid + ')'), 0)
+  if ((Get-ScheduledTask -TaskPath '\MachineAdmin\' -TaskName 'FlushFileCache' -ErrorAction Stop).Settings.ExecutionTimeLimit -cne 'PT15M') { throw 'The task still has another time limit than 15 minutes: stop.' }
   'True'
 }
 ```
@@ -226,4 +228,4 @@ Microsoft.PowerShell.Management\Remove-Item -LiteralPath 'C:\Program Files\Machi
 
 ## What ran
 
-The setup runs for real in CI, on a GitHub-hosted Windows runner (a throwaway machine where everything is administrator): `scripts/flush-setup-live.test.mjs` runs the exact elevated command line, checks both folders' and the task's owner and rights and the installed hash, starts the task and reads the log's `flushed; available` line, plants scripts named like PowerShell's commands in a folder on the machine's PATH and finds that the task runs none of them, runs the setup a second time (the log's lines stay), makes it refuse (a junction for the log's folder, exit code 6; a folder users may write in, exit code 7; a changed setup file, exit code 3) with nothing changed, and runs the undo lines. It runs only with all of `win32`, `GITHUB_ACTIONS=true` and `RUNNER_ENVIRONMENT=github-hosted`; anywhere else it skips and starts nothing. On the runner the command starts directly, already elevated, so Windows' own prompt, and the plugin's wait for the command it asks Windows to run, are held only by the tests of their text.
+The setup runs for real in CI, on a GitHub-hosted Windows runner (a throwaway machine where everything is administrator): `scripts/flush-setup-live.test.mjs` runs the exact elevated command line, checks both folders' and the task's owner and rights and the installed hash, starts the task and reads the log's `flushed; available` line, plants scripts named like PowerShell's commands in a folder on the machine's PATH and finds that the task runs none of them, runs the setup a second time (the log's lines stay), makes it refuse (a junction for the log's folder, exit code 6; a folder users may write in, exit code 7; a changed setup file, exit code 3) with nothing changed, runs the undo lines, and then runs the blocks [by hand](#by-hand-where-the-setup-is-blocked) as they stand here: redo, steps 2 to 5, the 15-minute block, and the cases where a block has to stop. It runs only with all of `win32`, `GITHUB_ACTIONS=true` and `RUNNER_ENVIRONMENT=github-hosted`; anywhere else it skips and starts nothing. On the runner the command starts directly, already elevated, so Windows' own prompt, and the plugin's wait for the command it asks Windows to run, are held only by the tests of their text.
