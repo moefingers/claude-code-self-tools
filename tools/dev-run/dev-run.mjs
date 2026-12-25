@@ -110,7 +110,7 @@ export function parseArgs(argv, env = process.env) {
   if (o.slot !== 'off') {
     // Only a script named by the caller runs: no folder is searched for one. With none named, a run
     // without a slot has to be asked for: it compiles outside the queue that guards the machine's memory.
-    const named = o.slotScript !== null ? ['--slot-script', o.slotScript] : env.HEAVY_SLOT_SCRIPT ? ['HEAVY_SLOT_SCRIPT', env.HEAVY_SLOT_SCRIPT] : null
+    const named = o.slotScript !== null ? [o.slotScript, '--slot-script'] : env.HEAVY_SLOT_SCRIPT ? [env.HEAVY_SLOT_SCRIPT, 'HEAVY_SLOT_SCRIPT'] : null
     if (named === null) throw new UsageError("no heavy-slot.sh named: pass --slot-script <its full path> (or set HEAVY_SLOT_SCRIPT), or pass --slot=off to run without a slot; dev-run doesn't search for one")
     o.slotScript = checkSlotScript(...named)
     o.bash = findBash(env)
