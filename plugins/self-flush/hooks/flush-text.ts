@@ -324,7 +324,7 @@ export const SETUP_SCRIPT_TEXT = [
   "# 3. The task. -Force replaces an earlier one of the same name.",
   "$action = New-ScheduledTaskAction -Execute $Shell -Argument $TaskArguments",
   "$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest",
-  "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew",
+  "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -MultipleInstances IgnoreNew",
   "[void](Register-ScheduledTask -TaskPath '\\MachineAdmin\\' -TaskName 'FlushFileCache' -Action $action -Principal $principal -Settings $settings -Description 'Empties the system file cache. Takes no input. Log: C:\\ProgramData\\MachineAdmin\\flush-file-cache.log' -Force)",
   "",
   "# 4. The descriptors: the task's, then its folder's. The person may read and start the task, and nothing more.",
@@ -370,4 +370,4 @@ export const SETUP_SCRIPT_TEXT = [
   "",
 ].join('\n')
 
-export const SETUP_SCRIPT_SHA256 = '0f6b90d9b8c2eee75b273ab4f57b725bbf2aaf662f9be5974dc1cb223c9f3692'
+export const SETUP_SCRIPT_SHA256 = '4ba2ce937da2f7a07238885407cc31f53699fe2a9ea00bde7c1b9b0c5bd145c0'

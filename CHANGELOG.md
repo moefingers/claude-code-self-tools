@@ -2,6 +2,17 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-25: a flush that takes minutes is waited for, and a setup by hand is written down: self-flush 0.1.2
+
+- **The wait lasts while the task runs.** `/FlushFileCache` waits up to 16 minutes, in two PowerShell processes of 10 minutes at most each; `flush_file_cache` waits about a minute. A task that isn't running and wrote no line ends the wait as before.
+- **A run still going is said to be,** with its start time. The next call within an hour starts nothing, and reports that run.
+- **A call while the task runs joins that run.**
+- **A run Windows ended** (last result 267014) is named: cut off at the task's time limit.
+- **A new setup gives the task 15 minutes.** An existing setup with 5 stays valid, and nothing has to be set up again.
+- **By hand, where the setup is blocked:** a README section for someone with the approval of whoever manages the PC, which the setup's answer names where a block may be what stopped it.
+- **The check accepts `C:\Program Files\MachineAdmin` with Program Files' inherited rights** (CREATOR OWNER's entry, which no one holds). The log's folder is held to the same rule as before.
+- **What ran.** No local test suite, type check or build ran: the Windows check is the gate. What ran locally: the embed script, the wait script under Windows PowerShell with the test's stand-in scheduler (no task started), `claude plugin validate` for self-flush, and the control-character scan.
+
 ## 2026-12-25: dev-run's slot test runs a copy of heavy-slot.sh with its folder moved (tests only, no plugin version)
 
 - **The test makes its own copy** of the script `HEAVY_SLOT_SCRIPT` names, its `ROOT` moved to a temporary folder, and refuses, before anything runs, a script that doesn't set `ROOT` once to a written-out folder it names nowhere else. Slots a script keeps outside `$ROOT` aren't detected. Before this, with a script that fixes its own folder, the test could take one of the machine's slots.

@@ -12,7 +12,20 @@ import type { EngineInterface, Register } from 'claude-code'
 import {
   ASK_OPTIONS,
   ASK_QUESTION,
+  BY_HAND_WORDS,
   CHECK_SCRIPT,
+  COMMAND_LEGS,
+  CUT_OFF_WORDS,
+  finishedWords,
+  LEG_POLLS,
+  LEG_TIMEOUT_MS,
+  parseRunning,
+  PENDING_MS,
+  POLLS,
+  REFUSALS,
+  stillRunningWords,
+  waitScript,
+  type Running,
   differences,
   elevatedArguments,
   freeLine,
@@ -41,7 +54,6 @@ import {
   setupPathIn,
   SID,
   SID_SCRIPT,
-  START_AND_WAIT_SCRIPT,
   TASK,
   UNDO,
   UNDO_NOTE,
@@ -58,7 +70,8 @@ const SAID_KEY = 'windowsOnlySaid'
 const DESCRIPTION = [
   'Empties the Windows file cache, which can hold most of the memory, and answers the free memory before and after.',
   'It needs no input but `force`. With plenty of memory free (at least 8 GB and a quarter of all) it does nothing and says so, unless `force` is true.',
-  'A second call within a minute answers with the last run.',
+  'It waits about a minute. A flush still running then is said to be, with its start time: call again later, which starts nothing and reports that run.',
+  'A second call within a minute of a finished run answers with that run.',
   'It works only after the person has typed /FlushFileCacheSetup once; it never sets anything up itself.',
   'A subagent cannot call it: it asks its session to.',
 ].join(' ')
@@ -136,20 +149,24 @@ async function readLog($: EngineInterface): Promise<string[]> {
 /**
  * What a start came to: `missing` (no task); `refused` (the task was never started: the query was refused, or the wait's script
  * exit 2, Windows wouldn't start it: the only answers that say the task didn't run); `quiet` (the wait ended with no new line:
- * its exit 3); `late` (any other answer, a rejected wait or another code: the task may have run, so its log says); or `done`.
+ * its exit 3); `running` (it still runs: exit 5); `cut` (Windows ended the run: exit 6); `late` (any other answer, a rejected
+ * wait or another code: the task may have run, so its log says); or `done`.
  */
 type Outcome =
   | { readonly kind: 'missing' }
   | { readonly kind: 'refused'; readonly why: string }
   | { readonly kind: 'quiet' }
   | { readonly kind: 'late' }
+  | { readonly kind: 'cut' }
+  | { readonly kind: 'running'; readonly run: Running }
   | { readonly kind: 'done'; readonly result: Flushed }
 
 /**
- * Starts the task and waits (a minute at most) for the log's new line. The whole wait is one unelevated PowerShell
- * (START_AND_WAIT_SCRIPT): a `$.clock` wait would count against the hook's own budget, and this does not.
+ * Starts the task, or joins the run there is (`since`: that run, and start nothing), and waits for the log's new line. Each
+ * wait is one unelevated PowerShell (waitScript): a `$.clock` wait would count against the hook's own budget, and this does
+ * not. The tool waits a minute (`isLong` false); the command waits while the task runs, in COMMAND_LEGS processes at most.
  */
-async function flushNow($: EngineInterface): Promise<Outcome> {
+async function flushNow($: EngineInterface, isLong: boolean, since?: string): Promise<Outcome> {
   // The query on its own: refused, the task was never started, and that is what "didn't run" says.
   const query = await $.process.run([SCHTASKS, '/query', '/tn', TASK], { timeoutMs: 30_000 }).then(
     answer => ({ exitCode: answer.exitCode, refused: undefined as string | undefined }),
@@ -157,28 +174,59 @@ async function flushNow($: EngineInterface): Promise<Outcome> {
   )
   if (query.refused !== undefined) return { kind: 'refused', why: query.refused }
   if (query.exitCode !== 0) return { kind: 'missing' }
+  let run = since
   try {
-    const call = powershellCall(START_AND_WAIT_SCRIPT)
-    const ran = await $.process.run(call.argv, { stdin: call.stdin, timeoutMs: WAIT_TIMEOUT_MS })
-    if (ran.exitCode === 2) return { kind: 'refused', why: `Windows would not start the task (${ran.stderr.trim().slice(0, 200) || 'exit code 2'})` }
-    if (ran.exitCode === 3) return { kind: 'quiet' }
-    const added = ran.exitCode === 0 ? parseLine(ran.stdout.trim().split(/\r?\n/).pop() ?? '') : undefined
-    return added === undefined ? { kind: 'late' } : { kind: 'done', result: added }
+    for (let leg = 1; ; leg += 1) {
+      const call = powershellCall(waitScript({ polls: isLong ? LEG_POLLS : POLLS, since: run }))
+      const ran = await $.process.run(call.argv, { stdin: call.stdin, timeoutMs: isLong ? LEG_TIMEOUT_MS : WAIT_TIMEOUT_MS })
+      if (ran.exitCode === 2) return { kind: 'refused', why: `Windows would not start the task (${ran.stderr.trim().slice(0, 200) || 'exit code 2'})` }
+      if (ran.exitCode === 3) return { kind: 'quiet' }
+      if (ran.exitCode === 6) return { kind: 'cut' }
+      if (ran.exitCode === 5) {
+        const still = parseRunning(ran.stdout)
+        if (still === undefined) return { kind: 'late' }
+        if (!isLong || leg >= COMMAND_LEGS) return { kind: 'running', run: still }
+        run = still.since
+        continue
+      }
+      const added = ran.exitCode === 0 ? parseLine(ran.stdout.trim().split(/\r?\n/).pop() ?? '') : undefined
+      return added === undefined ? { kind: 'late' } : { kind: 'done', result: added }
+    }
   } catch {
     // A rejected wait (the process cut off at its timeout, say) doesn't say the task didn't run.
     return { kind: 'late' }
   }
 }
 
+/** The run a "still running" answer left, and when: the next call reports it, and starts none. */
+type Held = { run?: Running & { readonly heldAt: number } }
+
+/** The run held, while it is recent enough to be worth reporting. */
+async function heldRun($: EngineInterface, held: Held): Promise<Running | undefined> {
+  if (held.run === undefined) return undefined
+  const age = (await $.clock.now()) - held.run.heldAt
+  return age >= 0 && age < PENDING_MS ? held.run : undefined
+}
+
+/** A wait, with what it came to kept in `held`: a run that still runs is held, one that ended is let go. */
+async function flushAndHold($: EngineInterface, isLong: boolean, held: Held, earlier: Running | undefined): Promise<Outcome> {
+  const done = await flushNow($, isLong, earlier?.since)
+  if (done.kind === 'running') held.run = { ...done.run, heldAt: await $.clock.now() }
+  else if (done.kind === 'done' || done.kind === 'quiet' || done.kind === 'cut' || done.kind === 'missing') held.run = undefined
+  return done
+}
+
 /** What /FlushFileCache prints. */
-async function flushCommand($: EngineInterface): Promise<{ text: string }> {
+async function flushCommand($: EngineInterface, held: Held): Promise<{ text: string }> {
   if (!(await isWindows($))) return { text: WINDOWS_ONLY }
-  const done = await flushNow($)
+  const earlier = await heldRun($, held)
+  const done = await flushAndHold($, true, held, earlier)
   if (done.kind === 'missing') return { text: NOT_SET_UP }
   if (done.kind === 'refused') return { text: `The flush didn't run: ${done.why}.` }
-  if (done.kind === 'quiet') return { text: quietWords(await readLog($)) }
+  if (done.kind === 'running') return { text: stillRunningWords(done.run.at, 'Type /FlushFileCache') }
   if (done.kind === 'late') return { text: lateWords(await readLog($)) }
-  return { text: freeLine(done.result) }
+  const said = done.kind === 'cut' ? CUT_OFF_WORDS : done.kind === 'quiet' ? quietWords(await readLog($)) : freeLine(done.result)
+  return { text: earlier === undefined ? said : `${finishedWords(earlier.at)} ${said} Type /FlushFileCache again to flush now.` }
 }
 
 /** The command's `.catch`: past its budget, no answer came in time, so the words come from the log's last line. */
@@ -189,8 +237,8 @@ export async function lateAnswer($: EngineInterface): Promise<{ text: string }> 
 const HOW_TO_ADMIN = 'Win+X, then Terminal (Admin)'
 
 /** The words after a setup that didn't finish, with the one line that does the same in a terminal opened as administrator. */
-const notDone = (reason: string, line: string): string =>
-  `${reason} To do the same by hand, open a terminal as administrator (${HOW_TO_ADMIN}) and paste this one line:\n${line}`
+const notDone = (reason: string, line: string, isMaybeBlocked: boolean): string =>
+  `${reason} To do the same by hand, open a terminal as administrator (${HOW_TO_ADMIN}) and paste this one line:\n${line}${isMaybeBlocked ? `\n${BY_HAND_WORDS}` : ''}`
 
 /** What /FlushFileCacheSetup prints. */
 async function setupCommand($: EngineInterface, args: string, origin: { readonly kind: string }): Promise<{ text: string }> {
@@ -243,11 +291,11 @@ async function setupCommand($: EngineInterface, args: string, origin: { readonly
   }
   const said = ran.ok ? ran.out.trim().split(/\r?\n/).pop() ?? '' : ran.why
   const words = launchWords(said)
-  if (!ran.ok || words.code === undefined) return { text: notDone(`Not set up: ${words.words}.`, line) }
+  if (!ran.ok || words.code === undefined) return { text: notDone(`Not set up: ${words.words}.`, line, true) }
   if (words.code === 0) {
     // After the reason, what differs, so the person can see why.
     const differs = after === undefined ? '' : ` What differs: ${differences(after, sid, FLUSH_SCRIPT_SHA256).join('; ')}.`
-    return { text: notDone(`The setup ran (exit 0), but what stands is not what it makes${after === undefined ? ", and Windows PowerShell couldn't read it back" : ''}.${differs}`, line) }
+    return { text: notDone(`The setup ran (exit 0), but what stands is not what it makes${after === undefined ? ", and Windows PowerShell couldn't read it back" : ''}.${differs}`, line, true) }
   }
   // Exit code 12 leaves a registered task that is not what was set: its words point to the undo lines, so they are printed.
   if (words.code === 12) {
@@ -260,25 +308,35 @@ async function setupCommand($: EngineInterface, args: string, origin: { readonly
       ].join('\n'),
     }
   }
-  return { text: notDone(`Not set up: ${words.words}`, line) }
+  // The setup's own refusals say what they found; any other end (1, "any other error", among them) may be a block.
+  return { text: notDone(`Not set up: ${words.words}`, line, words.code === 1 || REFUSALS[words.code] === undefined) }
 }
 
 /** The tool's answer. */
-async function flushTool($: EngineInterface, force: boolean, last: { at: number; text: string } | undefined): Promise<{ text: string; ran: boolean }> {
+async function flushTool($: EngineInterface, force: boolean, last: { at: number; text: string } | undefined, held: Held): Promise<{ text: string; ran: boolean }> {
   if (!(await isWindows($))) return { text: WINDOWS_ONLY, ran: false }
   const now = await $.clock.now()
   if (last !== undefined && now >= last.at && now - last.at < REPEAT_MS) return { text: `Last run, ${Math.round((now - last.at) / 1000)} s ago, within the last minute: ${last.text}`, ran: false }
-  const memory = await readMemory($)
-  if (memory === undefined) return { text: "Couldn't read the free memory from Windows PowerShell, so nothing was done.", ran: false }
-  const cache = `The file cache holds ${gb(memory.cacheMb)} GB.`
-  if (!force && isPlenty(memory)) return { text: `Not run: ${gb(memory.freeMb)} GB of ${gb(memory.totalMb)} GB is free, which is plenty (at least 8 GB and a quarter of all). ${cache} Call with force: true to run it anyway.`, ran: false }
-  const done = await flushNow($)
+  // A run held is reported before the memory is asked about: its flush may be why there is plenty now.
+  const earlier = await heldRun($, held)
+  let memory: Memory | undefined
+  if (earlier === undefined) {
+    memory = await readMemory($)
+    if (memory === undefined) return { text: "Couldn't read the free memory from Windows PowerShell, so nothing was done.", ran: false }
+    if (!force && isPlenty(memory)) return { text: `Not run: ${gb(memory.freeMb)} GB of ${gb(memory.totalMb)} GB is free, which is plenty (at least 8 GB and a quarter of all). The file cache holds ${gb(memory.cacheMb)} GB. Call with force: true to run it anyway.`, ran: false }
+  }
+  const done = await flushAndHold($, false, held, earlier)
   if (done.kind === 'missing') return { text: 'Not set up. Ask the person to type /FlushFileCacheSetup once (Windows asks them for permission). This tool never sets anything up.', ran: false }
   if (done.kind === 'refused') return { text: `The flush didn't run: ${done.why}.`, ran: false }
-  if (done.kind === 'quiet') return { text: quietWords(await readLog($)), ran: false }
+  if (done.kind === 'running') return { text: stillRunningWords(done.run.at, 'Call flush_file_cache'), ran: false }
   if (done.kind === 'late') return { text: lateWords(await readLog($)), ran: false }
-  if (!done.result.ok) return { text: `The flush failed: ${done.result.why}`, ran: true }
-  return { text: `Free memory before: ${gb(done.result.beforeMb)} GB (read just before: ${gb(memory.freeMb)} GB); after: ${gb(done.result.afterMb)} GB. ${cache}`, ran: true }
+  const before = earlier === undefined ? '' : `${finishedWords(earlier.at)} `
+  if (done.kind === 'cut') return { text: `${before}${CUT_OFF_WORDS}`, ran: false }
+  if (done.kind === 'quiet') return { text: `${before}${quietWords(await readLog($))}`, ran: false }
+  if (!done.result.ok) return { text: `${before}The flush failed: ${done.result.why}`, ran: true }
+  const readJustBefore = memory === undefined ? '' : ` (read just before: ${gb(memory.freeMb)} GB)`
+  const cache = memory === undefined ? '' : ` The file cache holds ${gb(memory.cacheMb)} GB.`
+  return { text: `${before}Free memory before: ${gb(done.result.beforeMb)} GB${readJustBefore}; after: ${gb(done.result.afterMb)} GB.${cache}`, ran: true }
 }
 
 /** The line a machine that isn't Windows is told, once per machine: kept in the plugin's own store. */
@@ -296,6 +354,8 @@ export const register: Register = (on, options) => {
   configureUpdateCheck('self-flush', options)
   /** The last run the tool made: a second call within a minute answers with it. */
   let last: { at: number; text: string } | undefined
+  /** A run an answer called still running, for the command and the tool alike. */
+  const held: Held = {}
 
   on('tool.call', { tool: /^mcp__self-flush__/ }, async ($, e, next) => withUpdateNotice($, e, await next(e))).catch(($, e, next) => next(e))
 
@@ -322,7 +382,7 @@ export const register: Register = (on, options) => {
   })
 
   // Past the hook's budget: its .catch has a grace of its own, where its $ calls are free, so it reads the log's last line.
-  on('command.run', { command: 'FlushFileCache' }, $ => flushCommand($)).catch(lateAnswer)
+  on('command.run', { command: 'FlushFileCache' }, $ => flushCommand($, held)).catch(lateAnswer)
 
   on('command.run', { command: 'FlushFileCacheSetup' }, ($, e) => setupCommand($, e.args, e.origin)).catch(() => ({ text: "The setup didn't run. Nothing was changed." }))
 
@@ -330,7 +390,7 @@ export const register: Register = (on, options) => {
     if (e.agentId !== undefined) return { deny: SUBAGENT }
     const input = e as { force?: unknown }
     if (input.force !== undefined && typeof input.force !== 'boolean') return { deny: '`force` is true or false.' }
-    const answer = await flushTool($, input.force === true, last)
+    const answer = await flushTool($, input.force === true, last, held)
     if (answer.ran) last = { at: await $.clock.now(), text: answer.text }
     return { result: answer.text }
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'self-flush: the flush failed.' }))

@@ -7,8 +7,19 @@ Install: `/plugin install self-flush@claude-code-self-tools` (the marketplace is
 Windows keeps the files it has read in a system cache that can hold most of the memory. Emptying it needs administrator rights. This plugin lets you set that up once; after that, emptying the cache asks for no permission and raises no prompt.
 
 - **`/FlushFileCacheSetup`**: you type it once. Windows asks for permission, and you press Yes. It makes a scheduled task that runs a fixed script as SYSTEM.
-- **`/FlushFileCache`**: yours, any time (it runs at once, even while a turn runs). It starts that task, waits up to 60 seconds for the task's log line, and prints one line: `Free memory: 6.0 GB → 10.4 GB.`
-- **The tool `flush_file_cache`**: for sessions. It reads the free memory and the cache's size first. With plenty free (at least 8 GB and a quarter of all memory) it does not run, and says so with the numbers, unless it is called with `force: true`. It answers the free memory before and after. A second call within 60 seconds answers with the last run. It never sets anything up: with no task there it says to ask you to type `/FlushFileCacheSetup`. A subagent can't call it: it asks its session to.
+- **`/FlushFileCache`**: yours, any time (it runs at once, even while a turn runs). It starts that task, waits for the task's log line while the task runs, and prints one line: `Free memory: 6.0 GB → 10.4 GB.`
+- **The tool `flush_file_cache`**: for sessions. It reads the free memory and the cache's size first. With plenty free (at least 8 GB and a quarter of all memory) it does not run, and says so with the numbers, unless it is called with `force: true`. It answers the free memory before and after. A second call within 60 seconds of a finished run answers with that run. It never sets anything up: with no task there it says to ask you to type `/FlushFileCacheSetup`. A subagent can't call it: it asks its session to.
+
+### How long it waits
+
+A flush can take minutes on some PCs. The wait reads the task's state and the log's last line every 2 seconds.
+
+- **The command** waits while the task runs, 16 minutes at most (the task's 15-minute limit and one more), in up to two PowerShell processes of 8 minutes of waiting each, each cut off at 10 minutes.
+- **The tool** waits about a minute, in one process cut off at 90 seconds, so that a session is not held.
+- A task that isn't running and has written no new line ends either wait: at once when it was seen running, else after a minute.
+- A wait that ends with the task still running says `Still running since 20:41.` and to ask again later. The next call, command or tool, within an hour starts nothing: it waits for that run, or reports it when it has finished.
+- A call while the task runs, however it was started, joins that run and starts nothing. (The tool reads the memory first, so with plenty free and no run of its own to report it says it did not run.)
+- A run Windows ended with no log line (the task's last result 267014) is named: the flush was cut off at the task's time limit and may not have finished.
 
 Not Windows (Linux, macOS, WSL, a hosted session): at each session start the plugin asks where the session runs first. Only on Windows does it register the two commands and the tool. A platform Claude Code doesn't name counts as Windows only when its `OS` variable says `Windows_NT`. Elsewhere it says, once per machine: "self-flush is for Windows only, so it adds nothing here. Linux and macOS hand this memory back by themselves. You can uninstall it." Each part that would start a process asks again, and refuses with the same words.
 
@@ -24,6 +35,68 @@ Not Windows (Linux, macOS, WSL, a hosted session): at each session start the plu
 ### On a company-managed PC
 
 Security software on a PC an organization manages may block the setup. Windows then answers "Access is denied" even after you press Yes on its prompt, and the line to paste in a terminal opened as administrator fails the same way. The elevated command has the shape such software is built to stop (cmd.exe emptying .NET's variables, then PowerShell with `-ExecutionPolicy Bypass` and an encoded script), though it does no harm. On such a PC, ask whoever manages it to allow it, or uninstall the plugin there.
+
+### By hand, where the setup is blocked
+
+**Only with the approval of whoever manages this PC, for making this setup on it by hand.** These steps make what the setup makes, as plain commands. If a step is blocked, stop there, and take it back to whoever manages the PC.
+
+1. In an ordinary PowerShell window of your own (not as administrator), read your account's SID, and keep it for step 5:
+
+   ```powershell
+   [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+   ```
+
+2. Open **Windows PowerShell** (not PowerShell 7) as administrator, and do the rest there. These steps start from nothing: both of the first two lines must print `False`, and the third must say the task can't be found. Otherwise stop, and have an administrator look at what is there.
+
+   ```powershell
+   Test-Path -LiteralPath 'C:\Program Files\MachineAdmin'
+   Test-Path -LiteralPath 'C:\ProgramData\MachineAdmin'
+   C:\Windows\System32\schtasks.exe /query /tn "\MachineAdmin\FlushFileCache"
+   ```
+
+3. Make the script's folder and copy the script into it. Put your user folder and the plugin's version in `$Source`. The last line must print `True`: if it prints `False`, delete the copy and stop.
+
+   ```powershell
+   $Source = 'C:\Users\<you>\.claude\plugins\cache\claude-code-self-tools\self-flush\<version>\script\flush-file-cache.ps1'
+   $Dir = 'C:\Program Files\MachineAdmin'
+   $Script = 'C:\Program Files\MachineAdmin\flush-file-cache.ps1'
+   New-Item -ItemType Directory -Path $Dir -ErrorAction Stop
+   C:\Windows\System32\icacls.exe $Dir /setowner '*S-1-5-32-544'
+   Copy-Item -LiteralPath $Source -Destination $Script -ErrorAction Stop
+   (Get-FileHash -LiteralPath $Script -Algorithm SHA256).Hash.ToLowerInvariant() -ceq '2a15ab93ec855e296ad1a618d21710c3447a4d2fa1cdb2f06ea795f6f45a2832'
+   ```
+
+   The folder keeps the rights Program Files gives it: only administrators, SYSTEM and TrustedInstaller can write there.
+
+4. Make the log's folder, closed to users from the moment it is there:
+
+   ```powershell
+   $LogDir = 'C:\ProgramData\MachineAdmin'
+   if ([IO.Directory]::Exists($LogDir)) { throw 'The log folder is already there: stop.' }
+   $security = New-Object Security.AccessControl.DirectorySecurity
+   $security.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)')
+   [void][IO.Directory]::CreateDirectory($LogDir, $security)
+   ```
+
+5. Register the task, then set its descriptor and its folder's, so that you can start it and not change it. Put the SID from step 1 in the first line.
+
+   ```powershell
+   $UserSid = 'S-1-5-21-...'
+   $Shell = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+   $TaskArguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Program Files\MachineAdmin\flush-file-cache.ps1"'
+   $action = New-ScheduledTaskAction -Execute $Shell -Argument $TaskArguments
+   $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+   $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -MultipleInstances IgnoreNew
+   [void](Register-ScheduledTask -TaskPath '\MachineAdmin\' -TaskName 'FlushFileCache' -Action $action -Principal $principal -Settings $settings -Description 'Empties the system file cache. Takes no input. Log: C:\ProgramData\MachineAdmin\flush-file-cache.log')
+   $service = [Activator]::CreateInstance([Type]::GetTypeFromCLSID('0F87369F-A4E5-4CFC-BD3E-73E6154572DD'))
+   $service.Connect()
+   $service.GetFolder('\MachineAdmin').GetTask('FlushFileCache').SetSecurityDescriptor(('O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;' + $UserSid + ')'), 0)
+   $service.GetFolder('\MachineAdmin').SetSecurityDescriptor(('O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;' + $UserSid + ')'), 0)
+   ```
+
+6. Check it, with no administrator rights: in Claude Code, type `/FlushFileCacheSetup`. It reads the script's hash, both folders' rights and the task's action, principal and descriptor. `Already set up, and it is this version's` means they match. Otherwise it names what differs; if it asks whether to continue, answer Stop. Then `/FlushFileCache` works.
+
+The two lines under [Files, and undoing it](#files-and-undoing-it) undo this too.
 
 ### What runs elevated
 
@@ -42,7 +115,7 @@ C:\Windows\System32\cmd.exe /d /s /c "cd /d C:\Windows\System32& set COR_ENABLE_
 0. Refuses when the Task Scheduler folder `\MachineAdmin` or its task `FlushFileCache` exists and Administrators or SYSTEM don't own it (a program of yours may have made the folder first). Nothing has been changed by then.
 1. The two folders. One that isn't there is made with its final rights in one step (owner Administrators; SYSTEM and Administrators in full control; Users read and run; nothing inherited) and read back, and it must be exactly that: a folder somebody slipped in meanwhile fails there. One that is there is refused unless it is no link, holds no link or folder, is owned by Administrators or SYSTEM, and no allow entry gives anyone but SYSTEM, Administrators or TrustedInstaller a right to write, add, delete, change rights or take ownership; then its rights are set as above and your own entry is removed. A folder that is already there is kept, not made again: a handle that a program opened on it while it was still loose outlives the change until the PC restarts, so restart it if you don't trust what had the folder open. `icacls` on a folder passes inherited rights on to the files in it; no file in it is opened or changed by name but the script and the log, so a hard link in it (which is no reparse point, and which the check for links can't see) is never opened.
 2. `C:\Program Files\MachineAdmin\flush-file-cache.ps1`: an old one is deleted, the new one is created new (never written over), from the bytes the setup carries, checked against their SHA-256 before and read back in place after. The log, if there is one, is read (its last 256 KB, only lines of the log's own shape), deleted, and written again as a new file.
-3. Registers the task `\MachineAdmin\FlushFileCache`: `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Program Files\MachineAdmin\flush-file-cache.ps1"`, as SYSTEM, highest privileges. The scheduler object is made by its class id, not by name.
+3. Registers the task `\MachineAdmin\FlushFileCache`: `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Program Files\MachineAdmin\flush-file-cache.ps1"`, as SYSTEM, highest privileges, with a time limit of 15 minutes (a task set up with 5 minutes reads as the same setup; `/FlushFileCache` waits for either). The scheduler object is made by its class id, not by name.
 4. Sets the descriptors of the task and its folder (`O:BA`, SYSTEM and Administrators in full control; you may read the task and start it, nothing more), then reads back the task's action and principal and the owner and rights of both, and refuses unless they mean the same. Task Scheduler keeps a descriptor in its own form (it may drop the protected flag, turn a generic right into its file-right equivalent, or add a read entry for SYSTEM), so the read-back checks what the rights mean.
 
 ## The six rules

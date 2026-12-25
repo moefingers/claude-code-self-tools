@@ -24,9 +24,18 @@ export const FOLDERS = ['C:\\Program Files\\MachineAdmin', 'C:\\ProgramData\\Mac
 export const WINDOWS_ONLY = 'self-flush is for Windows only, so it adds nothing here. Linux and macOS hand this memory back by themselves. You can uninstall it.'
 export const NOT_SET_UP = 'Not set up yet. Type /FlushFileCacheSetup once: Windows asks for permission, and you press Yes.'
 
-/** How long the command waits for the log's new line, in polls of POLL_MS. */
+/** How often a wait looks at the task and its log. */
 export const POLL_MS = 2000
+/** The polls of the tool's whole wait, a minute, and the fewest before any wait gives up on a task that isn't running. */
 export const POLLS = 30
+/** The polls of one of the command's processes: eight minutes. */
+export const LEG_POLLS = 240
+/** The most processes one command waits in: sixteen minutes, the task's time limit and one more, whatever limit a task has. */
+export const COMMAND_LEGS = 2
+/** The result Task Scheduler records for a run it ended: at the task's time limit, say. */
+export const CUT_OFF_RESULT = 267014
+/** How long after a "still running" answer the next call still reports that run, and starts none. */
+export const PENDING_MS = 60 * 60_000
 /** A second call of the tool within this long answers with the last run. */
 export const REPEAT_MS = 60_000
 /** Plenty of free memory: at least this much, and a quarter of all. */
@@ -111,41 +120,105 @@ export const LOG_LINE_PATTERN = '^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}Z (?:
 const LOG_LINE = new RegExp(LOG_LINE_PATTERN)
 
 /**
- * The longest the command waits for the log's new line: the script below polls POLLS times, POLL_MS apart, and its process
- * has this much time, which is past that. The wait is inside one process, so it is not the hook's own time (types: HookBudget).
+ * The time the tool's one process has, past its POLLS polls, and the time each of the command's has, past its LEG_POLLS: the
+ * most `$.process.run` gives. A wait is inside a process, so it is not the hook's own time (types: HookBudget).
  */
 export const WAIT_TIMEOUT_MS = 90_000
+export const LEG_TIMEOUT_MS = 600_000
+
+/** A log line's stamp, and a run's start as the wait writes it: UTC, to the second. */
+const STAMP = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z$/
 
 /**
- * Starts the task and waits for the log's new line, all in one unelevated PowerShell: the log's last line before, then
- * `schtasks /run`, then a poll every POLL_MS for a last line that differs and has the shape the task writes (LOG_LINE_PATTERN).
+ * Starts the task, or joins the run there is, and waits, all in one unelevated PowerShell. A task that is running or queued
+ * is never started again. With `since` (a run's start, as an earlier wait said it) nothing is started either. Every POLL_MS
+ * it reads the task's state, then the log's last line, and waits while the task runs, for `polls` polls at most; a task
+ * that isn't running ends the wait once it was seen running, or after POLLS polls. This run's line is one that differs from
+ * the last line before, or is stamped at or after the run's start, and has the shape the task writes (LOG_LINE_PATTERN).
  * Exit 0 with that line on standard output; exit 2 when Windows wouldn't start the task (its words on standard error);
- * exit 3 when no new line came within POLLS polls; exit 4 when a new line came that isn't the task's shape. The shape is the
- * one parseLine reads.
+ * exit 3 when no new line came; exit 4 when a new line came that isn't the task's shape; exit 5 when the task still runs,
+ * with its start on standard output (parseRunning); exit 6 when this run was ended (CUT_OFF_RESULT) with no line.
  */
-export const START_AND_WAIT_SCRIPT = [
-  "$ErrorActionPreference = 'Continue'",
-  `$log = '${LOG_PATH}'`,
-  'function Last-Line {',
-  '  if (-not (Test-Path -LiteralPath $log)) { return \'\' }',
-  '  $lines = @(Get-Content -LiteralPath $log -Encoding UTF8 -Tail 1)',
-  "  if ($lines.Count -eq 0) { return '' }",
-  '  return [string]$lines[0]',
-  '}',
-  // The log's last line before, not its length: a flush that cuts the log also shortens it.
-  '$before = Last-Line',
-  `$started = & '${SCHTASKS}' /run /tn '${TASK}' 2>&1`,
-  'if ($LASTEXITCODE -ne 0) { [Console]::Error.WriteLine((@($started) -join \' \').Trim()); exit 2 }',
-  '$last = $before',
-  `for ($poll = 0; $poll -lt ${POLLS}; $poll++) {`,
-  `  Start-Sleep -Milliseconds ${POLL_MS}`,
-  '  $last = Last-Line',
-  `  if ($last -ne $before -and $last -match '${LOG_LINE_PATTERN}') { [Console]::Out.WriteLine($last); exit 0 }`,
-  '}',
-  // A new line came that is not the task's shape: answered as such (exit 4), never as "no new line".
-  'if ($last -ne $before) { exit 4 }',
-  'exit 3',
-].join('\n')
+export function waitScript({ polls, since = '' }: { readonly polls: number; readonly since?: string }): string {
+  if (since !== '' && !STAMP.test(since)) throw new Error(`not a run's start: ${JSON.stringify(since)}`)
+  return [
+    "$ErrorActionPreference = 'Continue'",
+    `$log = '${LOG_PATH}'`,
+    `$since = '${since}'`,
+    'function Last-Line {',
+    '  if (-not (Test-Path -LiteralPath $log)) { return \'\' }',
+    '  $lines = @(Get-Content -LiteralPath $log -Encoding UTF8 -Tail 1)',
+    "  if ($lines.Count -eq 0) { return '' }",
+    '  return [string]$lines[0]',
+    '}',
+    '$service = $null',
+    "try { $service = [Activator]::CreateInstance([Type]::GetTypeFromCLSID('0F87369F-A4E5-4CFC-BD3E-73E6154572DD')); $service.Connect() } catch { }",
+    // Read anew at each poll: what was read of a task does not change under it.
+    "function Get-FlushTask { try { return $service.GetFolder('\\MachineAdmin').GetTask('FlushFileCache') } catch { return $null } }",
+    // 2 is queued, 4 is running.
+    'function Test-Running($task) { return $null -ne $task -and ($task.State -eq 4 -or $task.State -eq 2) }',
+    "function Get-Stamp($time) { return $time.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) + 'Z' }",
+    "function Get-RunStamp($task) { if ($null -eq $task) { return '' }; return Get-Stamp $task.LastRunTime }",
+    '$task = Get-FlushTask',
+    '$previous = Get-RunStamp $task',
+    // The log's last line before, not its length: a flush that cuts the log also shortens it.
+    '$before = Last-Line',
+    "$isSeen = $since -ne '' -or (Test-Running $task)",
+    'if (-not $isSeen) {',
+    `  $started = & '${SCHTASKS}' /run /tn '${TASK}' 2>&1`,
+    '  if ($LASTEXITCODE -ne 0) { [Console]::Error.WriteLine((@($started) -join \' \').Trim()); exit 2 }',
+    // A joined run's line may be there already, so its start says which lines are its own; a queued task has none yet.
+    "} elseif ($since -eq '' -and $task.State -eq 4) { $since = $previous }",
+    '$last = $before',
+    '$isRunning = $false',
+    `for ($poll = 1; $poll -le ${polls}; $poll++) {`,
+    `  Start-Sleep -Milliseconds ${POLL_MS}`,
+    '  $task = Get-FlushTask',
+    '  $isRunning = Test-Running $task',
+    '  if ($isRunning) { $isSeen = $true }',
+    // Read after the state, so a run seen ended has written all it will.
+    '  $last = Last-Line',
+    "  $isOfRun = $since -ne '' -and $last.Length -ge 20 -and [string]::CompareOrdinal($last.Substring(0, 20), $since) -ge 0",
+    `  if (($last -ne $before -or $isOfRun) -and $last -match '${LOG_LINE_PATTERN}') { [Console]::Out.WriteLine($last); exit 0 }`,
+    `  if (-not $isRunning -and ($isSeen -or $poll -ge ${POLLS})) { break }`,
+    '}',
+    'if ($isRunning) {',
+    '  $runAt = if ($task.State -eq 4) { $task.LastRunTime } else { [DateTime]::Now }',
+    "  [Console]::Out.WriteLine('{\"since\":\"' + (Get-Stamp $runAt) + '\",\"at\":\"' + $runAt.ToString('HH:mm', [Globalization.CultureInfo]::InvariantCulture) + '\"}')",
+    '  exit 5',
+    '}',
+    // A new line came that is not the task's shape: answered as such (exit 4), never as "no new line".
+    'if ($last -ne $before) { exit 4 }',
+    // Only a run this wait saw or started: an old result says nothing of a task that never moved.
+    `if ($null -ne $task -and $task.LastTaskResult -eq ${CUT_OFF_RESULT} -and ($isSeen -or (Get-RunStamp $task) -cne $previous)) { exit 6 }`,
+    'exit 3',
+  ].join('\n')
+}
+
+/** The tool's wait, which starts the task unless it runs. */
+export const START_AND_WAIT_SCRIPT = waitScript({ polls: POLLS })
+
+/** A run that still runs: its start (UTC, as `since` takes it) and that time on the PC's own clock. */
+export type Running = { readonly since: string; readonly at: string }
+
+/** The wait's one line for a task that still runs (exit 5), or undefined for anything else. */
+export function parseRunning(stdout: string): Running | undefined {
+  try {
+    const found = JSON.parse(stdout.trim().split(/\r?\n/).pop() ?? '') as Record<string, unknown>
+    if (typeof found.since !== 'string' || !STAMP.test(found.since) || typeof found.at !== 'string' || !/^\d{2}:\d{2}$/.test(found.at)) return undefined
+    return { since: found.since, at: found.at }
+  } catch {
+    return undefined
+  }
+}
+
+export const stillRunningWords = (at: string, again: string): string => `Still running since ${at}. ${again} again later to see the result.`
+export const CUT_OFF_WORDS = "The flush was cut off at the task's time limit and may not have finished."
+/** Before the result of a run an earlier answer called still running. */
+export const finishedWords = (at: string): string => `The run started at ${at} has finished.`
+
+/** What the setup's answer adds where security software may be what stopped it: the README's section by its name. */
+export const BY_HAND_WORDS = 'If security software on this PC blocks that line too, ask whoever manages the PC to allow it, or uninstall the plugin there. With their approval, "By hand, where the setup is blocked" in the plugin\'s README has the steps.'
 
 /** What is set up, read from outside: the task's action, its principal and its descriptor, and the installed script's SHA-256. */
 export const CHECK_SCRIPT = [
@@ -436,13 +509,20 @@ const WRITE_BITS = 0x530d0156
 const TRUSTED_INSTALLER = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
 const isAdministrators = (sid: string): boolean => sid === 'S-1-5-32-544' || sid === 'S-1-5-18'
 
-/** Whether a folder is closed: it is there, Administrators or SYSTEM own it, and no allow entry gives anyone else a right to write. */
-export function dirClosed(dir: Dir | undefined): boolean {
+/** CREATOR OWNER, which no one holds: an entry for it only passes to what is made later, to whoever makes it. */
+const CREATOR_OWNER = 'S-1-3-0'
+
+/**
+ * Whether a folder is closed: it is there, Administrators or SYSTEM own it, and no allow entry gives anyone else a right to
+ * write. `isCreatorOwnerAllowed` passes over CREATOR OWNER's entry, which a folder under Program Files inherits: with no one
+ * else able to write, only administrators, SYSTEM and TrustedInstaller can make anything there for it to apply to.
+ */
+export function dirClosed(dir: Dir | undefined, isCreatorOwnerAllowed = false): boolean {
   if (dir === undefined || !dir.exists || !isAdministrators(dir.owner)) return false
   for (const rule of dir.rules) {
     const [type, sid, mask] = rule.split(':')
     if (type !== 'Allow' || sid === undefined || mask === undefined) continue
-    if (isAdministrators(sid) || sid === TRUSTED_INSTALLER) continue
+    if (isAdministrators(sid) || sid === TRUSTED_INSTALLER || (isCreatorOwnerAllowed && sid === CREATOR_OWNER)) continue
     if ((Number(mask) & WRITE_BITS) !== 0 || !Number.isInteger(Number(mask))) return false
   }
   return true
@@ -526,7 +606,8 @@ export function differences(check: Check, sid: string, flushSha256: string): str
   if (!descriptorOk(check.sddl, sid)) found.push(`the task's descriptor is ${said(check.sddl)}, which is not owned by Administrators or SYSTEM with SYSTEM and Administrators in full control and the person (${sid}) holding some right that writes nothing`)
   for (const path of FOLDERS) {
     const dir = check.dirs.find(entry => entry.path === path)
-    if (!dirClosed(dir)) found.push(dir === undefined ? `the folder ${path} was not read` : `the folder ${path} is ${dir.exists ? `owned by ${said(dir.owner)} with rules ${said(dir.rules.join(' '))}, which is not closed to everyone but SYSTEM and Administrators writing` : 'not there'}`)
+    // Program Files' inherited rights pass; the log's folder, under ProgramData, is not excused.
+    if (!dirClosed(dir, path === FOLDERS[0])) found.push(dir === undefined ? `the folder ${path} was not read` : `the folder ${path} is ${dir.exists ? `owned by ${said(dir.owner)} with rules ${said(dir.rules.join(' '))}, which is not closed to everyone but SYSTEM and Administrators writing` : 'not there'}`)
   }
   return found
 }
