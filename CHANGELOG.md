@@ -2,6 +2,11 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-25: dev-run's slot test runs a copy of heavy-slot.sh, never the machine's own (tests only, no plugin version)
+
+- **The test makes its own copy** of the script `HEAVY_SLOT_SCRIPT` names, its slot folder moved to a temporary one, and refuses, before anything runs, a script whose folder it can't move for sure. Before this, with a script that fixes its own folder, the test could take one of the machine's slots.
+- **What ran.** The Windows and Linux checks are the gate; they skip the claim itself, as no script is named there. What ran locally: the two tests this changes, one with a real `heavy-slot.sh`.
+
 ## 2026-12-24: dev-run takes only a heavy-slot.sh it is told of, runs its guard entry only for a runner's own files, refuses unknown options and caps two open-ended ones (tool, no plugin version)
 
 - **The slot script is named, never searched for.** `--slot-script` or `HEAVY_SLOT_SCRIPT` must give a full path to an existing file called `heavy-slot.sh`, reached through no symbolic link or junction; anything else is refused. **If you relied on the search, set `HEAVY_SLOT_SCRIPT` or pass `--slot-script`:** with neither, dev-run refuses to start and says so, unless `--slot=off` asks for no slot.

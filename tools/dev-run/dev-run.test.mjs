@@ -1,7 +1,7 @@
 // dev-run's tests, against a fake dev server (fixtures/fake-server.mjs) that prints Next-style
 // request lines. The memory reader, the clock and the heavy-slot claim are injected: the clock moves
 // only when the runner sleeps, and stands still while a fake server starts or answers, so ten
-// minutes pass in about a second. One test runs the real heavy-slot.sh, in a slot folder of its own.
+// minutes pass in about a second. One test runs a copy of the real heavy-slot.sh, its slot folder moved.
 // Each planted fault is a copy of dev-run.mjs with one line changed, run through the same scenario,
 // which must fail. Run with `node --test tools/dev-run/dev-run.test.mjs`.
 import assert from 'node:assert/strict'
@@ -802,16 +802,65 @@ test('a runner killed outright leaves no server, even behind a .cmd shim: its gu
   }
 })
 
+/**
+ * A slot script's text with its slots moved to `root`, for a copy that can't touch the machine's own.
+ * Throws unless the script's code (its comment lines aside) sets ROOT once, to a written-out folder on a
+ * line of its own, and names that folder nowhere else: only then is every path it uses known to move.
+ */
+function slotTextIn(text, root) {
+  const refuse = why => {
+    throw new Error(`the slot test won't run this heavy-slot.sh, as it could take one of the machine's slots: ${why}. The test needs a script that sets its folder once, on a line of its own (ROOT=/some/folder), and builds every path from $ROOT; leave HEAVY_SLOT_SCRIPT unset to skip the test`)
+  }
+  const lines = text.split('\n')
+  const code = lines.map((line, i) => [line, i]).filter(([line]) => !/^\s*#/.test(line))
+  const sets = code.filter(([line]) => /\bROOT\+?=/.test(line))
+  if (sets.length !== 1) refuse(`its code sets ROOT on ${sets.length} lines`)
+  const [line, at] = sets[0]
+  const m = /^(\s*(?:local\s+)?ROOT=)(?:[A-Za-z]:)?\/(?:[\w.-]+\/)*([\w.-]+)\s*$/.exec(line)
+  if (m === null) refuse(`line ${at + 1} doesn't set ROOT to a written-out folder and nothing else`)
+  // By its last name, so any spelling of the folder is seen.
+  const other = code.find(([l, i]) => i !== at && l.toLowerCase().includes(m[2].toLowerCase()))
+  if (other !== undefined) refuse(`line ${other[1] + 1} names the folder again`)
+  lines[at] = `${m[1]}'${root.replace(/\\/g, '/').replaceAll("'", String.raw`'\''`)}'`
+  return lines.join('\n')
+}
+
+test("the slot test's copy of a slot script: its folder moved, and any script whose folder can't be moved for sure refused", () => {
+  const script = (...body) => ['#!/usr/bin/env bash', '# The slots are in /o/machine.', 'main() {', ...body, '}', 'main "$@"', ''].join('\n')
+  const rest = '  local QUEUE=$ROOT/.gate-queue'
+  for (const set of ['  local ROOT=/o/machine', 'ROOT=/o/machine', '  ROOT=O:/slots/machine ']) {
+    const moved = slotTextIn(script(set, rest), String.raw`C:\Temp\it's $& here`)
+    const want = script(`${/^\s*(?:local )?/.exec(set)[0]}ROOT='C:/Temp/it'\\''s $& here'`, rest)
+    assert.equal(moved, want, `"${set}" is moved, and nothing else changes`)
+  }
+  for (const [body, why] of [
+    [[rest], /sets ROOT on 0 lines/],
+    [['  local ROOT=/o/machine', '  ROOT=/o/other', rest], /sets ROOT on 2 lines/],
+    [['  local ROOT=/o/machine', '  ROOT+=/deeper', rest], /sets ROOT on 2 lines/],
+    [['  local ROOT=/o/machine; QUEUE=/o/other', rest], /line 4 doesn't set ROOT/],
+    [['  local ROOT=$HOME/machine', rest], /line 4 doesn't set ROOT/],
+    [['  local ROOT="${SLOTS:-/o/machine}"', rest], /line 4 doesn't set ROOT/],
+    [['  local ROOT=/', rest], /line 4 doesn't set ROOT/],
+    [['  local ROOT=/o/machine', '  local QUEUE=/o/machine/.gate-queue'], /line 5 names the folder again/],
+    [['  local ROOT=/o/machine', String.raw`  local QUEUE=O:\Machine\.gate-queue`], /line 5 names the folder again/],
+  ]) {
+    assert.throws(() => slotTextIn(script(...body), 'C:/Temp/slots'), err => why.test(err.message) && /leave HEAVY_SLOT_SCRIPT unset/.test(err.message), body.join(' | '))
+  }
+})
+
 const SLOT_SCRIPT = process.env.HEAVY_SLOT_SCRIPT
-test("a claim through the real heavy-slot.sh, in a slot folder of its own: held, given back, and dropped while queued", { skip: skip || (!SLOT_SCRIPT && 'no heavy-slot.sh named; set HEAVY_SLOT_SCRIPT') }, async () => {
+test("a claim through a copy of the real heavy-slot.sh, in a slot folder of its own: held, given back, and dropped while queued", { skip: skip || (!SLOT_SCRIPT && 'no heavy-slot.sh named; set HEAVY_SLOT_SCRIPT') }, async () => {
   const root = mkdtempSync(join(TMP, 'slots-'))
-  const env = { ...process.env, HEAVY_SLOT_ROOT: root.replace(/\\/g, '/'), HEAVY_SLOT_MIN_FREE_GB: '0' }
+  const script = join(mkdtempSync(join(TMP, 'slot-script-')), 'heavy-slot.sh')
+  writeFileSync(script, slotTextIn(readFileSync(real.fromBashPath(SLOT_SCRIPT), 'utf8'), root))
+  // The cache rule off: with it on, a machine low on memory could have the script flush the file cache.
+  const env = { ...process.env, HEAVY_SLOT_CACHE_RULE: '0' }
   const notes = []
   const owned = new Map()
   const rec = { calls: [], stopRuns: [] }
   const run = guardedExec(real, owned, rec)
   const take = () => {
-    const c = real.claimSlot({ script: SLOT_SCRIPT, cwd: FIXTURES, bash: real.findBash(), env, note: l => notes.push(l), run })
+    const c = real.claimSlot({ script, cwd: FIXTURES, bash: real.findBash(), env, note: l => notes.push(l), run })
     c.timed = own(owned, c.child).ready
     return c
   }
