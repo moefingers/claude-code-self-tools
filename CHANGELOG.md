@@ -2,6 +2,14 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
+## 2026-12-24: dev-run takes only a heavy-slot.sh it is told of, runs its guard entry only for a runner's own files, refuses unknown options and caps two open-ended ones (tool, no plugin version)
+
+- **The slot script is named, never searched for.** `--slot-script` or `HEAVY_SLOT_SCRIPT` must give a full path to an existing file called `heavy-slot.sh`, reached through no symbolic link or junction; anything else is refused. **If you relied on the search, set `HEAVY_SLOT_SCRIPT` or pass `--slot-script`:** with neither, dev-run refuses to start and says so, unless `--slot=off` asks for no slot.
+- **`--guard` runs only for a runner's own guard.** It refuses, and writes nothing, unless the runner's pid is its real parent and both files are `<name>.json` and `<name>.log` of one valid name, directly in the state folder and no link or junction, and the status file names no other runner. A runner whose state folder is a link or junction says so and starts nothing, and an early end of the guard is logged.
+- **Unknown options are refused by name** before anything starts, a name inherited from `Object.prototype` included.
+- **Caps.** `--idle-min` at most 1440; `--floor-gb` and `--compile-floor-gb` at most 256. A value over a cap is refused, not clamped.
+- **What ran.** No local test suite, type check or build ran: the Windows check is the gate. `node --check` ran on the two changed scripts.
+
 ## 2026-12-23: this pane's slot runner's state file gets a second read, a refused restart gives the launch's own reason, and a window that didn't begin gives its claim back once: self-switch 0.9.5, self-restart 0.6.6, self-check 0.3.9, self-chrome 0.5.17, self-color 0.1.21, self-exit 0.2.17, self-wake 0.5.17
 
 - **This pane's slot runner's state file gets a second read,** 250 ms after a first that failed, before the slot is passed over.

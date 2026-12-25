@@ -5,7 +5,7 @@ Runs one dev server for a Claude Code session on a shared Windows machine, in pl
 Windows only. Node 24 or later; no dependencies.
 
 ```
-node tools/dev-run/dev-run.mjs --name web-3271 --dir /path/to/project --port 3271 -- node node_modules/next/dist/bin/next dev -H 127.0.0.1 -p 3271
+node tools/dev-run/dev-run.mjs --name web-3271 --dir /path/to/project --port 3271 --slot-script /c/path/to/heavy-slot.sh -- node node_modules/next/dist/bin/next dev -H 127.0.0.1 -p 3271
 ```
 
 Everything after `--` is the server's command, run in `--dir` as an argument list, with no shell.
@@ -24,14 +24,16 @@ Everything after `--` is the server's command, run in `--dir` as an argument lis
 | `--dir <folder>` | | The project folder. |
 | `--port <n>` | | The port the server listens on. |
 | `--restart-min <n>` | 10 | Restart every n minutes. At most 10. |
-| `--idle-min <n>` | 20 | Stop for good after n minutes of server time with no request. |
-| `--floor-gb <n>` | 6 | GiB free to start or restart at. |
-| `--compile-floor-gb <n>` | 9 | GiB free before each start's first compile. The larger of the two floors applies before every spawn. |
+| `--idle-min <n>` | 20 | Stop for good after n minutes of server time with no request. At most 1440. |
+| `--floor-gb <n>` | 6 | GiB free to start or restart at. At most 256. |
+| `--compile-floor-gb <n>` | 9 | GiB free before each start's first compile. The larger of the two floors applies before every spawn. At most 256. |
 | `--stop-gb <n>` | 4 | Stop the server when free memory falls under n GiB, then wait for the floor again. |
 | `--slot[=compile\|life\|off]` | `compile` | Claim a heavy-slot slot for each start's first compile, for each whole run, or not at all. See [Heavy slots](#heavy-slots). |
-| `--slot-script <path>` | found | `heavy-slot.sh`, which must exist. By default it is `$HEAVY_SLOT_SCRIPT`, a full path, written either as Windows writes it (`C:\path\to\heavy-slot.sh`) or as Git Bash does (`/c/path/to/heavy-slot.sh`, read as `C:\path\to\heavy-slot.sh`; `--slot-script` takes that form too). Otherwise it is the first one found in a folder above the outermost repository that holds `--dir`, or above `--dir` itself outside any repository. It is never one inside the served repository, which a project could carry or an old worktree keep. A worktree or submodule nested in another repository, as Claude Code's `.claude/worktrees` are, counts as inside that one. |
+| `--slot-script <path>` | `$HEAVY_SLOT_SCRIPT` | The `heavy-slot.sh` to claim slots through. Only a script named here or in `HEAVY_SLOT_SCRIPT` runs; no folder is searched for one. With neither, dev-run refuses to start, unless `--slot=off` asks for no slot. The path is a full path, written as Windows writes it (`C:\path\to\heavy-slot.sh`) or as Git Bash does (`/c/path/to/heavy-slot.sh`, read as `C:\path\to\heavy-slot.sh`), to an existing file called `heavy-slot.sh`. A relative path, a missing file, another file name, and a path that goes through a symbolic link or junction are refused. The option wins over the variable. The path is checked at the start and again at each claim. |
 | `--hit <regex>` | Next's request line | A server output line that counts as a request: ` GET /path 200 in 12ms`. |
 | `--compiled <regex>` | see below | A line that ends a start's first compile. |
+
+Every other option is refused, by name, before anything starts. `--stop-only <file>` is the one option left out of the usage text (see [Tests](#tests)).
 
 ## What it does
 
@@ -51,6 +53,8 @@ Everything after `--` is the server's command, run in `--dir` as an argument lis
    - **What the guard is told:** the runner tells it the root's id at once, with the time just before the spawn, then the root's real start time once read, and the moment the root ended when it sees that. It sends `done` when it ends by itself. The guard takes an end only for the root it names, since a slow exit of an earlier root can come after a new spawn.
    - **When the pipe ends without `done`:** the guard stops what is left by the same walk as a stop. Its lower bound is the root's start time, or the time before the spawn if the runner died before reading it. Its upper bound is the root's end, since a dead root starts nothing: the moment the runner saw it end, or else the moment the pipe ended, plus 100 ms. The bound is exact even when the root died seconds before the runner.
    - **The status file:** the guard marks it `stopped` with the reason, even when no server was running.
+   - **Only the runner's own guard runs.** `dev-run.mjs --guard <runner pid> <status file> <log file>` refuses, and writes nothing, unless the runner's pid is the guard's real parent, the two files are `<name>.json` and `<name>.log` for one name that passes the `--name` rule, directly in the state folder, neither they, the state folder nor the folder holding it is a symbolic link or junction, and the status file names no other runner. This keeps a stray call off other files; it is no barrier against a program that already runs as you.
+   - **A linked state folder is refused at the start.** If `claude-self-tools` or `dev-run` under `%LOCALAPPDATA%` is a link or junction, the runner says so and starts nothing, since its guard couldn't work there. A link higher up is fine. If the guard ends early for any other reason, the log says so.
 
 The server's output goes to a file, never to a pipe to the runner. A Node server whose output pipe breaks dies at once, and its workers would keep the port. dev-run reads the file every 100 ms and copies each line to its own output.
 
@@ -86,13 +90,13 @@ Under `%LOCALAPPDATA%\claude-self-tools\dev-run\`:
   - **Not other text:** neither a request for `/compiled` nor the app's own output saying "compiled" releases the slot early.
   - **A project that logs no requests** (`logging: { incomingRequests: false }` in `next.config`, or an `ignore` pattern matching its pages) prints no request line. Such a server holds the slot for the full 3 minutes at each start. Worse, `--hit` never matches either, so the idle exit comes 20 minutes into the server's time whatever its use. Give it a `--hit` that matches a line it does print, or keep request logging on.
 - **`--slot=life`:** holds the slot from before each spawn until that server stops. Every restart gives it back and claims it again, so no hold outlasts `--restart-min`.
-- **`--slot=off`:** no slot.
+- **`--slot=off`:** no slot. A run without one is never the default: with no script named, dev-run refuses, and names both ways out.
 
 **How the claim works.** dev-run runs `bash heavy-slot.sh read -r DEV_RUN_HOLD`, with Git's bash, found by a full path from PATH's absolute entries (never `System32\bash.exe`, which is WSL) and a pipe as its input. heavy-slot queues it, waits and takes a slot as for any job, writes its owner file (the bash process, the time, `--dir`), prints `[heavy-slot] holding <slot>`, and runs `read`, which waits on the pipe. To release, dev-run ends the pipe: `read` returns and heavy-slot's own exit trap removes the slot. A claim still in the queue is ended like a server: bash through Node's handle, then what it started, by the same walk. heavy-slot drops a ticket whose holder is gone. If the runner is killed, the claim's bash dies with it, and heavy-slot reclaims a slot whose holder is gone the next time a job looks for one. `.gate-cap` applies as to any job: at 0, a server waits in `waiting` with `lastReason` `waiting for a heavy slot`. heavy-slot's lines are copied to the runner's log.
 
 **What it costs.** A server held to its compile takes a slot for seconds when someone requests a page soon after it starts. If nobody requests one, it holds the slot for the full 3 minutes, at each start and each restart. A slot held for a compile is one fewer for commits and builds, and two servers compiling at once fill both.
 
-**Recommendation.** Keep the default. Compiles are the bursts that ran the machine out of memory, and the slot puts them in the same queue as builds and commits, under the same cap. After a start, request the page you will work on (`curl http://localhost:<port>/<page>`), so the slot is given back as soon as it compiles, not 3 minutes later. Use `--slot=life` only for a short run that must not share the machine. It takes one of two slots for up to 10 minutes at a time, and two such servers would hold every commit until a restart. Use `--slot=off` only where no heavy-slot.sh exists. The memory floors work without slots: under 4 GiB free, which is also the default floor heavy-slot waits for, the server stops and makes room. It starts again only at 9.
+**Recommendation.** Keep the default, and name your `heavy-slot.sh` with `--slot-script` or `HEAVY_SLOT_SCRIPT`. Compiles are the bursts that ran the machine out of memory, and the slot puts them in the same queue as builds and commits, under the same cap. After a start, request the page you will work on (`curl http://localhost:<port>/<page>`), so the slot is given back as soon as it compiles, not 3 minutes later. Use `--slot=life` only for a short run that must not share the machine. It takes one of two slots for up to 10 minutes at a time, and two such servers would hold every commit until a restart. Use `--slot=off` only where no heavy-slot.sh exists. The memory floors work without slots: under 4 GiB free, which is also the default floor heavy-slot waits for, the server stops and makes room. It starts again only at 9.
 
 ## Tests
 
@@ -120,6 +124,11 @@ The tests run dev-run against a fake server (`fixtures/fake-server.mjs`, a small
 - the slot taken before the spawn and released at the first compiled line or after 3 minutes;
 - `--slot=life`;
 - the compile floor;
+- no slot script searched for: one planted above or in `--dir` is not used, and a run with none named is refused unless `--slot=off`; one named by `--slot-script` or `HEAVY_SLOT_SCRIPT` is used; each refused form of the path;
+- every unknown option refused by name (a name inherited from `Object.prototype` and a stray `--guard` among them), also through the command line, with no state folder made;
+- the caps on `--idle-min`, `--floor-gb` and `--compile-floor-gb`;
+- the `--guard` entry refusing, and writing nothing, for files outside the state folder, a bad name, a runner that isn't its parent, another runner's status file, and a link or junction; and leaving a new runner's status alone;
+- a linked state folder refused before anything is written or started;
 - a claim through the real `heavy-slot.sh`, in a slot folder of its own, so it never takes one of the machine's slots.
 
 Planted faults are each run through the same scenarios, which must fail, each on the check meant for it:
@@ -131,7 +140,13 @@ Planted faults are each run through the same scenarios, which must fail, each on
 - a walk that takes an orphan older than its parent (on the made-up table, and live);
 - a start time kept though it was read after the root ended (in a run, and in a queued claim);
 - a dead root's walk with no bound at its end;
-- a slot-script walk that stops at the innermost repository;
+- an unknown option accepted;
+- no cap on `--idle-min`;
+- a run with no slot script named that goes ahead without a slot;
+- a slot script that needn't be called `heavy-slot.sh`, or may be reached through a link;
+- a `--guard` entry that takes files outside the state folder, any runner pid, or another runner's status file;
+- a guard that writes over a new runner's status;
+- a runner that starts though its guard would refuse the state folder;
 - a guard that ignores a root whose start time it wasn't told;
 - a guard that ignores the root's end the runner saw, and bounds by the pipe's end alone;
 - a slot never released;
