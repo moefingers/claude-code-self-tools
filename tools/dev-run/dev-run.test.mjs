@@ -803,9 +803,10 @@ test('a runner killed outright leaves no server, even behind a .cmd shim: its gu
 })
 
 /**
- * A slot script's text with its slots moved to `root`, for a copy that can't touch the machine's own.
- * Throws unless the script's code (its comment lines aside) sets ROOT once, to a written-out folder on a
- * line of its own, and names that folder nowhere else: only then is every path it uses known to move.
+ * A slot script's text with its ROOT moved to `root`, so a copy that builds its paths from $ROOT stays off
+ * the machine's slots. Throws unless the script's code (its comment lines aside) sets ROOT once, to a
+ * written-out folder on a line of its own, and names that folder nowhere else. It doesn't see slots kept
+ * in some other folder, or ROOT set without `ROOT=` (by read, printf -v or a sourced file).
  */
 function slotTextIn(text, root) {
   const refuse = why => {
