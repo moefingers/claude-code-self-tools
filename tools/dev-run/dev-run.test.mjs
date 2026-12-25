@@ -396,7 +396,8 @@ const parseSlot = (mod, flags, env = {}, dir = FIXTURES) =>
   mod.parseArgs(['--name', 'web', '--dir', dir, '--port', '3999', ...flags, '--', process.execPath], { ...process.env, HEAVY_SLOT_SCRIPT: '', ...env })
 const bashStyleOf = path => `/${path[0].toLowerCase()}/${path.slice(3).replace(/\\/g, '/')}`
 
-test('no heavy-slot.sh is searched for: one planted above or in --dir is not used, and a run without a named one claims no slot and says so once', { skip }, async () => {
+// No folder is searched for heavy-slot.sh, and a run with none named is refused, naming both ways out.
+function unnamedSlotScenario(mod) {
   const top = mkdtempSync(join(TMP, 'slots-top-'))
   const repo = join(top, 'repo')
   const app = join(repo, 'apps', 'web')
@@ -404,27 +405,24 @@ test('no heavy-slot.sh is searched for: one planted above or in --dir is not use
   mkdirSync(join(repo, '.git'))
   for (const d of [top, repo, app]) writeFileSync(join(d, 'heavy-slot.sh'), '')
   for (const flags of [[], ['--slot'], ['--slot=compile'], ['--slot=life']]) {
-    const o = parseSlot(real, flags, {}, app)
-    assert.deepEqual([o.slot, o.slotScript, o.bash], ['off', null, undefined], flags.join(' '))
-    assert.match(o.slotNote, /^no heavy-slot\.sh named \(--slot-script or HEAVY_SLOT_SCRIPT\): running without a heavy slot$/)
+    let err
+    try {
+      parseSlot(mod, flags, {}, app)
+    } catch (e) {
+      err = e
+    }
+    assert.ok(err instanceof mod.UsageError && /no heavy-slot\.sh named: pass --slot-script .*HEAVY_SLOT_SCRIPT.*--slot=off/.test(err.message), `no script named, flags "${flags.join(' ')}", is refused (${err?.message})`)
   }
-  assert.equal(parseSlot(real, ['--slot=off'], {}, app).slotNote, null)
-  assert.equal(real.findSlotScript, undefined, 'the discovery is gone')
-  const h = await harness(real, { name: 'no-slot', limitMin: 5, env: { ...process.env, HEAVY_SLOT_SCRIPT: '' } })
-  try {
-    await h.ready(1)
-    assert.equal(h.logs.filter(l => /running without a heavy slot/.test(l)).length, 1, 'said once')
-    assert.deepEqual([h.o.slot, h.claims.length, h.order[0]], ['off', 0, 'spawn'], 'no claim')
-  } finally {
-    await h.stop()
-  }
-})
+  const off = parseSlot(mod, ['--slot=off'], {}, app)
+  assert.deepEqual([off.slot, off.slotScript, off.bash], ['off', null, undefined], '--slot=off asks for no slot')
+}
+test('no heavy-slot.sh is searched for: one planted above or in --dir is not used, and a run with none named is refused unless --slot=off', { skip }, () => unnamedSlotScenario(real))
 
 test('a heavy-slot.sh named by --slot-script or HEAVY_SLOT_SCRIPT is used: the option first, either spelling of the path', { skip }, () => {
   const other = join(mkdtempSync(join(TMP, 'slots-other-')), 'heavy-slot.sh')
   writeFileSync(other, '')
   const parse = (flags, env) => parseSlot(real, flags, env)
-  assert.deepEqual([parse(['--slot-script', DUMMY_SLOT]).slot, parse(['--slot-script', DUMMY_SLOT]).slotScript, parse(['--slot-script', DUMMY_SLOT]).slotNote], ['compile', DUMMY_SLOT, null])
+  assert.deepEqual([parse(['--slot-script', DUMMY_SLOT]).slot, parse(['--slot-script', DUMMY_SLOT]).slotScript], ['compile', DUMMY_SLOT])
   assert.equal(parse([], { HEAVY_SLOT_SCRIPT: DUMMY_SLOT }).slotScript, DUMMY_SLOT)
   assert.equal(parse(['--slot=life'], { HEAVY_SLOT_SCRIPT: DUMMY_SLOT }).slot, 'life')
   assert.equal(parse(['--slot-script', DUMMY_SLOT], { HEAVY_SLOT_SCRIPT: other }).slotScript, DUMMY_SLOT, 'the option wins over the variable')
@@ -519,14 +517,17 @@ function unknownOptionScenario(mod) {
 }
 test('an unknown option is refused, by its name, with nothing started: a name inherited from Object.prototype and --guard among them', { skip }, () => unknownOptionScenario(real))
 
-test('the command line refuses an unknown option or a stray --guard before anything is made or started', { skip }, () => {
+test('the command line refuses an unknown option, a stray --guard or no slot script named before anything is made or started', { skip }, () => {
   const local = mkdtempSync(join(TMP, 'cli-refuse-'))
-  const run = args => spawnSync(process.execPath, [DEV_RUN, ...args], { env: { ...process.env, LOCALAPPDATA: local }, input: '', encoding: 'utf8', timeout: 30_000, windowsHide: true })
+  const run = args => spawnSync(process.execPath, [DEV_RUN, ...args], { env: { ...process.env, HEAVY_SLOT_SCRIPT: '', LOCALAPPDATA: local }, input: '', encoding: 'utf8', timeout: 30_000, windowsHide: true })
   for (const flag of ['--bogus', '--constructor=1', '--__proto__']) {
     const r = run(['--name', 'refuse', '--dir', FIXTURES, '--port', '3999', '--slot=off', flag, '--', process.execPath, '-e', ''])
     assert.equal(r.status, 2, flag)
     assert.ok(r.stderr.includes(`unknown option ${flag}`), r.stderr)
   }
+  const unnamed = run(['--name', 'refuse', '--dir', FIXTURES, '--port', '3999', '--', process.execPath, '-e', ''])
+  assert.equal(unnamed.status, 2)
+  assert.ok(unnamed.stderr.includes('no heavy-slot.sh named'), unnamed.stderr)
   // A guard entry on files outside the state folder, by a caller that names itself as the runner.
   const elsewhere = join(local, 'elsewhere')
   mkdirSync(elsewhere)
@@ -1070,6 +1071,7 @@ const FAULTS = [
   ["DR-5b: the guard ignores the root's end the runner saw", 'if (ended !== null && ended < endedAt) endedAt = ended', '', rootDiedFirstScenario, /only what the root started before it ended/],
   ['an unknown option is accepted', 'if (!Object.hasOwn(NUMBERS, key) && !Object.hasOwn(STRINGS, key)) throw', 'if (false) throw', unknownOptionScenario, /--bogus is refused/],
   ['--idle-min has no cap', 'if (!(o.idleMin > 0 && o.idleMin <= MAX_IDLE_MIN))', 'if (!(o.idleMin > 0))', capScenario, /--idle-min=1441 is refused over its cap/],
+  ['a run with no slot script named goes ahead without a slot', 'if (named === null) throw', 'if (named === null) return o; if (false) throw', unnamedSlotScenario, /no script named, flags "", is refused/],
   ['a slot script need not be called heavy-slot.sh', "if (basename(file).toLowerCase() !== 'heavy-slot.sh') throw", 'if (false) throw', slotScriptScenario, /another name: .* is refused/],
   ['a slot script may be reached through a link', 'if (link !== null) throw', 'if (false) throw', slotScriptScenario, /a junction above the file: .* is refused/],
   ['the --guard entry takes files outside the state folder', 'if (dirname(file).toLowerCase() !== folder.toLowerCase()) return', 'if (false) return', guardEntryScenario, /files outside the state folder is refused/],

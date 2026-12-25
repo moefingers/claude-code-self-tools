@@ -54,7 +54,7 @@ export const USAGE = `usage: node dev-run.mjs --name <label> --dir <folder> --po
   --slot[=compile|life|off] claim a heavy-slot slot for each start's first compile (the default), for
                             each whole run, or not at all
   --slot-script <path>      the full path of heavy-slot.sh, a file by that name, reached through no link
-                            (default: $HEAVY_SLOT_SCRIPT; with neither, no slot is claimed, and it says so)
+                            (default: $HEAVY_SLOT_SCRIPT); with neither, only --slot=off runs
   --hit <regex>             an output line that counts as a request (default: " GET /path 200 in 12ms")
   --compiled <regex>        an output line that ends the first compile (default: a 2xx/3xx request
                             line, or a "Compiled" line other than middleware's)`
@@ -68,7 +68,7 @@ const NUMBERS = { port: 'port', 'restart-min': 'restartMin', 'idle-min': 'idleMi
 const STRINGS = { name: 'name', dir: 'dir', hit: 'hit', compiled: 'compiled', 'slot-script': 'slotScript', 'stop-only': 'stopOnly' }
 
 export function parseArgs(argv, env = process.env) {
-  const o = { restartMin: 10, idleMin: 20, floorGb: 6, compileFloorGb: 9, stopGb: 4, hit: HIT_RE, compiled: COMPILED_RE, slot: 'compile', slotScript: null, slotNote: null, stopOnly: null }
+  const o = { restartMin: 10, idleMin: 20, floorGb: 6, compileFloorGb: 9, stopGb: 4, hit: HIT_RE, compiled: COMPILED_RE, slot: 'compile', slotScript: null, stopOnly: null }
   const sep = argv.indexOf('--')
   if (sep < 0 || sep === argv.length - 1) throw new UsageError('give the server command after --')
   ;[o.command, ...o.args] = argv.slice(sep + 1)
@@ -108,17 +108,13 @@ export function parseArgs(argv, env = process.env) {
   }
   if (!SLOT_MODES.includes(o.slot)) throw new UsageError(`--slot takes ${SLOT_MODES.join(', ')}`)
   if (o.slot !== 'off') {
-    // Only a script named by the caller runs: no folder is searched for one.
+    // Only a script named by the caller runs: no folder is searched for one. With none named, a run
+    // without a slot has to be asked for: it compiles outside the queue that guards the machine's memory.
     const named = o.slotScript !== null ? ['--slot-script', o.slotScript] : env.HEAVY_SLOT_SCRIPT ? ['HEAVY_SLOT_SCRIPT', env.HEAVY_SLOT_SCRIPT] : null
-    if (named === null) {
-      o.slot = 'off'
-      o.slotScript = null
-      o.slotNote = 'no heavy-slot.sh named (--slot-script or HEAVY_SLOT_SCRIPT): running without a heavy slot'
-    } else {
-      o.slotScript = checkSlotScript(...named)
-      o.bash = findBash(env)
-      if (!o.bash) throw new UsageError('no Git Bash to run heavy-slot.sh: install Git for Windows, or pass --slot=off')
-    }
+    if (named === null) throw new UsageError("no heavy-slot.sh named: pass --slot-script <its full path> (or set HEAVY_SLOT_SCRIPT), or pass --slot=off to run without a slot; dev-run doesn't search for one")
+    o.slotScript = checkSlotScript(...named)
+    o.bash = findBash(env)
+    if (!o.bash) throw new UsageError('no Git Bash to run heavy-slot.sh: install Git for Windows, or pass --slot=off')
   }
   Object.assign(o, resolveCommand(o.command, o.args, o.dir, env))
   return o
@@ -469,7 +465,6 @@ export class DevRun {
     const prev = readJson(this.statusPath)
     if (prev?.state && prev.state !== 'stopped' && prev.runnerPid !== process.pid && alive(prev.runnerPid))
       throw new UsageError(`a runner named ${o.name} already runs (pid ${prev.runnerPid}); pick another --name`)
-    if (o.slotNote) this.log(o.slotNote)
     this.log(`runner ${process.pid}: ${o.command} ${o.args.join(' ')} in ${o.dir}, port ${o.port}; restart every ${o.restartMin} min; ` +
       `idle exit after ${o.idleMin} min; start at ${this.startFloor()} GiB free (floor ${o.floorGb}, compile floor ${o.compileFloorGb}); ` +
       `stop under ${o.stopGb} GiB; heavy slot: ${o.slot}${o.slot === 'off' ? '' : ` through ${o.slotScript}`}`)
