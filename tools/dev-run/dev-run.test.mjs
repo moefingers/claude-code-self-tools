@@ -1083,5 +1083,10 @@ const FAULTS = [
   ['the heavy slot is never released', 'if (!claim) return', 'return', slotCompileScenario, /ended \(test deadline\) before the slot to be released/],
   ['the heavy slot is released before the compile', ' && this.compiledRe.test(line)', '', slotCompileScenario, /still held once the server is ready/],
 ]
+// The mutant is made outside assert.rejects, so a fault whose line is gone fails as itself. The scenario
+// runs inside an async function, so one that throws at once (a plain function) is caught like a rejection.
 for (const [what, find, replace, scenario, failsOn] of FAULTS)
-  test(`planted fault, caught: ${what}`, { skip }, async () => assert.rejects(scenario(await mutant(find, replace)), e => (assert.match(e.message, failsOn), true)))
+  test(`planted fault, caught: ${what}`, { skip }, async () => {
+    const mod = await mutant(find, replace)
+    await assert.rejects(async () => scenario(mod), e => (assert.match(e.message, failsOn), true))
+  })

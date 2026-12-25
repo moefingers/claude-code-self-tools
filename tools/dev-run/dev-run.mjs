@@ -56,7 +56,7 @@ export const USAGE = `usage: node dev-run.mjs --name <label> --dir <folder> --po
   --slot-script <path>      the full path of heavy-slot.sh, a file by that name, reached through no link
                             (default: $HEAVY_SLOT_SCRIPT); with neither, only --slot=off runs
   --hit <regex>             an output line that counts as a request (default: " GET /path 200 in 12ms")
-  --compiled <regex>        an output line that ends the first compile (default: a 2xx/3xx request
+  --compiled <regex>        an output line that ends the first compile (default: a 2xx request
                             line, or a "Compiled" line other than middleware's)`
 
 export class UsageError extends Error {}
