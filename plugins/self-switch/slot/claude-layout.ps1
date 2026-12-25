@@ -1,4 +1,4 @@
-# claude-layout version 4
+# claude-layout version 5
 # claude-layout.ps1: opens the Windows Terminal windows and tabs placement.json names, each tab an idle
 # slot. Nothing runs it but you, by hand, once (or again after Windows Terminal lost its windows).
 #
@@ -57,7 +57,7 @@ $ProgressPreference = 'SilentlyContinue'
 if ($PSVersionTable.PSEdition -ne 'Core') { $env:PSModulePath = @(([Environment]::GetFolderPath("MyDocuments") + "\WindowsPowerShell\Modules"), ([Environment]::GetFolderPath("ProgramFiles") + "\WindowsPowerShell\Modules"), ([Environment]::GetFolderPath("System") + "\WindowsPowerShell\v1.0\Modules")) -join ";" }
 
 # The slot runner this release ships.
-$SlotSha = '70c14bb5df85058ea6a1a29561d4bb6514f24031d1b9365d074c7120cbbdf995'
+$SlotSha = '0ab2c1546b07c8a21771a04af0998d3181d9b5c5472fab8d76c374b2b251dd66'
 # Set by Claude Code in the processes it starts, and NO_COLOR: LAUNCH_ENV_CLEAR in the plugins' machine code.
 $Clear = 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_REMOTE_SESSION_ID', 'CLAUDE_JOB_DIR', 'AI_AGENT', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS', 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG', 'NO_COLOR'
 foreach ($n in $Clear) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value, [EnvironmentVariableTarget]::Process) }

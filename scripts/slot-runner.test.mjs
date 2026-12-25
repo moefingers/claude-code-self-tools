@@ -1,4 +1,4 @@
-// The slot runner v3, plugins/self-switch/slot/claude-slot.ps1, read as text: what it checks before it
+// The slot runner, plugins/self-switch/slot/claude-slot.ps1, read as text: what it checks before it
 // starts or resumes a conversation, and that the hash the plugins compare it with is its own. A fault
 // planted in a copy of the text must show up in runnerProblems, the same checks; scripts/slot-live.test.mjs
 // runs the script against the stub. Run with `node --test "scripts/*.test.mjs"`.
@@ -17,11 +17,11 @@ const launcher = readFileSync(join(ROOT, 'plugins', 'self-switch', 'slot', 'clau
 const machine = await import(pathToFileURL(join(ROOT, 'shared', 'hooks', 'machine.ts')).href)
 const slotText = await import(pathToFileURL(join(ROOT, 'plugins', 'self-switch', 'hooks', 'slot-text.ts')).href)
 
-test("the hash the plugins check is the runner's own, and the runner is plain ASCII with LF line ends, under the 64 KB the probe reads", () => {
+test("the hash the plugins check is the runner's own, and the runner is plain ASCII with LF line ends, 1024 bytes under the 64 KB its readers take", () => {
   assert.equal(createHash('sha256').update(bytes).digest('hex'), machine.SLOT_SCRIPT_SHA256)
   assert.ok(bytes.every(b => b < 128), 'Windows PowerShell 5.1 reads a file without a BOM as ANSI: keep it ASCII')
   assert.ok(!bytes.includes(13), 'committed with LF line ends (.gitattributes), so the hash is of that')
-  assert.ok(bytes.length < 65536)
+  assert.ok(bytes.length <= 64512, `claude-slot.ps1 is ${bytes.length} bytes, over 64512 (claude-launch.test.mjs holds every embedded script to it): tighten its comments, then run node scripts/embed-launch.mjs`)
 })
 
 /**
@@ -155,7 +155,31 @@ function runnerProblems(text) {
   // S3: every refusal recorded for whoever comes looking, at <state>\refused\<id>.json.
   need(has("  if ($named) { Write-Refused $id ('slot:' + $slotId)"), "a record's refusal recorded")
   need(has("    if ($id -cmatch $SessionId) { Write-Refused $id $Claim $(if ($Start) { 'start' } else { 'resume' }) $here"), "a tab's refusal recorded")
-  need(has("  if ($null -ne $heldId -and ($null -ne $threw -or ($code -eq 2 -and ((Get-Date) - $ranFrom).TotalSeconds -lt 60))) { Write-Refused $heldId $held"), "a launcher's refusal (exit 2 at once) or error recorded")
+  need(has("  $early = $code -ne 0 -and ((Get-Date) - $ranFrom).TotalSeconds -lt 60 -and ($code -eq 2 -or -not (Test-Path -LiteralPath $recordPath -PathType Leaf))\n") && has("  if ($null -ne $heldId -and ($null -ne $threw -or $early)) { Write-Refused $heldId $held"), "an early end with any code but 0, or an error, recorded; not a session a waiting record ended")
+  // Each refusal in a file of its own too, before the conversation's latest is written over.
+  const keeps = text.indexOf(machine.KEEP_REFUSED.map(line => `      ${line}\n`).join(''))
+  need(keeps > text.indexOf('function Write-Refused(') && keeps < text.indexOf('[IO.File]::Replace($temp, $final'), 'each refusal kept in a file of its own (KEEP_REFUSED)')
+  // The cap: who it counts, and a resume's wait there. Never a start's; never past the record's time, its claim or a key.
+  need(has('      if (Get-OneShot $p $all) { continue }\n'), "the cap counts no session's own one-shot run")
+  need(has("{ $script:atCap = $true; return ($count.ToString() + ' Claude Codes are running") && has('function Get-FloorWhy($memory) {\n  $script:atCap = $false\n'), 'the cap says it is what refused, and nothing else does')
+  need(has("  $waited = $script:atCap -and -not $isStart\n  if ($waited) { Write-Beacon 'running'; $why = Wait-Cap $id ('slot:' + $slotId) ([double]$record.at + $MaxAgeMs) $false $record.folder $why }\n"), "a resume record at the cap waits, saying running, never past its time")
+  need(text.indexOf('$why = Wait-Cap $id (') > 0 && text.indexOf('$why = Wait-Cap $id (') < text.indexOf("(Test-Claim $id ('slot:' + $slotId))"), 'the claim and the last look come after the wait')
+  need(has('  if ($script:atCap -and $Resume) { $why = Wait-Cap $id $Claim ([double]::MaxValue) $true $here $why; if ($null -ne $why) { Clear-Keys } }\n'), "a tab's -Resume at the cap waits; its -Start doesn't")
+  need(has("    if ($waited) { Clear-Keys; Write-Beacon 'idle' }\n    return $null\n") && has('function Clear-Keys { try { while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) } } catch { } }'), 'a record refused after the wait leaves the pane idle, and the keys typed meanwhile start nothing')
+  // A wait keeps a refusal due after it and its last looks, for a pane that closes meanwhile; it is taken back before the
+  // resume goes ahead, and by the refusal that takes its place.
+  need(has("  $script:waitEnds = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + $CapWaitMs + $CapLookMs\n  Write-Refused $id $by 'resume' $folder 'This pane closed ") && text.indexOf('  Write-Refused $id $by ') < text.indexOf('  $capClock = '), 'a wait keeps a refusal first, due once it is over')
+  need(has("    if ($ends) { if ($kept -and [IO.File]::Exists($kept + '.json')) { $script:waiting = $kept + '.json' }; return }\n    $temp = $final"), "a wait's refusal in a file of its own alone")
+  need(has('  try {\n    [void](End-Wait)\n    $final = '), "a refusal takes the wait's place")
+  const goes = [text.indexOf('  $run = @{ Launcher = $record.launcher;'), text.indexOf('  $run = @{ Launcher = $Launcher;')]
+  need(goes.every(at => at > 0 && /\n {2}if \(\$null -eq \$why\) \{ \$why = End-Wait \}\n {2}if \(\$null -ne \$why\) \{\n(?: {4}.*\n)+ {2}\}\n$/.test(text.slice(0, at))), "a wait's refusal taken back last, before the resume goes ahead")
+  const ends = text.slice(text.indexOf('function End-Wait {'), text.indexOf('function End-Wait {') + 700)
+  need(ends.includes('[IO.File]::Delete($file)') && ends.includes('if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $script:waitEnds) { return '), "no resume goes ahead once its wait's refusal was due")
+  need(/Delete\(\$file\); break \} catch \{.*\n {2}if \(\[IO\.File\]::Exists\(\$file\)\) \{ return /.test(ends), "no resume goes ahead with its wait's refusal still there")
+  const wait =text.slice(text.indexOf('function Wait-Cap('), text.indexOf('# Gives the claim back while it names $by'))
+  need(has('$CapWaitMs = 60000\n') && wait.includes('if ($capClock.ElapsedMilliseconds -ge $CapWaitMs) { return $why }') && wait.includes('if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $until) { return '), 'the wait ends at 60 seconds, or when the record is too old')
+  need(wait.includes('for ($i = 0; $i -lt 10; $i++) { if (Test-KeyPending) { return ') && wait.includes('if ($null -eq $again -and (Test-KeyPending)) { return '), 'a key typed during the wait ends it')
+  need(wait.includes("if ($claimSays -eq 'gone' -or $claimSays -eq 'other') { return "), 'a claim given back during the wait ends it')
   need(has("          if ($claimSays -eq 'gone' -or $claimSays -eq 'other') { $why = ") && has("[IO.FileShare]'ReadWrite, Delete'"), 'a look that cannot read the claim keeps waiting, and never blocks a writer')
   need(has("          if ($claimSays -eq 'unknown') { $unread++ } else { $unread = 0 }\n") && has("          if ($unread -ge 10) { $why = "), 'a claim unreadable for 10 looks in a row ends the wait')
   need(has("    $final = Join-Path $state ('refused\\' + $id + '.json')"), 'at its id-shaped path')
@@ -215,6 +239,7 @@ test('its last look is RECHECK and LEFT_RECHECK, line for line, and its folder r
   for (const line of machine.RECHECK) assert.ok(script.includes(`    ${line}\n`), `missing from the slot runner's re-check: ${line}`)
   for (const line of machine.LEFT_RECHECK) assert.ok(script.includes(`    ${line}\n`), `missing from the slot runner's left look: ${line}`)
   for (const line of machine.GET_CLI) assert.ok(script.includes(`${line}\n`), `missing from the slot runner's Get-Cli: ${line}`)
+  assert.ok(script.includes(`${machine.GET_ONE_SHOT.join('\n')}\n`), "missing from the slot runner: Get-OneShot")
   for (const line of machine.GET_SHA256) assert.ok(script.includes(`${line}\n`), `missing from the slot runner's Get-Sha256: ${line}`)
   for (const line of machine.RELEASE_CLAIM) assert.ok(script.includes(`${line}\n`), `missing from the slot runner's Release-Claim: ${line}`)
   for (const line of machine.TEST_GONE) assert.ok(script.includes(`${line}\n`), `missing from the slot runner's Test-Gone: ${line}`)
@@ -259,7 +284,23 @@ for (const [name, from, to, expect] of [
   ['S3: a tab that gives up after its first look', '        while (-not $gone) {\n', '        if (-not $gone) {\n', /keeps waiting/],
   ['R4: the claim not read while waiting', "          $claimSays = Get-ClaimSays $id $Claim\n", "          $claimSays = 'ours'\n", /claim read at every look/],
   ['R5: the hash refusal not recorded', "; if ($run.ContainsKey('Resume') -or $run.ContainsKey('Start')) { Write-Refused", "; if ($false) { Write-Refused", /hash refusal recorded/],
-  ['R5: exit 2 after a long session recorded', " -or ($code -eq 2 -and ((Get-Date) - $ranFrom).TotalSeconds -lt 60))) {", " -or $code -eq 2)) {", /exit 2 at once/],
+  ['R5: an end after a long session recorded', '$code -ne 0 -and ((Get-Date) - $ranFrom).TotalSeconds -lt 60 -and', '$code -ne 0 -and', /early end/],
+  ['an early end recorded for exit 2 alone', '  $early = $code -ne 0 -and', '  $early = $code -eq 2 -and', /early end/],
+  ['a refusal a later one replaces', 'if ($unread -lt 20) {', 'if ($false) {', /a file of its own/],
+  ['an unread refusal deleted', 'if ($read.Contains([IO.Path]::GetFileName($f))) {', 'if ($true) {', /a file of its own/],
+  ["a session's own one-shot run counted at the cap", '      if (Get-OneShot $p $all) { continue }\n', '', /one-shot run/],
+  ['a resume refused at the cap at once', '$waited = $script:atCap -and -not $isStart', '$waited = $false', /resume record at the cap waits/],
+  ['a pane that waits at the cap saying idle', "if ($waited) { Write-Beacon 'running'; $why", 'if ($waited) { $why', /saying running/],
+  ['a start waiting at the cap', 'if ($script:atCap -and $Resume) {', 'if ($script:atCap) {', /its -Start doesn't/],
+  ['a pane closed during its wait telling no one', "  Write-Refused $id $by 'resume' $folder", '  # $id', /keeps a refusal first/],
+  ["a wait's refusal written as the latest", "$script:waiting = $kept + '.json' }; return }", "$script:waiting = $kept + '.json' } }", /file of its own alone/],
+  ["a record's resume going ahead with its wait's refusal kept", "  if ($null -eq $why) { $why = End-Wait }\n  if ($null -ne $why) {\n    Refuse-Record", "  if ($null -ne $why) {\n    Refuse-Record", /taken back last/],
+  ["a resume going ahead once its wait's refusal was due", '-ge $script:waitEnds) {', '-ge [double]::MaxValue) {', /was due/],
+  ["a resume going ahead with its wait's refusal still there", 'if ([IO.File]::Exists($file)) {', 'if ($false) {', /still there/],
+  ['an Enter typed during a wait starting a session', 'if ($waited) { Clear-Keys; ', 'if ($waited) { ', /start nothing/],
+  ["a wait past the record's time", '-ge $until) {', '-ge [double]::MaxValue) {', /too old/],
+  ['a wait at the cap a key does not end', 'for ($i = 0; $i -lt 10; $i++) { if (Test-KeyPending) {', 'for ($i = 0; $i -lt 10; $i++) { if ($false) {', /a key typed during the wait/],
+  ['a wait at the cap that outlives its claim', "    if ($claimSays -eq 'gone' -or $claimSays -eq 'other') { return '", "    if ($false) { return '", /given back during the wait/],
   ['R5 (final): a claim unreadable for ever holds the wait for ever', "          if ($unread -ge 10) { $why = ", "          if ($false) { $why = ", /unreadable for 10 looks/],
   ['R3: a claim that cannot be read now ends the wait', "          if ($claimSays -eq 'gone' -or $claimSays -eq 'other') { $why = ", "          if ($claimSays -ne 'ours') { $why = ", /keeps waiting, and never blocks/],
   ['F1 4: the cap counting a Claude Code that has exited', " -or (Get-Cli $p) -or (Test-Exited $p)) { continue }", " -or (Get-Cli $p)) { continue }", /has exited/],

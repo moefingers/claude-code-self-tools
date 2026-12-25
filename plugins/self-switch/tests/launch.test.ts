@@ -149,6 +149,14 @@ function innerOf(script: string): string {
   return script.slice(from, end).split("''").join("'")
 }
 
+/** Each call (&) a launch script may not make: any but claude-launch.ps1's and the window's own PowerShell's. */
+function callFaults(script: string): string[] {
+  // A line that says how to run it by hand is words, not a call. The rest is read joined: a call may be split over two lines.
+  const code = script.split(/\r?\n/).filter(line => !line.includes('Write-Host')).join('\n')
+  const calls: string[] = code.match(/&\s*(\$\{[^}\r\n]*\}|\$[\w:]+|'[^'\r\n]*'|"[^"\r\n]*")/g) ?? []
+  return calls.filter(call => call !== '& $launchPath' && call !== '& $ownShell')
+}
+
 describe('launch(): one powershellCall, the script on standard input', () => {
   test('its argv is the fixed bootstrap, never the script (never back on -EncodedCommand of the script itself)', () => {
     for (const where of [{ window: true } as const, { pane: { token: TOKEN } }, { slot: SLOT }, 'auto' as const]) {
@@ -195,17 +203,24 @@ describe('launch(): one powershellCall, the script on standard input', () => {
       // The one claude line of a cmd window: in its batch file's text, after the path the launch found.
       const claudeLines = script.split('\r\n').filter(line => / --(resume|session-id) /.test(line))
       expect([name, claudeLines.every(line => /^' \+ \[char\]34 \+ \$exe \+ \[char\]34 \+ ' --(resume|session-id) [0-9a-f-]{36}/.test(line))]).toEqual([name, true])
-      // A line that says how to run it by hand is words, not a call.
-      const code = script.split(/\r?\n/).filter(line => !line.includes('Write-Host')).join('\n')
-      const calls: string[] = code.match(/&\s+(\$\w+|'[^'\r\n]*'|"[^"\r\n]*")/g) ?? []
       // And the window's own PowerShell once claude has ended cleanly: the slot runner, -Idle, never claude.
-      expect([name, calls.filter(call => call !== '& $launchPath' && call !== '& $ownShell')]).toEqual([name, []])
-      if (calls.includes('& $ownShell')) expect(script).toContain('& $ownShell -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File $slotScript -Idle')
+      expect([name, callFaults(script)]).toEqual([name, []])
+      if (script.includes('& $ownShell')) expect(script).toContain('& $ownShell -NoExit -NoProfile -ExecutionPolicy RemoteSigned -File $slotScript -Idle')
       // And no flag of claude's at all: claude-launch.ps1 takes -Resume/-Start, -Name and -Dir.
       expect(script).not.toMatch(/&\s+\$launchPath[^\r\n]*--/)
     }
     expect(launchScriptText(input())).toContain('& $launchPath -Resume $id -Dir $folder')
     expect(launchScriptText(START)).toContain('& $launchPath -Start $id -Name $name -Dir $folder')
+  })
+
+  test('any other call is a fault: another variable or scope, a quoted path, no space, one split over two lines', () => {
+    const full = SCRIPTS[0]?.[1] ?? ''
+    // The full script's own calls stand for it, and the full script itself for two of the rows.
+    const script = full.split('\r\n').filter(line => line.includes('& $launchPath') || line.includes('& $ownShell')).join('\r\n')
+    expect(script).toContain('& $launchPath')
+    expect(callFaults(script)).toEqual([])
+    for (const call of ['& $other', '&$other', '& $LaunchPath', '& $script:launchPath', '& ${launchPath}', "& 'claude'", '& "claude"', '&\r\n$other', '& \r\n"claude"']) expect([call, callFaults(script + '\r\n' + call).length]).toEqual([call, 1])
+    for (const call of ['& $other', '&\r\n$other']) expect([call, callFaults(full + '\r\n' + call).length]).toEqual([call, 1])
   })
 
   test('the window hands claude-launch.ps1 every config folder it read and the left record\'s stat, so its own last look is the same (F1)', () => {
@@ -351,10 +366,10 @@ describe('launch(): one powershellCall, the script on standard input', () => {
       expect(branch).toContain('if ($by -ne "") { Release-Claim }')
       expect(branch).toContain('Read-Host "Press Enter to close this window" | Out-Null')
       expect(branch.trimEnd().endsWith('exit $code\n}')).toBe(true)
-      // After a move resumed here, the lines name the last conversation, and the exit-2 record is never the first one's.
+      // After a move resumed here, the lines name the last conversation, and an early end's record is never the first one's.
       expect(inner).toContain('if ($null -ne $last -and $last.resume -is [string]')
       expect(inner).toContain('{ $id = $last.resume; $folder = $last.dir; $resumedHere = $true }')
-      expect(inner).toContain('if ($code -eq 2 -and -not $resumedHere -and')
+      expect(inner).toContain('if ($code -ne 0 -and -not $resumedHere -and')
     }
     // A start's window: once it resumed a conversation, the line says to resume that one, not to start it again.
     expect(innerOf(SCRIPTS[3]?.[1] ?? '')).toContain(`Write-Host ("If the session did not " + $(if ($resumedHere) { "resume" } else { "start" }) + " here, do it yourself: " + $(if ($resumedHere) { "& '" + $handPath + "' -Resume " + $id + " -Dir '" + $folder + "'" } else { "& '" + $handPath + "' -Start " + $id + " -Name " + $name + " -Dir '" + $folder + "'" }))`)
@@ -442,8 +457,8 @@ describe('launch(): one powershellCall, the script on standard input', () => {
   })
 
   test("WF-M-1, WF-M-2, R2-I-2: the window's start signal created for this launch alone before Start-Process, and the window watched for it: ended without it, or not begun by the bound (ended through its handle, said ended only once gone), thrown on (refused place); disposed on every path", () => {
-    expect(WINDOW_START_MS).toBe(8000)
-    expect(WINDOW_START_MS * 2).toBeLessThanOrEqual(LAUNCH_DEADLINE_MS)
+    expect(WINDOW_START_MS).toBe(15_000)
+    expect(WINDOW_START_MS).toBeLessThan(LAUNCH_DEADLINE_MS)
     for (const [script, claim] of [
       [SCRIPTS[0]?.[1] ?? '', LAUNCH],
       [SCRIPTS[6]?.[1] ?? '', LAUNCH],
@@ -451,7 +466,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
     ] as const) {
       const lines = script.split('\r\n').map(line => line.trim())
       const named = lines.findIndex(line => line.startsWith('$windowSignalName = '))
-      expect(lines.slice(named, named + 32)).toEqual([
+      expect(lines.slice(named, named + 33)).toEqual([
         `$windowSignalName = '${windowSignalName(claim.slice('launch:'.length))}'`,
         '$windowSignalNew = $false',
         '$windowSignal = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, $windowSignalName, [ref]$windowSignalNew)',
@@ -466,7 +481,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
         '}',
         '$windowHeld = $false',
         'try { $windowHeld = $null -ne $window.Handle } catch { $windowHeld = $false }',
-        '$windowLimit = 8000',
+        '$windowLimit = 15000',
         '$windowWatch = [Diagnostics.Stopwatch]::StartNew()',
         'while ($true) {',
         '$windowEnded = $false',
@@ -477,8 +492,9 @@ describe('launch(): one powershellCall, the script on standard input', () => {
         '$windowSecs = [math]::Round($windowWatch.Elapsed.TotalSeconds, 1)',
         '$windowGone = $false',
         'if ($windowHeld) { try { $window.Kill() } catch { }; try { [void]$window.WaitForExit(2000) } catch { }; try { $windowGone = $true -eq $window.HasExited } catch { $windowGone = $false } }',
-        'if ($windowGone) { throw ("the window had not begun " + $windowSecs + " s after it started, so it was ended; the session goes on here, and trying again is reasonable") }',
-        'throw ("the window had not begun " + $windowSecs + " s after it started, and could not be ended; its claim is given back, so it resumes nothing; the session goes on here, and trying again is reasonable")',
+        'Release-Claim; $taken = $false',
+        'if ($windowGone) { throw ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", so it was ended; the session goes on here, and trying again is reasonable") }',
+        'throw ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", and could not be ended; its claim is given back, so it resumes nothing; the session goes on here, and trying again is reasonable")',
         '}',
         '[void]$windowSignal.WaitOne(100)',
         '}',
@@ -491,7 +507,7 @@ describe('launch(): one powershellCall, the script on standard input', () => {
       expect([caught > script.indexOf('throw ("the window ended before its first line ran'), caught > script.indexOf('throw ("the window had not begun ')]).toEqual([true, true])
     }
     // With a deadline, the watch ends at the bound or the deadline, whichever comes first.
-    expect(launchScriptText(input({ deadline: NOW }))).toContain(`\r\n    $windowLimit = 8000\r\n    $windowLimit = [math]::Min($windowLimit, [math]::Max(0, ${NOW} - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))\r\n`)
+    expect(launchScriptText(input({ deadline: NOW }))).toContain(`\r\n    $windowLimit = 15000\r\n    $windowLimit = [math]::Min($windowLimit, [math]::Max(0, ${NOW} - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))\r\n`)
     // A tab's wt.exe hands its tab over at once: no signal, no watch.
     const tab = launchScriptText(input({ where: { tab: { window: 'claude-1', title: 'tab one' } }, claim: `launch:${T}` }))
     expect([tab.includes('$windowWatch'), tab.includes('EventWaitHandle')]).toEqual([false, false])
@@ -902,6 +918,7 @@ describe('parseLaunch', () => {
     })
     // A refusal after the claim was taken (and given back) still names it.
     expect(parseLaunch(`claim ${LAUNCH}\r\nrefused place the launch could not be placed: denied\r\n`)).toEqual({ refused: { code: 'place', why: 'the launch could not be placed: denied' }, claim: LAUNCH })
+    expect(parseLaunch(`claim ${LAUNCH}\r\nfallback slot hash unreadable: denied\r\nrefused place denied\r\n`)).toEqual({ refused: { code: 'place', why: 'denied' }, claim: LAUNCH, fallback: 'slot hash unreadable: denied' })
     expect(parseLaunch('')).toEqual({ error: 'the launch script printed no answer' })
     expect(parseLaunch('launched elsewhere x\r\n')).toEqual({ error: 'the launch script printed no answer' })
   })

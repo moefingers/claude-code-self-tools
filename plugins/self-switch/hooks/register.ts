@@ -227,7 +227,10 @@ import {
   quoted,
   readGate,
   readGit,
+  readRefused,
   readWake,
+  refusedOwnPath,
+  refusedPath,
   sameFolder,
   RELEASED,
   releaseScript,
@@ -236,7 +239,10 @@ import {
   slotRecordPath,
   stateFolder,
   SYSTEM_ROOT,
+  unreadRefused,
   wakeHold,
+  MODEL_DEFAULT,
+  modelAsked,
 } from './machine'
 import { checkTranscript, findTranscript } from './start-folder'
 import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './update-check'
@@ -823,6 +829,15 @@ async function keepTicket($: EngineInterface, id: string, value: Ticket | null):
   delete all[id]
   const rest = Object.entries(all).slice(-(MAX_KEPT - 1))
   await $.store.set(SWITCHES, Object.fromEntries(value === null ? rest : [...rest, [id, value]]))
+}
+
+/** Takes back the ticket for `id` while it names `by`, for a launch that didn't run it. Never throws: left there, the ticket runs out in 15 minutes (pruneTickets) and releases nothing that isn't that launch's claim. */
+async function dropTicket($: EngineInterface, id: string, by: string): Promise<void> {
+  try {
+    if ((await tickets($))[id]?.by === by) await keepTicket($, id, null)
+  } catch {
+    // It runs out by itself.
+  }
 }
 
 /**
@@ -1882,7 +1897,10 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
         break
       }
       const next = placeAfter(legs, n, tried.code)
-      if (next === undefined) return undo(`no window opened (${tried.said})`, undefined, tried.unclean)
+      if (next === undefined) {
+        if (fallback !== undefined) $.ui.log(`this pane's slot runner isn't used: ${fallback}. The switch was refused elsewhere too: ${oneLine(tried.said, 300)}`)
+        return undo(`no window opened (${tried.said})${fallback === undefined ? '' : `; and this pane's slot wasn't used: ${fallback}`}`, undefined, tried.unclean)
+      }
       from = next
       $.ui.log(`the placed launch wasn't used: ${oneLine(tried.said, 300)}. The next place is tried.`)
     }
@@ -1933,7 +1951,8 @@ async function switchNow($: EngineInterface, value: Queued): Promise<void> {
     conversation: ctx.own,
     holds: async () => current ?? (await sessionId($)),
     agents: () => agentList($),
-    probe: () => runProbe($, { powershell: ctx.powershell, id: ctx.own }),
+    // What runs under this session, right before the exit: no slot is judged by it.
+    probe: () => runProbe($, { powershell: ctx.powershell, id: ctx.own, state: null }),
     ...(stands ? {} : { before: writeExitRecord }),
     failed: err => undo(`the exit didn't run: ${why(err)}`, record),
     withdraw: said => undo(said, record),
@@ -2056,12 +2075,17 @@ const LAUNCH_TOOL = 'mcp__self-switch__launch_sessions'
 /** Between two launches of one call, as the layout script waits between tabs: Windows Terminal creates a window by name asynchronously. */
 const LAUNCH_PAUSE_MS = 2000
 
+/** After the answer, how often the tabs a call opened are looked at for a refusal of their own, and for how long: past the 60 seconds a resume waits at the cap. */
+const TAB_LOOK_MS = 5000
+const TAB_WATCH_MS = 2 * 60 * 1000
+
 const LAUNCH_DESCRIPTION = [
   "Opens Windows Terminal windows and tabs on the person's screen, each session of `sessions` where placement.json's grid puts it: a window whose `tabs` name the session (its fixed slot); else a free cell, one window each, in the list's order; past the free cells, as further tabs in them, in turn.",
-  "Each session is `{ name, id?, folder, prompt?, remoteControl?, color? }`: with `id` it resumes that conversation; without one it starts a new session; `name` is the session's name either way (claude --name: its prompt box, its terminal title and its tab's title) and its Remote Control name, Remote Control coming on under it from the first connect unless `remoteControl` is false; `folder` is the conversation's own; `prompt` is a first prompt the session gets once; `color` is its prompt bar color, which self-color sets at its start. A resume of a conversation another account started skips Claude Code's account prompt.",
+  "Each session is `{ name, id?, folder, prompt?, remoteControl?, color?, model? }`: with `id` it resumes that conversation; without one it starts a new session; `name` is the session's name either way (claude --name: its prompt box, its terminal title and its tab's title) and its Remote Control name, Remote Control coming on under it from the first connect unless `remoteControl` is false; `folder` is the conversation's own; `prompt` is a first prompt the session gets once; `color` is its prompt bar color, which self-color sets at its start; `model` is the model its claude starts with (claude --model; kept by a later restart), as restart_after_turn takes it: switch only when the person asks, or a brief names the model, since the new model reads the whole context once on its first turn, at its own price. A resume of a conversation another account started skips Claude Code's account prompt.",
   "A window that isn't open yet opens at the grid's rectangle (its first tab places it) or maximized; one open already gains a tab.",
   '`plan: true` opens nothing: it answers what it would open, one line per session.',
   'Every launch takes its own look first, and one refused never stops the rest: a conversation open elsewhere, too little free memory, the cap of sessions, or the person typing refuses it (with no input for 5 seconds it goes ahead; else it listens to the keyboard for 3 seconds, and a key pressed refuses it; the mouse never does). It answers once every launch has run, one line per session.',
+  "A resume whose `folder` isn't the conversation's own opens no tab, and its line says where the conversation is. A tab that opens takes its own last look, up to a minute later when it waits for room under the cap: one that then refuses is told to you in a message of its own, within about 2 minutes of the answer.",
   "Launches the input check refused give the person one go for all of them, and the answer says how they give it: in a prompt of their own, never through a tool. Once they have, `go` with its code opens those sessions with that one check waived, every other check made as ever: all at once or in several calls, each session once.",
   'Windows only, with Windows Terminal 1.19 or later and the slot runner copied at its pinned hash; never from a subagent.',
 ].join(' ')
@@ -2070,12 +2094,12 @@ const SUBAGENT_LAUNCH = "A subagent can't open sessions on the person's screen. 
 
 /** The sessions asked for, each checked as the shared launcher checks its own (a name, an id, a folder, a prompt); or why not. */
 function sessionsOf(raw: unknown): { readonly sessions: GridSession[] } | { readonly why: string } {
-  if (!Array.isArray(raw) || raw.length < 1 || raw.length > GRID_SESSIONS_MAX) return { why: `\`sessions\` is a list of 1 to ${GRID_SESSIONS_MAX} sessions, each { name, id?, folder, prompt?, remoteControl?, color? }` }
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > GRID_SESSIONS_MAX) return { why: `\`sessions\` is a list of 1 to ${GRID_SESSIONS_MAX} sessions, each { name, id?, folder, prompt?, remoteControl?, color?, model? }` }
   const out: GridSession[] = []
   for (const [at, value] of raw.entries()) {
     const here = `sessions[${at}]`
     if (!isRecord(value)) return { why: `${here} is not an object` }
-    for (const key of Object.keys(value)) if (!['name', 'id', 'folder', 'prompt', 'remoteControl', 'color'].includes(key)) return { why: `${here} has an unknown key ${key}: a session is { name, id?, folder, prompt?, remoteControl?, color? }` }
+    for (const key of Object.keys(value)) if (!['name', 'id', 'folder', 'prompt', 'remoteControl', 'color', 'model'].includes(key)) return { why: `${here} has an unknown key ${key}: a session is { name, id?, folder, prompt?, remoteControl?, color?, model? }` }
     const { name, id, folder, prompt, remoteControl, color } = value
     if (remoteControl !== undefined && typeof remoteControl !== 'boolean') return { why: `${here}.remoteControl is true or false` }
     if (color !== undefined && !(COLORS as readonly unknown[]).includes(color)) return { why: `${here}.color is one /color takes: ${COLORS.join(', ')}` }
@@ -2085,9 +2109,13 @@ function sessionsOf(raw: unknown): { readonly sessions: GridSession[] } | { read
     if (fault !== undefined) return { why: `${here}.folder ${JSON.stringify(folder)} ${fault}, so no tab takes it` }
     const promptFault = prompt === undefined ? undefined : promptTextFault(prompt)
     if (promptFault !== undefined) return { why: `${here}.prompt ${promptFault}` }
+    // The model, checked as restart_after_turn checks its own (modelAsked): "default" names none.
+    const asked = modelAsked(value.model)
+    if ('refusal' in asked) return { why: `${here} (${name}): ${asked.refusal}` }
+    const model = asked.model === MODEL_DEFAULT ? undefined : asked.model
     if (out.some(s => s.name === name)) return { why: `${here}.name ${name} is in the list twice` }
     if (id !== undefined && out.some(s => s.id === id)) return { why: `${here}.id ${String(id)} is in the list twice` }
-    out.push({ name, folder: folder as string, ...(id === undefined ? {} : { id: id as string }), ...(prompt === undefined ? {} : { prompt: prompt as string }), ...(remoteControl === undefined ? {} : { remoteControl: remoteControl as boolean }), ...(color === undefined ? {} : { color: color as LaunchColor }) })
+    out.push({ name, folder: folder as string, ...(id === undefined ? {} : { id: id as string }), ...(prompt === undefined ? {} : { prompt: prompt as string }), ...(remoteControl === undefined ? {} : { remoteControl: remoteControl as boolean }), ...(color === undefined ? {} : { color: color as LaunchColor }), ...(model === undefined ? {} : { model }) })
   }
   return { sessions: out }
 }
@@ -2109,6 +2137,95 @@ function whereWords(run: RunStep, place: PlaceSaid | undefined): string {
 }
 
 /**
+ * Why a tab opened in `folder` would refuse to resume `s`, or undefined: no transcript of it under the folder's project in
+ * `config`, the config folder a tab's claude uses, which is the one place the slot runner looks (Test-Project). It names
+ * where the conversation is, when one of `configDirs` holds it. A look that fails says nothing: the tab looks itself.
+ */
+async function notItsFolder($: EngineInterface, s: GridSession, configDirs: readonly string[]): Promise<string | undefined> {
+  if (s.id === undefined) return undefined
+  const checked = await checkTranscript($, s.folder, s.id, configDirs.slice(0, 1))
+  if ('error' in checked || checked.holds) return undefined
+  const project = await findTranscript($, s.id, configDirs)
+  return `${s.folder} isn't conversation ${s.id}'s own folder: no transcript of it is under that folder's project in ${configDirs[0] ?? 'the config folder'}. ${project === undefined ? 'None was found in any other project either' : `Its transcript is in ${project}`}`
+}
+
+/**
+ * A tab a call opened, watched for a refusal of its own: its session's name, its conversation, its launch's claim, and
+ * whether that launch kept an arrival ticket (another's for the same conversation is never written over).
+ */
+type OpenedTab = { readonly name: string; readonly id: string; readonly claim: string; readonly ticketKept: boolean }
+
+/** What the refused record at `path` says, when it names `claim`; undefined for any other, or none. */
+async function refusalAt($: EngineInterface, path: string, claim: string): Promise<string | undefined> {
+  try {
+    const text = await $.fs.read(path)
+    const record = typeof text === 'string' ? readRefused(text) : undefined
+    return record?.by === claim ? record.why : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * What the tab's own refusal says, by its launch's claim; undefined when there is none. The conversation's latest
+ * (refusedPath) has one the tab made itself. One the tab kept before it closed during its wait at the cap is only in a
+ * file of its own, read once its time has passed (unreadRefused).
+ */
+async function tabRefusal($: EngineInterface, state: string, tab: OpenedTab): Promise<string | undefined> {
+  const latest = refusedPath(state, tab.id)
+  const said = await refusalAt($, latest, tab.claim)
+  if (said !== undefined) return said
+  try {
+    const names = (await $.fs.list(latest.slice(0, latest.lastIndexOf('\\')))).map(entry => entry.name)
+    for (const name of unreadRefused(names, tab.id, '', await $.clock.now()).reverse()) {
+      const own = await refusalAt($, refusedOwnPath(state, name.slice(0, -'.json'.length)), tab.claim)
+      if (own !== undefined) return own
+    }
+  } catch {
+    // No refused folder yet, or it can't be listed: nothing is known of this tab now.
+  }
+  return undefined
+}
+
+/**
+ * Looks at the tabs a call opened every TAB_LOOK_MS for TAB_WATCH_MS, after its answer, and sends the session a line for
+ * each that refused: such a refusal is otherwise said in that tab alone. Its ticket goes then, so a later launch of the
+ * conversation keeps one of its own. A tab whose session arrived (its ticket gone) is watched no more; one whose launch
+ * kept no ticket is watched until the time runs out. Only `own`, the conversation that asked, is told: the watch ends
+ * when the session is another by now (a /clear, a /resume), and a look whose session can't be read tells nothing.
+ */
+function watchTabs($: EngineInterface, state: string, own: string, tabs: readonly OpenedTab[]): void {
+  let left = [...tabs]
+  let looks = 0
+  const look = async (): Promise<void> => {
+    looks += 1
+    let kept: Record<string, Ticket> | undefined
+    try {
+      kept = await tickets($)
+    } catch {
+      kept = undefined
+    }
+    const still: OpenedTab[] = []
+    for (const tab of left) {
+      const said = await tabRefusal($, state, tab)
+      // Read for each tab, right before its line goes.
+      const session = await sessionId($)
+      if (session !== undefined && session !== own) return
+      if (said !== undefined && session === own) {
+        await dropTicket($, tab.id, tab.claim)
+        await sendLine($, `self-switch: launch_sessions: ${tab.name}'s tab did not run conversation ${tab.id}: ${quoted(said)}`)
+      } else if (said !== undefined || kept === undefined || !tab.ticketKept || kept[tab.id]?.by === tab.claim) still.push(tab)
+    }
+    left = still
+    next()
+  }
+  const next = (): void => {
+    if (left.length > 0 && looks < TAB_WATCH_MS / TAB_LOOK_MS) $.clock.after(TAB_LOOK_MS, () => void look())
+  }
+  next()
+}
+
+/**
  * One step of a grid launch: one run of the shared launcher, a tab in the step's window running the slot runner, under
  * a claim of its own, with the checks a launch of another process makes (the floor, the input check, and NOT LIVE for a
  * resume or a new id for a start), and the window's place on its first tab alone. With the person's go (input-go.ts),
@@ -2116,9 +2233,9 @@ function whereWords(run: RunStep, place: PlaceSaid | undefined): string {
  * the session's name is its --name, a start's and a resume's alike, and Remote Control comes on under it unless the
  * session says `remoteControl: false`, whatever the setting for all sessions; its `color`, when given, is left for
  * self-color. Its outcome, as one line (its tab stays as an idle slot when the session ends), whether it answered
- * `launched`, and the launcher's refusal code when it refused.
+ * `launched` (then the tab it opened, for watchTabs), and the launcher's refusal code when it refused.
  */
-async function launchStep($: EngineInterface, at: { readonly powershell: string; readonly state: string }, configDirs: readonly string[], heavySlotRoot: string | null, maxSessions: number, run: RunStep, go: InputGo | undefined, own: string): Promise<StepOutcome & { readonly refused?: string }> {
+async function launchStep($: EngineInterface, at: { readonly powershell: string; readonly state: string }, configDirs: readonly string[], heavySlotRoot: string | null, maxSessions: number, run: RunStep, go: InputGo | undefined, own: string): Promise<StepOutcome & { readonly refused?: string; readonly tab?: OpenedTab }> {
   const s = run.step.session
   const claim = `launch:${crypto.randomUUID()}`
   const id = s.id ?? crypto.randomUUID()
@@ -2144,6 +2261,7 @@ async function launchStep($: EngineInterface, at: { readonly powershell: string;
     // Remote Control under the session's own name from its first connect, on unless the session turns it off.
     ...(s.remoteControl === false ? {} : { remoteControl: true as const }),
     ...(s.color === undefined ? {} : { color: s.color }),
+    ...(s.model === undefined ? {} : { model: s.model }),
   }
   // The arrival ticket, kept before the launch runs: the session it opens gives the claim back when it arrives (arrive).
   // Another ticket for the conversation (a switch under way) is never overwritten.
@@ -2159,16 +2277,10 @@ async function launchStep($: EngineInterface, at: { readonly powershell: string;
   }
   const tried = await placeLaunch($, input, s.folder)
   // A launch that didn't place gives its claim back (the launcher does, on a refusal), so no ticket stays for it.
-  if (ticketKept && !('placed' in tried)) {
-    try {
-      if ((await tickets($))[id]?.by === claim) await keepTicket($, id, null)
-    } catch {
-      // The ticket runs out in 15 minutes (pruneTickets) and releases nothing that isn't this launch's claim.
-    }
-  }
+  if (ticketKept && !('placed' in tried)) await dropTicket($, id, claim)
   if ('placed' in tried) {
     const waived = go === undefined ? '' : ` (${goUsedWords(go)})`
-    return { line: `${s.name}: ${whereWords(run, tried.place)}; its tab ${s.name} ${s.id === undefined ? `starts new session ${id}` : `resumes ${id}`}, after its own last look${waived}; the tab stays as an idle slot when the session ends.`, launched: true }
+    return { line: `${s.name}: ${whereWords(run, tried.place)}; its tab ${s.name} ${s.id === undefined ? `starts new session ${id}` : `resumes ${id}`}, after its own last look${waived}; the tab stays as an idle slot when the session ends.`, launched: true, tab: { name: s.name, id, claim, ticketKept } }
   }
   // A run that ended without a clean answer may have taken its claim: given back now, and once more a moment later.
   if (tried.unclean) {
@@ -2224,6 +2336,14 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
   const heavy = settings.heavySlotRoot
   if (heavy !== '' && heavy !== undefined && !isSafeFolder(heavy)) return { deny: `Nothing opened: the heavySlotRoot setting reads ${JSON.stringify(heavy)}, not an absolute folder without quotes.` }
   const heavySlotRoot = isSafeFolder(heavy) ? heavy.replace(/\\+$/, '') : null
+  // A resume in a folder that isn't the conversation's own is a tab that would refuse: said here, and none is opened.
+  const sessions: GridSession[] = []
+  const misplaced: string[] = []
+  for (const s of asked.sessions) {
+    const said = await notItsFolder($, s, dirs.configDirs)
+    if (said === undefined) sessions.push(s)
+    else misplaced.push(`${s.name}: not opened: ${said}.`)
+  }
   // Windows Terminal as a tab's launch reads it, before anything else runs: its version, then wt.exe; never by running wt.
   const versionFault = await wtRead($, at.powershell, wtVersionScript(), wtVersionFault)
   if (versionFault !== undefined) return { deny: `Nothing opened: ${versionFault}.` }
@@ -2245,11 +2365,11 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
   if (open === undefined) return { deny: "Nothing opened: the slot runners couldn't be read, so the windows already open couldn't be read, and a free cell open already could be given a second session. Try again." }
   let plan: ReturnType<typeof planGrid>
   try {
-    plan = planGrid(asked.sessions, grid, open)
+    plan = planGrid(sessions, grid, open)
   } catch (err) {
     return { deny: `Nothing opened: ${why(err)}.` }
   }
-  const refusedLines = plan.refused.map(r => `${r.session.name}: not opened: ${r.why}.`)
+  const refusedLines = [...misplaced, ...plan.refused.map(r => `${r.session.name}: not opened: ${r.why}.`)]
   const notes = plan.notes.map(note => `Note: ${note}.`)
   if (input.plan === true) {
     return { result: [`Plan only: nothing was opened. In this order, ${plan.steps.length} of the ${asked.sessions.length} sessions would open:`, ...plan.steps.map(gridPlanLine), ...refusedLines, ...notes].join('\n') }
@@ -2262,6 +2382,7 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
   const go = held === undefined || plan.steps.length === 0 ? undefined : await spendGo($, held, plan.steps.map(s => s.session))
   if (go === null) return { deny: 'Nothing opened: the go changed while this call read it: another call used it, or a newer refusal replaced it.' }
   const refusedForInput: GridSession[] = []
+  const tabs: OpenedTab[] = []
   const outcomes = await runGridSteps({
     steps: plan.steps,
     grid,
@@ -2271,9 +2392,11 @@ async function launchSessions($: EngineInterface, input: { readonly sessions?: u
     launch: async run => {
       const outcome = await launchStep($, at, dirs.configDirs, heavySlotRoot, maxSessions, run, go, own)
       if (outcome.refused === 'input') refusedForInput.push(run.step.session)
+      if (outcome.tab !== undefined) tabs.push(outcome.tab)
       return outcome
     },
   })
+  watchTabs($, at.state, own, tabs)
   const goLines = refusedForInput.length === 0 ? [] : [await offerGo($, own, refusedForInput)]
   return { result: [`Ran ${plan.steps.length} launches of the ${asked.sessions.length} sessions asked for, one at a time, in this order:`, ...outcomes, ...refusedLines, ...notes, ...goLines].join('\n') }
 }
@@ -2640,6 +2763,11 @@ export const register: Register = (on, options) => {
                 prompt: { type: 'string', description: 'A first prompt the session gets once, as its first message. Optional.' },
                 remoteControl: { type: 'boolean', description: 'Remote Control on under the session\'s name from its first connect (default true); false leaves it to the setting for all sessions.' },
                 color: { type: 'string', enum: [...COLORS], description: 'The prompt bar color self-color sets at the session\'s start, as /color does. Optional; a resumed conversation keeps its own without it.' },
+                model: {
+                  type: 'string',
+                  description:
+                    'The model its claude starts with (claude --model), for a new session and a resume: an alias (opus, sonnet, haiku, opusplan) or an id (claude-opus-5-6), lowercase letters, digits, dots and hyphens, the first a letter, at most 63 characters, optionally followed by [1m]; "default" names none. Optional: without one the session launches as ever. A later restart keeps it. Switch only when the person asks, or a brief names the model: the new model reads the whole context once on its first turn, at its own price.',
+                },
               },
               required: ['name', 'folder'],
               additionalProperties: false,

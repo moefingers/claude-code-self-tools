@@ -5,7 +5,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import { CLOUD_START_SCRIPT } from '../hooks/cloud-start'
 import { go } from '../hooks/go'
-import { goAnswer, GO_NOTHING, GO_VIA, placementPath, wakeMarker, wakePath } from '../hooks/machine'
+import { goAnswer, GO_NOTHING, GO_VIA, placementPath, SLOT_NOT_LIVE, SLOT_SCRIPT_SHA256, wakeMarker, wakePath } from '../hooks/machine'
 
 const TOOL = 'mcp__self-restart__restart_after_turn'
 /** A transcript under the repo's project folder, in any config folder: where `claude --resume` finds the session. */
@@ -44,15 +44,25 @@ const PROBE = `${JSON.stringify({
   errors: [],
 })}\r\n`
 
-type Options = { env?: Record<string, string>; placement?: string; refuses?: (script: string) => string | undefined; wake?: string | null; exit?: 'exits' | 'stays'; busyFrom?: number }
+const SLOT = '20-134062345678901240'
+/** The same, its PowerShell 20 a slot runner whose script on disk has the shipped hash; `live`, whether its own beacon says so too. */
+const slotted = (live: boolean): string =>
+  PROBE.replace('"slot":null', `"slot":${JSON.stringify({ pid: 20, created: '134062345678901240', id: SLOT, path: `${STATE}\\claude-slot.ps1`, sha256: SLOT_SCRIPT_SHA256, live })}`)
 
-function engine(on: On, { env = {}, placement, refuses = () => undefined, wake, exit = 'stays', busyFrom }: Options = {}) {
+/** The same, as the real look judges it: live only when the look names the state folder the runner's beacon is in. */
+const looked = (script: string): string => slotted(script.includes(`$state = '${STATE}'`))
+
+/** `probe`: what the look prints, or what it prints for the script it was sent. `answers`: what the launcher's run prints, given its claim, in place of the window or the tab it would name; undefined takes that. */
+type Options = { env?: Record<string, string>; placement?: string; probe?: string | ((script: string) => string); answers?: (by: string) => string; refuses?: (script: string) => string | undefined; wake?: string | null; exit?: 'exits' | 'stays'; busyFrom?: number }
+
+function engine(on: On, { env = {}, placement, probe = PROBE, answers, refuses = () => undefined, wake, exit = 'stays', busyFrom }: Options = {}) {
   let probeCount = 0
   let releaseCount = 0
   const scripts: string[] = []
   const commands: { command: string; args?: string }[] = []
   const toasts: string[] = []
   const logs: string[] = []
+  const prompts: string[] = []
   const registered: string[] = []
   const files = new Map<string, string>(placement === undefined ? [] : [[placementPath(STATE), placement]])
   const marker = wakePath(STATE, ID)
@@ -100,8 +110,11 @@ function engine(on: On, { env = {}, placement, refuses = () => undefined, wake, 
     return { value: undefined }
   })
   on('agent.list', () => ({ value: [] }))
-  // The confirmation or a not-done line the plugin sends: taken, and not looked at here (self-restart.test.ts reads them).
-  on('prompt.submit', (_, e) => ({ text: e.text }))
+  // The confirmation or a not-done line the plugin sends.
+  on('prompt.submit', (_, e) => {
+    prompts.push(String(e.text))
+    return { text: e.text }
+  })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: 'done' }))
   on('process.run', (_, e) => {
@@ -115,7 +128,7 @@ function engine(on: On, { env = {}, placement, refuses = () => undefined, wake, 
     if (script.includes('-Property ProcessId, CreationDate, CommandLine')) return ok('none\r\n')
     if (script.includes('$ids = @(')) {
       probeCount += 1
-      if (busyFrom === undefined || probeCount < busyFrom) return ok(PROBE)
+      if (busyFrom === undefined || probeCount < busyFrom) return ok(typeof probe === 'string' ? probe : probe(script))
       const raw = JSON.parse(PROBE) as { procs: unknown[] }
       raw.procs.push({ pid: 500, ppid: 100, created: '134062355668901241', name: 'bash.exe', cls: 'shell' })
       return ok(`${JSON.stringify(raw)}\r\n`)
@@ -128,6 +141,7 @@ function engine(on: On, { env = {}, placement, refuses = () => undefined, wake, 
     const by = /^\$by = '((?:launch|slot):[0-9a-f-]{1,40})'$/m.exec(script)?.[1] ?? 'none'
     const refused = refuses(script)
     if (refused !== undefined) return ok(`${refused}\r\n`)
+    if (answers !== undefined) return ok(answers(by))
     if (script.includes('Start-Process $wtExe') && !script.includes('Start-Process -FilePath')) return ok(`claim ${by}\r\nlaunched tab claude-1\r\n`)
     if (script.includes('Start-Process $wtExe')) return ok(`claim ${by}\r\nlaunched window claude-overflow\r\n`)
     return ok(`claim ${by}\r\nlaunched window - 17716\r\n`)
@@ -143,7 +157,7 @@ function engine(on: On, { env = {}, placement, refuses = () => undefined, wake, 
     if (exit === 'exits') await clock.sleep(3_600_000)
     return {}
   })
-  return { scripts, commands, toasts, logs, registered, files, clock, session, held, probes: () => probeCount, released: () => releaseCount, queuedGo }
+  return { scripts, commands, toasts, logs, prompts, registered, files, clock, session, held, probes: () => probeCount, released: () => releaseCount, queuedGo }
 }
 
 const start = { cwd: 'C:\\work\\repo', surface: 'terminal', isInteractive: true } as const
@@ -217,6 +231,111 @@ test('no placement.json: today\'s window', async ($, on) => {
   await restart($, clock)
   expect(scripts[0]).not.toContain('Start-Process $wtExe')
   expect(scripts[0]).toContain('$window = Start-Process -FilePath')
+})
+
+// A pane keeps the runner it started with. Once a newer one is on disk, the file's hash is the shipped one while the
+// process there runs an older copy: its beacon tells, and such a pane is no slot.
+const AUTO = 'if ($slotOk) { $by = "slot:" + $slot["id"]; $transport = "slot" } else { $transport = "window" }'
+
+test("a pane still running an older slot runner, the shipped one on disk, a restart tab named: the restart goes to that tab", async ($, on) => {
+  const { scripts, commands, toasts, clock } = engine(on, { env: STAMP, placement: FILE, probe: slotted(false) })
+  await $.session.start(start)
+  await restart($, clock)
+  expect(scripts).toHaveLength(1)
+  expect(scripts[0]).toContain('-w claude-1 nt')
+  expect(scripts[0]).not.toContain(AUTO)
+  expect(commands).toEqual([{ command: 'exit' }])
+  expect(toasts.join(' ')).toContain('a new tab in window claude-1 resumes this session')
+})
+
+for (const [name, placement] of [
+  ['no placement.json', undefined],
+  ['a placement.json that names no place for a restart', JSON.stringify({ v: 1, layout: [] })],
+] as const) {
+  test(`a pane still running an older slot runner, ${name}: a plain window, and the restart says why`, async ($, on) => {
+    const { scripts, commands, toasts, logs, clock } = engine(on, {
+      env: STAMP,
+      ...(placement === undefined ? {} : { placement }),
+      probe: slotted(false),
+      answers: by => `claim ${by}\r\nlaunched window - 17716\r\nfallback ${SLOT_NOT_LIVE}\r\n`,
+    })
+    await $.session.start(start)
+    await restart($, clock)
+    expect(scripts).toHaveLength(1)
+    expect(scripts[0]).toContain(AUTO)
+    expect(scripts[0]).not.toContain('Start-Process $wtExe')
+    // The launch's own look at the beacon gives that reason.
+    expect(scripts[0]).toContain('} elseif ($slotStale) { $slotFallback = ')
+    expect(commands).toEqual([{ command: 'exit' }])
+    expect(toasts).toContain(`Restarting: a new window resumes this session once it has exited, not this pane's slot (${SLOT_NOT_LIVE}). Testing.`)
+    expect(logs).toContain(`this pane's slot runner isn't used: ${SLOT_NOT_LIVE}. A new window resumes the session.`)
+  })
+}
+
+test('a pane running the shipped slot runner keeps its place, whatever tab placement.json names', async ($, on) => {
+  const { scripts, commands, toasts, clock } = engine(on, { env: STAMP, placement: FILE, probe: slotted(true), answers: () => `claim slot:${SLOT}\r\nlaunched slot ${SLOT}\r\n` })
+  await $.session.start(start)
+  await restart($, clock)
+  expect(scripts).toHaveLength(1)
+  expect(scripts[0]).toContain(AUTO)
+  expect(scripts[0]).not.toContain('Start-Process $wtExe')
+  expect(commands).toEqual([{ command: 'exit' }])
+  expect(toasts.join(' ')).toContain("this pane's slot resumes this session")
+})
+
+test("the restart's own look names the state folder, so a pane running the shipped slot runner keeps its place", async ($, on) => {
+  const { scripts, commands, toasts, clock } = engine(on, { env: STAMP, placement: FILE, probe: looked, answers: () => `claim slot:${SLOT}\r\nlaunched slot ${SLOT}\r\n` })
+  await $.session.start(start)
+  await restart($, clock)
+  expect(scripts).toHaveLength(1)
+  expect(scripts[0]).toContain(AUTO)
+  expect(scripts[0]).not.toContain('Start-Process $wtExe')
+  expect(commands).toEqual([{ command: 'exit' }])
+  expect(toasts.join(' ')).toContain("this pane's slot resumes this session")
+})
+
+const NOT_BEGUN = 'the window had not begun 15.1 s after it started (3.1 GB of memory free, CPU at 98%), so it was ended; the session goes on here, and trying again is reasonable'
+
+test("a slot runner passed over, and the window refused too: the not-restarted line, the toast and the log say both", async ($, on) => {
+  const { commands, toasts, logs, prompts, clock } = engine(on, { probe: slotted(false), refuses: () => `refused place self-restart: the launch could not be placed: ${NOT_BEGUN}` })
+  await $.session.start(start)
+  await restart($, clock)
+  expect(commands).toEqual([])
+  expect(prompts).toHaveLength(1)
+  for (const said of [prompts[0] ?? '', toasts.join('\n')]) {
+    expect(said).toContain('the window had not begun 15.1 s after it started (3.1 GB of memory free, CPU at 98%)')
+    expect(said).toContain(`; and this pane's slot wasn't used: ${SLOT_NOT_LIVE}`)
+  }
+  expect(prompts[0]).toMatch(/^self-restart: not restarted \(no window opened: /)
+  expect(logs.some(line => line.startsWith(`this pane's slot runner isn't used: ${SLOT_NOT_LIVE}. The restart was refused elsewhere too: `))).toBe(true)
+})
+
+test("a slot the probe took and the launch's own look passed over, then the window refused: the launch's reason is said", async ($, on) => {
+  const { commands, toasts, logs, prompts, clock } = engine(on, { probe: slotted(true), refuses: () => `fallback ${SLOT_NOT_LIVE}\r\nrefused place self-restart: the launch could not be placed: ${NOT_BEGUN}` })
+  await $.session.start(start)
+  await restart($, clock)
+  expect(commands).toEqual([])
+  expect(prompts).toHaveLength(1)
+  for (const said of [prompts[0] ?? '', toasts.join('\n')]) expect(said).toContain(`; and this pane's slot wasn't used: ${SLOT_NOT_LIVE}`)
+  expect(logs.some(line => line.startsWith(`this pane's slot runner isn't used: ${SLOT_NOT_LIVE}. The restart was refused elsewhere too: `))).toBe(true)
+})
+
+test('no slot runner over the session, and the window refused: nothing is said of a slot', async ($, on) => {
+  const { prompts, logs, clock } = engine(on, { refuses: () => `refused place self-restart: the launch could not be placed: ${NOT_BEGUN}` })
+  await $.session.start(start)
+  await restart($, clock)
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0]).not.toContain("this pane's slot")
+  expect(logs.join('\n')).not.toContain("this pane's slot runner isn't used")
+})
+
+test("a slot runner passed over for the tab placement.json names: the restart says why, naming the tab", async ($, on) => {
+  const { toasts, logs, session, clock } = engine(on, { env: STAMP, placement: FILE, probe: slotted(false) })
+  await $.session.start(start)
+  await restart($, clock)
+  expect(toasts).toContain(`Restarting: a new tab in window claude-1 resumes this session once it has exited, not this pane's slot (${SLOT_NOT_LIVE}). Testing.`)
+  expect(logs).toContain(`this pane's slot runner isn't used: ${SLOT_NOT_LIVE}. A new tab in window claude-1 resumes the session.`)
+  expect(JSON.stringify(session.appended())).toContain("It restarted in a new tab in window claude-1, not this pane's slot: ")
 })
 
 test('a bad file means no placement: today\'s window, said once in the log', async ($, on) => {

@@ -759,6 +759,15 @@ describe('S3: the window waits for the old process by its handle, keeps waiting,
     const inner = threw.inner.split('  & $launchPath -Resume').join("  throw 'claude.exe is locked by an update'; & $launchPath -Resume")
     await runWindow(inner, threw.dirs)
     assert.match(machine.readRefused(readFileSync(machine.refusedPath(threw.dirs.state, threw.input.id), 'utf8'))?.why ?? '', /stopped on an error: claude\.exe is locked by an update/)
+    // An early end with a code of its own, not the launcher's 2: recorded too, with the code.
+    const ended = windowLab()
+    await runWindow(ended.inner, ended.dirs, { STUB_EXIT: '9' })
+    assert.match(machine.readRefused(readFileSync(machine.refusedPath(ended.dirs.state, ended.input.id), 'utf8'))?.why ?? '', /ended within a minute with exit code 9, so the conversation may not be running/)
+    // Each also in a file of its own, the same record.
+    const names = readdirSync(join(ended.dirs.state, 'refused'))
+    const own = machine.unreadRefused(names, ended.input.id, '', Date.now())
+    assert.equal(own.length, 1, names.join(', '))
+    assert.equal(readFileSync(join(ended.dirs.state, 'refused', own[0]), 'utf8'), readFileSync(machine.refusedPath(ended.dirs.state, ended.input.id), 'utf8'))
     const fine = windowLab()
     await runWindow(fine.inner, fine.dirs)
     assert.ok(!existsSync(machine.refusedPath(fine.dirs.state, fine.input.id)), 'none for a run that resumed')
@@ -902,7 +911,7 @@ async function windowRun({ programFiles = 'real', restricted = false, copy = 'ok
     [other, otherFolder],
   ]) {
     mkdirSync(join(dirs.config, 'projects', machine.projectName(folder)), { recursive: true })
-    writeFileSync(join(dirs.config, 'projects', machine.projectName(folder), `${conversation}.jsonl`), '')
+    writeFileSync(join(dirs.config, 'projects', machine.projectName(folder), `${conversation}.jsonl`), '{"type":"user"}\n')
   }
   const extra = restricted ? { PSExecutionPolicyPreference: 'Restricted' } : {}
   // 'none': the Windows folder, of the standard shape (a drive and one folder) and with no PowerShell 7 in
@@ -1466,8 +1475,13 @@ describe('the launch shell order and Group Policy: read for the shell the window
     orderFile(dirs, ['cmd', 'powershell'])
     const id = randomUUID()
     writeConversation(dirs, dirs.folder, id, { at: Date.now() - 120_000 })
+    // A list, and no .claude.json: the account look can't decide, and the window says so.
+    mkdirSync(dirs.state, { recursive: true })
+    writeFileSync(machine.skipOwnersPath(dirs.state), '{"v":1,"owners":["*"]}\n')
     const launched = await launchWindow(dirs, id, {}, script => windowsOnly({})(withoutFloor(script)), { waitForExit: undefined, checks: { live: true, floor: true, input: { waivedBy: 'test' } }, heavySlotRoot: null, maxSessions: 12 })
     assertCmdWindow(launched, dirs, 'no newer copy')
+    const batch = readFileSync(machine.windowCmdPath(dirs.state, launched.input.claim.slice('launch:'.length)), 'utf8')
+    assert.ok(batch.includes('\r\nsetlocal\r\necho Whether to skip the account prompt is unknown, so it is not skipped: .claude.json could not be read whole, or names no signed-in account.\r\n'), batch)
   })
 
   test('a restart under an order that puts cmd first: Windows PowerShell all the same while it can run the window (cmd hosts a move that replaces its caller only when no PowerShell can); a first prompt cmd would host refused policy, its why naming cmd\'s reason, nothing written', async () => {
@@ -1650,7 +1664,7 @@ describe("WF-M-1, WF-M-2: a launch answers launched only on its window's start s
     const dirs = lab()
     const r = await launchWith(dirs, { signals: false })
     assert.equal(r.answer.refused?.code, 'place', r.ran.stdout + r.ran.stderr)
-    assert.match(r.answer.refused.why, /^self-restart: the launch could not be placed: the window had not begun [\d.]+ s after it started, so it was ended; the session goes on here, and trying again is reasonable$/)
+    assert.match(r.answer.refused.why, /^self-restart: the launch could not be placed: the window had not begun [\d.]+ s after it started(?: \((?:[\d.]+ GB of memory free(?:, CPU at \d+%)?|CPU at \d+%)\))?, so it was ended; the session goes on here, and trying again is reasonable$/)
     // Measured inside the script, by the recorded window: from the watch's first look to the window's Kill.
     assert.ok(r.killed !== undefined, 'the window was ended through its handle')
     assert.ok(r.killed.ms >= machine.WINDOW_START_MS - 100, `the watch waited for its bound before it ended the window: ${JSON.stringify(r.killed)}`)
@@ -1665,7 +1679,7 @@ describe("WF-M-1, WF-M-2: a launch answers launched only on its window's start s
     const dirs = lab()
     const r = await launchWith(dirs, { signals: false, survivesKill: true })
     assert.equal(r.answer.refused?.code, 'place', r.ran.stdout + r.ran.stderr)
-    assert.match(r.answer.refused.why, /^self-restart: the launch could not be placed: the window had not begun [\d.]+ s after it started, and could not be ended; its claim is given back, so it resumes nothing; the session goes on here, and trying again is reasonable$/)
+    assert.match(r.answer.refused.why, /^self-restart: the launch could not be placed: the window had not begun [\d.]+ s after it started(?: \((?:[\d.]+ GB of memory free(?:, CPU at \d+%)?|CPU at \d+%)\))?, and could not be ended; its claim is given back, so it resumes nothing; the session goes on here, and trying again is reasonable$/)
     assert.ok(r.killed !== undefined, 'a Kill was tried, through its handle')
     assert.ok(!existsSync(machine.claimPath(dirs.state, r.input.id)), 'the claim given back')
     assert.ok(!existsSync(r.file), 'its file gone')

@@ -248,10 +248,13 @@ export const SLOT_ID = /^\d{1,10}-\d{1,20}$/
 /** A launch's own id, the uuid of its claim (`launch:<uuid>`): a lowercase UUID. */
 export const LAUNCH_ID = SESSION_ID
 
+/** One refusal's own id: its conversation, when it was refused (milliseconds), and 8 hex digits of its own (KEEP_REFUSED). */
+export const REFUSED_OWN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.\d{1,16}-[0-9a-f]{8}$/
+
 /**
  * Every file named by an id, its folder under the state folder and its ending. Each folder takes ids
  * of one shape: a conversation (SESSION_ID), a tab's token (PANE_TOKEN), a slot runner (SLOT_ID), or a
- * launch (LAUNCH_ID).
+ * launch (LAUNCH_ID); `refused` also takes one refusal's own (REFUSED_OWN).
  */
 const ID_FILES = {
   claim: { folder: 'claims', ending: '.lock', shape: SESSION_ID },
@@ -263,6 +266,8 @@ const ID_FILES = {
   selfcheck: { folder: 'selfcheck', ending: '.json', shape: SESSION_ID },
   gate: { folder: 'gate', ending: '.json', shape: SESSION_ID },
   refused: { folder: 'refused', ending: '.json', shape: SESSION_ID },
+  refusedOwn: { folder: 'refused', ending: '.json', shape: REFUSED_OWN },
+  refusedSeen: { folder: 'refused', ending: '.seen', shape: SESSION_ID },
   color: { folder: 'colors', ending: '.json', shape: SESSION_ID },
   pane: { folder: 'panes', ending: '.json', shape: PANE_TOKEN },
   paneTicket: { folder: 'panes', ending: '.next.json', shape: PANE_TOKEN },
@@ -444,10 +449,42 @@ export const wakePath = (state: string, id: string): string => idPath(state, 'wa
 /**
  * A refused launch's record: `<state>\refused\<conversation>.json`, what a window or a slot runner writes when it
  * refuses after the process that asked for it has gone, so the refusal reaches someone other than that window.
- * `{ v: 1, id, kind: 'resume' | 'start', by, at (milliseconds, a string), folder, why }`. The coordinator reads it;
- * until then a person, by hand (the README says how).
+ * `{ v: 1, id, kind: 'resume' | 'start', by, at (milliseconds, a string), folder, why }`. This file is the
+ * conversation's latest refusal; each refusal also has a file of its own (refusedOwnPath).
  */
 export const refusedPath = (state: string, id: string): string => idPath(state, 'refused', id)
+
+/** The most refusals of one conversation kept unread, each in a file of its own; past it only the latest is written (refusedPath). */
+export const REFUSED_UNREAD_MAX = 20
+
+/**
+ * One refusal's own file, by its id (REFUSED_OWN): the same record as refusedPath's, that no later refusal replaces. One
+ * whose time is still to come stands for a resume that is waiting at the cap: the slot runner deletes it when the wait
+ * ends, so it is a refusal only once its time has passed, its pane having closed meanwhile. refusedPath never holds that one.
+ */
+export const refusedOwnPath = (state: string, own: string): string => idPath(state, 'refusedOwn', own)
+
+/**
+ * What a reader marks as read for conversation `id`: the names of its refusals' own files it has read (refusedSeenText).
+ * The next refusal of that conversation deletes those files alone, so one nobody has read is never deleted.
+ */
+export const refusedSeenPath = (state: string, id: string): string => idPath(state, 'refusedSeen', id)
+
+/** refusedSeenPath's text: the file names read, one a line. Those the marker held and that are still there go in again. */
+export const refusedSeenText = (read: readonly string[]): string => read.map(name => `${name}\n`).join('')
+
+/**
+ * The names, among `names` (the refused folder's listing), of the own files of conversation `id`'s refusals that `seen`
+ * (the marker's text, empty when there is none) doesn't hold, oldest first; never one whose time is after `now`, in
+ * milliseconds: that resume is still waiting, and may go ahead. Pure.
+ */
+export function unreadRefused(names: readonly string[], id: string, seen: string, now: number): string[] {
+  const read = new Set(seen.split(/\r?\n/))
+  const at = (name: string): number => Number(/\.(\d+)-/.exec(name)?.[1] ?? 0)
+  return names
+    .filter(name => name.startsWith(`${id}.`) && name.endsWith('.json') && REFUSED_OWN.test(name.slice(0, -'.json'.length)) && !read.has(name) && at(name) <= now)
+    .sort((a, b) => at(a) - at(b) || (a < b ? -1 : 1))
+}
 
 /** A refused record, checked; undefined when it isn't one. Each field is the script's, and this file is trusted no further than its shape. */
 export type RefusedRecord = { readonly id: string; readonly kind: 'resume' | 'start'; readonly by: string; readonly at: number; readonly folder: string; readonly why: string }
@@ -673,13 +710,13 @@ export const REGISTRY_VERSION_MARKERS = ['v', 'schema', 'schemaVersion', 'format
 export const LAUNCH_LINE_TRUSTED_AFTER_MS = 60_000
 
 /** The SHA-256 of plugins/self-switch/slot/claude-slot.ps1, as it is committed. */
-export const SLOT_SCRIPT_SHA256 = '70c14bb5df85058ea6a1a29561d4bb6514f24031d1b9365d074c7120cbbdf995'
+export const SLOT_SCRIPT_SHA256 = '0ab2c1546b07c8a21771a04af0998d3181d9b5c5472fab8d76c374b2b251dd66'
 
 /**
  * The SHA-256 of plugins/self-switch/slot/claude-layout.ps1, as it is committed: a release pin, tested and
  * printed in the README for the person to compare. Nothing runs that script but the person, by hand.
  */
-export const LAYOUT_SCRIPT_SHA256 = '229a90de49aa08291a6ba46407dd1b2b4b5e38cd43751e9a3c531ef61c301532'
+export const LAYOUT_SCRIPT_SHA256 = 'e881b54d9d032161871cddbb50990aefbae6c13b71c66a0e553b80afd9e4edc7'
 
 /**
  * The input check of a launch of another process (PM2), so its new window never opens under someone typing: the whole
@@ -717,14 +754,14 @@ export const WT_MIN = { names: '1.8', pos: '1.17', stamps: '1.19' } as const
  * starts claude. A window runs it only from launchScriptPath, with this hash, checked by .NET just
  * before it runs. scripts/embed-launch.mjs writes it.
  */
-export const LAUNCH_SCRIPT_SHA256 = '821dad54d52a6d9ea970ffc525afe56f9b014cb836c2dd614406b50abd698d52'
+export const LAUNCH_SCRIPT_SHA256 = '269898cff5276f27b1d0ab2c5ff77c0a1e13748646b9fb08d85fe686e782aa7f'
 
 /**
  * claude-launch.ps1's version, its `# claude-launch version <n>` line: one more with every change to the
  * script. The copy kept for use by hand (launchHandPath) is replaced only by a higher one, so plugins of
  * two versions never trade it back and forth. scripts/embed-launch.mjs writes it from the script.
  */
-export const LAUNCH_SCRIPT_VERSION = 19
+export const LAUNCH_SCRIPT_VERSION = 22
 
 /**
  * Where a launch puts claude-launch.ps1 and a window runs it from: beside the slot runner, named by the
@@ -750,16 +787,16 @@ export const LAUNCH_SCRIPT_TEXT = [
   "# claude-launch.ps1: starts Claude Code as a top-level session. The one script in",
   "# claude-code-self-tools that runs claude: every launch (a restart's or a switch's window, the",
   "# coordinator's go, a steward's launch, a slot runner's every start, and you by hand) comes through it.",
-  "# claude-launch version 19",
+  "# claude-launch version 22",
   "#",
   "# Part of self-switch (claude-code-self-tools, plugins/self-switch/slot/claude-launch.ps1). Nobody",
-  "# copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\\claude-self-tools,",
+  "# copies it: a launch that opens a window puts the copy it carries in %LOCALAPPDATA%\\claude-self-tools",
   "# as claude-launch-<the first 8 hex digits of its SHA-256>.ps1, one file per version of the plugins,",
   "# and the window runs it from there only when its SHA-256 is the one the plugins ship",
-  "# (LAUNCH_SCRIPT_SHA256), checked right before it runs: that is the verified copy. The same launch keeps",
-  "# claude-launch.ps1 there, once a first launch has run: the highest version any launch has carried (the",
-  "# version line above), for you to run by hand. A slot runner runs the verified copy too, by the SHA-256 its",
-  "# record or argument names. A window or a slot runner never runs the copy for use by hand.",
+  "# (LAUNCH_SCRIPT_SHA256), checked right before it runs: the verified copy. A slot runner runs that one",
+  "# too. The same launch keeps claude-launch.ps1 there, the highest version any launch has carried (the",
+  "# version line above), for you to run by hand; a window or a slot runner never runs it. Its readers",
+  "# refuse a script over 64 KB, so it stays under that.",
   "#",
   "# By hand, in a terminal:",
   "#   claude-launch.ps1 -Resume <session id> [-Name <name>] [-Dir <folder>]   resume a conversation",
@@ -767,134 +804,103 @@ export const LAUNCH_SCRIPT_TEXT = [
   "#   claude-launch.ps1 -Lane <name>                                           resume a session's current",
   "#                                                                            conversation, by its name",
   "#   claude-launch.ps1 [-Dir <folder>]                                        start a new session",
-  "# Each of them takes -RemoteControl [<name>] and -PromptFile <file>, alone or together; each but the last",
+  "# Each takes -RemoteControl [<name>] and -PromptFile <file>, alone or together; each but the last",
   "# takes -Color <color> and -Model <model>.",
-  "# -Model <model> starts claude with --model <model>, beside --resume or --session-id: a model alias (opus,",
-  "# sonnet, haiku, opusplan) or an id (claude-opus-5-6), lowercase letters, digits, dots and hyphens, the first a",
-  "# letter, at most 63 characters, optionally followed by [1m]. Anything else refuses, starting nothing.",
-  "# -Name is the session's name: claude --name, which sets its prompt box and terminal title (a resume's",
-  "# too, over the title its conversation carries). -Lane gives the lane's name, unless -Name gives another.",
-  "# -RemoteControl [<name>] starts the session with Remote Control on (claude --remote-control): under",
-  "# <name>; else under the launch's own name (-Name, or the name with -Lane); else unnamed, and",
-  "# Claude Code names it. A name is lowercase letters, digits and hyphens, as -Name's. PowerShell has no",
+  "# -Model <model> is claude --model: a model alias (opus, sonnet, haiku, opusplan) or an id",
+  "# (claude-opus-5-6), lowercase letters, digits, dots and hyphens, the first a letter, at most 63",
+  "# characters, optionally followed by [1m].",
+  "# -Name is the session's name (claude --name: its prompt box and terminal title, a resume's too).",
+  "# -Lane gives the lane's name, unless -Name gives another.",
+  "# -RemoteControl [<name>] turns Remote Control on (claude --remote-control) under <name>, else the",
+  "# launch's own name (-Name, or -Lane's), else unnamed, and Claude Code names it. PowerShell has no",
   "# parameter whose value may be left out, so the name is this script's first positional parameter",
-  "# ($RemoteControlName): a word on the command line that follows no parameter of its own. Such a word",
-  "# without -RemoteControl refuses, as does an argument the script doesn't take.",
+  "# ($RemoteControlName); such a word without -RemoteControl refuses.",
   "# -PromptFile <file> gives the session its first prompt, once. The file is read as UTF-8 text and never",
   "# run; its text (a byte order mark at its start dropped) goes to claude as one argument, every character",
-  "# as the file holds it, line breaks too. It refuses, starting nothing, a file that is not an absolute",
-  "# path of the shape -Dir takes, is not there, is over 64 KB or not UTF-8, is empty or holds only spaces",
-  "# and line breaks, holds over 15,000 characters (so that, every character escaped, claude's whole command",
-  "# line stays under Windows' 32,767), holds a control character but tab, CR and LF or a second byte order",
-  "# mark, starts (past spaces",
-  "# and line breaks) with '/' or '!', which claude reads at its prompt as a slash command or a shell",
-  "# command, or is one word of letters, digits, hyphens and underscores, which claude reads as one of its",
-  "# own commands when it names one (claude update, claude help; a second word or a full stop gets past it).",
-  "# It refuses when the claude found is not an .exe: a .cmd or .bat (an npm install's) runs through cmd.exe,",
-  "# which reads % & | < > ^ in a prompt as its own. Under Windows PowerShell 5.1 alone, it also refuses a",
-  "# prompt in which every whitespace character comes after an odd number of '\"' (one quoted whole, say):",
-  "# 5.1 can't hand it on whole (step 6); PowerShell 7 delivers it. A prompt refused ends this script with",
-  "# exit 4, the reason left for the window that ran it ($ClaudeLaunchPromptRefused). With -Resume or -Lane",
-  "# too: it is how a resumed session is told why it was brought back.",
-  "# -Color <color> (red, blue, green, yellow, purple, orange, pink, cyan, or default) is the session's prompt bar",
-  "# color: written, right before claude, to %LOCALAPPDATA%\\claude-self-tools\\colors\\<id>.json (colorPath in the",
-  "# plugins' machine code), which self-color reads at that session's start and applies once with /color. A",
-  "# resumed conversation keeps the color it had without it.",
+  "# as the file holds it. It refuses a file that is not an absolute path of the shape -Dir takes, is not",
+  "# there, is over 64 KB or not UTF-8, is empty or blank, holds over 15,000 characters (so that, all",
+  "# escaped, claude's command line stays under Windows' 32,767), a control character but tab, CR and LF,",
+  "# or a second byte order mark; one that starts (past spaces and line breaks) with '/' or '!', which",
+  "# claude reads as a slash or shell command; and one bare word of letters, digits, hyphens and",
+  "# underscores, which claude runs as its own command when it names one (claude update). It also",
+  "# refuses when the claude found is not an .exe (cmd.exe reads % & | < > ^ in a prompt as its own), and,",
+  "# under Windows PowerShell 5.1, a prompt in which every whitespace character comes after an odd number",
+  "# of '\"' (5.1 can't hand it on whole; PowerShell 7 can). A prompt refused ends this script with exit 4,",
+  "# the reason left for the window that ran it ($ClaudeLaunchPromptRefused).",
+  "# -Color <color> (red, blue, green, yellow, purple, orange, pink, cyan, or default) is the prompt bar",
+  "# color, written right before claude to %LOCALAPPDATA%\\claude-self-tools\\colors\\<id>.json (colorPath in",
+  "# the plugins' machine code), which self-color applies once at that session's start.",
   "# With -Resume, -Start or -Lane, -ConfigDir <folder>[,<folder>...] names other config folders whose",
-  "# session registries the last look reads too (a launch's window names every one it read). With -Resume,",
-  "# -LeftSize <bytes> -LeftMtime <ms>, or -LeftExitAt <ms>, is a left record's stat, which the last look",
-  "# checks the transcript against (a window passes it when its move rests on a left record).",
+  "# session registries the last look reads too. With -Resume, -LeftSize <bytes> -LeftMtime <ms>, or",
+  "# -LeftExitAt <ms>, is a left record's stat, which the last look checks the transcript against.",
   "# -Wrapper runs claude through the claude wrapper's verified copy (below), so that a restart or a switch",
   "# out of the session comes back in this same window or tab. A launch's window always gives it; a slot",
-  "# runner never does (it has its own loop). -Hosted, with -Wrapper, says this run hosts a window a launch",
-  "# opened, and only that window's script passes it: the wrapper's pane file then says hosted. Hosted or",
-  "# not, it resumes up to 30 times an hour, and stops a restart loop. Run by hand, -Wrapper alone keeps a",
-  "# profile's ways.",
+  "# runner never does (it has its own loop). -Hosted, with -Wrapper, marks a window a launch opened: the",
+  "# wrapper's pane file then says hosted. Hosted or not, the wrapper resumes up to 30 times an hour and",
+  "# stops a restart loop.",
   "#",
   "# What it does, in order:",
-  "# 1. It checks its arguments: a session id is a lowercase UUID; a name is lowercase letters, digits and",
+  "# 1. Checks its arguments: a session id is a lowercase UUID; a name is lowercase letters, digits and",
   "#    hyphens; a folder is an absolute folder of the shape the plugins take (no quote, control character,",
   "#    < > | ? * / or ';', no '.' or '..' part, no empty part, no part with spaces at either end), and is",
   "#    there; an argument given empty, or one it doesn't take, refuses. -Lane reads lanes.json in the config",
-  "#    folder (CLAUDE_CONFIG_DIR, else %USERPROFILE%\\.claude), takes that name's conversation and folder",
-  "#    from its entry, and says which. A Remote Control name is a name; a color one of the nine; the",
-  "#    prompt file is read, and its text checked, as above. Anything else stops it, saying why, before it",
-  "#    changes anything.",
-  "# 2. In Windows PowerShell 5.1, it sets PSModulePath to 5.1's own module folders: in a tab whose",
-  "#    environment puts PowerShell 7's first, 5.1 loads 7's modules and loses cmdlets.",
-  "# 3. It goes to the folder, and finds claude: %USERPROFILE%\\.local\\bin\\claude.exe when it is there,",
-  "#    else the first claude application on PATH. With -Wrapper, it loads the claude wrapper's verified",
-  "#    copy (tools/claude-wrapper/claude-wrapper.ps1 in claude-code-self-tools, its `claude` function):",
-  "#    %LOCALAPPDATA%\\claude-self-tools\\claude-wrapper-<the first 8 hex digits of its SHA-256>.ps1, which",
-  "#    every launch that opens a window puts there, as it puts this script. It reads the file's bytes once,",
-  "#    checks their SHA-256 against $WrapperSha256 below (WRAPPER_SCRIPT_SHA256 in the plugins' machine",
-  "#    code), and defines the function from those same bytes, so what runs is what was checked; execution",
-  "#    policy is not asked (a script block made from text), so it works under any policy, Restricted too.",
-  "#    The copy in your profile (claude-wrapper.ps1, unpinned) is never read here. A copy that is missing,",
-  "#    has another SHA-256 or doesn't load is said in one line, and claude starts directly, as without",
-  "#    -Wrapper: a restart from that session then opens in a new window or tab.",
-  "#    For -Resume and -Lane, first the conversation's newest account copy (Resolve-AccountCopy, ACCOUNT_COPY_RESOLVE in",
-  "#    the plugins' machine code): when a resume on another account once took \"Copy to <account> and continue\", the copy",
-  "#    is resumed, the newest of a chain of them, and said; never a same-owner fork. A copy joins a conversation only through",
-  "#    its own direct source, and an id renamed -old reaches its copy through renamed.jsonl in the state folder.",
-  "# 4. The last look, for -Resume, -Lane and -Start, as a launch's window and the claude wrapper take it",
-  "#    (RECHECK and LEFT_RECHECK in the plugins' machine code, line for line): no running Claude Code holds",
-  "#    the conversation, read again from the session registry of the config folder and of each -ConfigDir,",
-  "#    and from every process's command line; with a left record's stat, its transcript unchanged since.",
-  "#    Anything it can't read counts as held. Held, it stops, saying by what, and starts nothing: two",
-  "#    copies would both write the conversation. Then each transcript the resumed copy supersedes is renamed",
-  "#    <id>-old (Rename-Superseded, ACCOUNT_COPY_RENAME): only while nothing holds it, read again right then with its claim",
-  "#    lock held through the look and the move, never over a file (-old-2, -old-3, ...), its folder with it; a rename Windows",
-  "#    refuses is skipped, and a folder it refuses is said. Each rename is a line of renamed.jsonl in the state folder. Before",
-  "#    the renames, the asked conversation's claim lock and color move to the copy resumed (Move-Redirect).",
-  "# 5. Right before claude, the launch environment. It removes the variables Claude Code sets in the",
-  "#    processes it starts (a claude that inherits them is nested, and saves no transcript), NO_COLOR",
-  "#    among them; PSExecutionPolicyPreference (an -ExecutionPolicy on the command line that ran this",
-  "#    script was for this script alone); and CLAUDE_PANE_TOKEN (the claude wrapper's token for the tab a",
-  "#    session ran in: one resumed here has no tab of its own). It sets",
-  "#    CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1 and CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1. It never",
-  "#    touches WT_SESSION or WT_PROFILE_ID: Claude Code reads WT_SESSION to draw its prompt and its links.",
+  "#    folder (CLAUDE_CONFIG_DIR, else %USERPROFILE%\\.claude) and says which conversation and folder it",
+  "#    took. A refusal stops it, saying why, before it changes anything.",
+  "# 2. In Windows PowerShell 5.1, sets PSModulePath to 5.1's own module folders: with PowerShell 7's",
+  "#    first, 5.1 loads 7's modules and loses cmdlets.",
+  "# 3. Goes to the folder, and finds claude: %USERPROFILE%\\.local\\bin\\claude.exe when it is there, else",
+  "#    the first claude application on PATH. With -Wrapper, loads the wrapper's verified copy (the",
+  "#    `claude` function of tools/claude-wrapper/claude-wrapper.ps1), claude-wrapper-<8 hex digits>.ps1",
+  "#    in the same state folder: its bytes read once, their SHA-256 checked against $WrapperSha256 below",
+  "#    (WRAPPER_SCRIPT_SHA256 in the plugins' machine code), and the function defined from those same",
+  "#    bytes, so what runs is what was checked, under any execution policy. Your profile's own copy is",
+  "#    never read. A copy that is missing, differs or doesn't load is said in one line, and claude starts",
+  "#    directly: a restart from that session then opens in a new window or tab.",
+  "#    For -Resume and -Lane, the conversation's newest account copy (Resolve-AccountCopy,",
+  "#    ACCOUNT_COPY_RESOLVE in the plugins' machine code) is resumed instead, and said: the copy a resume on",
+  "#    another account made by \"Copy to <account> and continue\"; never a same-owner fork. A copy joins a",
+  "#    conversation only through its direct source; an id renamed -old reaches its copy through renamed.jsonl.",
+  "# 4. Takes the last look, for -Resume, -Lane and -Start (RECHECK and LEFT_RECHECK in the plugins' machine",
+  "#    code, line for line): no running Claude Code holds the conversation, by the session registry of the",
+  "#    config folder and each -ConfigDir and by every process's command line; with a left record's stat, its",
+  "#    transcript unchanged since. Anything it can't read counts as held, and then it starts nothing: two",
+  "#    copies would both write the conversation. Then the resumed copy takes the asked conversation's claim",
+  "#    lock and color (Move-Redirect), and each transcript it supersedes is renamed <id>-old",
+  "#    (Rename-Superseded, ACCOUNT_COPY_RENAME): only while nothing holds it, never over a file.",
+  "# 5. Sets the launch environment, right before claude. It removes the variables Claude Code sets in the",
+  "#    processes it starts (a claude that inherits them is nested, and saves no transcript), NO_COLOR among",
+  "#    them; PSExecutionPolicyPreference (an -ExecutionPolicy given for this script alone); and",
+  "#    CLAUDE_PANE_TOKEN (the wrapper's token for the tab a session ran in). It sets",
+  "#    CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1 and CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1, and never",
+  "#    touches WT_SESSION or WT_PROFILE_ID, which Claude Code reads.",
   "#    For a resume, when Claude Code's account prompt (\"This session belongs to another account\") would",
-  "#    stop it (Test-AccountPrompt, ACCOUNT_CHECK in the plugins' machine code: the conversation's",
-  "#    session-owner row is another account or organization than the login's, and the pair is not among",
-  "#    those Claude Code was told not to ask about again) and both accounts are in the person's own list (skip-owners.json,",
-  "#    the skipAccountPromptOwners setting), it sets CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 for this claude and what it",
-  "#    starts, and says so; otherwise the prompt shows. `--allow-account-switch`",
-  "#    answers it for `claude -p` alone (measured, 2.1.352). The variable is among those cleared above, so",
-  "#    no launch inherits it, and it is removed again once claude returns. With -Color, the color's file.",
-  "# 6. It runs claude with --resume <id>, or --session-id <id>, or neither; --name <name> with any of them",
-  "#    when a name is given (-Name, or -Lane's); then, as asked, --remote-control [<name>]; then '--' and the",
-  "#    prompt. Never a permission flag, so the",
-  "#    session starts in the mode a new one would. Its exit code is claude's. '--' ends claude's options: a prompt that",
-  "#    starts with '-' is a prompt, and --remote-control or --resume, whose values may be left out, never",
-  "#    take the prompt for theirs. The prompt is one argument built by the C runtime's quoting rules (the",
-  "#    whole in double quotes, each '\"' as '\\\"', a run of backslashes before one, or at the end, doubled),",
-  "#    which claude.exe reads back as the text itself. $PSNativeCommandArgumentPassing is 'Legacy' for this",
-  "#    script's calls, so PowerShell 7 hands it on as it is built (7's own escaping, on top of these rules,",
-  "#    would escape it twice). Windows PowerShell 5.1 puts quotes of its own around an argument where it",
-  "#    meets a whitespace character after an even number of '\"', counting the escaped ones too; so where",
-  "#    it would, it is given the argument without its outer quotes, and its own put them back. A prompt",
-  "#    in which every whitespace character comes after an odd number of '\"' is refused under 5.1: no",
-  "#    argument it hands on is that prompt.",
-  "#    With the wrapper loaded, it calls the wrapper's `claude` function, the one it just made (never by",
-  "#    the name, which an alias would take), with those arguments, in this process: the wrapper gives",
-  "#    claude a fresh CLAUDE_PANE_TOKEN and a pane file naming this PowerShell, claude.exe's own parent,",
-  "#    marked hosted with -Hosted (placement.json, when it names a place, comes first for the next move;",
-  "#    the same caps as in any tab), and when claude exits it resumes the ticket a restart or a",
-  "#    switch left it, here. A",
-  "#    ticket the wrapper doesn't use ends this script with exit 3, the reason left for the window that",
-  "#    ran it ($ClaudeLaunchUnused), which records it and stays open; $ClaudeLaunchLast names the",
-  "#    conversation the wrapper resumed last, for the window's closing lines. The wrapper gives these",
-  "#    arguments to its first claude alone: a restart or a switch it takes later runs claude --resume <id>,",
-  "#    with --name <name> and --remote-control <name> when that move's ticket names them, and nothing more,",
-  "#    so the prompt is sent once; it takes the same account look first.",
+  "#    stop it (Test-AccountPrompt, ACCOUNT_CHECK in the plugins' machine code) and both accounts are in the",
+  "#    person's own list (skip-owners.json, the skipAccountPromptOwners setting), it sets",
+  "#    CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 for this claude and what it starts, says so, and removes it once",
+  "#    claude returns; otherwise the prompt shows, and a file the look could not read is named. With -Color,",
+  "#    it writes the color's file.",
+  "# 6. Runs claude with --resume <id>, or --session-id <id>, or neither; --name when a name is given; then,",
+  "#    as asked, --remote-control [<name>]; then '--' and the prompt. Never a permission flag. Its exit code",
+  "#    is claude's. '--' ends claude's options, so a prompt that starts with '-' stays a prompt, and",
+  "#    --remote-control or --resume never take it for their value. The prompt is one argument by the C",
+  "#    runtime's quoting rules (the whole in double quotes, each '\"' as '\\\"', a run of backslashes before",
+  "#    one, or at the end, doubled). $PSNativeCommandArgumentPassing is 'Legacy' for this script's calls, so",
+  "#    PowerShell 7 hands it on as built, as 5.1 does. Where 5.1 would put quotes of its own around it (a",
+  "#    whitespace character after an even number of '\"'), it is given without its outer quotes, and 5.1's",
+  "#    put them back.",
+  "#    With the wrapper loaded, it calls the function it just made (never by the name, which an alias would",
+  "#    take) in this process: claude.exe's parent is this PowerShell, and when claude exits, the wrapper",
+  "#    resumes the ticket a restart or a switch left it, here (the same caps as in any tab). A ticket it",
+  "#    doesn't use ends this script with exit 3, the reason left for the window ($ClaudeLaunchUnused), which",
+  "#    records it and stays open; $ClaudeLaunchLast names the conversation resumed last. A later restart or",
+  "#    switch runs claude --resume <id>, with that ticket's --name and --remote-control only, so the prompt",
+  "#    is sent once; it takes the same account look first.",
   "#",
-  "# The threat model: this script is pinned by its SHA-256 (the plugins' LAUNCH_SCRIPT_SHA256), and the",
-  "# wrapper's copy it loads by $WrapperSha256, inside this pinned text; the bytes it hashes are the bytes",
-  "# it runs. Both sit in %LOCALAPPDATA%\\claude-self-tools, which only the same user writes, who can as",
-  "# well replace %USERPROFILE%\\.local\\bin\\claude.exe (this script runs it unpinned) or edit the profile:",
-  "# the pins stop a stale or edited copy, not that user. The wrapper's copy runs at this process's own",
-  "# level, as claude.exe does; it adds a function, not a power.",
+  "# The threat model: this script is pinned by its SHA-256, and the wrapper's copy it loads by",
+  "# $WrapperSha256 inside this pinned text; the bytes it hashes are the bytes it runs. Both sit in",
+  "# %LOCALAPPDATA%\\claude-self-tools, which only the same user writes, who can as well replace claude.exe",
+  "# or edit the profile: the pins stop a stale or edited copy, not that user. The wrapper's copy runs at",
+  "# this process's own level: it adds a function, not a power.",
   "",
   "param([string]$RemoteControlName, [string]$Resume, [string]$Start, [string]$Name, [string]$Dir, [string]$Lane, [string[]]$ConfigDir, [string]$LeftSize, [string]$LeftMtime, [string]$LeftExitAt, [switch]$Wrapper, [switch]$Hosted, [switch]$RemoteControl, [string]$PromptFile, [string]$Color, [string]$Model)",
   "",
@@ -917,7 +923,7 @@ export const LAUNCH_SCRIPT_TEXT = [
   "$Colors = 'red', 'blue', 'green', 'yellow', 'purple', 'orange', 'pink', 'cyan', 'default'",
   "$AccountSkip = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'",
   "# The claude wrapper's copy -Wrapper loads, by its SHA-256: WRAPPER_SCRIPT_SHA256 in the plugins' machine code.",
-  "$WrapperSha256 = 'af8f5a24d359e7ee44c808e0ea6bafd8899ee555b64cedd45d1c8dcc6cc199ba'",
+  "$WrapperSha256 = '6baed6271b6a8b95d0fcbb361902c697486dbdc630d18cd04614f978f2c4edf3'",
   "",
   "function Stop-Launch($why) {",
   "  Write-Host ('claude-launch: ' + $why + ' Nothing was started.')",
@@ -1013,49 +1019,78 @@ export const LAUNCH_SCRIPT_TEXT = [
   "",
   "# Whether to skip Claude Code's account prompt for a resume of conversation $id in $folder: ACCOUNT_CHECK in the plugins'",
   "# machine code, line for line. The conversation's first session-owner row (in its first 2000 lines) against the login in",
-  "# .claude.json (CLAUDE_CONFIG_DIR's, else the profile's) and the pairs remembered there (approvedAccountMoves), each read",
-  "# by a pattern, never the whole file parsed; and, when the prompt would show, only if the conversation's account and the",
-  "# login's both hash (SHA-256, first 10 hex digits) to entries of skip-owners.json, the person's own list, or the list holds `*` (every account). Anything it can't",
-  "# read, and an empty list, is $false: no skip.",
+  "# .claude.json and its remembered pairs (approvedAccountMoves), each read by a pattern, never the whole file parsed; and,",
+  "# when the prompt would show, only if both accounts hash (SHA-256, first 10 hex digits) to entries of skip-owners.json,",
+  "# the person's own list, or it holds `*`. No list file is an empty list: nothing is read, waited for or said. A file",
+  "# missing, locked, empty or half-written is read again, for 2 seconds in all, beside a writer; one still unread is",
+  "# $false, and $global:AccountSkipWhy names it (no account id).",
   "function Test-AccountPrompt($id, $folder, $config) {",
   "  try {",
   "    $acctId = '[A-Za-z0-9-]{8,64}'",
   "    $tx = Join-Path $config ('projects\\' + ($folder -replace '[^A-Za-z0-9]', '-') + '\\' + $id + '.jsonl')",
-  "    if (-not (Test-Path -LiteralPath $tx -PathType Leaf)) { return $false }",
-  "    $owner = $null",
-  "    $reader = New-Object IO.StreamReader($tx, [Text.Encoding]::UTF8)",
-  "    try { for ($n = 0; $n -lt 2000 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row -match '\"type\"\\s*:\\s*\"session-owner\"') { $a = [regex]::Match($row, '\"accountUuid\"\\s*:\\s*\"(' + $acctId + ')\"'); $o = [regex]::Match($row, '\"organizationUuid\"\\s*:\\s*\"(' + $acctId + ')\"'); if ($a.Success -and $o.Success) { $owner = @($a.Groups[1].Value, $o.Groups[1].Value) } } } } finally { $reader.Dispose() }",
-  "    if ($null -eq $owner) { return $false }",
+  "    $global:AccountSkipWhy = $null",
+  "    $list = Join-Path $env:LOCALAPPDATA 'claude-self-tools\\skip-owners.json'",
+  "    if (-not (Test-Path -LiteralPath $list -PathType Leaf)) { return $false }",
+  "    $clock = [Diagnostics.Stopwatch]::StartNew()",
+  "    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete",
+  "    while ($true) {",
+  "      $owner = $null; $whole = $false",
+  "      try {",
+  "        $stream = [IO.File]::Open($tx, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)",
+  "        try {",
+  "          if ($stream.Length -gt 0) { [void]$stream.Seek(-1, [IO.SeekOrigin]::End); $whole = $stream.ReadByte() -eq 10; $stream.Position = 0 }",
+  "          $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)",
+  "          for ($n = 0; $n -lt 2000 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row -match '\"type\"\\s*:\\s*\"session-owner\"') { $a = [regex]::Match($row, '\"accountUuid\"\\s*:\\s*\"(' + $acctId + ')\"'); $o = [regex]::Match($row, '\"organizationUuid\"\\s*:\\s*\"(' + $acctId + ')\"'); if ($a.Success -and $o.Success) { $owner = @($a.Groups[1].Value, $o.Groups[1].Value) } } }",
+  "        } finally { $stream.Dispose() }",
+  "      } catch { $whole = $false }",
+  "      if ($null -ne $owner -or $whole -or $clock.ElapsedMilliseconds -ge 2000) { break }",
+  "      Start-Sleep -Milliseconds 200",
+  "    }",
+  "    if ($null -eq $owner) { if (-not $whole) { $global:AccountSkipWhy = 'the conversation''s transcript could not be read whole' }; return $false }",
   "    $accountFile = $(if ($env:CLAUDE_CONFIG_DIR) { Join-Path $env:CLAUDE_CONFIG_DIR '.claude.json' } else { Join-Path $env:USERPROFILE '.claude.json' })",
-  "    $text = [IO.File]::ReadAllText($accountFile, [Text.Encoding]::UTF8)",
-  "    $login = [regex]::Match($text, '\"oauthAccount\"\\s*:\\s*\\{[^{}]*\\}')",
-  "    if (-not $login.Success) { return $false }",
-  "    $a = [regex]::Match($login.Value, '\"accountUuid\"\\s*:\\s*\"(' + $acctId + ')\"')",
-  "    $o = [regex]::Match($login.Value, '\"organizationUuid\"\\s*:\\s*\"(' + $acctId + ')\"')",
-  "    if (-not $a.Success -or -not $o.Success) { return $false }",
+  "    while ($true) {",
+  "      $text = ''",
+  "      try {",
+  "        $stream = [IO.File]::Open($accountFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)",
+  "        try { $text = (New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)).ReadToEnd().Trim() } finally { $stream.Dispose() }",
+  "      } catch { $text = '' }",
+  "      $login = [regex]::Match($text, '\"oauthAccount\"\\s*:\\s*\\{[^{}]*\\}')",
+  "      $a = [regex]::Match($login.Value, '\"accountUuid\"\\s*:\\s*\"(' + $acctId + ')\"')",
+  "      $o = [regex]::Match($login.Value, '\"organizationUuid\"\\s*:\\s*\"(' + $acctId + ')\"')",
+  "      $bare = [regex]::Replace($text, '\"[^\"\\\\]*(?:\\\\.[^\"\\\\]*)*\"', '')",
+  "      if ($text -cmatch '^\\{' -and $text -cmatch '\\}\\z' -and $bare.Split('{').Count -eq $bare.Split('}').Count -and $a.Success -and $o.Success) { break }",
+  "      if ($clock.ElapsedMilliseconds -ge 2000) { $global:AccountSkipWhy = '.claude.json could not be read whole, or names no signed-in account'; return $false }",
+  "      Start-Sleep -Milliseconds 200",
+  "    }",
   "    if ($a.Groups[1].Value -ceq $owner[0] -and $o.Groups[1].Value -ceq $owner[1]) { return $false }",
   "    $pair = 'login:' + $owner[0] + ':' + $owner[1] + '>login:' + $a.Groups[1].Value + ':' + $o.Groups[1].Value",
   "    if ([regex]::IsMatch($text, '\"' + [regex]::Escape($pair) + '\"\\s*:\\s*true')) { return $false }",
-  "    $doc = $null",
-  "    try { $doc = [IO.File]::ReadAllText((Join-Path $env:LOCALAPPDATA 'claude-self-tools\\skip-owners.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $false }",
+  "    while ($true) {",
+  "      $doc = $null",
+  "      try {",
+  "        $stream = [IO.File]::Open($list, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)",
+  "        try { $doc = (New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)).ReadToEnd() | ConvertFrom-Json } finally { $stream.Dispose() }",
+  "      } catch { $doc = $null }",
+  "      if ($null -ne $doc -or $clock.ElapsedMilliseconds -ge 2000) { break }",
+  "      Start-Sleep -Milliseconds 200",
+  "    }",
+  "    if ($null -eq $doc) { $global:AccountSkipWhy = 'skip-owners.json could not be read'; return $false }",
   "    $listed = @($doc.owners)",
   "    if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^([0-9a-f]{10}|\\*)\\z' }).Count -gt 0) { return $false }",
   "    $hasher = [Security.Cryptography.SHA256]::Create()",
   "    try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }",
   "    $global:AccountSkipBy = if ($listed -ccontains '*') { 'the skip-owners list says every account (*)' } else { 'both accounts are in your skip-owners list' }; return ($listed -ccontains '*' -or ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1]))",
-  "  } catch { return $false }",
+  "  } catch { $global:AccountSkipWhy = 'the look stopped on an error'; return $false }",
   "}",
   "",
-  "# Where a resume of conversation $id goes, and which transcripts it supersedes: ACCOUNT_COPY_RESOLVE in the plugins' machine code,",
-  "# line for line. An account copy is a transcript Claude Code wrote when a resume on another account took \"Copy to <account>",
-  "# and continue\" (read on 2.1.352's transcripts): its first row is a history-suppression, its owner (its first",
-  "# session-owner row: account and organization) is another than its source's, and its own derived-from row lists its sources",
-  "# with via fork, its whole lineage, the direct source last. A copy joins a conversation only through that direct source,",
-  "# never through a same-owner fork. Followed from $id through copies of copies (an account that comes full circle too). The",
-  "# newest member by its last write (a tie to the greater id) is resumed; each member a copy was made from, but that one, is",
-  "# superseded. An $id renamed -old is followed through renamed.jsonl. Only top-level <uuid>.jsonl files of $folder's own",
-  "# project are read: each one's first rows, and a fork's derived-from rows only when its owner differs from a member's, kept by",
-  "# length and last write in resolve-cache.json. Anything it can't read leaves $id as it is.",
+  "# Where a resume of conversation $id goes, and which transcripts it supersedes: ACCOUNT_COPY_RESOLVE in the plugins' machine",
+  "# code, line for line. An account copy is what \"Copy to <account> and continue\" writes (read on 2.1.352's transcripts): its",
+  "# first row is a history-suppression, its owner (first session-owner row: account and organization) is another than its",
+  "# source's, and its own derived-from row lists its whole lineage with via fork, the direct source last. A copy joins a",
+  "# conversation only through that direct source, never a same-owner fork. Followed from $id through copies of copies; the",
+  "# newest member by last write (a tie to the greater id) is resumed, and each member a copy was made from, but that one, is",
+  "# superseded. Only top-level <uuid>.jsonl files of $folder's project are read, a fork's derived-from rows only when its",
+  "# owner differs from a member's, kept in resolve-cache.json. Anything it can't read leaves $id as it is.",
   "function Resolve-AccountCopy($id, $folder, $config) {",
   "  $ErrorActionPreference = 'Stop'",
   "  $start = $id",
@@ -1133,9 +1168,9 @@ export const LAUNCH_SCRIPT_TEXT = [
   "}",
   "",
   "# Renames a superseded transcript, <old>.jsonl, to <old>-old.jsonl (else -old-2, -old-3, ...: never over a file), and its",
-  "# folder <old>\\ to the same name, only while nothing holds the conversation, read again right then (Get-Live), with its claim",
-  "# lock held through the look and the move. A rename Windows refuses means something holds it: skipped. Each rename is a line",
-  "# in %LOCALAPPDATA%\\claude-self-tools\\renamed.jsonl. Never deletes. @{ done; why }: why $null when all of it is renamed.",
+  "# folder with it, only while nothing holds the conversation (Get-Live), its claim lock held through the look and the move.",
+  "# A rename Windows refuses means something holds it: skipped. Each rename is a line of renamed.jsonl in the state folder.",
+  "# Never deletes. @{ done; why }: why $null when all of it is renamed.",
   "function Rename-Superseded($old, $folder, $config, $configDirs, $resumed) {",
   "  $ErrorActionPreference = 'Stop'",
   "  $done = $false",
@@ -1452,6 +1487,9 @@ export const LAUNCH_SCRIPT_TEXT = [
   "  $superseded = @($copy.superseded)",
   "}",
   "",
+  "# Whether to skip the account prompt, looked before the last look: it may wait 2 seconds for a file.",
+  "$skipPrompt = $Resume -and $null -ne $config -and (Test-AccountPrompt $Resume (Get-Location).ProviderPath $config)",
+  "",
   "# 4. The last look, right before the environment and claude.",
   "if ($Resume -or $Start) {",
   "  $lookId = $Resume",
@@ -1481,10 +1519,11 @@ export const LAUNCH_SCRIPT_TEXT = [
   "foreach ($n in $Drop) { [Environment]::SetEnvironmentVariable($n, [NullString]::Value, [EnvironmentVariableTarget]::Process) }",
   "foreach ($n in $Set.Keys) { [Environment]::SetEnvironmentVariable($n, $Set[$n], [EnvironmentVariableTarget]::Process) }",
   "# A resume Claude Code's account prompt would stop, for two accounts of the person's own list: the variable that skips it, for this claude and what it starts, and said.",
-  "if ($Resume -and $null -ne $config -and (Test-AccountPrompt $Resume (Get-Location).ProviderPath $config)) {",
+  "if ($skipPrompt) {",
   "  [Environment]::SetEnvironmentVariable($AccountSkip, '1', [EnvironmentVariableTarget]::Process)",
   "  Write-Host ('claude-launch: conversation ' + $Resume + ' was started on another account or organization than this login, ' + $global:AccountSkipBy + ', and that pair is not one Claude Code was told not to ask about again; its account prompt is skipped for this run (' + $AccountSkip + '=1).')",
   "}",
+  "if ($Resume -and $null -ne $config -and $global:AccountSkipWhy) { Write-Host ('claude-launch: conversation ' + $Resume + ': whether to skip its account prompt is unknown, so it is not skipped: ' + $global:AccountSkipWhy + '.') }",
   "# The color, for self-color to set at the session's start: written whole, by its id; one that can't be is said, and the session starts all the same.",
   "if ($Color) {",
   "  $colorId = $(if ($Start) { $Start } else { $Resume })",
@@ -1547,7 +1586,7 @@ export const LAUNCH_SCRIPT_TEXT = [
  * inside its own pinned text, and checks the copy's bytes against it before it defines the function from
  * those bytes. scripts/embed-launch.mjs writes both.
  */
-export const WRAPPER_SCRIPT_SHA256 = 'af8f5a24d359e7ee44c808e0ea6bafd8899ee555b64cedd45d1c8dcc6cc199ba'
+export const WRAPPER_SCRIPT_SHA256 = '6baed6271b6a8b95d0fcbb361902c697486dbdc630d18cd04614f978f2c4edf3'
 
 /**
  * Where a launch puts the claude wrapper's copy, and claude-launch.ps1 -Wrapper loads it from: beside the
@@ -1617,7 +1656,7 @@ export const WRAPPER_SCRIPT_TEXT = [
   "#   launch environment, as claude-launch.ps1 sets it). WT_SESSION and WT_PROFILE_ID are left alone. When",
   "#   Claude Code's account prompt would stop the resume and both accounts are in the person's own list",
   "#   (Test-AccountPrompt, as claude-launch.ps1 takes it), CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 is set for that claude",
-  "#   and what it starts, and said, and removed again once it returns.",
+  "#   and what it starts, and said, and removed again once it returns. When the look can't read a file, it says which.",
   "# - When it returns, your environment and folder are as they were, and the pane file is gone.",
   "# - With no LOCALAPPDATA (an SSH or remoting shell), it just runs claude: no token, no pane file.",
   "",
@@ -1745,35 +1784,67 @@ export const WRAPPER_SCRIPT_TEXT = [
   "",
   "  # Whether to skip Claude Code's account prompt for the resume: claude-launch.ps1's Test-AccountPrompt (ACCOUNT_CHECK in",
   "  # the plugins' machine code), line for line: only when the prompt would show and both accounts are in the person's own",
-  "  # list (skip-owners.json). Anything it can't read, and an empty list, answers $false: no skip.",
+  "  # list (skip-owners.json). With no list file nothing is read or said. Else a file that is missing, locked, empty or",
+  "  # half-written is read again, for 2 seconds in all.",
+  "  # Anything it still can't read answers $false, no skip, with the file named in $global:AccountSkipWhy; so does an empty list.",
   "  function Test-AccountPrompt($id, $folder, $config) {",
   "    $ErrorActionPreference = 'Stop'",
   "    try {",
   "      $acctId = '[A-Za-z0-9-]{8,64}'",
   "      $tx = Join-Path $config ('projects\\' + ($folder -replace '[^A-Za-z0-9]', '-') + '\\' + $id + '.jsonl')",
-  "      if (-not (Test-Path -LiteralPath $tx -PathType Leaf)) { return $false }",
-  "      $owner = $null",
-  "      $reader = New-Object IO.StreamReader($tx, [Text.Encoding]::UTF8)",
-  "      try { for ($n = 0; $n -lt 2000 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row -match '\"type\"\\s*:\\s*\"session-owner\"') { $a = [regex]::Match($row, '\"accountUuid\"\\s*:\\s*\"(' + $acctId + ')\"'); $o = [regex]::Match($row, '\"organizationUuid\"\\s*:\\s*\"(' + $acctId + ')\"'); if ($a.Success -and $o.Success) { $owner = @($a.Groups[1].Value, $o.Groups[1].Value) } } } } finally { $reader.Dispose() }",
-  "      if ($null -eq $owner) { return $false }",
+  "      $global:AccountSkipWhy = $null",
+  "      $list = Join-Path $env:LOCALAPPDATA 'claude-self-tools\\skip-owners.json'",
+  "      if (-not (Test-Path -LiteralPath $list -PathType Leaf)) { return $false }",
+  "      $clock = [Diagnostics.Stopwatch]::StartNew()",
+  "      $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete",
+  "      while ($true) {",
+  "        $owner = $null; $whole = $false",
+  "        try {",
+  "          $stream = [IO.File]::Open($tx, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)",
+  "          try {",
+  "            if ($stream.Length -gt 0) { [void]$stream.Seek(-1, [IO.SeekOrigin]::End); $whole = $stream.ReadByte() -eq 10; $stream.Position = 0 }",
+  "            $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)",
+  "            for ($n = 0; $n -lt 2000 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row -match '\"type\"\\s*:\\s*\"session-owner\"') { $a = [regex]::Match($row, '\"accountUuid\"\\s*:\\s*\"(' + $acctId + ')\"'); $o = [regex]::Match($row, '\"organizationUuid\"\\s*:\\s*\"(' + $acctId + ')\"'); if ($a.Success -and $o.Success) { $owner = @($a.Groups[1].Value, $o.Groups[1].Value) } } }",
+  "          } finally { $stream.Dispose() }",
+  "        } catch { $whole = $false }",
+  "        if ($null -ne $owner -or $whole -or $clock.ElapsedMilliseconds -ge 2000) { break }",
+  "        Start-Sleep -Milliseconds 200",
+  "      }",
+  "      if ($null -eq $owner) { if (-not $whole) { $global:AccountSkipWhy = 'the conversation''s transcript could not be read whole' }; return $false }",
   "      $accountFile = $(if ($env:CLAUDE_CONFIG_DIR) { Join-Path $env:CLAUDE_CONFIG_DIR '.claude.json' } else { Join-Path $env:USERPROFILE '.claude.json' })",
-  "      $text = [IO.File]::ReadAllText($accountFile, [Text.Encoding]::UTF8)",
-  "      $login = [regex]::Match($text, '\"oauthAccount\"\\s*:\\s*\\{[^{}]*\\}')",
-  "      if (-not $login.Success) { return $false }",
-  "      $a = [regex]::Match($login.Value, '\"accountUuid\"\\s*:\\s*\"(' + $acctId + ')\"')",
-  "      $o = [regex]::Match($login.Value, '\"organizationUuid\"\\s*:\\s*\"(' + $acctId + ')\"')",
-  "      if (-not $a.Success -or -not $o.Success) { return $false }",
+  "      while ($true) {",
+  "        $text = ''",
+  "        try {",
+  "          $stream = [IO.File]::Open($accountFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)",
+  "          try { $text = (New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)).ReadToEnd().Trim() } finally { $stream.Dispose() }",
+  "        } catch { $text = '' }",
+  "        $login = [regex]::Match($text, '\"oauthAccount\"\\s*:\\s*\\{[^{}]*\\}')",
+  "        $a = [regex]::Match($login.Value, '\"accountUuid\"\\s*:\\s*\"(' + $acctId + ')\"')",
+  "        $o = [regex]::Match($login.Value, '\"organizationUuid\"\\s*:\\s*\"(' + $acctId + ')\"')",
+  "        $bare = [regex]::Replace($text, '\"[^\"\\\\]*(?:\\\\.[^\"\\\\]*)*\"', '')",
+  "        if ($text -cmatch '^\\{' -and $text -cmatch '\\}\\z' -and $bare.Split('{').Count -eq $bare.Split('}').Count -and $a.Success -and $o.Success) { break }",
+  "        if ($clock.ElapsedMilliseconds -ge 2000) { $global:AccountSkipWhy = '.claude.json could not be read whole, or names no signed-in account'; return $false }",
+  "        Start-Sleep -Milliseconds 200",
+  "      }",
   "      if ($a.Groups[1].Value -ceq $owner[0] -and $o.Groups[1].Value -ceq $owner[1]) { return $false }",
   "      $pair = 'login:' + $owner[0] + ':' + $owner[1] + '>login:' + $a.Groups[1].Value + ':' + $o.Groups[1].Value",
   "      if ([regex]::IsMatch($text, '\"' + [regex]::Escape($pair) + '\"\\s*:\\s*true')) { return $false }",
-  "      $doc = $null",
-  "      try { $doc = [IO.File]::ReadAllText((Join-Path $env:LOCALAPPDATA 'claude-self-tools\\skip-owners.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $false }",
+  "      while ($true) {",
+  "        $doc = $null",
+  "        try {",
+  "          $stream = [IO.File]::Open($list, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)",
+  "          try { $doc = (New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)).ReadToEnd() | ConvertFrom-Json } finally { $stream.Dispose() }",
+  "        } catch { $doc = $null }",
+  "        if ($null -ne $doc -or $clock.ElapsedMilliseconds -ge 2000) { break }",
+  "        Start-Sleep -Milliseconds 200",
+  "      }",
+  "      if ($null -eq $doc) { $global:AccountSkipWhy = 'skip-owners.json could not be read'; return $false }",
   "      $listed = @($doc.owners)",
   "      if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^([0-9a-f]{10}|\\*)\\z' }).Count -gt 0) { return $false }",
   "      $hasher = [Security.Cryptography.SHA256]::Create()",
   "      try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }",
   "      $global:AccountSkipBy = if ($listed -ccontains '*') { 'the skip-owners list says every account (*)' } else { 'both accounts are in your skip-owners list' }; return ($listed -ccontains '*' -or ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1]))",
-  "    } catch { return $false }",
+  "    } catch { $global:AccountSkipWhy = 'the look stopped on an error'; return $false }",
   "  }",
   "",
   "  # Where a resume of conversation $id goes, and which transcripts it supersedes: ACCOUNT_COPY_RESOLVE in the plugins' machine code,",
@@ -2048,6 +2119,8 @@ export const WRAPPER_SCRIPT_TEXT = [
   "        $superseded = @($copy.superseded)",
   "      }",
   "      if ($null -eq $why) {",
+  "        # Whether to skip the account prompt, looked before the last look: it may wait 2 seconds for a file.",
+  "        $skipPrompt = Test-AccountPrompt $resumeId $t.dir $config",
   "        $lookIn = @($config)",
   "        if ($null -ne $t.configDirs) { foreach ($dir in @($t.configDirs)) { if (@($lookIn | Where-Object { $_.TrimEnd('\\') -eq $dir.TrimEnd('\\') }).Count -eq 0) { $lookIn += $dir } } }",
   "        $why = Get-Live $resumeId $lookIn",
@@ -2085,10 +2158,11 @@ export const WRAPPER_SCRIPT_TEXT = [
   "      foreach ($name in $launchSet.Keys) { Set-Item -LiteralPath \"Env:$name\" -Value $launchSet[$name] }",
   "      Set-Location -LiteralPath $t.dir",
   "      # The account prompt Claude Code would stop this resume at, for two accounts of the person's own list: skipped for this claude and what it starts, and said.",
-  "      if (Test-AccountPrompt $resumeId $t.dir $config) {",
+  "      if ($skipPrompt) {",
   "        Set-Item -LiteralPath 'Env:CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG' -Value '1'",
   "        Write-Host \"claude: $resumeId was started on another account or organization than this login, $($global:AccountSkipBy); its account prompt is skipped for this run (CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1).\"",
   "      }",
+  "      if ($global:AccountSkipWhy) { Write-Host \"claude: ${resumeId}: whether to skip its account prompt is unknown, so it is not skipped: $($global:AccountSkipWhy).\" }",
   "      Write-Host \"Resuming $resumeId here, in $($t.dir).\"",
   "      $runStart = [Diagnostics.Stopwatch]::GetTimestamp()",
   "      # The session's name, when the ticket names it: --name beside --resume (measured on 2.1.352: the prompt box and",
@@ -2339,37 +2413,72 @@ export const ACCOUNT_SKIP_VAR = 'CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG'
  * whole (Windows PowerShell's ConvertFrom-Json refuses two keys that differ only in case, which a projects map can hold).
  * The list is skip-owners.json (skipOwnersPath, from self-switch's settings by skipOwnersValue): the conversation's account and
  * the login's account must each hash (SHA-256, the first 10 hex digits: OWNER_HASH) to an entry of it, or the list holds `*`
- * (EVERY_ACCOUNT), which skips for any pair; a file that is not `{ "v": 1, "owners": [1 to 20 owner hashes or "*"] }` is an empty list. Anything it can't read, and an empty list, answers $false:
- * no skip, and the prompt shows. No account id is shown or kept: only its hash is compared.
+ * (EVERY_ACCOUNT), which skips for any pair; a file that is not `{ "v": 1, "owners": [1 to 20 owner hashes or "*"] }` is an empty list.
+ * With no skip-owners.json the list is empty: that is asked first, and nothing is read, waited for or said. Else the three files are
+ * opened beside a writer (FileShare ReadWrite and Delete). One that is missing, locked, empty or half-written
+ * (a transcript with no newline at its end and no owner row yet; a .claude.json that is not one whole object with a signed-in
+ * account; a skip-owners.json that doesn't parse) is read again, every 200 ms for 2 seconds in all. Anything it still can't read, and
+ * an empty list, answers $false: no skip, and the prompt shows. What it couldn't read is left in $global:AccountSkipWhy, a sentence
+ * naming the file alone, which each caller prints. No account id is shown or kept: only its hash is compared.
  */
 export const ACCOUNT_CHECK = [
   'function Test-AccountPrompt($id, $folder, $config) {',
   '  try {',
   "    $acctId = '[A-Za-z0-9-]{8,64}'",
   "    $tx = Join-Path $config ('projects\\' + ($folder -replace '[^A-Za-z0-9]', '-') + '\\' + $id + '.jsonl')",
-  '    if (-not (Test-Path -LiteralPath $tx -PathType Leaf)) { return $false }',
-  '    $owner = $null',
-  '    $reader = New-Object IO.StreamReader($tx, [Text.Encoding]::UTF8)',
-  `    try { for ($n = 0; $n -lt 2000 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row -match '"type"\\s*:\\s*"session-owner"') { $a = [regex]::Match($row, '"accountUuid"\\s*:\\s*"(' + $acctId + ')"'); $o = [regex]::Match($row, '"organizationUuid"\\s*:\\s*"(' + $acctId + ')"'); if ($a.Success -and $o.Success) { $owner = @($a.Groups[1].Value, $o.Groups[1].Value) } } } } finally { $reader.Dispose() }`,
-  '    if ($null -eq $owner) { return $false }',
+  '    $global:AccountSkipWhy = $null',
+  "    $list = Join-Path $env:LOCALAPPDATA 'claude-self-tools\\skip-owners.json'",
+  '    if (-not (Test-Path -LiteralPath $list -PathType Leaf)) { return $false }',
+  '    $clock = [Diagnostics.Stopwatch]::StartNew()',
+  '    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete',
+  '    while ($true) {',
+  '      $owner = $null; $whole = $false',
+  '      try {',
+  '        $stream = [IO.File]::Open($tx, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)',
+  '        try {',
+  '          if ($stream.Length -gt 0) { [void]$stream.Seek(-1, [IO.SeekOrigin]::End); $whole = $stream.ReadByte() -eq 10; $stream.Position = 0 }',
+  '          $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)',
+  `          for ($n = 0; $n -lt 2000 -and $null -eq $owner; $n++) { $row = $reader.ReadLine(); if ($null -eq $row) { break }; if ($row -match '"type"\\s*:\\s*"session-owner"') { $a = [regex]::Match($row, '"accountUuid"\\s*:\\s*"(' + $acctId + ')"'); $o = [regex]::Match($row, '"organizationUuid"\\s*:\\s*"(' + $acctId + ')"'); if ($a.Success -and $o.Success) { $owner = @($a.Groups[1].Value, $o.Groups[1].Value) } } }`,
+  '        } finally { $stream.Dispose() }',
+  '      } catch { $whole = $false }',
+  '      if ($null -ne $owner -or $whole -or $clock.ElapsedMilliseconds -ge 2000) { break }',
+  '      Start-Sleep -Milliseconds 200',
+  '    }',
+  "    if ($null -eq $owner) { if (-not $whole) { $global:AccountSkipWhy = 'the conversation''s transcript could not be read whole' }; return $false }",
   "    $accountFile = $(if ($env:CLAUDE_CONFIG_DIR) { Join-Path $env:CLAUDE_CONFIG_DIR '.claude.json' } else { Join-Path $env:USERPROFILE '.claude.json' })",
-  '    $text = [IO.File]::ReadAllText($accountFile, [Text.Encoding]::UTF8)',
-  `    $login = [regex]::Match($text, '"oauthAccount"\\s*:\\s*\\{[^{}]*\\}')`,
-  '    if (-not $login.Success) { return $false }',
-  `    $a = [regex]::Match($login.Value, '"accountUuid"\\s*:\\s*"(' + $acctId + ')"')`,
-  `    $o = [regex]::Match($login.Value, '"organizationUuid"\\s*:\\s*"(' + $acctId + ')"')`,
-  '    if (-not $a.Success -or -not $o.Success) { return $false }',
+  '    while ($true) {',
+  "      $text = ''",
+  '      try {',
+  '        $stream = [IO.File]::Open($accountFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)',
+  '        try { $text = (New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)).ReadToEnd().Trim() } finally { $stream.Dispose() }',
+  "      } catch { $text = '' }",
+  `      $login = [regex]::Match($text, '"oauthAccount"\\s*:\\s*\\{[^{}]*\\}')`,
+  `      $a = [regex]::Match($login.Value, '"accountUuid"\\s*:\\s*"(' + $acctId + ')"')`,
+  `      $o = [regex]::Match($login.Value, '"organizationUuid"\\s*:\\s*"(' + $acctId + ')"')`,
+  `      $bare = [regex]::Replace($text, '"[^"\\\\]*(?:\\\\.[^"\\\\]*)*"', '')`,
+  "      if ($text -cmatch '^\\{' -and $text -cmatch '\\}\\z' -and $bare.Split('{').Count -eq $bare.Split('}').Count -and $a.Success -and $o.Success) { break }",
+  "      if ($clock.ElapsedMilliseconds -ge 2000) { $global:AccountSkipWhy = '.claude.json could not be read whole, or names no signed-in account'; return $false }",
+  '      Start-Sleep -Milliseconds 200',
+  '    }',
   '    if ($a.Groups[1].Value -ceq $owner[0] -and $o.Groups[1].Value -ceq $owner[1]) { return $false }',
   "    $pair = 'login:' + $owner[0] + ':' + $owner[1] + '>login:' + $a.Groups[1].Value + ':' + $o.Groups[1].Value",
   `    if ([regex]::IsMatch($text, '"' + [regex]::Escape($pair) + '"\\s*:\\s*true')) { return $false }`,
-  '    $doc = $null',
-  "    try { $doc = [IO.File]::ReadAllText((Join-Path $env:LOCALAPPDATA 'claude-self-tools\\skip-owners.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json } catch { return $false }",
+  '    while ($true) {',
+  '      $doc = $null',
+  '      try {',
+  "        $stream = [IO.File]::Open($list, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)",
+  '        try { $doc = (New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)).ReadToEnd() | ConvertFrom-Json } finally { $stream.Dispose() }',
+  '      } catch { $doc = $null }',
+  '      if ($null -ne $doc -or $clock.ElapsedMilliseconds -ge 2000) { break }',
+  '      Start-Sleep -Milliseconds 200',
+  '    }',
+  "    if ($null -eq $doc) { $global:AccountSkipWhy = 'skip-owners.json could not be read'; return $false }",
   '    $listed = @($doc.owners)',
   `    if ($doc.v -ne 1 -or $doc.owners -isnot [array] -or $listed.Count -lt 1 -or $listed.Count -gt 20 -or @($listed | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '^([0-9a-f]{10}|\\*)\\z' }).Count -gt 0) { return $false }`,
   '    $hasher = [Security.Cryptography.SHA256]::Create()',
   "    try { $hashes = @($owner[0], $a.Groups[1].Value | ForEach-Object { [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($_))).Replace('-', '').ToLowerInvariant().Substring(0, 10) }) } finally { $hasher.Dispose() }",
   "    $global:AccountSkipBy = if ($listed -ccontains '*') { 'the skip-owners list says every account (*)' } else { 'both accounts are in your skip-owners list' }; return ($listed -ccontains '*' -or ($listed -ccontains $hashes[0] -and $listed -ccontains $hashes[1]))",
-  '  } catch { return $false }',
+  "  } catch { $global:AccountSkipWhy = 'the look stopped on an error'; return $false }",
   '}',
 ] as const
 
@@ -2695,7 +2804,9 @@ const GET_CREATED = ['function Get-Created($p) { if ($null -eq $p.CreationDate) 
  * hashed; created and id strings) and `$slotOk` (its script has the shipped hash). The hash is .NET's,
  * never Get-FileHash: in a Windows Terminal tab whose PSModulePath puts PowerShell 7's folders first,
  * Windows PowerShell 5.1 loads 7's Utility module, which has no Get-FileHash. A file over 64 KB isn't
- * read: it is no slot runner, and its hash error says so. `$slotSeen`: the parent runs claude-slot.ps1
+ * read: it is no slot runner, and its hash error says so. `live` is whether its own beacon, in the state folder
+ * (`$state`), says the shipped hash too (one that isn't there or can't be read is read once more, 250 ms later: its runner may be writing it); with no `$state`, or a beacon that is there and can't be read, it is false and
+ * `liveError` says why. So a caller that judges a slot by the answer gives the state folder. `$slotSeen`: the parent runs claude-slot.ps1
  * some other way (a pwsh.exe elsewhere than its standard path or Store package, -f, a path the match doesn't take), so it is
  * no slot this code uses, and the fallback says so. Needs SLOT_SHELL.
  */
@@ -2717,7 +2828,9 @@ const FIND_SLOT = [
   // record, and started before a newer copy it runs older code. Its own beacon, by its id, says both.
   '  if ($slotOk) {',
   '    $slotLook = $null',
-  '    if ($null -ne $state) { try { $slotLook = Get-Beacon ([IO.File]::ReadAllText((Join-Path $state ("slots\\" + $slot["id"] + ".state.json")), [Text.Encoding]::UTF8) | ConvertFrom-Json) } catch { $slotLook = $null } }',
+  '    $slotLookWhy = $null',
+  '    if ($null -eq $state) { $slotLookWhy = "the look was given no state folder" } else { for ($slotTry = 1; $slotTry -le 2 -and $null -eq $slotLook; $slotTry++) { if ($slotTry -eq 2) { Start-Sleep -Milliseconds 250 }; $slotLookWhy = $null; try { $slotLook = Get-Beacon ([IO.File]::ReadAllText((Join-Path $state ("slots\\" + $slot["id"] + ".state.json")), [Text.Encoding]::UTF8) | ConvertFrom-Json) } catch [IO.FileNotFoundException] { $slotLook = $null } catch { $slotLook = $null; $slotLookWhy = "its state file could not be read: $($_.Exception.Message)"; if ($slotLookWhy.Length -gt 300) { $slotLookWhy = $slotLookWhy.Substring(0, 300) } } } }',
+  '    if ($null -ne $slotLookWhy) { $slot["liveError"] = $slotLookWhy }',
   `    if ($null -eq $slotLook -or $slotLook["sha256"] -cne '${SLOT_SCRIPT_SHA256}') { $slotOk = $false; $slotStale = $true }`,
   '  }',
   '  $slot["live"] = $slotOk',
@@ -2939,7 +3052,8 @@ export type ProcessClass = (typeof PROCESS_CLASSES)[number]
  * Whether a process is a claude.exe running a Claude Code command (`claude plugin ...`, `mcp`,
  * `doctor`, `update`, `install`, `config`, `auth`, `--version`, `--help`): its arguments start
  * with one, and name no conversation anywhere (no --resume, -r, --session-id, --continue, -c, -p or
- * --print). Such a run holds no conversation and has no registry entry: liveness counts it, and the
+ * --print); or Claude Code's own search helper, whose one argument is `--ant-search-server` and which can outlive the
+ * session it served by a moment. Such a run holds no conversation and has no registry entry: liveness counts it, and the
  * claude.exe it starts, as accounted. Only the answer leaves the script, never the command line.
  */
 export const GET_CLI = [
@@ -2947,6 +3061,7 @@ export const GET_CLI = [
   '  if ("$($p.Name)".ToLowerInvariant() -ne "claude.exe") { return $false }',
   String.raw`  if ("$($p.CommandLine)" -notmatch '^\s*("[^"]*"|\S+)\s*(?<rest>.*)$') { return $false }`,
   '  $rest = $Matches["rest"]',
+  String.raw`  if ($rest -match '^--ant-search-server\s*$') { return $true }`,
   String.raw`  if ($rest -notmatch '^(plugin|mcp|doctor|update|install|config|auth|--version|-v|--help|-h)(\s|$)') { return $false }`,
   String.raw`  if ($rest -match '(^|\s)(--resume|-r|--session-id|--continue|-c|-p|--print)(\s|=|$)') { return $false }`,
   '  return $true',
@@ -3271,15 +3386,34 @@ const READ_HEAVY = [
 ]
 
 /**
- * The sessions running: every claude.exe but one running a Claude Code command (Get-Cli), and but one
- * another claude.exe started (a helper of its own, or what a command started). `$room`. Needs `$table`,
- * Get-Parent and Get-Cli.
+ * Get-OneShot: a `claude -p` run (or `--print`, outside any quotes) with a claude.exe above it in `$table`, through a shell
+ * or not, each parent older than its child: a one-shot run of that session's, no session of its own. One that a person or a
+ * scheduled task starts has none above it, and counts. The slot runner carries these lines.
+ */
+export const GET_ONE_SHOT = [
+  'function Get-OneShot($p, $table) {',
+  String.raw`  if (("$($p.CommandLine)" -replace '"[^"]*"', '""') -notmatch '\s(-p|--print)(\s|=|$)') { return $false }`,
+  '  for ($i = 0; $i -lt 32; $i++) {',
+  '    $above = $table[[int]$p.ParentProcessId]',
+  '    if ($null -eq $above -or $above.CreationDate -gt $p.CreationDate) { return $false }',
+  '    if ($above.Name -eq "claude.exe") { return $true }',
+  '    $p = $above',
+  '  }',
+  '  return $false',
+  '}',
+]
+
+/**
+ * The sessions running: every claude.exe but one running a Claude Code command or serving its search (Get-Cli), one
+ * another claude.exe started (a helper of its own, or what a command started), and a session's own one-shot run
+ * (Get-OneShot). `$room`. Needs `$table`, Get-Parent and Get-Cli.
  */
 const COUNT_SESSIONS = [
   '$room = 0',
   TEST_EXITED,
+  ...GET_ONE_SHOT,
   // A claude.exe that has exited and is on its way out of the table is no session: it would refuse at the cap for nothing.
-  'foreach ($p in @($table.Values)) { if ($p.Name -ne "claude.exe" -or (Get-Cli $p) -or (Test-Exited $p)) { continue }; $above = Get-Parent $p; if ($null -ne $above -and $above.Name -eq "claude.exe") { continue }; $room++ }',
+  'foreach ($p in @($table.Values)) { if ($p.Name -ne "claude.exe" -or (Get-Cli $p) -or (Test-Exited $p) -or (Get-OneShot $p $table)) { continue }; $above = Get-Parent $p; if ($null -ne $above -and $above.Name -eq "claude.exe") { continue }; $room++ }',
 ]
 
 /** The fields of a beacon a reader takes, each checked; `$null` for one not of its shape. */
@@ -3352,7 +3486,7 @@ export type ProbeInput = {
   readonly take?: string
   /** The config folders known on this machine, this session's own first; none for a probe of the process tree alone. */
   readonly configDirs: readonly string[]
-  /** stateFolder(%LOCALAPPDATA%): where the claim locks are; absent, they are neither read nor taken. */
+  /** stateFolder(%LOCALAPPDATA%): where the claim locks and the slot runners' beacons are; absent, no lock is read or taken, and no slot reads as live. */
   readonly stateDir?: string
   /** The folder holding heavy-slot.sh's .gate-lock folders; null: this machine has none. Required with `slots`, whose answer says which it was (`heavyChecked`). */
   readonly heavySlotRoot?: string | null
@@ -3816,7 +3950,7 @@ export type LockHolder = { readonly id: string; readonly pid: number; readonly c
 export type ClaimResult = { readonly id: string; readonly taken: true; readonly by: string } | { readonly id: string; readonly taken: false; readonly why: string }
 
 /** The slot runner: its pid, its creation FILETIME and its id (`<pid>-<created>`) as exact strings, its script and that script's hash. */
-export type SlotParent = { readonly pid: number; readonly created: string; readonly id: string; readonly path: string; readonly sha256: string | null; readonly hashError?: string; readonly live?: boolean }
+export type SlotParent = { readonly pid: number; readonly created: string; readonly id: string; readonly path: string; readonly sha256: string | null; readonly hashError?: string; readonly live?: boolean; readonly liveError?: string }
 
 export type HeavySlot = { readonly slot: (typeof HEAVY_SLOTS)[number]; readonly winpid: number | null }
 
@@ -4003,8 +4137,9 @@ export function parseProbe(stdout: string): Probe | { error: string } {
     }
     let slot: SlotParent | null = null
     if (top.slot !== null) {
-      const s = fields(top.slot, 'the slot', ['pid', 'created', 'id', 'path', 'sha256'], ['hashError', 'live'])
+      const s = fields(top.slot, 'the slot', ['pid', 'created', 'id', 'path', 'sha256'], ['hashError', 'live', 'liveError'])
       if ('live' in s && typeof s.live !== 'boolean') bad("the slot's live is not true or false")
+      if ('liveError' in s && (typeof s.liveError !== 'string' || s.liveError.length > 2000 || s.live !== false)) bad("the slot's live error is not a line of text beside live: false")
       if ('hashError' in s && (typeof s.hashError !== 'string' || s.hashError.length > 2000)) bad("the slot's hash error is not a line of text")
       if (!isPid(s.pid) || !isTicks(s.created)) bad('the slot is not a pid and a time as a string')
       if (s.id !== `${s.pid}-${s.created}`) bad("the slot's id is not its pid and time")
@@ -4018,6 +4153,7 @@ export function parseProbe(stdout: string): Probe | { error: string } {
         sha256: s.sha256 as string | null,
         ...(typeof s.hashError === 'string' ? { hashError: s.hashError } : {}),
         ...(typeof s.live === 'boolean' ? { live: s.live } : {}),
+        ...(typeof s.liveError === 'string' ? { liveError: s.liveError } : {}),
       }
     }
     const procs = list(top.procs, 'the processes').map((value): ProcessEntry => {
@@ -4591,10 +4727,11 @@ export type TreeState = {
 /**
  * Git's state where the session works: what's in flight in every worktree of its repos (S2), and each
  * tree S11 reads. Unreadable, it holds; `check` names the check a refusal belongs to (S11 for a named
- * tree that isn't a worktree of the start folder's repository; S2 otherwise).
+ * tree that isn't a worktree of the start folder's repository; S2 otherwise). `spared`: what readGit's
+ * `sparePaused` left out of `markers`, each as "a merge in <worktree>".
  */
 export type GitState =
-  | { readonly isReadable: true; readonly markers: readonly string[]; readonly trees: readonly TreeState[] }
+  | { readonly isReadable: true; readonly markers: readonly string[]; readonly trees: readonly TreeState[]; readonly spared?: readonly string[] }
   | { readonly isReadable: false; readonly why: string; readonly check?: 'S2' | 'S11' }
 
 /**
@@ -4721,6 +4858,63 @@ function s11(tree: TreeState, baseline: Baseline | undefined): string | undefine
 
 /** The files and folders in a git folder that say an operation is in flight. */
 const IN_FLIGHT = ['index.lock', 'rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG']
+
+/**
+ * The markers of an operation paused on disk, which no process is running: what readGit's `sparePaused` may leave out, in
+ * another worktree's git folder, and what each is called. index.lock is never among them.
+ */
+const PAUSED = new Map([['MERGE_HEAD', 'a merge'], ['rebase-merge', 'a rebase'], ['rebase-apply', 'a rebase'], ['CHERRY_PICK_HEAD', 'a cherry-pick'], ['REVERT_HEAD', 'a revert'], ['BISECT_LOG', 'a bisect']])
+
+/** The longest readGit's `sparePaused` takes, in milliseconds: past it, the read stops and holds. */
+export const SPARE_MS = 15_000
+
+const SPARE_LATE = `reading git's state took more than ${SPARE_MS / 1000} seconds`
+
+/** A path with forward slashes and its `.` and `..` parts folded. */
+function foldPath(path: string): string {
+  const parts: string[] = []
+  for (const part of path.replace(/\\/g, '/').split('/')) {
+    if (part === '..') parts.pop()
+    else if (part !== '.') parts.push(part)
+  }
+  return parts.join('/')
+}
+
+/**
+ * The git folder and the top of each of a session's own folders, as git answers in each; a folder outside any repository
+ * has neither. `why` when git can't say for one; `late` when the time is up.
+ */
+async function ownWorktrees($: EngineInterface, folders: readonly string[], late: () => Promise<boolean>): Promise<{ readonly late: true } | { readonly gitDirs: readonly string[]; readonly folders: readonly string[] } | { readonly why: string }> {
+  const gitDirs: string[] = []
+  const own = [...folders]
+  for (const folder of new Set(folders)) {
+    for (const [ask, into] of [['--git-dir', gitDirs], ['--show-toplevel', own]] as const) {
+      if (await late()) return { late: true }
+      const run = await gitIn($, folder, ['rev-parse', '--path-format=absolute', ask])
+      if (run.exitCode === 0 && run.stdout.trim() !== '') into.push(run.stdout.trim())
+      else if (!/not a git repository/i.test(run.stderr)) return { why: `git rev-parse ${ask} in ${folder} exited ${run.exitCode}` }
+    }
+  }
+  return { gitDirs, folders: own }
+}
+
+/**
+ * The worktree a linked git folder (`<common>/worktrees/<name>`, never told by its name) belongs to: its `gitdir` file
+ * names `<worktree>/.git` (from the git folder, when git writes relative paths), and git, asked in that worktree, must
+ * answer with this git folder again. Undefined when any of it can't be read or doesn't agree.
+ */
+async function worktreeOf($: EngineInterface, gitDir: string): Promise<string | undefined> {
+  try {
+    const said = (await $.fs.read(`${gitDir}/gitdir`)).trim()
+    const file = foldPath(/^([A-Za-z]:|[\\/])/.test(said) ? said : `${gitDir}/${said}`)
+    if (!file.endsWith('/.git')) return undefined
+    const tree = file.slice(0, -'/.git'.length)
+    const run = await gitIn($, tree, ['rev-parse', '--path-format=absolute', '--git-dir'])
+    return run.exitCode === 0 && sameFolder(run.stdout.trim(), gitDir) ? tree : undefined
+  } catch {
+    return undefined
+  }
+}
 
 /** Git by fixed argv in `folder`, with a 5-second bound. */
 function gitIn($: EngineInterface, folder: string, args: readonly string[]): Promise<ProcessRunResult> {
@@ -4857,18 +5051,38 @@ async function treeState($: EngineInterface, path: string, role: TreeState['role
  *   a named tree that is the start folder reads as named.
  * A folder outside any repo has nothing in flight and nothing dirty. Anything that can't be read
  * makes the state unreadable, which holds.
+ *
+ * `sparePaused` (off by default; only a restart's own check passes it, since the same conversation comes back): an
+ * operation paused (PAUSED) in a linked worktree that holds none of `start`, `cwd`, `folders` and the named trees goes to
+ * `spared`, not `markers`. Kept in `markers` all the same: index.lock anywhere, everything in a common git folder, a
+ * git folder whose worktree can't be told (worktreeOf), and a `git am` (rebase-apply without its `rebasing` file).
+ * Once anything holds, or past SPARE_MS, no further worktree is asked about: what is paused in the others is listed
+ * in one marker as not checked, apart from what holds. Past SPARE_MS the read holds, and keeps what it found.
  */
 export async function readGit(
   $: EngineInterface,
-  opts: { readonly start: string; readonly trees?: readonly string[]; readonly cwd?: string; readonly folders?: readonly string[]; readonly dirty: boolean },
+  opts: { readonly start: string; readonly trees?: readonly string[]; readonly cwd?: string; readonly folders?: readonly string[]; readonly dirty: boolean; readonly sparePaused?: boolean },
 ): Promise<GitState> {
   const git = (folder: string, args: readonly string[]) => gitIn($, folder, args)
   const markers: string[] = []
+  const spared: string[] = []
+  /** Paused operations in worktrees nothing was asked about, and whether the time limit was why, or left a repository unread. */
+  const unasked: string[] = []
+  let outOfTime = false
+  let unread = false
   const commons = new Set<string>()
   try {
+    const began = opts.sparePaused === true ? await $.clock.now() : 0
+    const late = async (): Promise<boolean> => opts.sparePaused === true && (await $.clock.now()) - began > SPARE_MS
     const checked = await checkTrees($, opts.start, opts.trees ?? [])
     if ('refusal' in checked) return { isReadable: false, why: checked.refusal, check: 'S11' }
+    /** The session's own worktrees (ownWorktrees), read at the first paused operation in a linked one. */
+    let own: Awaited<ReturnType<typeof ownWorktrees>> | undefined
     for (const folder of new Set([opts.start, ...checked.trees, ...(opts.folders ?? [])])) {
+      if (await late()) {
+        outOfTime = unread = true
+        break
+      }
       const run = await git(folder, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
       if (run.exitCode !== 0) {
         if (/not a git repository/i.test(run.stderr)) continue
@@ -4883,9 +5097,43 @@ export async function readGit(
       }
       for (const dir of gitDirs) {
         const names = new Set((await $.fs.list(dir)).map(entry => entry.name))
-        for (const name of IN_FLIGHT) if (names.has(name)) markers.push(`${name} in ${dir}: a git operation is in flight there`)
+        const found = IN_FLIGHT.filter(name => names.has(name))
+        // The worktree of a linked git folder that isn't the session's own, asked only where there is something to leave be.
+        let other: string | undefined
+        // Nothing is asked where the restart holds already, here or before, or once the time is up: not checked.
+        let skipped = false
+        if (opts.sparePaused === true && dir !== common && found.some(name => PAUSED.has(name))) {
+          const timeUp = await late()
+          if (timeUp) outOfTime = true
+          if (timeUp || markers.length > 0 || found.includes('index.lock')) skipped = true
+          else {
+            own ??= await ownWorktrees($, [opts.start, ...checked.trees, ...(opts.folders ?? []), ...(opts.cwd === undefined ? [] : [opts.cwd])], late)
+            if ('why' in own) return { isReadable: false, why: own.why }
+            if ('late' in own) skipped = outOfTime = true
+            else if (!own.gitDirs.some(mine => sameFolder(mine, dir))) {
+              if (await late()) skipped = outOfTime = true
+              else {
+                const tree = await worktreeOf($, dir)
+                if (tree !== undefined && !own.folders.some(mine => sameFolder(mine, tree) || foldPath(mine).toLowerCase().startsWith(`${tree.toLowerCase()}/`))) other = tree
+              }
+            }
+          }
+        }
+        for (const name of found) {
+          if (skipped && PAUSED.has(name)) {
+            unasked.push(`${name} in ${dir}`)
+            continue
+          }
+          let paused = other === undefined ? undefined : PAUSED.get(name)
+          // `git am` keeps its state in rebase-apply too, and isn't one of these.
+          if (paused !== undefined && name === 'rebase-apply' && !(await $.fs.list(`${dir}/rebase-apply`)).some(entry => entry.name === 'rebasing')) paused = undefined
+          if (paused === undefined) markers.push(`${name} in ${dir}: a git operation is in flight there`)
+          else spared.push(`${paused} in ${other}`)
+        }
       }
     }
+    if (unasked.length > 0) markers.push(`not checked (${outOfTime ? SPARE_LATE : 'something else already holds'}): ${unasked.join(', ')}`)
+    if (unread) markers.push(`${SPARE_LATE}, so not every repository was read`)
     const reads: { path: string; role: TreeState['role'] }[] = []
     if (opts.dirty && !checked.trees.some(tree => sameFolder(tree, opts.start))) reads.push({ path: opts.start, role: 'start' })
     for (const tree of checked.trees) reads.push({ path: tree, role: 'named' })
@@ -4912,7 +5160,7 @@ export async function readGit(
       if ('why' in state) return { isReadable: false, why: state.why, ...(state.check === undefined ? {} : { check: state.check }) }
       trees.push(state)
     }
-    return { isReadable: true, markers, trees }
+    return { isReadable: true, markers, trees, ...(spared.length === 0 ? {} : { spared: [...new Set(spared)] }) }
   } catch (err) {
     return { isReadable: false, why: err instanceof Error && err.message.trim() !== '' ? err.message.trim() : 'git did not answer' }
   }
@@ -4940,12 +5188,18 @@ export const SLOT_NOT_LIVE = "this pane's slot runner doesn't say it reads recor
 
 export function slotFallback(slot: SlotParent): string {
   if (slot.sha256 === null) return `slot hash unreadable: ${slot.hashError === undefined ? 'no reason given' : oneLine(slot.hashError, 200)}`
-  if (slot.sha256 === SLOT_SCRIPT_SHA256) return SLOT_NOT_LIVE
+  if (slot.sha256 === SLOT_SCRIPT_SHA256) return slot.liveError === undefined ? SLOT_NOT_LIVE : `whether this pane's slot runner reads records is unknown: ${oneLine(slot.liveError, 200)}`
   return "this pane's claude-slot.ps1 has another SHA-256 than the one shipped (an edited or older copy: copy the shipped script and restart the pane)"
 }
 
 /** Whether this pane's slot runner takes a record: the shipped hash on disk, and in the beacon of the process running it. */
 export const slotVerified = (slot: SlotParent | null): boolean => slot !== null && slot.sha256 === SLOT_SCRIPT_SHA256 && slot.live === true
+
+/** Why a slot runner found over this session isn't used, by the probe that judged it; undefined when it is, or there is none. */
+export function slotPassed(probe: Pick<Probe, 'slot' | 'slotSeen'>): string | undefined {
+  if (probe.slot !== null) return slotVerified(probe.slot) ? undefined : slotFallback(probe.slot)
+  return probe.slotSeen ? SLOT_NOT_RECOGNISED : undefined
+}
 
 /**
  * How conversation `to` comes to this pane, from the probe that judged it (\u00a75.3 of the design):
@@ -5156,7 +5410,7 @@ export const LAUNCH_REFUSED = /^refused ([a-z]{1,20}) (.{1,1000}?)\s*$/m
 /** The line naming the claim a launch took: `claim <by>`. */
 export const CLAIMED = /^claim ((?:slot|launch):[0-9a-f-]{1,40})\s*$/m
 
-/** The line a launch adds when it found this pane's slot runner but opened a window: why. */
+/** The line a launch adds when it found this pane's slot runner but opened a window, or was refused on the way to one: why. */
 export const FALLBACK = /^fallback (.{1,1000}?)\s*$/m
 
 /** The line a tab's launch adds when its tab places its own window (#91): placed, unplaced (its pane says why), or unconfirmed (no word by the bound), and why. */
@@ -5396,18 +5650,18 @@ export function placeAfter(legs: readonly LaunchWhere[], n: number, code: string
 /** A launch's answer, read from the launch script's output. */
 export type LaunchAnswer =
   | { readonly launched: { readonly transport: 'pane' | 'slot' | 'window' | 'tab'; readonly label: string; readonly pid?: number }; readonly claim?: string; readonly fallback?: string; readonly place?: PlaceSaid; readonly host?: HostSaid }
-  | { readonly refused: { readonly code: string; readonly why: string }; readonly claim?: string }
+  | { readonly refused: { readonly code: string; readonly why: string }; readonly claim?: string; readonly fallback?: string }
   | { readonly error: string; readonly claim?: string }
 
 /** The launch script's answer: launched, refused, or neither (`error`); with the claim it took, if it printed one. */
 export function parseLaunch(stdout: string): LaunchAnswer {
   const claim = CLAIMED.exec(stdout)?.[1]
   const withClaim = claim === undefined ? {} : { claim }
+  const fallback = FALLBACK.exec(stdout)?.[1]
   const refused = LAUNCH_REFUSED.exec(stdout)
-  if (refused !== null) return { refused: { code: refused[1] as string, why: oneLine(refused[2] as string, 1000) }, ...withClaim }
+  if (refused !== null) return { refused: { code: refused[1] as string, why: oneLine(refused[2] as string, 1000) }, ...withClaim, ...(fallback === undefined ? {} : { fallback: oneLine(fallback, 1000) }) }
   const launched = LAUNCH_ANSWER.exec(stdout)
   if (launched === null) return { error: 'the launch script printed no answer', ...withClaim }
-  const fallback = FALLBACK.exec(stdout)?.[1]
   const place = PLACE_SAID.exec(stdout)
   const host = HOST_SAID.exec(stdout)
   return {
@@ -5447,20 +5701,21 @@ export const inputCheckMs = (checks: LaunchChecks | undefined): number => (check
  * by this bound is ended (watchWindowStart); either way the launch is refused `place`, its claim given back,
  * and the caller's session goes on. Decided on principle, open to the owner's revision: a refusal that leaves
  * the session running is recoverable, a dead window after the caller exits is not.
- * 8 s is an estimate, not a measurement: a healthy window sets its signal at its first line, estimated to come
- * well within 8 s of its start in either PowerShell, so the bound costs it nothing; a machine slower than that
- * gets the refusal, and trying again is reasonable.
+ * 15 s is an estimate: a healthy window sets its signal at its first line within a second or two, so the bound costs it
+ * nothing, and on a PC whose CPU is full that line can take over 8 s. A machine slower than the bound gets the refusal,
+ * which says the free memory and the CPU's load then (LOAD_SAID), and trying again is reasonable.
  * The sums, for a caller's run of LAUNCH_RUN_MS (30 s) with a deadline LAUNCH_DEADLINE_MS (20 s) after its
  * clock's now (each INPUT_CHECK_MS more for a launch that makes the input check, so the two stay 10 s apart): nothing is claimed past the deadline, so the window starts at about the deadline at the latest;
  * the watch ends at this bound or at the deadline, whichever comes first (a window that began after the
  * deadline would be withdrawn as late in any case); ending a window that hadn't begun waits at most 2 s for
- * it to go. So such a run ends by about the deadline + 2 s = 22 s, 8 s inside LAUNCH_RUN_MS. That sum assumes
+ * it to go, giving the claim back takes at most half a second, and the two readings of the load at most 2 s each. So such a
+ * run ends by about the deadline + 6.5 s = 26.5 s, 3.5 s inside LAUNCH_RUN_MS. That sum assumes
  * the work between the deadline's check and Start-Process (the sweep, the file's write and move, the event,
  * the process's start) is fast: an antivirus scanning the new file or the new process can push it later, and
  * the run is then still bounded by its caller's timeout, which takes back a run it gave up on. A launch with
- * no deadline watches for this bound alone: at most 8 + 2 = 10 s past its Start-Process.
+ * no deadline watches for this bound alone: at most 15 + 6.5 = 21.5 s past its Start-Process.
  */
-export const WINDOW_START_MS = 8000
+export const WINDOW_START_MS = 15_000
 
 /** How long after a launch that failed its caller takes it back once more: a run killed at its timeout may have been writing still. */
 export const LAUNCH_RETRY_MS = 3000
@@ -5636,7 +5891,8 @@ const STARTED_WITH_MS = 15_000
  * couldn't be read.
  */
 export async function startedWith($: EngineInterface, target: { readonly powershell: string; readonly id: string }): Promise<StartedWith> {
-  const probe = await runProbe($, target)
+  // It judges no slot: the process alone is looked for.
+  const probe = await runProbe($, { ...target, state: null })
   if (typeof probe === 'string') return { why: `the process probe failed: ${probe}` }
   const own = probe.session
   if (own === null) return { why: "this session's own claude.exe wasn't found" }
@@ -6331,10 +6587,10 @@ export const TEST_GONE = [
 ]
 
 /**
- * How soon claude-launch.ps1's exit code 2 counts as its own refusal, in seconds: its last look, under load (the
- * process table, then up to 3 reads 250 ms apart of each registry file it can't read), can take tens of seconds;
- * a Claude Code session that ends with 2 after longer is no refusal. Only a marker of the launcher's own (a later
- * version) tells them apart for sure.
+ * How soon an end of claude-launch.ps1 with a code other than 0 is recorded as a refusal, in seconds: its last look,
+ * which refuses with 2, can take tens of seconds under load (the process table, then up to 3 reads 250 ms apart of each
+ * registry file it can't read), and a Claude Code that can't start ends at once with a code of its own. After longer, the
+ * session ran. Only a marker of the launcher's own would tell its refusal from Claude Code's exit for sure.
  */
 export const LAUNCH_REFUSED_SECONDS = 60
 
@@ -6354,14 +6610,38 @@ export const CLAIM_UNREAD_LOOKS = 10
 export const WAIT_POLL_SECONDS = 30
 
 /**
- * Writes the refused record of `$id` (read back by readRefused) to `$refusedPath`, whole: never throws, so what its
- * caller says next is said. Needs `$id`, `$by`, `$folder`, `$refusedPath`, `$refusedKind`.
+ * Keeps the refusal `$text`, made at `$at`, in a file of its own beside `$final` (the conversation's latest, refusedPath),
+ * whole and under a name no other takes (refusedOwnPath). First it deletes that conversation's own files the marker names
+ * as read (refusedSeenPath); with REFUSED_UNREAD_MAX still unread it adds none, and deletes none of them. The slot runner
+ * carries these lines.
+ */
+export const KEEP_REFUSED = [
+  '[void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($final))',
+  '$base = $final.Substring(0, $final.Length - 5)',
+  '$read = ""',
+  'try { $read = [IO.File]::ReadAllText($base + ".seen") } catch { $read = "" }',
+  '$unread = 0',
+  'foreach ($f in [IO.Directory]::GetFiles([IO.Path]::GetDirectoryName($final), [IO.Path]::GetFileName($base) + ".*.json")) {',
+  String.raw`  if ($f -cnotmatch "\.\d{1,16}-[0-9a-f]{8}\.json\z") { continue }`,
+  '  if ($read.Contains([IO.Path]::GetFileName($f))) { try { [IO.File]::Delete($f) } catch { } } else { $unread++ }',
+  '}',
+  '$kept = $base + "." + $at + "-" + [guid]::NewGuid().ToString("N").Substring(0, 8)',
+  `if ($unread -lt ${REFUSED_UNREAD_MAX}) { [IO.File]::WriteAllText($kept + ".tmp", $text); [IO.File]::Move($kept + ".tmp", $kept + ".json") }`,
+]
+
+/**
+ * Writes the refused record of `$id` (read back by readRefused) to a file of its own (KEEP_REFUSED) and to
+ * `$refusedPath`, whole: never throws, so what its caller says next is said. Needs `$id`, `$by`, `$folder`, `$refusedPath`, `$refusedKind`.
  */
 const WRITE_REFUSED = [
   'function Write-Refused($why) {',
   '  try {',
   '    $final = $refusedPath',
-  '    $text = [ordered]@{ v = 1; id = $id; kind = $refusedKind; by = $by; at = [string][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); folder = $folder; why = [string]$why } | ConvertTo-Json -Compress',
+  '    $at = [string][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()',
+  '    $text = [ordered]@{ v = 1; id = $id; kind = $refusedKind; by = $by; at = $at; folder = $folder; why = [string]$why } | ConvertTo-Json -Compress',
+  '    try {',
+  ...KEEP_REFUSED.map(line => `      ${line}`),
+  '    } catch { }',
   ...WRITE_WHOLE.map(line => `    ${line}`),
   '  } catch { }',
   '}',
@@ -6804,9 +7084,9 @@ function windowScript(v: { id: string; kind: 'resume' | 'start'; name?: string; 
     '}',
     // An error, or an end within seconds: the resume didn't take. Say how to resume by hand, and wait.
     `if ($code -ne 0 -or ((Get-Date) - $started).TotalSeconds -lt ${SHORT_RUN_SECONDS}) {`,
-    // The launcher refused (its exit 2: its last look found the conversation open elsewhere, or no claude.exe): recorded.
-    // Never once a conversation was resumed here: the launcher refuses only before its first claude.
-    `  if ($code -eq 2 -and -not $resumedHere -and ((Get-Date) - $started).TotalSeconds -lt ${LAUNCH_REFUSED_SECONDS}) { Write-Refused "claude-launch.ps1 ended within a minute with exit code 2: its last look refused the conversation (open elsewhere, or no way to tell), or Claude Code could not start" }`,
+    // An early end with any code but 0 is recorded: the launcher refused (its exit 2: its last look found the conversation
+    // open elsewhere, or no claude.exe), or Claude Code couldn't run. Never once a conversation was resumed here: it ran.
+    `  if ($code -ne 0 -and -not $resumedHere -and ((Get-Date) - $started).TotalSeconds -lt ${LAUNCH_REFUSED_SECONDS}) { Write-Refused $(if ($code -eq 2) { "claude-launch.ps1 ended within a minute with exit code 2: its last look refused the conversation (open elsewhere, or no way to tell), or Claude Code could not start" } else { "claude-launch.ps1 ended within a minute with exit code $code, so the conversation may not be running" }) }`,
     '  Write-Host "Claude Code ended (exit code $code)."',
     `  Write-Host ("If the session did not " + ${verbAfter('resume', 'start')} + " here, do it yourself: " + ${byHandAfter})`,
     // The launcher refused (its exit 2: nothing ran), or what ran has ended: this launch's own claim, so no one else's.
@@ -7171,6 +7451,21 @@ export function cmdWindowParts(v: { id: string; kind: 'resume' | 'start'; name?:
 }
 
 /**
+ * The machine's load, as words for a refusal: ` (3.1 GB of memory free, CPU at 98%)`. Each reading at most 2 s, and left
+ * out when it can't be read; nothing when neither can. Run only once a window hasn't begun, so a launch that works
+ * never waits for it.
+ */
+const LOAD_SAID = [
+  'function Get-LoadSaid {',
+  '  $said = @()',
+  '  try { $said += "$([math]::Round((Get-CimInstance -ClassName Win32_OperatingSystem -Property FreePhysicalMemory -OperationTimeoutSec 2).FreePhysicalMemory / 1MB, 1)) GB of memory free" } catch { }',
+  '  try { $load = (Get-CimInstance -ClassName Win32_Processor -Property LoadPercentage -OperationTimeoutSec 2 | Measure-Object -Property LoadPercentage -Average).Average; if ($null -ne $load) { $said += "CPU at $([math]::Round($load))%" } } catch { }',
+  '  if ($said.Count -eq 0) { return "" }',
+  '  return " (" + ($said -join ", ") + ")"',
+  '}',
+]
+
+/**
  * Watches `$window` until it begins: its first line sets `$windowSignal`, the event this launch alone created,
  * which nothing else can set for it (a file someone else removed could look like a begun window; this can't).
  * Each look reads whether the window has ended before whether the signal is set, so a window that ended
@@ -7182,7 +7477,7 @@ export function cmdWindowParts(v: { id: string; kind: 'resume' | 'start'; name?:
  * that took the id. A window that couldn't be ended (no handle, a Kill that failed, one not gone after the
  * wait), if it begins after all, finds no signal and its claim given back, so its own claim check resumes
  * nothing. Both the ended and the unbegun window throw, the words saying what happened, "ended" only when it
- * has gone: the place's catch deletes the file if it is there and refuses `place`, its claim given back, and
+ * has gone, and the machine's load then (LOAD_SAID), read once the claim is given back, so a retry never waits for it: the place's catch deletes the file if it is there and refuses `place`, and
  * the caller's session goes on. `$windowHeld` is whether the window's Handle was read, taken at once so its
  * end and exit code are its own, never a later process's. A cmd window (the shell order's cmd host) can set no
  * event: its first act creates its start marker, `$windowBegan` (windowBeganPath, a file this run made sure was not
@@ -7204,8 +7499,9 @@ function watchWindowStart(deadline: number | undefined): string[] {
     '    $windowSecs = [math]::Round($windowWatch.Elapsed.TotalSeconds, 1)',
     '    $windowGone = $false',
     '    if ($windowHeld) { try { $window.Kill() } catch { }; try { [void]$window.WaitForExit(2000) } catch { }; try { $windowGone = $true -eq $window.HasExited } catch { $windowGone = $false } }',
-    '    if ($windowGone) { throw ("the window had not begun " + $windowSecs + " s after it started, so it was ended; the session goes on here, and trying again is reasonable") }',
-    '    throw ("the window had not begun " + $windowSecs + " s after it started, and could not be ended; its claim is given back, so it resumes nothing; the session goes on here, and trying again is reasonable")',
+    '    Release-Claim; $taken = $false',
+    '    if ($windowGone) { throw ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", so it was ended; the session goes on here, and trying again is reasonable") }',
+    '    throw ("the window had not begun " + $windowSecs + " s after it started" + (Get-LoadSaid) + ", and could not be ended; its claim is given back, so it resumes nothing; the session goes on here, and trying again is reasonable")',
     '  }',
     '  [void]$windowSignal.WaitOne(100)',
     '}',
@@ -7362,6 +7658,10 @@ export function launchScriptText(input: LaunchInput): string {
             ? [...ACCOUNT_CHECK, `try { $cmdAccount = Test-AccountPrompt $id ${literal(cmdFolder)} ${literal(cmdConfig)} } catch { $cmdAccount = $false }`]
             : []),
           `$cmdText = ${literal(cmdParts.head)} + $(if ($cmdAccount) { ${literal(cmdParts.account)} } else { '' }) + ${literal(cmdParts.middle)} + [char]34 + $exe + [char]34 + ${literal(cmdParts.tail)}`,
+          // A look that couldn't read a file says so in the window itself, under setlocal (the start marker stays first): fixed words, no value a batch file reads.
+          ...(input.kind === 'resume'
+            ? ["if ($global:AccountSkipWhy) { $cmdText = $cmdText.Replace('' + [char]13 + [char]10 + 'setlocal' + [char]13 + [char]10, '' + [char]13 + [char]10 + 'setlocal' + [char]13 + [char]10 + 'echo Whether to skip the account prompt is unknown, so it is not skipped: ' + $global:AccountSkipWhy + '.' + [char]13 + [char]10) }"]
+            : []),
           ...WRITE_CMD_FILE,
         ]
   /**
@@ -7496,6 +7796,8 @@ export function launchScriptText(input: LaunchInput): string {
     ...FIND_SLOT,
     '$slotFallback = $null',
     'if ($null -ne $slot -and -not $slotOk) { if ($null -ne $slotHashError) { $slotFallback = "slot hash unreadable: " + $slotHashError } elseif ($slotStale) { $slotFallback = "this pane" + [char]39 + "s slot runner does not say it reads records at the shipped hash: it was left with Ctrl+C, or it runs an older copy (restart the pane)" } else { $slotFallback = "this pane" + [char]39 + "s claude-slot.ps1 has another SHA-256 than the one shipped" } }',
+    // A state file that couldn't be read is said as that, never as an older runner (slotFallback's words).
+    'if ($slotStale -and $null -ne $slot["liveError"]) { $slotFallback = "whether this pane" + [char]39 + "s slot runner reads records is unknown: " + $slot["liveError"] }',
     'if ($slotSeen) { $slotFallback = "this pane runs claude-slot.ps1 some other way than the slot runner the plugin recognises (Windows PowerShell, or PowerShell 7 at its standard path or in its Store package, with -File and the script" + [char]39 + "s absolute path), so it is no slot" }',
     ...(input.kind === 'start'
       ? []
@@ -7558,12 +7860,14 @@ export function launchScriptText(input: LaunchInput): string {
     // delete, and never a file this run didn't write.
     ...(usesWindow ? ['$windowFile = $null'] : []),
     // A cmd window's start marker, once this run has named it (the shell order's cmd host): what the watch looks for.
-    ...(usesWindow ? ['$windowBegan = $null'] : []),
+    ...(usesWindow ? ['$windowBegan = $null', ...LOAD_SAID] : []),
     ...RELEASE_CLAIM,
-    // A refusal: the lock this run took given back first, then one line, and nothing else.
+    // A refusal: the lock this run took given back first, then one line, and nothing else but, for 'auto' on its way to
+    // the window, why this pane's slot was passed over (FALLBACK).
     'function Refuse($code, $why) {',
     '  if ($taken) { Release-Claim }',
     ...(v.prompt === undefined ? [] : ['  if ($null -ne $promptMade) { try { [IO.File]::Delete($promptMade) } catch { } }']),
+    ...(transport === 'auto' ? ['  if ($transport -ceq "window" -and $null -ne $slotFallback) { [Console]::Out.WriteLine("fallback " + (("" + $slotFallback) -split "\\r?\\n")[0]) }'] : []),
     '  [Console]::Out.WriteLine("refused " + $code + " " + (("" + $why) -split "\\r?\\n")[0])',
     '  exit 0',
     '}',
@@ -8257,7 +8561,7 @@ export function pickLaunchTransport(probe: Probe, placement: Placement | null, o
     if (paneOk && placedFirst.length === 0) return { where: { pane: { token: tab.token } } }
     const slot = probe.slot
     if (slot !== null && slotVerified(slot)) return { where: { slot: slot.id } }
-    const fallback = slot !== null ? slotFallback(slot) : probe.slotSeen ? SLOT_NOT_RECOGNISED : undefined
+    const fallback = slotPassed(probe)
     if (opts.needsInput === true && !inputReadable(probe)) return notIdle
     if (paneOk) {
       const [first, ...then] = [...placedFirst, { pane: { token: tab.token } } as const]
@@ -8300,9 +8604,9 @@ export const resumeTitle = (id: string): string => `resume-${id.slice(0, 8)}`
 /**
  * A session launch_sessions is asked to open: its name (AREA_NAME), the conversation to resume (`id`) or none (a new one
  * under that name), its folder, a first prompt, whether Remote Control stays off (`remoteControl: false`; on by
- * default), and its prompt bar color.
+ * default), its prompt bar color, and the model its claude starts with (MODEL_NAME; absent: the launch names none).
  */
-export type GridSession = { readonly name: string; readonly id?: string; readonly folder: string; readonly prompt?: string; readonly remoteControl?: boolean; readonly color?: LaunchColor }
+export type GridSession = { readonly name: string; readonly id?: string; readonly folder: string; readonly prompt?: string; readonly remoteControl?: boolean; readonly color?: LaunchColor; readonly model?: string }
 
 /**
  * Where planGrid puts one session: its grid window; `new`, the first tab of a window that isn't open, which opens it at
@@ -8399,7 +8703,7 @@ export function gridPlanLine(step: GridStep): string {
   const how = step.by === 'fixed' ? 'its fixed slot' : step.by === 'free' ? 'a free cell' : 'overflow'
   const where = step.opens === 'new' ? `opens window ${step.window}${step.place === undefined ? '' : 'rect' in step.place ? ` at [${step.place.rect.join(', ')}]` : ' maximized'}` : `joins window ${step.window}`
   const what = step.session.id === undefined ? 'starts a new session' : `resumes ${step.session.id}`
-  return `${step.session.name}: ${where} (${how}), tab ${step.session.name}, ${what}${step.session.prompt === undefined ? '' : ', with a first prompt'}`
+  return `${step.session.name}: ${where} (${how}), tab ${step.session.name}, ${what}${step.session.model === undefined ? '' : `, on model ${step.session.model}`}${step.session.prompt === undefined ? '' : ', with a first prompt'}`
 }
 
 /**
@@ -9355,13 +9659,20 @@ export async function readAgents($: EngineInterface, ms = EXIT_READ_MS): Promise
 }
 
 /**
- * The probe of this session's process tree alone (its id, no config folder, no claim), run as every
- * script is: Windows PowerShell by its known path, the script on standard input (powershellCall).
- * A string says why it failed.
+ * What runProbe looks at, and from where. `state` is the plugins' state folder (stateFolder), where a slot runner's beacon
+ * is: without it no slot reads as live (FIND_SLOT), so a caller that judges a slot by the answer (slotVerified,
+ * pickLaunchTransport) names it, and one that judges none says null. Never left out, so no caller forgets it.
  */
-export async function runProbe($: EngineInterface, target: { readonly powershell: string; readonly id: string }): Promise<Probe | string> {
+export type ProbeTarget = { readonly powershell: string; readonly id: string; readonly state: string | null }
+
+/**
+ * The probe of this session's process tree, and of its slot when `state` names the state folder (its id, no config
+ * folder, no claim), run as every script is: Windows PowerShell by its known path, the script on standard input
+ * (powershellCall). A string says why it failed.
+ */
+export async function runProbe($: EngineInterface, target: ProbeTarget): Promise<Probe | string> {
   try {
-    const call = powershellCall(target.powershell, probeScript({ ids: [target.id], configDirs: [] }))
+    const call = powershellCall(target.powershell, probeScript({ ids: [target.id], configDirs: [], ...(target.state === null ? {} : { stateDir: target.state }) }))
     const run = await $.process.run(call.argv, { stdin: call.stdin, timeoutMs: PROBE_MS })
     if (run.exitCode !== 0) {
       const err = plainOutput(run.stderr)
@@ -9381,7 +9692,7 @@ export async function runProbe($: EngineInterface, target: { readonly powershell
  */
 export async function readExit(
   $: EngineInterface,
-  probe?: { readonly powershell: string; readonly id: string } | string,
+  probe?: ProbeTarget | string,
   more: { readonly wake?: { readonly state: string; readonly id: string } } = {},
 ): Promise<ExitInputs> {
   const [crons, agents, busy, wake] = await Promise.all([

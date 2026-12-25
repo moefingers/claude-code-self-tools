@@ -2,13 +2,56 @@
 
 Each entry names a plugin and its version, as `version` in `plugins/<name>/.claude-plugin/plugin.json` has it.
 
-## 2026-12-22: dev-run takes only a heavy-slot.sh it is told of, runs its guard entry only for a runner's own files, refuses unknown options and caps two open-ended ones (tool, no plugin version)
+## 2026-12-24: dev-run takes only a heavy-slot.sh it is told of, runs its guard entry only for a runner's own files, refuses unknown options and caps two open-ended ones (tool, no plugin version)
 
 - **The slot script is named, never searched for.** `--slot-script` or `HEAVY_SLOT_SCRIPT` must give a full path to an existing file called `heavy-slot.sh`, reached through no symbolic link or junction; anything else is refused. With neither, dev-run claims no slot and says so once.
 - **`--guard` runs only for a runner's own guard.** It refuses, and writes nothing, unless the runner's pid is its real parent and both files are `<name>.json` and `<name>.log` of one valid name, directly in the state folder and no link or junction.
 - **Unknown options are refused by name** before anything starts, a name inherited from `Object.prototype` included.
 - **Caps.** `--idle-min` at most 1440; `--floor-gb` and `--compile-floor-gb` at most 256. A value over a cap is refused, not clamped.
 - **What ran.** No local test suite, type check or build ran: the Windows check is the gate. `node --check` ran on the two changed scripts.
+
+## 2026-12-23: this pane's slot runner's state file gets a second read, a refused restart gives the launch's own reason, and a window that didn't begin gives its claim back once: self-switch 0.9.5, self-restart 0.6.6, self-check 0.3.9, self-chrome 0.5.17, self-color 0.1.21, self-exit 0.2.17, self-wake 0.5.17
+
+- **This pane's slot runner's state file gets a second read,** 250 ms after a first that failed, before the slot is passed over.
+- **A refused restart gives the launch's own reason for passing over the slot,** when the launch, looking again, passed over one the restart's look had taken. A state file the launch couldn't read is named as that, not as an older runner.
+- **A window that didn't begin gives its claim back before the load is read,** so a retry never waits for that reading, and gives it back once.
+- **Update.** `claude-launch.ps1`, the claude wrapper, the slot runner and the layout script are unchanged, so no pane needs a restart for this. Update the seven plugins together.
+- **What ran.** No local test suite, type check or build ran: the Windows check is the gate. What ran locally: the scripts' pure tests, one file at a time, the sync check, `claude plugin validate --strict` for each changed plugin, and the control-character scan.
+
+## 2026-12-23: a restart from a slot pane stays in its pane, and a refused one says why the slot wasn't used: self-switch 0.9.1, self-restart 0.6.2, self-check 0.3.5, self-chrome 0.5.13, self-color 0.1.17, self-exit 0.2.13, self-wake 0.5.13
+
+- **A restart reads the slot runner's own state file.** Its look at the session's processes is given the state folder, so a pane that runs the shipped slot runner is used as a slot again. `runProbe` takes that folder as a field its caller can't leave out (`ProbeTarget`): `null` for a look that judges no slot.
+- **A slot passed over is always explained.** When the restart or the switch is then refused elsewhere too, the not-done line, the toast and the log give the slot's reason beside the other. A restart that goes to a tab or a named window says it as well. A state file that can't be read is named as that, not as an older runner.
+- **A new window has 15 seconds to begin,** or until the launch's deadline when that comes first. The refusal says the free memory and the CPU's load at that moment.
+- **Update.** The scripts are unchanged, so no pane needs a restart for this. Update the seven plugins together.
+- **What ran.** No local test suite, type check or build ran: the Windows check is the gate. What ran locally: the scripts' pure tests, one file at a time, the sync check, `claude plugin validate --strict` for each changed plugin, and the control-character scan.
+
+## 2026-12-23: a slot's refusals are kept and told, and its cap counts sessions alone: self-switch 0.9.0, self-restart 0.6.1, self-check 0.3.4, self-chrome 0.5.12, self-color 0.1.16, self-exit 0.2.12, self-wake 0.5.12
+
+- **Each refusal has a file of its own** in `refused\`, beside `<conversation>.json`, which stays the latest. A reader names the files it has read in `<conversation>.seen`, and that conversation's next refusal deletes those alone. With 20 unread, a further one is written to the latest alone (`unreadRefused`, `refusedOwnPath`, `refusedSeenPath`, `refusedSeenText`).
+- **The cap counts sessions someone could resume.** Claude Code's search helper (`--ant-search-server`) and a `claude -p` that a session runs, through a shell too, are left out, in the slot runner and in the launch alike.
+- **A resume at the cap waits up to 60 seconds** for a session that is still closing, and is refused only then. The record's 120 seconds, a claim taken back, or a key typed in the pane ends the wait; that key does nothing else. A new session at the cap is refused at once.
+- **A pane closed during that wait leaves a refusal.** The runner keeps one in a file of its own, its time 90 seconds after the wait began, and deletes it when the wait ends; a resume whose file can't be deleted is refused. A reader passes over an own file whose time is still to come (`unreadRefused` takes the time now).
+- **An early end is recorded whatever its exit code.** `claude-launch.ps1` ending within a minute with any code but 0 leaves a refusal record, from a slot and from a window, unless the session ran and left a move of its own.
+- **`launch_sessions` checks a resume's folder first,** opens no tab for one that isn't the conversation's own, and says where the transcript is. It tells the calling session of a tab that refuses within 2 minutes of its answer, a second try of the same conversation included. A `/clear`, a `/resume` or a reload of the plugins ends that watch; the record stays.
+- **A restart from a pane that runs an older slot runner** goes to the tab or window `placement.json` names for restarts, though the runner on disk is the shipped one. With none named, it opens a plain window and says why.
+- **Update.** The slot runner and the layout script are version 5. self-switch places them at its next start; a pane keeps the runner it started with, and moves go to a tab or a window until that pane is restarted. Update the seven plugins together.
+- **What ran.** No local test suite, type check or build ran: the Windows check is the gate. What ran locally: the sync check, `claude plugin validate --strict` for each changed plugin, and the control-character scan.
+
+## 2026-12-22: a restart goes ahead past a merge or rebase paused in another worktree, and names it: self-restart 0.6.0, self-switch 0.8.1, self-check 0.3.3, self-chrome 0.5.11, self-color 0.1.15, self-exit 0.2.11, self-wake 0.5.11, self-hierarchy 0.1.10
+
+- **`restart_after_turn` leaves be a merge, rebase, cherry-pick, revert or bisect paused in a linked worktree** that holds neither the folder the session started in nor the one it works in: the same conversation comes back, and the files stay as they are. The restarted session's first message names the worktree and what is paused there, in case it was this session's.
+- **Held as before:** all of these in the session's own worktrees, `index.lock` in every worktree, everything in the repository's common git folder (the main checkout's own state), a `git am`, a git folder whose worktree git can't confirm, anything that can't be read, and a git process under the session. A switch reads as before.
+- **Bounds.** A new, resumed or restarted process knows the folder it started in from its first start; nothing is left be when that folder isn't known or no longer exists; reading git's state past 15 seconds holds; a long list is cut with a count, and the log has it whole; a refusal lists paused operations it didn't ask about apart, as not checked.
+- **Versions.** Seven plugins above carry the changed machine code; self-hierarchy's reference says the exception.
+- **What ran.** No local test suite, type check or build ran: the Windows check is the gate. What ran locally: the sync check, `claude plugin validate --strict` for each changed plugin, and the control-character scan.
+
+## 2026-12-22: launch_sessions takes a model per session; the account-prompt look waits for a busy file and says when it can't read one: self-switch 0.8.0, self-restart 0.5.11, self-check 0.3.2, self-chrome 0.5.10, self-color 0.1.14, self-exit 0.2.10, self-wake 0.5.10
+
+- **`launch_sessions` takes `model` for each session,** for a new one and a resume: an alias or an id, optionally followed by `[1m]`, checked by the function `restart_after_turn` checks its own with; `default`, or none, launches as before. A model of another shape refuses the whole call, naming the session, before anything opens. The plan's line names the model. A later restart keeps it. The new model reads the whole context once on its first turn, at its own price.
+- **The look that decides whether to skip the account prompt** (`claude-launch.ps1` version 22, the claude wrapper, and the cmd window's script) does nothing and says nothing with no `skip-owners.json`, runs before the last look for the conversation open elsewhere, and opens the transcript, `.claude.json` and `skip-owners.json` beside a writer, and reads a missing, locked, empty or half-written one again for 2 seconds in all. It still answers no skip for one it can't read, and now says so in one line naming the file.
+- **Versions.** The seven plugins above carry the changed machine code. The slot and layout scripts are unchanged.
+- **What ran.** No local test suite, type check or build ran: the Windows check is the gate. What ran locally: the sync check, `claude plugin validate --strict` for each changed plugin, and the control-character scan.
 
 ## 2026-12-22: self-restart's held restart is taken back by any turn that isn't the notice's, even while its state is being read: self-restart 0.5.10
 

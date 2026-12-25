@@ -126,14 +126,15 @@ import { confirmation, followedBy, idleWords, notDoneLine, queuedLine, RELOADED_
 import { configureCloudStart, isCloudStart } from './cloud-start'
 import { go } from './go'
 import { launch as buildLaunch, parseLaunch, powershellPath, RELEASED, releaseScript, SESSION_ID, stateFolder, SYSTEM_ROOT } from './launcher'
-import type { AgentLike, LaunchInput, LaunchWhere, Pane, PendingKind, Placement, Probe } from './machine'
-import { goAnswer, goRun, MODEL_DEFAULT, MODEL_NAME, modelAsked, modelOfRead, modelReadScript, paneModel, agentsHeld, agentsWayOut, blockersText, claimOf, exitBlockers, idLag, isBusyAgent, isSafeFolder, isWindowName, LAUNCH_DEADLINE_MS, LAUNCH_RETRY_MS, LAUNCH_RUN_MS, launchFolderFault, launchFolderSaid, loadPlacement, markPending, movesConversation, oneLine, paneAfter, paneFallback, paneRemote, placeAfter, paneTicketPath, pickLaunchTransport, plainOutput, powershellCall, quoted, readExit, readGit, readPane, readRemoteControl, remoteAtMove, remoteTitle, resumeTitle, runProbe, safePoint, SLOT_SCRIPT_SHA256, idPathOrNone, TAB_LABEL } from './machine'
+import type { AgentLike, LaunchInput, LaunchWhere, Pane, PendingKind, Placement, Probe, ProbeTarget } from './machine'
+import { goAnswer, goRun, MODEL_DEFAULT, MODEL_NAME, modelAsked, modelOfRead, modelReadScript, paneModel, agentsHeld, agentsWayOut, blockersText, claimOf, exitBlockers, idLag, isBusyAgent, isSafeFolder, isWindowName, LAUNCH_DEADLINE_MS, LAUNCH_RETRY_MS, LAUNCH_RUN_MS, launchFolderFault, launchFolderSaid, loadPlacement, markPending, movesConversation, oneLine, paneAfter, paneFallback, paneRemote, placeAfter, paneTicketPath, pickLaunchTransport, plainOutput, powershellCall, quoted, readExit, readGit, readPane, readRemoteControl, remoteAtMove, remoteTitle, resumeTitle, runProbe, safePoint, SLOT_SCRIPT_SHA256, slotPassed, slotVerified, idPathOrNone, TAB_LABEL } from './machine'
 import { checkTranscript, findTranscript, isProjectOf, type Transcript, transcriptFolder } from './start-folder'
-import { type ClassicIo, classicSeen, configureClassic, keepClassic, type Move, moveBegins, moveLook, movePending, startPartner, startTaken, takeOwedStart } from './classic'
+import { type ClassicIo, classicSeen, configureClassic, firstStart, keepClassic, type Move, moveBegins, moveLook, movePending, startPartner, startTaken, takeOwedStart } from './classic'
 import { configureUpdateCheck, loadUpdateCheck, withUpdateNotice } from './update-check'
 
 const queued = { plugin: 'self-restart', key: 'queued' } as const
 const folder = { plugin: 'self-restart', key: 'folder' } as const
+const confirmedRef = { plugin: 'self-restart', key: 'startConfirmed' } as const
 const cancelsKey = { plugin: 'self-restart', key: 'cancels' } as const
 /** The not-done line a restart armed in memory owes while its run is under way (types: OwedLine). */
 const owedKey = { plugin: 'self-restart', key: 'owedLine' } as const
@@ -177,12 +178,16 @@ const CONFIRMED = confirmation('self-restart', 'restarted')
 /** The not-done line every path of a restart that didn't go ahead ends with, saying why. */
 const notRestarted = (why: string): string => notDoneLine('self-restart', 'not restarted', why)
 
+/** The longest line naming what a restart left paused. */
+const PAUSED_MAX = 600
+
 const DESCRIPTION = [
   "Restarts this session once the current turn ends: when Claude Code was started through the claude wrapper (the `claude` function from claude-code-self-tools in the person's PowerShell profile), it restarts in this same terminal tab; otherwise it opens a new terminal window in the folder this session started in. This session exits, and the tab or the window resumes this same conversation (claude --resume <this session's id>) once this process has gone.",
   "Call it when a restart is the fix: the person switched accounts, changed a setting that takes effect at startup, or a plugin won't reload (try reload_plugins_after_turn first, if it is available). Only at a finished break: never mid-merge, mid-push or mid-task. Windows only, in a session run in a terminal.",
   '`reason` (required) is recorded in the transcript. `resume` follows the confirmation in the restarted session\'s first message: what to check or do next.',
   "`model` (optional) switches the session's model by restarting, with no /model confirmation prompt: a model alias (opus, sonnet, haiku, opusplan) or an id (claude-opus-5-6), optionally followed by [1m]; \"default\" drops the model the session was started with, so it comes back on the settings' default. Left out, the restarted session keeps the model this one was started with. Switch only when the person asks, or a brief names the model: the new model reads the whole context once on its first turn, at its own price.",
   'It refuses unless the session is at a safe point, naming each blocker with how to stop it: a session cron (CronDelete), a subagent still running, a pending wake_after (cancel_wake), anything running under this session (a background job, git, a build, a dev server, a heavy-slot job), a git operation in flight, or any of that unreadable. It refuses a second restart within 2 minutes of the last.',
+  "One thing is left be, since this same conversation comes back: a merge, rebase, cherry-pick, revert or bisect paused in a linked worktree this session neither started in nor works in. The restart goes ahead, and the restarted session's first message names the worktree and what is paused there, in case it was this session's.",
   "Remote Control ends with this process; when it is on, the resumed session connects it again under the session's own title, when that title is a session name.",
   'It runs only once the session is idle, and a turn that starts first cancels it.',
   idleWords(CONFIRMED),
@@ -222,6 +227,12 @@ let startFolder: string | undefined
  * empty and saw no startup, a reload after Claude Code emptied it, which sets it from wherever the session is.
  */
 let startFolderFrom: 'state' | 'startup' | 'reset' | undefined
+/**
+ * Whether the start folder is known to be where this process started, so a paused operation elsewhere may be left
+ * be: set at the process's first start (firstStart) or its SessionStart of a startup, and kept in `$.state` beside
+ * the folder. Missing there, it reads as unconfirmed, so a reload after a wipe never confirms what it set.
+ */
+let startConfirmed = false
 /** Whether this module saw the main loop's SessionStart of a startup: this process's first start. */
 let sawStartup = false
 /** Whether this module saw the main loop's SessionStart of a clear or a resume: Claude Code emptied `$.state` then. */
@@ -445,7 +456,7 @@ async function env($: EngineInterface, read: () => Promise<string | undefined>):
  * could be planned: where it can't be (off Windows, an id claude --resume doesn't take, no folder that
  * holds the transcript), the call is refused before this.
  */
-async function blockers($: EngineInterface, launch: { powershell: string; id: string }): Promise<string | undefined> {
+async function blockers($: EngineInterface, launch: ProbeTarget): Promise<string | undefined> {
   const found = exitBlockers(await readExit($, launch, await exitMore($, launch.id)))
   return found.length === 0 ? undefined : blockersText(found)
 }
@@ -456,6 +467,59 @@ async function exitMore($: EngineInterface, id: string | undefined): Promise<{ r
   return id !== undefined && isSafeFolder(local) ? { wake: { state: stateFolder(local), id } } : {}
 }
 
+/** Whether `folder` is plainly gone: `$.fs.stat` fails with ENOENT for a missing path alone, never for a refusal. */
+async function isGone($: EngineInterface, folder: string): Promise<boolean> {
+  try {
+    await $.fs.stat(folder)
+    return false
+  } catch (err) {
+    return /\bENOENT\b/.test(why(err))
+  }
+}
+
+/**
+ * The folders this session is known by besides where it resumes: `cwd`, the one it started in and its project root,
+ * each when it reads and isn't gone (one that can't be read stays, so git's read of it holds). `started`: whether
+ * the start folder is confirmed (startConfirmed) and there; without it nothing paused is left be.
+ */
+async function sessionFolders($: EngineInterface, cwd: string): Promise<{ readonly folders: readonly string[]; readonly started: boolean }> {
+  const folders: string[] = []
+  const add = async (folder: string): Promise<boolean> => {
+    if (folder === '' || (await isGone($, folder))) return false
+    folders.push(folder)
+    return true
+  }
+  await add(cwd)
+  let started = false
+  try {
+    const start = await startFolderOf($)
+    if (start !== undefined) started = (await add(start)) && startConfirmed
+  } catch {
+    // Unknown: nothing paused is left be.
+  }
+  try {
+    const root = await $.session.root()
+    if (typeof root === 'string') await add(root)
+  } catch {
+    // One folder fewer to count as the session's.
+  }
+  return { folders, started }
+}
+
+/** What a restart left paused, as the first message says it (`said`, at most PAUSED_MAX) and as the log does (`full`). */
+type PausedLines = { readonly said: string; readonly full: string }
+
+function pausedLines(spared: readonly string[]): PausedLines {
+  const line = (shown: number): string => {
+    const more = spared.length - shown
+    const named = shown === 0 ? `${more === 1 ? '1 paused operation' : `${more} paused operations`}, named in the log` : `${spared.slice(0, shown).join('; ')}${more === 0 ? '' : `; and ${more} more`}`
+    return oneLine(`Left paused, in a worktree this session neither started in nor works in: ${named}. If this session paused it, finish it there.`, Number.MAX_SAFE_INTEGER)
+  }
+  let shown = spared.length
+  while (shown > 0 && line(shown).length > PAUSED_MAX) shown -= 1
+  return { said: line(shown), full: line(spared.length) }
+}
+
 /**
  * Why this session isn't at a safe point to exit, or undefined when it is. First the pre-check
  * (exitBlockers: a session cron, a background job under the session, a subagent, each with how to
@@ -463,9 +527,11 @@ async function exitMore($: EngineInterface, id: string | undefined): Promise<{ r
  * config folder, no claim) and git's state where the session started and works: git, a dev server or
  * a heavy-slot job under this claude.exe, or git in flight, holds it too. Anything that can't be read
  * holds it. At a safe point, the probe it judged on: its process table says whether this claude.exe
- * runs right under the claude wrapper's tab.
+ * runs right under the claude wrapper's tab; and `paused`, the lines naming what git's read left be: an
+ * operation paused in a worktree that isn't this session's (readGit's sparePaused, a restart's alone, and only
+ * when the folder the session started in is known).
  */
-async function notSafe($: EngineInterface, launch: { powershell: string; id: string; cwd: string }): Promise<{ readonly unsafe: string } | { readonly probe: Probe }> {
+async function notSafe($: EngineInterface, launch: ProbeTarget & { readonly cwd: string }): Promise<{ readonly unsafe: string } | { readonly probe: Probe; readonly paused?: PausedLines }> {
   const read = await readExit($, launch, await exitMore($, launch.id))
   const found = exitBlockers(read)
   if (found.length > 0) return { unsafe: blockersText(found) }
@@ -475,11 +541,14 @@ async function notSafe($: EngineInterface, launch: { powershell: string; id: str
   } catch (err) {
     return { unsafe: `this session's folder can't be read, so git's state there is unknown (${why(err)})` }
   }
-  const git = await readGit($, { start: launch.cwd, folders: [cwd], dirty: false })
+  const known = await sessionFolders($, cwd)
+  const git = await readGit($, { start: launch.cwd, folders: known.folders, dirty: false, sparePaused: known.started })
   // The probe and the agents were read whole above, or the pre-check would have held.
   const safe = safePoint(read.busy ?? 'it was not run', git, read.agents)
   if (safe.verdict !== 'clear') return { unsafe: `this session isn't at a safe point (${safe.reasons.join('; ')})` }
-  return typeof read.busy === 'object' ? { probe: read.busy } : { unsafe: 'the machine probe was not run, so what runs under this session is unknown' }
+  if (typeof read.busy !== 'object') return { unsafe: 'the machine probe was not run, so what runs under this session is unknown' }
+  const paused = git.isReadable && git.spared !== undefined ? pausedLines(git.spared) : undefined
+  return { probe: read.busy, ...(paused === undefined ? {} : { paused }) }
 }
 
 /**
@@ -581,9 +650,11 @@ async function startFolderOf($: EngineInterface): Promise<string | undefined> {
   if (startFolder === undefined && kept !== undefined) {
     startFolder = kept
     startFolderFrom = 'state'
+    startConfirmed = (await $.state.get(confirmedRef)).value === true
   }
   else if (kept === undefined && startFolder !== undefined) {
     await $.state.set(folder, startFolder)
+    if (startConfirmed) await $.state.set(confirmedRef, true)
     // #53: the wipe took the word that classic hooks reach this process too: it goes back with the folder (classic.ts).
     await keepClassic($, classicIo($))
   }
@@ -593,6 +664,7 @@ async function startFolderOf($: EngineInterface): Promise<string | undefined> {
 /** The start folder back in `$.state` from the module's copy, with a plain set: at a /clear's or a /resume's SessionStart, which may come before the wipe or after it. */
 async function restoreFolder($: EngineInterface): Promise<void> {
   if (startFolder !== undefined) await $.state.set(folder, startFolder)
+  if (startFolder !== undefined && startConfirmed) await $.state.set(confirmedRef, true)
   // #53: and the word that classic hooks reach this process, which the wipe takes too (classic.ts).
   await keepClassic($, classicIo($))
 }
@@ -703,8 +775,12 @@ async function accountAtResume($: EngineInterface): Promise<'prompt' | 'unknown'
   }
 }
 
-/** What the launch needs, each from the engine, never from the tool's input; or why it can't go ahead. */
-async function plan($: EngineInterface): Promise<{ powershell: string; id: string; cwd: string } | { refusal: string }> {
+/**
+ * What the launch needs, each from the engine, never from the tool's input; or why it can't go ahead. `state`, the state
+ * folder, is what the probe reads this pane's slot by (restartLegs): null when %LOCALAPPDATA% isn't an absolute folder,
+ * and then no slot is used and the launch itself is refused, saying so (places).
+ */
+async function plan($: EngineInterface): Promise<(ProbeTarget & { readonly cwd: string }) | { readonly refusal: string }> {
   const os = await env($, () => $.env.get('OS'))
   if (os !== 'Windows_NT') return { refusal: 'a restart opens its new window only on Windows so far' }
   const root = await env($, () => $.env.get('SystemRoot'))
@@ -746,7 +822,8 @@ async function plan($: EngineInterface): Promise<{ powershell: string; id: strin
   // Where it started, not where it is now: `--resume <id>` looks the session up under the folder's project.
   const found = await resumeFolder($, id)
   if ('refusal' in found) return found
-  return { powershell: powershellPath(root), id, cwd: found.folder }
+  const local = await env($, () => $.env.get('LOCALAPPDATA'))
+  return { powershell: powershellPath(root), id, state: isSafeFolder(local) ? stateFolder(local) : null, cwd: found.folder }
 }
 
 /** The restarts under way in the store, each one checked; dropped: anything else, and those gone stale. */
@@ -764,6 +841,7 @@ async function restarts($: EngineInterface, now: number): Promise<Record<string,
       ...(typeof value.claim === 'string' ? { claim: value.claim } : {}),
       ...(value.stood === true ? { stood: true as const } : {}),
       ...(typeof value.model === 'string' && MODEL_NAME.test(value.model) ? { model: value.model } : {}),
+      ...(typeof value.paused === 'string' ? { paused: oneLine(value.paused, PAUSED_MAX) } : {}),
     }
   }
   return kept
@@ -872,11 +950,11 @@ async function refuse($: EngineInterface, value: Queued, toast: string, line: st
 
 /**
  * The row the model reads in the restarted session: why it restarted, and, when this pane's slot
- * runner was passed over for a new window, why (the launcher's own words, quoted); when a tab with a
- * claude wrapper's token was, why too.
+ * runner was passed over for `placed` (a new window, or the tab or window placement.json names), why, quoted;
+ * when a tab with a claude wrapper's token was, why too.
  */
-const record = ({ reason }: Queued, fallback?: string, tab?: string): string =>
-  `This session restarted at its own request (restart_after_turn). Reason: ${reason}${fallback === undefined ? '' : ` It restarted in a new window, not this pane's slot: ${quoted(fallback)}.`}${tab === undefined ? '' : ` It restarted in a new window, not in its tab through the claude wrapper: ${quoted(tab)}.`}`
+const record = ({ reason }: Queued, placed: string, fallback?: string, tab?: string): string =>
+  `This session restarted at its own request (restart_after_turn). Reason: ${reason}${fallback === undefined ? '' : ` It restarted in ${placed}, not this pane's slot: ${quoted(fallback)}.`}${tab === undefined ? '' : ` It restarted in a new window, not in its tab through the claude wrapper: ${quoted(tab)}.`}`
 
 /**
  * A queued restart that a new turn took back: its not-done line, sent as a message (sendLine), never lost silently.
@@ -965,6 +1043,8 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
   }
   // A turn that started while the checks above ran has taken it back, and said so.
   if (armed !== value) return
+  const paused = judged.paused?.said
+  if (judged.paused !== undefined) $.ui.log(judged.paused.full)
   // Remote Control under the session's own name in the process the restart places, from its first connect, when it is on.
   const remote = await remoteOf($)
   const rcName = 'name' in remote ? remote.name : undefined
@@ -979,7 +1059,7 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
   const tabFallback = pane !== undefined && 'fallback' in pane ? oneLine(pane.fallback, 300) : undefined
   // Kept before the window opens: the process it starts reads it once this one has exited. This process has taken its
   // own start up: a reload of the plugin here never takes the record for a restart that arrived (#53, classic.ts).
-  const kept: Restart = { at: await $.clock.now(), reason: value.reason, ...(value.resume === undefined ? {} : { resume: value.resume }), ...(model === undefined ? {} : { model }) }
+  const kept: Restart = { at: await $.clock.now(), reason: value.reason, ...(value.resume === undefined ? {} : { resume: value.resume }), ...(model === undefined ? {} : { model }), ...(paused === undefined ? {} : { paused }) }
   await startTaken(classicIo($), launch.id)
   await keep($, launch.id, kept)
   let opened: string | undefined
@@ -987,6 +1067,8 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
   let withdrawn = false
   let slot: string | undefined
   let fallback: string | undefined
+  /** Why the slot runner found over this session isn't used, by the probe that judged, or by the launch's own later look: said whatever the restart then did. */
+  let passedSlot = slotPassed(judged.probe)
   let tab = false
   /** The place tried last was this tab's ticket (a hosted window tries placement.json's places first). */
   let triedTab = pane !== undefined && 'token' in pane
@@ -1075,6 +1157,8 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
         if (run.exitCode !== 0 || !('launched' in answer)) {
           unclean = run.exitCode !== 0 || !('refused' in answer)
           refusedFor = 'refused' in answer ? answer.refused.code : undefined
+          // 'auto' looks at this pane's slot for itself: why it passed over one the probe took.
+          if (where === 'auto' && 'refused' in answer && answer.fallback !== undefined) passedSlot = oneLine(answer.fallback, 300)
           if (run.stderr.trim() !== '') $.ui.log(`the launcher's error output: ${oneLine(run.stderr, 2000)}`, { to: 'debug' })
           const said = 'refused' in answer ? answer.refused.why : plainOutput(`${run.stdout} ${run.stderr}`)
           const nothing = triedTab ? "the ticket for this tab wasn't written" : "the launcher didn't place the restart"
@@ -1111,8 +1195,9 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
     if (opened !== undefined && !unclean && claim === ours) await release($, launch.id, ours)
     if (opened !== undefined && unclean) {
       const ticket = pane !== undefined && 'token' in pane ? paneTicketPath(site.state, pane.token) : undefined
-      // 'auto' may have gone to this pane's slot (verified on the probe that judged): its record, and the
-      // slot's claim the script took on this conversation, taken back too.
+      // 'auto' may have gone to this pane's slot: its record, and the slot's claim the script took on this
+      // conversation, taken back too. By the hash on disk alone, not slotVerified: the script reads the beacon for
+      // itself, later than the probe, and what isn't this launch's is left be either way.
       const autoSlot = ticket === undefined && judged.probe.slot !== null && judged.probe.slot.sha256 === SLOT_SCRIPT_SHA256 ? judged.probe.slot.id : undefined
       const autoRecord = autoSlot === undefined ? undefined : idPathOrNone(site.state, 'slotRecord', autoSlot)
       const given = ours
@@ -1137,7 +1222,9 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
     // Taken back by a new turn, whose own line said so.
     if (withdrawn) return
     const nothing = triedTab ? 'nothing was left for this tab' : 'no window opened'
-    await refuse($, value, `Restart didn't run: ${opened}`, notRestarted(`${nothing}: ${opened}`))
+    const slotToo = passedSlot === undefined ? '' : `; and this pane's slot wasn't used: ${passedSlot}`
+    if (passedSlot !== undefined) $.ui.log(`this pane's slot runner isn't used: ${passedSlot}. The restart was refused elsewhere too: ${oneLine(opened, 300)}`)
+    await refuse($, value, `Restart didn't run: ${opened}${slotToo}`, notRestarted(`${nothing}: ${opened}${slotToo}`))
     return
   }
   /** Where the session resumes when it isn't a new window: this pane's slot, or this tab's claude wrapper. */
@@ -1159,7 +1246,7 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
     // resumes it releases it. Not the first prompt: the session went on, and it may be out of date. Marked `stood`: the
     // session already had its not-done line and went on, so a process that resumes it later reads the confirmation as a
     // note, never a turn of its own (welcome).
-    await keep($, launch.id, claimed === undefined ? null : { at: kept.at, reason: kept.reason, claim: claimed, stood: true })
+    await keep($, launch.id, claimed === undefined ? null : { at: kept.at, reason: kept.reason, claim: claimed, stood: true, ...(kept.paused === undefined ? {} : { paused: kept.paused }) })
     if (spot !== undefined) {
       await refuse(
         $,
@@ -1201,13 +1288,18 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
     await mark($, null)
     return
   }
-  // A tab with a token that couldn't be used is said only when a new window opened instead.
+  // A tab with a token, or a slot runner, that couldn't be used is said only when the restart went elsewhere.
   const passedTab = spot === undefined ? tabFallback : undefined
-  await tellModel($, record(value, fallback, passedTab))
+  if (spot === undefined && passedSlot !== undefined) {
+    if (fallback !== undefined && fallback !== passedSlot) $.ui.log(`the launcher's own words on the place: ${fallback}.`)
+    fallback = passedSlot
+  }
+  const elsewhere = placedAt ?? 'a new window'
+  await tellModel($, record(value, elsewhere, fallback, passedTab))
   $.ui.log(`Restarting at the session's own request: ${value.reason}`)
-  if (fallback !== undefined) $.ui.log(`this pane's slot runner isn't used: ${fallback}. A new window resumes the session.`)
+  if (fallback !== undefined) $.ui.log(`this pane's slot runner isn't used: ${fallback}. A${elsewhere.slice(1)} resumes the session.`)
   if (passedTab !== undefined) $.ui.log(`this tab's claude wrapper isn't used: ${passedTab}. A new window resumes the session.`)
-  const where = slot !== undefined ? "this pane's slot" : tab ? 'this tab' : (placedAt ?? 'a new window')
+  const where = slot !== undefined ? "this pane's slot" : tab ? 'this tab' : elsewhere
   $.ui.toast(`Restarting: ${where} resumes this session once it has exited${fallback === undefined ? '' : `, not this pane's slot (${fallback})`}. ${value.reason}`)
   // Done as the exit runs: the coordinator delivers again, to the resumed session.
   await mark($, null)
@@ -1260,9 +1352,10 @@ async function restartNow($: EngineInterface, value: Queued): Promise<void> {
 
 /**
  * The places a restart tries, in turn: this tab's claude wrapper, when it runs this claude.exe; else this
- * pane's slot, verified on the probe that judged ('auto' decides it in the script); else placement.json's
+ * pane's slot, verified on the probe that judged (slotVerified: the shipped hash on disk alone isn't enough, as the
+ * process there may run an older copy; 'auto' decides it in the script); else placement.json's
  * `restart.prefer` (a tab in this tab's own window, by its stamp, or the placement's window), then 'auto',
- * today's window. A hand-started tab has no stamp, and falls through. In a window a launch opened (its
+ * today's window, which says why the slot wasn't used. A hand-started tab has no stamp, and falls through. In a window a launch opened (its
  * wrapper hosted), placement.json's places come first when it names any, then that window again
  * (pickLaunchTransport): a session there only because its tab was refused goes back to it.
  */
@@ -1276,7 +1369,7 @@ async function restartLegs($: EngineInterface, state: string, probe: Probe, laun
     const placed = pickLaunchTransport(probe, placement, { replacing: true, using: 'restart', configCount: 1, needsLeft: false, remoteControl, model, stamp, title: stamp.tab ?? resumeTitle(launch.id), folder: launch.cwd, pane: { token: pane.token, pane: pane.pane } })
     return 'wait' in placed ? [here] : [placed.where, ...(placed.then ?? [])]
   }
-  if (probe.slot !== null && probe.slot.sha256 === SLOT_SCRIPT_SHA256) return ['auto']
+  if (slotVerified(probe.slot)) return ['auto']
   const placement = await placementOf($, state)
   if (placement === null) return ['auto']
   const stamp = await stampOf($)
@@ -1316,15 +1409,16 @@ async function modelNow($: EngineInterface): Promise<string | undefined> {
 
 /**
  * The restart's first prompt, sent: the confirmation word for word, then, when the restart named or kept a model
- * (`named`) and this session's model reads, `Model now: <model>` on a line of its own, then the resume text.
+ * (`named`) and this session's model reads, `Model now: <model>` on a line of its own, then `paused` (notSafe) on its
+ * own, then the resume text.
  */
-async function sendFirst($: EngineInterface, resume: string | undefined, named: boolean): Promise<void> {
+async function sendFirst($: EngineInterface, resume: string | undefined, named: boolean, paused: string | undefined): Promise<void> {
   const model = named ? await modelNow($) : undefined
-  if (model === undefined) {
+  if (model === undefined && paused === undefined) {
     await sendLine($, followedBy(CONFIRMED, 'Resume', resume))
     return
   }
-  const head = `${CONFIRMED}\nModel now: ${model}`
+  const head = [CONFIRMED, ...(model === undefined ? [] : [`Model now: ${model}`]), ...(paused === undefined ? [] : [paused])].join('\n')
   await sendLine($, resume === undefined ? head : `${head}\nResume: ${resume}`)
 }
 
@@ -1358,12 +1452,12 @@ async function welcome($: EngineInterface, id: unknown): Promise<void> {
     // not-done line and went on, so nothing waits for this. The confirmation goes as a note, read with the next
     // message, never a turn of its own.
     if (found.stood === true) {
-      await tellModel($, `${CONFIRMED} The restart had stood down before its exit; the session exited later, and resumed here.`)
+      await tellModel($, `${CONFIRMED} The restart had stood down before its exit; the session exited later, and resumed here.${found.paused === undefined ? '' : ` ${found.paused}`}`)
       return
     }
     // The confirmation, always, the resume after it. Later, not awaited: a prompt submitted from the start's hook would
     // wait on that hook.
-    $.clock.after(SETTLE_MS, () => void sendFirst($, found.resume, found.model !== undefined))
+    $.clock.after(SETTLE_MS, () => void sendFirst($, found.resume, found.model !== undefined, found.paused))
   } finally {
     welcoming.delete(id)
   }
@@ -1455,8 +1549,14 @@ export const register: Register = (on, options) => {
     if (startFolder === undefined) {
       startFolder = kept ?? e.cwd
       startFolderFrom = kept !== undefined ? 'state' : sawStartup ? 'startup' : 'reset'
+      // Read here, before anything else can count as input: a resumed or restarted process has no SessionStart of
+      // a startup, and its first start is what says `e.cwd` is where it started.
+      startConfirmed = kept !== undefined ? (await $.state.get(confirmedRef)).value === true : sawStartup || (await firstStart($))
     }
-    if (kept === undefined) await $.state.set(folder, startFolder)
+    if (kept === undefined) {
+      await $.state.set(folder, startFolder)
+      if (startConfirmed) await $.state.set(confirmedRef, true)
+    }
     // The trampoline's command: registered whichever way GO_VIA says, so its hook answers a person's
     // typing or a stale entry, and validate sees it as a hook that answers its own command.
     try {
@@ -1527,7 +1627,15 @@ export const register: Register = (on, options) => {
     // This process's own startup: a start folder set from its session.start is where it started.
     if (e.agent_id === undefined && e.source === 'startup') {
       sawStartup = true
-      if (startFolderFrom === 'reset') startFolderFrom = 'startup'
+      if (startFolderFrom === 'reset') {
+        startFolderFrom = 'startup'
+        startConfirmed = true
+        try {
+          await $.state.set(confirmedRef, true)
+        } catch {
+          // A reload then reads it as unconfirmed, which only holds more.
+        }
+      }
     }
     if (e.agent_id === undefined && (e.source === 'clear' || e.source === 'resume')) {
       sawMove = true
