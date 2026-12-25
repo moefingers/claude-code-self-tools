@@ -28,7 +28,9 @@ import {
   LEG_POLLS,
   LEG_SECONDS,
   LEG_TIMEOUT_MS,
+  LAUNCH_TIMEOUT_MS,
   NO_NEW_FLUSH_WORDS,
+  NO_SETUP_ANSWER_WORDS,
   REDO_WORDS,
   TOOL_SECONDS,
   parseRunning,
@@ -123,6 +125,9 @@ type World = {
   afterLaunch?: Check | null
   /** What the launch answers: its one line. */
   launch?: string
+  /** The launch's $ call is rejected, with this reason, after `launchTakesMs` by the clock. */
+  launchRejects?: string
+  launchTakesMs?: number
   /** The log's lines; the task adds `logged` when it is started. */
   log?: string[]
   logged?: string | null
@@ -195,7 +200,7 @@ function engine(on: On, world: World = {}) {
     writes.push({ path: e.path, data: e.text })
     return { value: undefined }
   })
-  on('process.run', (_, e) => {
+  on('process.run', async (_, e) => {
     const stdin = e.init?.stdin === undefined ? undefined : String(e.init.stdin)
     runs.push({ argv: [...e.argv], stdin, timeoutMs: e.init?.timeoutMs })
     if (e.argv[0] === SCHTASKS) {
@@ -232,11 +237,17 @@ function engine(on: On, world: World = {}) {
     if (stdin?.includes('$o | ConvertTo-Json -Compress')) return out(`${JSON.stringify(check ?? { task: false })}\r\n`)
     if (stdin?.includes('-Verb RunAs')) {
       if (world.afterLaunch !== undefined) check = world.afterLaunch
+      if (world.launchTakesMs !== undefined) await clock.advance(world.launchTakesMs)
+      if (world.launchRejects !== undefined) return { deny: world.launchRejects }
       return out(`${world.launch ?? 'exit 0'}\r\n`)
     }
     return out('', 1, 'no such script')
   })
-  return { runs, toasts, asks, commands, tools, writes, log, clock }
+  /** Sets what stands now, as a change outside the plugin would. */
+  const stand = (now: Check | null) => {
+    check = now
+  }
+  return { runs, toasts, asks, commands, tools, writes, log, clock, stand }
 }
 
 const argvsOf = (runs: { argv: string[] }[]) => runs.map(r => r.argv)
@@ -611,6 +622,41 @@ test('/FlushFileCacheSetup update over a setup that already matches asks, saying
   expect((await $.command.run(typed('update'))).text).toMatch(/^Not set up again: /)
   world.launch = 'exit 7'
   expect((await $.command.run(typed('update'))).text).toMatch(/^Not set up again: .*a folder made by hand under Program Files/)
+})
+
+test('update over a matching setup that did not succeed says what stands now, on every failure', async ($, on) => {
+  const world: World = { check: INSTALLED, launch: 'exit 0' }
+  const { stand } = engine(on, world)
+  await $.session.start(START)
+  const update = async (launch: string, afterLaunch: Check | null) => {
+    stand(INSTALLED)
+    world.launch = launch
+    world.afterLaunch = afterLaunch
+    return (await $.command.run(typed('update'))).text
+  }
+  for (const launch of ['refused: no', 'exit 1', 'exit 7', 'exit 12']) {
+    expect(await update(launch, INSTALLED)).toContain('The setup that was there still matches.')
+    const changed = await update(launch, HAND_MADE)
+    expect(changed).toContain("The setup that was there no longer matches: the task's command is ")
+    expect(changed).toContain('/FlushFileCacheSetup update tries again.')
+  }
+  expect(await update('exit 0', HAND_MADE)).toContain('/FlushFileCacheSetup update tries again.')
+})
+
+test('a setup not answered in its time says it may still finish, never that the person pressed No; a quick rejection does not', async ($, on) => {
+  const world: World = { check: null, afterLaunch: null, launchRejects: 'the call was rejected', launchTakesMs: LAUNCH_TIMEOUT_MS }
+  const { stand } = engine(on, world)
+  await $.session.start(START)
+  const late =(await $.command.run(typed())).text
+  expect(late).toBe(NO_SETUP_ANSWER_WORDS)
+  expect(late).not.toContain('pressed No')
+  world.launchTakesMs = 1000
+  expect((await $.command.run(typed())).text).toMatch(/^Not set up: /)
+  // Over a matching setup the sentence on what stands claims no end.
+  stand(INSTALLED)
+  world.afterLaunch = INSTALLED
+  world.launchTakesMs = LAUNCH_TIMEOUT_MS
+  expect((await $.command.run(typed('update'))).text).toBe(`${NO_SETUP_ANSWER_WORDS} Right now the setup that was there still matches.`)
 })
 
 test('/FlushFileCacheSetup with a task set up by hand there says it works as it is, and that update replaces it; update replaces it', async ($, on) => {

@@ -313,6 +313,8 @@ const SCENES = [
   // A throw in a scene is a read of the task that fails: each says so on standard error.
   { name: 'four reads in a row that fail say nothing of the run', polls: 240, scene: `if (-not $script:isStarted) { return ${ready('$oldAt')} }; if ($tick -ge 3 -and $tick -le 6) { ${UNREAD} }; if ($tick -lt 10) { return ${running} }; if ($tick -eq 10) { Write-Line '${NEW_LINE}'; $script:tick++ }; return ${ready('$runAt')}`, exit: 0, out: NEW_LINE, starts: true, unread: 4 },
   { name: 'five reads in a row that fail end the wait', polls: 240, scene: `if (-not $script:isStarted) { return ${ready('$oldAt')} }; if ($tick -gt 7) { ${MARK} }; if ($tick -ge 3) { ${UNREAD} }; return ${running}`, exit: 3, starts: true, unread: 5 },
+  { name: 'a task never read is watched through the log, and its line is found', polls: 240, scene: `if ($tick -eq 10) { Write-Line '${NEW_LINE}'; $script:tick++ }; ${UNREAD}`, exit: 0, out: NEW_LINE, starts: true, unread: 11 },
+  { name: 'a task never read ends the wait after a minute', polls: 240, scene: `if ($tick -gt 30) { ${MARK} }; ${UNREAD}`, exit: 3, starts: true, unread: 31 },
   { name: 'the clock ends the wait before its polls do', polls: 240, seconds: 1, scene: `if ($tick -gt 20) { ${MARK} }; [Threading.Thread]::Sleep(300); if (-not $script:isStarted) { return ${ready('$oldAt')} }; return ${running}`, exit: 5, starts: true },
 ]
 

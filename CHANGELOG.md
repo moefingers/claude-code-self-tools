@@ -4,7 +4,7 @@ Each entry names a plugin and its version, as `version` in `plugins/<name>/.clau
 
 ## 2026-12-25: a flush that takes minutes is waited for, and a setup by hand is written down: self-flush 0.1.2
 
-- **The wait lasts while the task runs.** `/FlushFileCache` waits about 17 minutes at most, in two PowerShell processes, each cut off at 10; `flush_file_cache` waits about a minute. Each process ends its wait by a clock as well as by its polls. A task that isn't running and wrote no line ends the wait as before; a task that can't be read counts as unknown, and only 5 such reads in a row end it.
+- **The wait lasts while the task runs.** `/FlushFileCache` waits about 17 minutes at most, in two PowerShell processes, each cut off at 10; `flush_file_cache` waits about a minute. Each process ends its wait by a clock as well as by its polls. A task that isn't running and wrote no line ends the wait as before; a task that can't be read counts as unknown, and 5 such reads in a row end it once a state has been read (a task never read is watched through the log for a minute).
 - **The check reads the installed script's file** too: an owner other than Administrators, SYSTEM or TrustedInstaller, or a write right for anyone else, is a difference.
 - **`/FlushFileCacheSetup update` sets up again a setup that already matches**, so a task with a 5-minute limit gets 15.
 - **A held run never stands for a flush asked of the tool:** its answer says no new flush was made, and the next call flushes.

@@ -16,7 +16,7 @@ A flush can take minutes on some PCs. The wait reads the task's state and the lo
 
 - **The command** waits while the task runs, about 17 minutes at most (past the task's 15-minute limit), in up to two PowerShell processes that each wait 8 to 8.5 minutes and are cut off at 10.
 - **The tool** waits about a minute (70 seconds by the clock at most), in one process cut off at 90 seconds, so that a session is not held.
-- A task that isn't running and has written no new line ends either wait: at once when it was seen running, else after a minute. A state that can't be read counts as unknown: the wait ends on 5 such reads in a row.
+- A task that isn't running and has written no new line ends either wait: at once when it was seen running, else after a minute. A state that can't be read counts as unknown: the wait ends on 5 such reads in a row, or, where none was ever read, after watching the log for a minute.
 - A wait that ends with the task still running says `Still running since 20:41.` and to ask again later. The next call, command or tool, within an hour starts nothing: it waits for that run, or reports it when it has finished. The tool's answer then says that no new flush was made and to call again for one. (When a later run has already been cut off, or the PC's clock was set back, that report can be of another run.)
 - A call while the task runs, however it was started, joins that run and starts nothing. (The tool reads the memory first, so with plenty free and no run of its own to report it says it did not run.)
 - A run Windows ended with no log line (the task's last result 267014) is named: Windows ended the flush, most likely at the task's time limit, so it may not have finished. `/FlushFileCacheSetup update` gives a task with a shorter limit 15 minutes.
@@ -30,6 +30,8 @@ Not Windows (Linux, macOS, WSL, a hosted session): at each session start the plu
 1. It reads what stands, from outside the elevated side (Windows PowerShell as you): the task's action, its principal, its security descriptor, the installed script's SHA-256, and the owner and rights of the script's file and both folders. The same setup: without `update`, it says so and changes nothing.
 2. It asks you first, with the answers Continue and Stop: what is made (a task that runs a script with full system rights, where, and that it can be undone) and which prompt to press Yes to. Anything but Continue changes nothing and says so. After Continue it writes its setup script, `setup.ps1`, in the plugin's data folder, and asks Windows to run one command elevated.
 3. When the command has ended it reads the result from outside again: the task, its descriptor and owner, the script's hash, and the owner and rights of the script's file and both folders. It prints what was set up and where, and how to undo it.
+A setup with no answer after 3 minutes is said to be that, and may still finish; `/FlushFileCacheSetup` later shows what stands. An `update` over a matching setup that doesn't succeed says what stands now.
+
 4. If you press No, or the prompt can't show, it says so and prints the one line to paste in a terminal opened as administrator (Win+X, then Terminal (Admin)). That line is the same command. When the elevated side refuses, each refusal ends with an exit code of its own (3, 4 to 13, and 1 for any other error; a window closed before the end reads as that, not as No). Exit code 12 leaves a task that is not what was set, so the plugin prints the undo lines it points to. Refusals 6 and 7 can come after the first folder was made or closed: that folder stays, closed to users. The plugin says in plain words what it found and the way on (`REFUSALS` in `hooks/flush.ts`). No refusal is a dead end.
 
 ### On a company-managed PC
@@ -72,6 +74,7 @@ Paste each block whole. It stops at its first failure; go on only when it ends a
      $Source = 'C:\Users\<you>\.claude\plugins\cache\claude-code-self-tools\self-flush\<version>\script\flush-file-cache.ps1'
      $Dir = 'C:\Program Files\MachineAdmin'
      $Script = 'C:\Program Files\MachineAdmin\flush-file-cache.ps1'
+     if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) { throw 'No file at $Source: put your user folder and the plugin''s version in it.' }
      if (Test-Path -LiteralPath $Dir) { throw 'The script folder is already there: stop.' }
      [void](New-Item -ItemType Directory -Path $Dir)
      C:\Windows\System32\icacls.exe $Dir /setowner '*S-1-5-32-544'
@@ -135,7 +138,7 @@ The two lines under [Files, and undoing it](#files-and-undoing-it) undo this too
 
 #### To give the task 15 minutes, by hand
 
-For a task that is there with a shorter limit, where `/FlushFileCacheSetup update` is blocked. In Windows PowerShell as administrator, with your SID from step 1 in `$UserSid`. It raises the limit and changes neither the task's action nor who it runs as. Task Scheduler writes the task anew, so the block then sets the two descriptors again, as step 5 does.
+For a task that is there with a shorter limit, where `/FlushFileCacheSetup update` is blocked, or refuses. In Windows PowerShell as administrator, with your SID from step 1 in `$UserSid`. It raises the limit and changes neither the task's action nor who it runs as. Task Scheduler writes the task anew, so the block then sets the two descriptors again, as step 5 does.
 
 ```powershell
 & {
@@ -153,6 +156,8 @@ For a task that is there with a shorter limit, where `/FlushFileCacheSetup updat
   'True'
 }
 ```
+
+Then check it as in step 6.
 
 #### To redo a setup made by hand
 

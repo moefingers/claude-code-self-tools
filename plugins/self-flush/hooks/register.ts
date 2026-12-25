@@ -20,7 +20,9 @@ import {
   LEG_POLLS,
   LEG_SECONDS,
   LEG_TIMEOUT_MS,
+  LAUNCH_TIMEOUT_MS,
   NO_NEW_FLUSH_WORDS,
+  NO_SETUP_ANSWER_WORDS,
   REDO_WORDS,
   TOOL_SECONDS,
   parseRunning,
@@ -247,6 +249,14 @@ const HOW_TO_ADMIN = 'Win+X, then Terminal (Admin)'
 const notDone = (reason: string, line: string, isMaybeBlocked: boolean): string =>
   `${reason} To do the same by hand, open a terminal as administrator (${HOW_TO_ADMIN}) and paste this one line:\n${line}${isMaybeBlocked ? `\n${BY_HAND_WORDS}` : ''}`
 
+/** What stands after an `update` over a matching setup that didn't succeed; an unanswered setup may still change it. */
+function standsNow(after: Check | undefined, sid: string, isUnanswered: boolean): string {
+  if (after === undefined) return "What stands now couldn't be read."
+  if (kindOf(after, sid, FLUSH_SCRIPT_SHA256) === 'same') return isUnanswered ? 'Right now the setup that was there still matches.' : 'The setup that was there still matches.'
+  const found = differences(after, sid, FLUSH_SCRIPT_SHA256).join('; ')
+  return isUnanswered ? `Right now what stands doesn't match: ${found}.` : `The setup that was there no longer matches: ${found}. /FlushFileCacheSetup update tries again.`
+}
+
 /** What /FlushFileCacheSetup prints. */
 async function setupCommand($: EngineInterface, args: string, origin: { readonly kind: string }): Promise<{ text: string }> {
   if (!(await isWindows($))) return { text: WINDOWS_ONLY }
@@ -285,7 +295,11 @@ async function setupCommand($: EngineInterface, args: string, origin: { readonly
     return { text: `Couldn't write the setup file (${why(err)}). Nothing was changed.` }
   }
   const line = pasteLine(setupPath, SETUP_SCRIPT_SHA256, sid)
-  const ran = await powershell($, launchScript(elevatedArguments(setupPath, SETUP_SCRIPT_SHA256, sid)), 180_000)
+  const startedAt = await $.clock.now()
+  const ran = await powershell($, launchScript(elevatedArguments(setupPath, SETUP_SCRIPT_SHA256, sid)), LAUNCH_TIMEOUT_MS)
+  // $.process.run rejects a command that is still running at its timeout, with no sign of its own but its message: a
+  // rejection that took the whole time is that one (a second's slack for the two clocks).
+  const isUnanswered = !ran.ok && (await $.clock.now()) - startedAt >= LAUNCH_TIMEOUT_MS - 1000
   const after = await readCheck($)
   const said = ran.ok ? ran.out.trim().split(/\r?\n/).pop() ?? '' : ran.why
   const words = launchWords(said)
@@ -299,9 +313,13 @@ async function setupCommand($: EngineInterface, args: string, origin: { readonly
       ].join('\n'),
     }
   }
+  // Over a setup that matched, every end but a success says what stands now.
+  const stands = kind === 'same' ? ` ${standsNow(after, sid, isUnanswered)}` : ''
+  if (isUnanswered) return { text: `${NO_SETUP_ANSWER_WORDS}${stands}` }
   const notSetUp = kind === 'same' ? 'Not set up again' : 'Not set up'
-  if (!ran.ok || words.code === undefined) return { text: notDone(`${notSetUp}: ${words.words}.`, line, true) }
+  if (!ran.ok || words.code === undefined) return { text: notDone(`${notSetUp}: ${words.words}.${stands}`, line, true) }
   if (words.code === 0) {
+    if (kind === 'same') return { text: notDone(`The setup ran (exit 0), and it is not seen to have set it up.${stands}`, line, true) }
     // After the reason, what differs, so the person can see why.
     const differs = after === undefined ? '' : ` What differs: ${differences(after, sid, FLUSH_SCRIPT_SHA256).join('; ')}.`
     return { text: notDone(`The setup ran (exit 0), but what stands is not what it makes${after === undefined ? ", and Windows PowerShell couldn't read it back" : ''}.${differs}`, line, true) }
@@ -310,7 +328,7 @@ async function setupCommand($: EngineInterface, args: string, origin: { readonly
   if (words.code === 12) {
     return {
       text: [
-        `${notSetUp}: ${words.words}`,
+        `${notSetUp}: ${words.words}${stands}`,
         `To undo it, run these two lines in a terminal opened as administrator (${HOW_TO_ADMIN}). ${UNDO_NOTE}`,
         ...UNDO,
         `To set it up again by hand instead, paste this one line there:\n${line}`,
@@ -318,7 +336,7 @@ async function setupCommand($: EngineInterface, args: string, origin: { readonly
     }
   }
   // The setup's own refusals say what they found; any other end (1, "any other error", among them) may be a block.
-  return { text: notDone(`${notSetUp}: ${words.words}`, line, words.code === 1 || REFUSALS[words.code] === undefined) }
+  return { text: notDone(`${notSetUp}: ${words.words}${stands}`, line, words.code === 1 || REFUSALS[words.code] === undefined) }
 }
 
 /** The tool's answer. */

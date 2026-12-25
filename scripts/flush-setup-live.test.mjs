@@ -166,6 +166,16 @@ test('the task started: the log gets its flushed line', options, () => {
 })
 
 test('the plugin\'s own wait script, against the real Task Scheduler: it starts the task and prints the line that run wrote', options, () => {
+  // The run before this one has written its line, and may not have ended yet: a task still running would be joined.
+  const idle = ps(
+    [
+      "$service = [Activator]::CreateInstance([Type]::GetTypeFromCLSID('0F87369F-A4E5-4CFC-BD3E-73E6154572DD')); $service.Connect()",
+      "for ($i = 0; $i -lt 60; $i++) { $state = $service.GetFolder('\\MachineAdmin').GetTask('FlushFileCache').State; if ($state -eq 3) { exit 0 }; Start-Sleep -Seconds 1 }",
+      "[Console]::Error.WriteLine('state ' + $state); exit 1",
+    ].join('\n'),
+    120_000,
+  )
+  assert.equal(idle.status, 0, `the task was not Ready (3) within 60 seconds: ${idle.stderr}`)
   const before = logLines().slice(-1)[0]
   const done = ps(lib.START_AND_WAIT_SCRIPT, 120_000)
   assert.equal(done.status, 0, `${done.stdout}\n${done.stderr}`)

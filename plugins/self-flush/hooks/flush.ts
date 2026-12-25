@@ -139,7 +139,8 @@ const STAMP = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z$/
  * is never started again. With `since` (a run's start, as an earlier wait said it) nothing is started either. Every POLL_MS
  * it reads the task's state, then the log's last line, and waits while the task runs, for `polls` polls and about `seconds`
  * by the clock at most; a task that isn't running ends the wait once it was seen running, or after POLLS polls. A state that
- * can't be read says nothing of the run: only UNREAD_READS of them in a row end the wait. This run's line is one that differs from
+ * can't be read says nothing of the run: only UNREAD_READS of them in a row end the wait, and only once a state was read or
+ * after POLLS polls. This run's line is one that differs from
  * the last line before, or is stamped at or after the run's start, and has the shape the task writes (LOG_LINE_PATTERN).
  * Exit 0 with that line on standard output; exit 2 when Windows wouldn't start the task (its words on standard error);
  * exit 3 when no new line came; exit 4 when a new line came that isn't the task's shape; exit 5 when the task still runs,
@@ -181,7 +182,9 @@ export function waitScript({ polls, seconds, since = '' }: { readonly polls: num
     "} elseif ($since -eq '' -and $state -eq 4) { $since = $previous }",
     '$last = $before',
     '$unread = 0',
-    `for ($poll = 1; $poll -le ${polls}; $poll++) {`,
+    // Whether a state was read at all in this wait: a task never read is watched through the log as one that never moved.
+    '$isRead = $state -ne 0',
+    `for($poll = 1; $poll -le ${polls}; $poll++) {`,
     `  Start-Sleep -Milliseconds ${POLL_MS}`,
     '  $now = Get-FlushTask',
     '  $nowState = Get-State $now',
@@ -191,9 +194,10 @@ export function waitScript({ polls, seconds, since = '' }: { readonly polls: num
     `  if (($last -ne $before -or $isOfRun) -and $last -match '${LOG_LINE_PATTERN}') { [Console]::Out.WriteLine($last); exit 0 }`,
     '  if ($nowState -eq 0) {',
     '    $unread++',
-    `    if ($unread -ge ${UNREAD_READS}) { $isRunning = $false; break }`,
+    `    if ($unread -ge ${UNREAD_READS} -and ($isRead -or $poll -ge ${POLLS})) { $isRunning = $false; break }`,
     '  } else {',
     '    $unread = 0',
+    '    $isRead = $true',
     '    $task = $now',
     '    $state = $nowState',
     '    $isRunning = $state -eq 4 -or $state -eq 2',
@@ -236,6 +240,10 @@ export const stillRunningWords = (at: string, again: string): string => `Still r
 export const CUT_OFF_WORDS = "Windows ended the flush, most likely at the task's time limit, so it may not have finished. Typing /FlushFileCacheSetup update gives the task 15 minutes."
 /** After the result of a held run, where the tool was asked for a flush. */
 export const NO_NEW_FLUSH_WORDS = 'No new flush was made: call flush_file_cache again to flush now.'
+/** How long the elevated setup is waited for, the person's answer to Windows' prompt included. */
+export const LAUNCH_TIMEOUT_MS = 180_000
+/** A setup that gave no answer in that time: its elevated side may still be running. */
+export const NO_SETUP_ANSWER_WORDS = 'No answer from the setup in 3 minutes: it may still finish. Type /FlushFileCacheSetup in a few minutes to see.'
 /** Before the setup's question where a setup is already there. */
 export const REDO_WORDS = "This sets it up again over the setup that is there: the task is registered anew, with a time limit of 15 minutes, and the script is written again (the log's own lines are kept)."
 /** Before the result of a run an earlier answer called still running. */
