@@ -21,6 +21,21 @@ import {
   POLL_MS,
   START_AND_WAIT_SCRIPT,
   WAIT_TIMEOUT_MS,
+  BY_HAND_WORDS,
+  COMMAND_LEGS,
+  CUT_OFF_WORDS,
+  CHECK_SCRIPT,
+  LEG_POLLS,
+  LEG_SECONDS,
+  LEG_TIMEOUT_MS,
+  LAUNCH_TIMEOUT_MS,
+  NO_NEW_FLUSH_WORDS,
+  NO_SETUP_ANSWER_WORDS,
+  REDO_WORDS,
+  TOOL_SECONDS,
+  parseRunning,
+  PENDING_MS,
+  waitScript,
   quietWords,
   parseCheck,
   parseLine,
@@ -94,6 +109,7 @@ const INSTALLED: Check = {
   runLevel: 'HighestAvailable',
   sddl: `O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;${SID})`,
   scriptHash: FLUSH_SCRIPT_SHA256,
+  file: CLOSED(SCRIPT_PATH),
   dirs: [CLOSED('C:\\Program Files\\MachineAdmin'), CLOSED('C:\\ProgramData\\MachineAdmin')],
 }
 /** A task set up by hand, outside this plugin, under the same names: pwsh 7, and another script. */
@@ -109,6 +125,9 @@ type World = {
   afterLaunch?: Check | null
   /** What the launch answers: its one line. */
   launch?: string
+  /** The launch's $ call is rejected, with this reason, after `launchTakesMs` by the clock. */
+  launchRejects?: string
+  launchTakesMs?: number
   /** The log's lines; the task adds `logged` when it is started. */
   log?: string[]
   logged?: string | null
@@ -120,6 +139,8 @@ type World = {
   waitRejects?: string
   /** The wait ends with this exit code, and words of its own. */
   waitExit?: number
+  /** What the next waits answer, in turn; past them, the wait below. */
+  waits?: { exit: number; out?: string }[]
   /** The log can't be read. */
   unreadable?: boolean
   /** The `schtasks /query` call is rejected, with this reason: the task is never started. */
@@ -166,7 +187,7 @@ function engine(on: On, world: World = {}) {
   on('tool.call', { tool: 'AskUserQuestion' }, (_, e) => {
     asks.push(JSON.stringify(e))
     if (world.answer === 'dismissed') return { deny: 'The question was dismissed.' }
-    return { result: { questions: e.questions, answers: { [ASK_QUESTION]: world.answer ?? 'Continue' } } }
+    return { result: { questions: e.questions, answers: { [e.questions[0]?.question ?? '']: world.answer ?? 'Continue' } } }
   })
   on('store.get', (_, e) => ({ value: held.get(e.key) }))
   on('store.set', (_, e) => {
@@ -179,7 +200,7 @@ function engine(on: On, world: World = {}) {
     writes.push({ path: e.path, data: e.text })
     return { value: undefined }
   })
-  on('process.run', (_, e) => {
+  on('process.run', async (_, e) => {
     const stdin = e.init?.stdin === undefined ? undefined : String(e.init.stdin)
     runs.push({ argv: [...e.argv], stdin, timeoutMs: e.init?.timeoutMs })
     if (e.argv[0] === SCHTASKS) {
@@ -188,7 +209,9 @@ function engine(on: On, world: World = {}) {
       if (e.argv[1] === '/query') return out('', check === null ? 1 : 0, check === null ? 'ERROR: The system cannot find the file specified.' : '')
       return out('', 1, 'the command makes no schtasks call of its own but its query')
     }
-    if (stdin === START_AND_WAIT_SCRIPT) {
+    if (stdin?.includes('function Get-FlushTask')) {
+      const next = world.waits?.shift()
+      if (next !== undefined) return out(next.out ?? '', next.exit)
       // The wait is cut off (a rejection of the $ call), or it answers with an exit code of its own.
       if (world.waitRejects !== undefined) return { deny: world.waitRejects }
       if (world.waitExit !== undefined) return out('', world.waitExit, 'the wait ended with words of its own')
@@ -214,11 +237,17 @@ function engine(on: On, world: World = {}) {
     if (stdin?.includes('$o | ConvertTo-Json -Compress')) return out(`${JSON.stringify(check ?? { task: false })}\r\n`)
     if (stdin?.includes('-Verb RunAs')) {
       if (world.afterLaunch !== undefined) check = world.afterLaunch
+      if (world.launchTakesMs !== undefined) await clock.advance(world.launchTakesMs)
+      if (world.launchRejects !== undefined) return { deny: world.launchRejects }
       return out(`${world.launch ?? 'exit 0'}\r\n`)
     }
     return out('', 1, 'no such script')
   })
-  return { runs, toasts, asks, commands, tools, writes, log, clock }
+  /** Sets what stands now, as a change outside the plugin would. */
+  const stand = (now: Check | null) => {
+    check = now
+  }
+  return { runs, toasts, asks, commands, tools, writes, log, clock, stand }
 }
 
 const argvsOf = (runs: { argv: string[] }[]) => runs.map(r => r.argv)
@@ -284,21 +313,22 @@ test('/FlushFileCache starts the task, reads the log for its new line and prints
   expect(done.text).toBe('Free memory: 6.0 GB → 10.4 GB.')
   // The query, then the one process that starts the task and waits for its line: its own timeout, not the hook's clock.
   expect(argvsOf(runs)).toEqual([[SCHTASKS, '/query', '/tn', '\\MachineAdmin\\FlushFileCache'], POWERSHELL_ARGV])
-  expect(runs[1]?.stdin).toBe(START_AND_WAIT_SCRIPT)
-  expect(runs[1]?.timeoutMs).toBe(WAIT_TIMEOUT_MS)
+  expect(runs[1]?.stdin).toBe(waitScript({ polls: LEG_POLLS, seconds: LEG_SECONDS }))
+  expect(runs[1]?.timeoutMs).toBe(LEG_TIMEOUT_MS)
 })
 
-test('a slow task: the poll loop is inside the wait\'s one process, whose timeout covers it; the mock answers at once, so this checks that shape, not a slow run', async ($, on) => {
+test('a slow task: the poll loop is inside a wait\'s one process, whose timeout covers it; the mock answers at once, so this checks that shape, not a slow run', async ($, on) => {
   engine(on, { check: INSTALLED, log: ['2026-12-20 10:00:00Z flushed; available 100 MB -> 200 MB'], logged: '2026-12-21 12:00:01Z flushed; available 6144 MB -> 10650 MB' })
   await $.session.start(START)
   expect((await $.command.run(FLUSH_RUN)).text).toBe('Free memory: 6.0 GB → 10.4 GB.')
   // The poll loop lives in the script: POLLS polls POLL_MS apart, which is more than 10 s, and the process has more time than that.
-  expect(START_AND_WAIT_SCRIPT).toContain(`$poll -lt ${POLLS}`)
+  expect(START_AND_WAIT_SCRIPT).toContain(`$poll -le ${POLLS}`)
   expect(START_AND_WAIT_SCRIPT).toContain(`Start-Sleep -Milliseconds ${POLL_MS}`)
   expect(POLLS * POLL_MS).toBeGreaterThan(10_000)
   expect(WAIT_TIMEOUT_MS).toBeGreaterThan(POLLS * POLL_MS)
-  // No `$.clock` sleep in the command: the script's own loop is the only wait.
+  // No `$.clock` sleep in the command: the script's own loop is the only wait, ended by its own stopwatch too.
   expect(START_AND_WAIT_SCRIPT).not.toMatch(/clock/i)
+  expect(START_AND_WAIT_SCRIPT).toContain(`$watch.Elapsed.TotalSeconds -ge ${TOOL_SECONDS}`)
 })
 
 test('/FlushFileCache when Windows will not start the task says why, from the script\'s own answer', async ($, on) => {
@@ -331,10 +361,10 @@ test('/FlushFileCache says why a failed flush failed, in the log own words', asy
   expect((await $.command.run(FLUSH_RUN)).text).toBe('The flush failed: SetSystemFileCacheSize failed with Windows error 1314')
 })
 
-test('/FlushFileCache waits a minute at most for the log; when no new line came, it says so with the log (never "didn\'t run")', async ($, on) => {
+test('/FlushFileCache when the task is not running and no new line came says so with the log (never "didn\'t run")', async ($, on) => {
   engine(on, { check: INSTALLED, logged: null })
   await $.session.start(START)
-  // The script's loop ends with exit 3: no new line within POLLS polls, and the log has none to show.
+  // The script's loop ends with exit 3: no new line, and the log has none to show.
   expect((await $.command.run(FLUSH_RUN)).text).toBe("No answer in time; whether it ran can't be read.")
 })
 
@@ -406,7 +436,7 @@ test('/FlushFileCache whose query is refused says the task did not run: it was n
   const { runs } = engine(on, { check: INSTALLED, queryRejects: 'the scheduler refused the query' })
   await $.session.start(START)
   expect((await $.command.run(FLUSH_RUN)).text).toMatch(/^The flush didn't run: Windows couldn't be asked about the task \(/)
-  expect(runs.some(r => r.stdin === START_AND_WAIT_SCRIPT)).toBe(false)
+  expect(runs.some(r => r.stdin?.includes('function Get-FlushTask'))).toBe(false)
 })
 
 test('the tool shares the same wait: a wait with no new line answers as the command does, with the log\'s last line from an earlier run', async ($, on) => {
@@ -422,6 +452,136 @@ test('the tool with a wait cut off at its timeout answers with the log\'s last l
   engine(on, { check: INSTALLED, log: [line], waitRejects: 'cut off', memory: { freeMb: 3072, cacheMb: 20480, totalMb: 32768 } })
   await $.session.start(START)
   expect((await $.tool.call({ tool: TOOL })).result).toBe(`No answer in time; the task's log shows: ${line}`)
+})
+
+// ---------------------------------------------------------------------------------------------
+// A flush that takes long.
+
+const SINCE = '2026-12-21 12:00:00Z'
+const STILL = { exit: 5, out: `{"since":"${SINCE}","at":"20:41"}\r\n` }
+const DONE = { exit: 0, out: '2026-12-21 12:04:00Z flushed; available 6144 MB -> 10650 MB\r\n' }
+const SHORT = { freeMb: 3072, cacheMb: 20480, totalMb: 32768 }
+const PLENTY = { freeMb: 20480, cacheMb: 4096, totalMb: 32768 }
+type Ran = { stdin: string | undefined; timeoutMs: unknown }
+const waitsOf = (runs: Ran[]) => runs.filter(r => r.stdin?.includes('function Get-FlushTask')).map(r => [r.stdin, r.timeoutMs])
+
+test('/FlushFileCache waits on while the task runs: a second process for the same run, which starts nothing', async ($, on) => {
+  const { runs } = engine(on, { check: INSTALLED, waits: [STILL, DONE] })
+  await $.session.start(START)
+  expect((await $.command.run(FLUSH_RUN)).text).toBe('Free memory: 6.0 GB → 10.4 GB.')
+  expect(waitsOf(runs)).toEqual([
+    [waitScript({ polls: LEG_POLLS, seconds: LEG_SECONDS }), LEG_TIMEOUT_MS],
+    [waitScript({ polls: LEG_POLLS, seconds: LEG_SECONDS, since: SINCE }), LEG_TIMEOUT_MS],
+  ])
+})
+
+test('/FlushFileCache whose task still runs at the cap says since when, after COMMAND_LEGS processes; the next call reports that run and starts nothing', async ($, on) => {
+  const { runs } = engine(on, { check: INSTALLED, waits: [STILL, STILL, DONE] })
+  await $.session.start(START)
+  expect((await $.command.run(FLUSH_RUN)).text).toBe('Still running since 20:41. Type /FlushFileCache again later to see the result.')
+  expect(waitsOf(runs)).toHaveLength(COMMAND_LEGS)
+  expect((await $.command.run(FLUSH_RUN)).text).toBe('The run started at 20:41 has finished. Free memory: 6.0 GB → 10.4 GB. Type /FlushFileCache again to flush now.')
+  expect(waitsOf(runs)[COMMAND_LEGS]).toEqual([waitScript({ polls: LEG_POLLS, seconds: LEG_SECONDS, since: SINCE }), LEG_TIMEOUT_MS])
+})
+
+test('the tool waits a minute in one process, then says the same; its next call reports the finished run, before the memory is asked about', async ($, on) => {
+  const { runs } = engine(on, { check: INSTALLED, memory: SHORT, waits: [STILL, DONE] })
+  await $.session.start(START)
+  expect((await $.tool.call({ tool: TOOL })).result).toBe('Still running since 20:41. Call flush_file_cache again later to see the result.')
+  expect(waitsOf(runs)).toEqual([[START_AND_WAIT_SCRIPT, WAIT_TIMEOUT_MS]])
+  expect(WAIT_TIMEOUT_MS).toBeLessThan(120_000)
+  const seen = runs.length
+  const later = (await $.tool.call({ tool: TOOL })).result
+  expect(waitsOf(runs.slice(seen))).toEqual([[waitScript({ polls: POLLS, seconds: TOOL_SECONDS, since: SINCE }), WAIT_TIMEOUT_MS]])
+  expect(runs.slice(seen).some(r => r.stdin?.includes('freeMb'))).toBe(false)
+  expect(later).toBe(`The run started at 20:41 has finished. Free memory before: 6.0 GB; after: 10.4 GB. ${NO_NEW_FLUSH_WORDS}`)
+  expect(NO_NEW_FLUSH_WORDS).toBe('No new flush was made: call flush_file_cache again to flush now.')
+})
+
+test('a held run\'s answer is not kept as the last run: the call right after it flushes', async ($, on) => {
+  const { runs } = engine(on, { check: INSTALLED, memory: SHORT, waits: [STILL, DONE, DONE] })
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL })
+  await $.tool.call({ tool: TOOL })
+  const seen = runs.length
+  const next = String((await $.tool.call({ tool: TOOL })).result)
+  expect(waitsOf(runs.slice(seen))).toEqual([[START_AND_WAIT_SCRIPT, WAIT_TIMEOUT_MS]])
+  expect(next).toContain('Free memory before: 6.0 GB (read just before: 3.0 GB); after: 10.4 GB.')
+  expect(next).not.toContain(NO_NEW_FLUSH_WORDS)
+})
+
+test('a held run whose wait fails is let go: the next call starts or joins as a first one does', async ($, on) => {
+  const world: World = { check: INSTALLED, memory: SHORT, waits: [STILL] }
+  const { runs } = engine(on, world)
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL })
+  world.waitRejects = 'cut off'
+  await $.tool.call({ tool: TOOL })
+  delete world.waitRejects
+  world.waits = [DONE]
+  const seen = runs.length
+  await $.tool.call({ tool: TOOL })
+  expect(waitsOf(runs.slice(seen))).toEqual([[START_AND_WAIT_SCRIPT, WAIT_TIMEOUT_MS]])
+})
+
+test('the tool reports a held run even where memory is plenty by then, and a held run older than PENDING_MS is let go', async ($, on) => {
+  const world: World = { check: INSTALLED, memory: SHORT, waits: [STILL, DONE] }
+  const { runs, clock } = engine(on, world)
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL })
+  world.memory = PLENTY
+  expect((await $.tool.call({ tool: TOOL })).result).toBe(`The run started at 20:41 has finished. Free memory before: 6.0 GB; after: 10.4 GB. ${NO_NEW_FLUSH_WORDS}`)
+  world.memory = SHORT
+  world.waits = [STILL]
+  await clock.advance(61_000)
+  await $.tool.call({ tool: TOOL })
+  await clock.advance(PENDING_MS)
+  const seen = runs.length
+  world.memory = PLENTY
+  expect(String((await $.tool.call({ tool: TOOL })).result)).toMatch(/^Not run: /)
+  expect(waitsOf(runs.slice(seen))).toEqual([])
+})
+
+test('a run Windows ended at its limit is named as that, by the command and the tool', async ($, on) => {
+  engine(on, { check: INSTALLED, memory: SHORT, waits: [{ exit: 6 }, { exit: 6 }] })
+  await $.session.start(START)
+  expect(CUT_OFF_WORDS).toBe("Windows ended the flush, most likely at the task's time limit, so it may not have finished. /FlushFileCacheSetup update gives a task with a shorter limit 15 minutes; it refuses a setup made by hand, and the plugin's README has the steps for that case.")
+  expect((await $.command.run(FLUSH_RUN)).text).toBe(CUT_OFF_WORDS)
+  expect((await $.tool.call({ tool: TOOL })).result).toBe(CUT_OFF_WORDS)
+})
+
+test('the still-running line is read only in its shape, and a run\'s start goes into the wait only in its own', () => {
+  expect(parseRunning(STILL.out)).toEqual({ since: SINCE, at: '20:41' })
+  for (const out of ['', 'not json', '{"since":"x","at":"20:41"}', `{"since":"${SINCE}","at":"soon"}`]) expect(parseRunning(out)).toBeUndefined()
+  expect(() => waitScript({ polls: 1, seconds: 1, since: "'; calc; '" })).toThrow(/not a run's start/)
+})
+
+test('a by-hand C:\\Program Files\\MachineAdmin with Program Files\' inherited rights matches; the log\'s folder is not excused, and no user\'s write passes', () => {
+  const TI = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+  // What a new folder under C:\Program Files holds, as the check reads it.
+  const inherited = [`Allow:${TI}:2032127`, `Allow:${TI}:268435456`, 'Allow:S-1-5-18:2032127', 'Allow:S-1-5-18:268435456', 'Allow:S-1-5-32-544:2032127', 'Allow:S-1-5-32-544:268435456', 'Allow:S-1-5-32-545:1179817', 'Allow:S-1-5-32-545:-1610612736', 'Allow:S-1-3-0:268435456', 'Allow:S-1-15-2-1:1179817', 'Allow:S-1-15-2-1:-1610612736', 'Allow:S-1-15-2-2:1179817', 'Allow:S-1-15-2-2:-1610612736']
+  const at = (index: 0 | 1, rules: string[]) => ({ ...INSTALLED, dirs: INSTALLED.dirs.map((dir, i) => (i === index ? { ...dir, rules } : dir)) })
+  expect(differences(at(0, inherited), SID, FLUSH_SCRIPT_SHA256)).toEqual([])
+  expect(differences(at(1, inherited), SID, FLUSH_SCRIPT_SHA256)).toHaveLength(1)
+  for (const rule of ['Allow:S-1-5-32-545:2', `Allow:${SID}:268435456`, 'Allow:S-1-3-4:268435456', 'Allow:S-1-3-1:268435456']) expect(differences(at(0, [...inherited, rule]), SID, FLUSH_SCRIPT_SHA256)).toHaveLength(1)
+})
+
+test('the script\'s file is read for its owner and rights: an owner or a write of anyone else\'s, CREATOR OWNER\'s too, is a difference that names the file', () => {
+  const TI = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+  expect(CHECK_SCRIPT).toContain(`$o.file = Get-Rights '${SCRIPT_PATH}' -isFile`)
+  expect(CHECK_SCRIPT).toContain('[IO.File]::GetAccessControl($path)')
+  const file = (change: Partial<Check['file']>) => ({ ...INSTALLED, file: { ...INSTALLED.file, ...change } })
+  for (const owner of ['S-1-5-18', 'S-1-5-32-544', TI]) expect(differences(file({ owner }), SID, FLUSH_SCRIPT_SHA256)).toEqual([])
+  const rules = INSTALLED.file.rules
+  for (const open of [file({ owner: SID }), file({ rules: [...rules, `Allow:${SID}:2032127`] }), file({ rules: [...rules, 'Allow:S-1-3-0:268435456'] }), file({ rules: [...rules, 'Allow:S-1-5-32-545:2'] })]) {
+    const found = differences(open, SID, FLUSH_SCRIPT_SHA256)
+    expect(found).toHaveLength(1)
+    expect(found[0]).toContain(`the file ${SCRIPT_PATH} is owned by ${JSON.stringify(open.file.owner)} with rules ${JSON.stringify(open.file.rules.join(' '))}`)
+    expect(kindOf(open, SID, FLUSH_SCRIPT_SHA256)).toBe('other')
+  }
+  expect(differences(file({ exists: false }), SID, FLUSH_SCRIPT_SHA256)).toEqual([`the owner and rules of the file ${SCRIPT_PATH} were not read`])
+  expect(parseCheck(JSON.stringify(INSTALLED))?.file).toEqual(INSTALLED.file)
+  expect(parseCheck('{"task":false}')?.file.exists).toBe(false)
 })
 
 // ---------------------------------------------------------------------------------------------
@@ -446,6 +606,60 @@ test('/FlushFileCacheSetup with the same setup there says so and changes nothing
   expect((await $.command.run(typed())).text).toBe(`Already set up, and it is this version's: nothing was changed. The task is ${TASK}.`)
   expect(writes).toEqual([])
   expect(runs.some(r => r.stdin?.includes('-Verb RunAs'))).toBe(false)
+})
+
+test('/FlushFileCacheSetup update over a setup that already matches asks, saying what it will do, and sets it up again; only the setup\'s own exit 0 counts', async ($, on) => {
+  const world: World = { check: INSTALLED, launch: 'exit 0' }
+  const { writes, runs, asks } = engine(on, world)
+  await $.session.start(START)
+  expect((await $.command.run(typed('update'))).text).toMatch(/^Set up\. Made: the task /)
+  expect(String(asks[0])).toContain(JSON.stringify(`${REDO_WORDS} ${ASK_QUESTION}`).slice(1, -1))
+  expect(REDO_WORDS).toContain('a time limit of 15 minutes')
+  expect(writes).toEqual([{ path: SETUP_PATH, data: SETUP_SCRIPT_TEXT }])
+  expect(runs.filter(r => r.stdin?.includes('-Verb RunAs'))).toHaveLength(1)
+  // What stands still matches when Windows refused the prompt: it is not a setup done.
+  world.launch = 'refused: The operation was canceled by the user.'
+  expect((await $.command.run(typed('update'))).text).toMatch(/^Not set up again: /)
+  world.launch = 'exit 7'
+  expect((await $.command.run(typed('update'))).text).toMatch(/^Not set up again: .*a folder made by hand under Program Files/)
+})
+
+test('update over a matching setup that did not succeed says what stands now, on every failure', async ($, on) => {
+  const world: World = { check: INSTALLED, launch: 'exit 0' }
+  const { stand } = engine(on, world)
+  await $.session.start(START)
+  const update = async (launch: string, afterLaunch: Check | null) => {
+    stand(INSTALLED)
+    world.launch = launch
+    world.afterLaunch = afterLaunch
+    return (await $.command.run(typed('update'))).text
+  }
+  for (const launch of ['refused: no', 'exit 1', 'exit 7', 'exit 12']) {
+    expect(await update(launch, INSTALLED)).toContain('The setup that was there still matches.')
+    const changed = await update(launch, HAND_MADE)
+    expect(changed).toContain("The setup that was there no longer matches: the task's command is ")
+    // Exit code 12 has one way on: the undo lines it prints.
+    if (launch === 'exit 12') expect(changed).not.toContain('tries again')
+    else expect(changed).toContain('/FlushFileCacheSetup update tries again.')
+    if (launch === 'exit 12') expect(changed).toContain('To undo it,')
+  }
+  expect(await update('exit 0', HAND_MADE)).toContain('/FlushFileCacheSetup update tries again.')
+})
+
+test('a setup not answered in its time says it may still finish, never that the person pressed No; a quick rejection does not', async ($, on) => {
+  const world: World = { check: null, afterLaunch: null, launchRejects: 'the call was rejected', launchTakesMs: LAUNCH_TIMEOUT_MS }
+  const { stand } = engine(on, world)
+  await $.session.start(START)
+  const late = (await $.command.run(typed())).text
+  expect(late).toBe(NO_SETUP_ANSWER_WORDS)
+  expect(late).not.toContain('pressed No')
+  world.launchTakesMs = 1000
+  expect((await $.command.run(typed())).text).toMatch(/^Not set up: /)
+  // Over a matching setup the sentence on what stands claims no end.
+  stand(INSTALLED)
+  world.afterLaunch = INSTALLED
+  world.launchTakesMs = LAUNCH_TIMEOUT_MS
+  expect((await $.command.run(typed('update'))).text).toBe(`${NO_SETUP_ANSWER_WORDS} Right now the setup that was there still matches.`)
 })
 
 test('/FlushFileCacheSetup with a task set up by hand there says it works as it is, and that update replaces it; update replaces it', async ($, on) => {
@@ -512,8 +726,10 @@ test("/FlushFileCacheSetup when the person presses No: it says so and prints the
   const done = await $.command.run(typed())
   expect(writes).toHaveLength(1)
   expect(done.text).toBe(
-    `Not set up: you pressed No, or Windows couldn't show its permission prompt (The operation was canceled by the user.). To do the same by hand, open a terminal as administrator (Win+X, then Terminal (Admin)) and paste this one line:\n${pasteLine(SETUP_PATH, SETUP_SCRIPT_SHA256, SID)}`,
+    `Not set up: you pressed No, or Windows couldn't show its permission prompt (The operation was canceled by the user.). To do the same by hand, open a terminal as administrator (Win+X, then Terminal (Admin)) and paste this one line:\n${pasteLine(SETUP_PATH, SETUP_SCRIPT_SHA256, SID)}\n${BY_HAND_WORDS}`,
   )
+  expect(BY_HAND_WORDS).toContain('"By hand, where the setup is blocked" in the plugin\'s README')
+  expect(BY_HAND_WORDS).toContain('ask whoever manages the PC to allow it, or uninstall')
 })
 
 test('/FlushFileCacheSetup that ran (exit 0) but left something else says so, with the same line', async ($, on) => {
@@ -568,7 +784,8 @@ for (const code of CODES.filter(code => code !== 12)) {
     await $.session.start(START)
     const done = await $.command.run(typed())
     expect(writes).toHaveLength(1)
-    expect(done.text).toBe(`Not set up: ${REFUSALS[code]} To do the same by hand, open a terminal as administrator (Win+X, then Terminal (Admin)) and paste this one line:\n${pasteLine(SETUP_PATH, SETUP_SCRIPT_SHA256, SID)}`)
+    // Only "any other error" may be a block; the setup's own refusals say what they found.
+    expect(done.text).toBe(`Not set up: ${REFUSALS[code]} To do the same by hand, open a terminal as administrator (Win+X, then Terminal (Admin)) and paste this one line:\n${pasteLine(SETUP_PATH, SETUP_SCRIPT_SHA256, SID)}${code === 1 ? `\n${BY_HAND_WORDS}` : ''}`)
   })
 }
 

@@ -196,7 +196,7 @@ if ($logLines.Count -gt 0) { Write-NewFile $Log ([Text.Encoding]::ASCII.GetBytes
 # 3. The task. -Force replaces an earlier one of the same name.
 $action = New-ScheduledTaskAction -Execute $Shell -Argument $TaskArguments
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 15) -MultipleInstances IgnoreNew
 [void](Register-ScheduledTask -TaskPath '\MachineAdmin\' -TaskName 'FlushFileCache' -Action $action -Principal $principal -Settings $settings -Description 'Empties the system file cache. Takes no input. Log: C:\ProgramData\MachineAdmin\flush-file-cache.log' -Force)
 
 # 4. The descriptors: the task's, then its folder's. The person may read and start the task, and nothing more.

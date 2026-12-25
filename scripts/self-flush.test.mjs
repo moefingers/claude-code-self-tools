@@ -5,7 +5,8 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
@@ -253,6 +254,191 @@ test('rule 6: the plugin itself changes nothing the task runs: its code starts t
   // The query is the command's own; the start is inside the wait's one script (flush.ts START_AND_WAIT_SCRIPT). Both by name, alone.
   assert.ok(register.includes("[SCHTASKS, '/query', '/tn', TASK]"), 'the task is queried by name, alone')
   assert.ok(lib.includes("$started = & '${SCHTASKS}' /run /tn '${TASK}' 2>&1"), 'the task is started by name, alone, in the wait\'s script')
+})
+
+// The wait script itself, run by Windows PowerShell with a stand-in for Task Scheduler, the start, the clock's sleep and the
+// log: no task is asked about or started. A scene says the task's state after each poll, and what it writes then.
+const RUN_AT = '2026-12-01 12:00:00Z'
+const OLD_LINE = '2026-12-01 09:00:00Z flushed; available 100 MB -> 200 MB'
+const NEW_LINE = '2026-12-01 12:04:00Z flushed; available 6144 MB -> 10650 MB'
+
+/** The wait script with its three outside parts swapped for the scene's, each found exactly once. */
+function staged(lib, { polls, seconds = 600, since, log, scene }) {
+  let script = lib.waitScript({ polls, seconds, since })
+  const swap = (from, to) => {
+    assert.equal(script.split(from).length, 2, `once in the wait script: ${from}`)
+    script = script.replace(from, () => to)
+  }
+  swap(`$log = '${lib.LOG_PATH}'`, `$log = '${log.replace(/'/g, "''")}'`)
+  swap("try { $service = [Activator]::CreateInstance([Type]::GetTypeFromCLSID('0F87369F-A4E5-4CFC-BD3E-73E6154572DD')); $service.Connect() } catch { }", '$service = New-Service')
+  swap(`$started = & '${lib.SCHTASKS}' /run /tn '${lib.TASK}' 2>&1`, '$started = Start-Stand')
+  assert.ok(!script.includes('schtasks') && !script.includes('CLSID'), 'nothing left that reaches the scheduler')
+  return [
+    '$script:tick = 0',
+    '$script:isStarted = $false',
+    "$runAt = [DateTime]::new(2026, 12, 1, 12, 0, 0, [DateTimeKind]::Utc).ToLocalTime()",
+    '$oldAt = $runAt.AddHours(-3)',
+    `function Write-Line([string]$line) { [IO.File]::AppendAllText('${log.replace(/'/g, "''")}', $line + [Environment]::NewLine) }`,
+    'function Start-Sleep { param([int]$Milliseconds) $script:tick++ }',
+    "function Start-Stand { $script:isStarted = $true; $global:LASTEXITCODE = 0; [Console]::Error.WriteLine('started') }",
+    `function Get-Scene([int]$tick) { ${scene} }`,
+    'function New-Service {',
+    '  $folder = New-Object psobject',
+    '  $folder | Add-Member -MemberType ScriptMethod -Name GetTask -Value { param($name) return [pscustomobject](Get-Scene $script:tick) }',
+    '  $service = New-Object psobject -Property @{ folder = $folder }',
+    '  $service | Add-Member -MemberType ScriptMethod -Name GetFolder -Value { param($path) return $this.folder }',
+    '  return $service',
+    '}',
+    script,
+  ].join('\n')
+}
+
+const ready = (run, result = 0) => `@{ State = 3; LastRunTime = ${run}; LastTaskResult = ${result} }`
+const running = '@{ State = 4; LastRunTime = $runAt; LastTaskResult = 267009 }'
+
+// What a scene writes to standard error, where a throw would be caught by the wait script and never seen.
+const MARK = "[Console]::Error.WriteLine('past its end')"
+const UNREAD = "[Console]::Error.WriteLine('unread'); throw 'unreadable'"
+
+const SCENES = [
+  { name: 'a run that takes longer than a minute is waited for while it runs', polls: 240, scene: `if (-not $script:isStarted) { return ${ready('$oldAt')} }; if ($tick -lt 120) { return ${running} }; if ($tick -eq 120) { Write-Line '${NEW_LINE}'; $script:tick++ }; return ${ready('$runAt')}`, exit: 0, out: NEW_LINE, starts: true },
+  { name: 'still running when the polls end: its start time', polls: 30, scene: `if (-not $script:isStarted) { return ${ready('$oldAt')} }; return ${running}`, exit: 5, out: /^\{"since":"2026-12-01 12:00:00Z","at":"\d\d:\d\d"\}$/, starts: true },
+  { name: 'a task already running is joined, not started', polls: 30, scene: `if ($tick -lt 3) { return ${running} }; if ($tick -eq 3) { Write-Line '${NEW_LINE}'; $script:tick++ }; return ${ready('$runAt')}`, exit: 0, out: NEW_LINE, starts: false },
+  { name: 'a joined run whose line is there already', polls: 30, log: NEW_LINE, scene: `if ($tick -lt 3) { return ${running} }; return ${ready('$runAt')}`, exit: 0, out: NEW_LINE, starts: false },
+  { name: 'a run asked for that has finished: its line, at once', polls: 30, since: RUN_AT, log: NEW_LINE, scene: `if ($tick -gt 1) { ${MARK} }; return ${ready('$runAt')}`, exit: 0, out: NEW_LINE, starts: false },
+  { name: "a run asked for that was ended with no line, an earlier run's line left", polls: 240, since: RUN_AT, scene: `return ${ready('$runAt', 267014)}`, exit: 6, starts: false },
+  { name: 'a started run that Windows ends', polls: 240, scene: `if (-not $script:isStarted) { return ${ready('$oldAt')} }; if ($tick -lt 5) { return ${running} }; return ${ready('$runAt', 267014)}`, exit: 6, starts: true },
+  { name: "an old run's cut-off result says nothing of a task that never moved", polls: 240, scene: `if ($tick -gt 30) { ${MARK} }; return ${ready('$oldAt', 267014)}`, exit: 3, starts: true },
+  { name: 'a task that is not running and writes no line ends the wait after a minute', polls: 240, scene: `if ($tick -gt 30) { ${MARK} }; return ${ready('$oldAt')}`, exit: 3, starts: true },
+  // A throw in a scene is a read of the task that fails: each says so on standard error.
+  { name: 'four reads in a row that fail say nothing of the run', polls: 240, scene: `if (-not $script:isStarted) { return ${ready('$oldAt')} }; if ($tick -ge 3 -and $tick -le 6) { ${UNREAD} }; if ($tick -lt 10) { return ${running} }; if ($tick -eq 10) { Write-Line '${NEW_LINE}'; $script:tick++ }; return ${ready('$runAt')}`, exit: 0, out: NEW_LINE, starts: true, unread: 4 },
+  { name: 'five reads in a row that fail end the wait', polls: 240, scene: `if (-not $script:isStarted) { return ${ready('$oldAt')} }; if ($tick -gt 7) { ${MARK} }; if ($tick -ge 3) { ${UNREAD} }; return ${running}`, exit: 3, starts: true, unread: 5 },
+  { name: 'a task never read is watched through the log, and its line is found', polls: 240, scene: `if ($tick -eq 10) { Write-Line '${NEW_LINE}'; $script:tick++ }; ${UNREAD}`, exit: 0, out: NEW_LINE, starts: true, unread: 11 },
+  { name: 'a task never read ends the wait after a minute', polls: 240, scene: `if ($tick -gt 30) { ${MARK} }; ${UNREAD}`, exit: 3, starts: true, unread: 31 },
+  { name: 'the clock ends the wait before its polls do', polls: 240, seconds: 1, scene: `if ($tick -gt 20) { ${MARK} }; [Threading.Thread]::Sleep(300); if (-not $script:isStarted) { return ${ready('$oldAt')} }; return ${running}`, exit: 5, starts: true },
+]
+
+test('the wait script, run with a stand-in scheduler: it waits while the task runs, joins a run, says one still runs or was cut off', { skip: process.platform !== 'win32' && 'PowerShell is Windows only' }, async t => {
+  const lib = await import(pathToFileURL(join(PLUGIN, 'hooks', 'flush.ts')).href)
+  const folder = mkdtempSync(join(tmpdir(), 'flush-wait-'))
+  try {
+    for (const [index, scene] of SCENES.entries()) {
+      await t.test(scene.name, () => {
+        const log = join(folder, `${index}.log`)
+        writeFileSync(log, `${OLD_LINE}\r\n${scene.log === undefined ? '' : `${scene.log}\r\n`}`)
+        const call = lib.powershellCall(staged(lib, { ...scene, log }))
+        const done = spawnSync(call.argv[0], call.argv.slice(1), { input: call.stdin, encoding: 'utf8', timeout: 90_000, windowsHide: true })
+        assert.equal(done.status, scene.exit, `${done.stdout}${done.stderr}`)
+        if (typeof scene.out === 'string') assert.equal(done.stdout.trim(), scene.out)
+        else if (scene.out !== undefined) assert.match(done.stdout.trim(), scene.out)
+        assert.equal(done.stderr.includes('started'), scene.starts, `started: ${done.stderr}`)
+        assert.ok(!done.stderr.includes('past its end'), `the wait went on past where the scene ends it: ${done.stderr}`)
+        assert.equal(done.stderr.split(/\r?\n/).filter(line => line === 'unread').length, scene.unread ?? 0, `reads that failed: ${done.stderr}`)
+      })
+    }
+  } finally {
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
+
+test("the setup gives the task 15 minutes, and the check doesn't read the limit, so a setup made with 5 minutes stays as made", async () => {
+  const lib = await import(pathToFileURL(join(PLUGIN, 'hooks', 'flush.ts')).href)
+  assert.ok(codeOf(setup).includes('-ExecutionTimeLimit (New-TimeSpan -Minutes 15) '))
+  assert.ok(!/ExecutionTimeLimit/.test(lib.CHECK_SCRIPT))
+  // The command waits past the task's limit: its processes' polls, in minutes.
+  assert.ok((lib.COMMAND_LEGS * lib.LEG_POLLS * lib.POLL_MS) / 60_000 > 15)
+  assert.ok(lib.COMMAND_LEGS * lib.LEG_SECONDS > 15 * 60)
+  assert.ok(lib.LEG_POLLS * lib.POLL_MS < lib.LEG_TIMEOUT_MS && lib.LEG_TIMEOUT_MS <= 600_000, 'each process ends by itself, within what the engine gives')
+  // By the clock too, well before the process is cut off: a poll takes longer than its sleep.
+  assert.ok((lib.LEG_SECONDS + 60) * 1000 <= lib.LEG_TIMEOUT_MS && (lib.TOOL_SECONDS + 20) * 1000 <= lib.WAIT_TIMEOUT_MS)
+  assert.ok(lib.START_AND_WAIT_SCRIPT.includes(`if ($watch.Elapsed.TotalSeconds -ge ${lib.TOOL_SECONDS}) { break }`))
+})
+
+test('the README\'s blocks by hand: each stops at a failure, the script keeps no right of the person\'s, and the two extra blocks', () => {
+  const readme = read('README.md').toString('utf8').replace(/\r/g, '')
+  const start = readme.indexOf('### By hand, where the setup is blocked')
+  const section = readme.slice(start, readme.indexOf('\n### ', start + 1))
+  const blocks = [...section.matchAll(/^ *```powershell\n([^]*?)^ *```/gm)].map(found => found[1].split('\n').map(line => line.trim()).filter(line => line !== ''))
+  // The first reads the person's SID and changes nothing; every other one is one block that stops at its first failure.
+  assert.equal(blocks.length, 7)
+  for (const [index, lines] of blocks.slice(1).entries()) {
+    assert.deepEqual([lines[0], lines[1], lines[2], lines.at(-1)], ['& {', "$ErrorActionPreference = 'Stop'", "$env:PSModulePath = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules'", '}'], `block ${index + 2}`)
+    assert.equal(lines.at(-2), "'True'", `block ${index + 2} ends with True`)
+    for (const [at, line] of lines.entries()) if (line.includes('icacls.exe')) assert.match(lines[at + 1], /^if \(\$LASTEXITCODE -ne 0\) \{ throw /, line)
+  }
+  const [, clean, script, log, task, longer, redo] = blocks.map(lines => lines.join('\n'))
+  assert.ok(clean.includes("-contains 'MachineAdmin') { throw"), 'no Task Scheduler folder')
+  // Owner first: what CREATOR OWNER becomes on the reset is the file's owner.
+  const steps = ['Copy-Item -LiteralPath $Source -Destination $Script', "icacls.exe $Script /setowner '*S-1-5-32-544'", 'icacls.exe $Script /reset'].map(step => script.indexOf(step))
+  assert.ok(steps.every((at, index) => at >= 0 && (index === 0 || at > steps[index - 1])), `copy, owner, reset: ${steps}`)
+  assert.ok(!/Move-Item/.test(section))
+  assert.ok(log.includes("throw 'The log folder is already there: stop.'") && log.indexOf('throw \'The log folder is already') < log.indexOf('CreateDirectory'))
+  assert.ok(log.includes('if ($found -cne (& $read $security)) { throw'), 'the log folder is read back')
+  assert.ok(task.includes("$UserSid -notmatch '^S-1-(5-21|12-1)(-\\d+){4}\\z'"))
+  // The 15 minutes alone: no action, principal or registration, and both descriptors again with the setup's values.
+  assert.ok(longer.includes("$task.Settings.ExecutionTimeLimit = 'PT15M'") && !/Register-ScheduledTask|New-ScheduledTask|-Action|-Principal/.test(longer))
+  for (const found of setup.matchAll(/SetSecurityDescriptor\(\((.*)\), 0\)$/gm)) assert.ok(longer.includes(found[1]), found[1])
+  assert.ok(redo.includes('[IO.Directory]::Delete($path)') && !/-Recurse/.test(redo), 'only an empty folder is deleted')
+})
+
+test('the README\'s steps by hand carry setup.ps1\'s own values, its approval first', () => {
+  const readme = read('README.md').toString('utf8').replace(/\r/g, '')
+  const start = readme.indexOf('### By hand, where the setup is blocked')
+  assert.ok(start > readme.indexOf('### On a company-managed PC') && start > 0, "after today's advice")
+  const section = readme.slice(start, readme.indexOf('\n### ', start + 1))
+  assert.ok(section.split('\n').filter(line => line.trim() !== '')[1].startsWith('**Only with the approval of whoever manages this PC'), 'the approval is its first line')
+  assert.ok(/If a step is blocked, stop there/.test(section))
+  const value = name => new RegExp(`^\\$${name} = '(.*)'$`, 'm').exec(setup)[1]
+  for (const name of ['Dir', 'LogDir', 'Script', 'Shell', 'TaskArguments', 'FolderSddl', 'FlushSha256']) assert.ok(section.includes(`'${value(name)}'`), `$${name}`)
+  // The task's settings and description, and the two descriptors, as the setup's own lines write them.
+  const settings = /New-ScheduledTaskSettingsSet .*$/m.exec(setup)[0]
+  const principal = /New-ScheduledTaskPrincipal .*$/m.exec(setup)[0]
+  const description = /-Description '[^']*'/.exec(setup)[0]
+  for (const text of [settings, principal, description]) assert.ok(section.includes(text), text)
+  const descriptors = [...setup.matchAll(/SetSecurityDescriptor\(\((.*)\), 0\)$/gm)].map(found => found[1])
+  assert.equal(descriptors.length, 2)
+  for (const text of descriptors) assert.ok(section.includes(text), text)
+  // The scheduler object, by the class id the setup uses, and the log folder made with its rights in one step.
+  for (const found of [/GetTypeFromCLSID\('[^']+'\)/.exec(setup)[0], '[IO.Directory]::CreateDirectory($LogDir, $security)', 'SetSecurityDescriptorSddlForm']) assert.ok(section.includes(found), found)
+})
+
+/**
+ * What would let a block by hand go on past a failed command. A command that is a module's function (every ScheduledTasks
+ * one, and Windows PowerShell's Get-FileHash) doesn't see a block's own $ErrorActionPreference: each call says Stop itself.
+ */
+function stopProblems(section) {
+  const found = []
+  for (const line of section.split('\n')) {
+    const calls = (line.match(/\b(?:[A-Z][a-z]+-ScheduledTask[A-Za-z]*|Get-FileHash) -/g) ?? []).length
+    const stops = (line.match(/ -ErrorAction Stop\b/g) ?? []).length
+    if (calls > stops) found.push(`no -ErrorAction Stop: ${line.trim()}`)
+  }
+  return found
+}
+
+/** What the 15-minute block lacks to end with True only on a task that reads back with the limit, its descriptors set. */
+function readBackProblems(section) {
+  const block = section.slice(section.indexOf('#### To give the task 15 minutes, by hand'), section.indexOf('#### To redo a setup made by hand'))
+  const at = text => block.indexOf(text)
+  const back = at("-ErrorAction Stop).Settings.ExecutionTimeLimit -cne 'PT15M') { throw ")
+  const order = [at('Set-ScheduledTask -InputObject $task'), back, at("\n  'True'")]
+  const found = order.every((where, index) => where >= 0 && (index === 0 || where > order[index - 1])) ? [] : [`the limit is not read back between Set-ScheduledTask and True: ${order}`]
+  if (back >= 0 && block.lastIndexOf('SetSecurityDescriptor') > at("\n  'True'")) found.push('True comes before a descriptor is set')
+  return found
+}
+
+test('the README\'s blocks by hand stop at a ScheduledTasks command that fails, and the 15 minutes are read back', () => {
+  const readme = read('README.md').toString('utf8').replace(/\r/g, '')
+  const start = readme.indexOf('### By hand, where the setup is blocked')
+  const section = readme.slice(start, readme.indexOf('\n### ', start + 1))
+  assert.ok((section.match(/-ScheduledTask[A-Za-z]* -/g) ?? []).length >= 7, 'the calls are found at all')
+  assert.deepEqual(stopProblems(section), [])
+  assert.deepEqual(readBackProblems(section), [])
+  // Each fails with its fix taken out.
+  const calls = section.split('\n').filter(line => /-ScheduledTask[A-Za-z]* -|Get-FileHash -/.test(line))
+  for (const line of calls) assert.equal(stopProblems(section.replace(line, () => line.replace(' -ErrorAction Stop', ''))).length, 1, line)
+  const back = section.split('\n').find(line => line.includes('.Settings.ExecutionTimeLimit -cne'))
+  assert.equal(readBackProblems(section.replace(back, () => '')).length, 1)
 })
 
 test('Windows only: the platform is asked first, and the commands and the tool are registered after it, only on Windows', () => {

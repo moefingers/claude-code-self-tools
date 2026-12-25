@@ -1,5 +1,5 @@
 // self-flush's setup, run for real: the elevated command line the plugin builds, the setup it carries, the task it makes, the
-// task started, a second run, the refusals, and the undo. It runs ONLY on a GitHub-hosted Windows runner, a throwaway machine
+// task started, a second run, the refusals, the undo, and then the README's blocks by hand. It runs ONLY on a GitHub-hosted Windows runner, a throwaway machine
 // where every process is administrator: win32, GITHUB_ACTIONS = "true" and RUNNER_ENVIRONMENT = "github-hosted", all three.
 // Anywhere else it skips, saying so, and starts nothing: it makes a scheduled task, rewrites two folders under Program Files
 // and ProgramData, and starts programs as administrator. Each child has a timeout and runs alone, one after another; none is a
@@ -165,6 +165,26 @@ test('the task started: the log gets its flushed line', options, () => {
   assert.ok(parsed.beforeMb > 0 && parsed.afterMb > 0, line)
 })
 
+test('the plugin\'s own wait script, against the real Task Scheduler: it starts the task and prints the line that run wrote', options, () => {
+  // The run before this one has written its line, and may not have ended yet: a task still running would be joined.
+  const idle = ps(
+    [
+      "$service = [Activator]::CreateInstance([Type]::GetTypeFromCLSID('0F87369F-A4E5-4CFC-BD3E-73E6154572DD')); $service.Connect()",
+      "for ($i = 0; $i -lt 60; $i++) { $state = $service.GetFolder('\\MachineAdmin').GetTask('FlushFileCache').State; if ($state -eq 3) { exit 0 }; Start-Sleep -Seconds 1 }",
+      "[Console]::Error.WriteLine('state ' + $state); exit 1",
+    ].join('\n'),
+    120_000,
+  )
+  assert.equal(idle.status, 0, `the task was not Ready (3) within 60 seconds: ${idle.stderr}`)
+  const before = logLines().slice(-1)[0]
+  const done = ps(lib.START_AND_WAIT_SCRIPT, 120_000)
+  assert.equal(done.status, 0, `${done.stdout}\n${done.stderr}`)
+  const line = done.stdout.trim()
+  assert.notEqual(line, before)
+  assert.equal(line, logLines().slice(-1)[0])
+  assert.ok(lib.parseLine(line)?.ok === true, line)
+})
+
 test('a command looked up on the machine PATH: Get-Date.ps1, Get-Counter.ps1 and others planted in a folder on the machine PATH are never run by the task', options, () => {
   const plant = join(work, 'plant')
   mkdirSync(plant)
@@ -284,4 +304,115 @@ test('the undo lines: the task, the script and the log are gone, and the two fol
     now.dirs.map(dir => [dir.path, dir.exists, lib.dirClosed(dir)]),
     lib.FOLDERS.map(path => [path, true, true]),
   )
+})
+
+// ---------------------------------------------------------------------------------------------
+// The README's blocks by hand, each as its text stands there, run by Windows PowerShell as a whole script, with only
+// $Source and $UserSid filled in. These come last: they start from what the undo above leaves.
+
+/** The blocks of the README's by-hand section, by name, each exactly once. */
+function blocks() {
+  const readme = readFileSync(join(ROOT, 'plugins', 'self-flush', 'README.md'), 'utf8').replace(/\r/g, '')
+  const start = readme.indexOf('### By hand, where the setup is blocked')
+  const found = [...readme.slice(start, readme.indexOf('\n### ', start + 1)).matchAll(/^ *```powershell\n([^]*?)^ *```/gm)].map(match => match[1])
+  assert.equal(found.length, 7)
+  const [, clean, script, log, task, longer, redo] = found
+  return { clean, script, log, task, longer, redo }
+}
+
+/** `text` with its one line `$<name> = '...'` given `value`. */
+function filled(text, name, value) {
+  const line = new RegExp(`^( *\\$${name} = )'.*'$`, 'gm')
+  assert.equal((text.match(line) ?? []).length, 1, `one $${name} line`)
+  return text.replace(line, (_all, head) => `${head}${psq(value)}`)
+}
+
+const saidTrue = done => done.stdout.split(/\r?\n/).filter(line => line !== '').at(-1) === 'True'
+
+/** Runs a block to its end: its last line is True. */
+function runBlock(name, text) {
+  const done = ps(text)
+  assert.ok(done.status === 0 && saidTrue(done), `the ${name} block: exit ${done.status}\n${done.stdout}\n${done.stderr}`)
+}
+
+/** The task's time limit and, by what they mean, its descriptor's and its folder's: each account's rights together. */
+function taskState() {
+  const done = ps(
+    [
+      "$ErrorActionPreference = 'Stop'",
+      "$service = [Activator]::CreateInstance([Type]::GetTypeFromCLSID('0F87369F-A4E5-4CFC-BD3E-73E6154572DD')); $service.Connect()",
+      "$folder = $service.GetFolder('\\MachineAdmin'); $task = $folder.GetTask('FlushFileCache')",
+      'function Get-Meaning([string]$sddl) { $d = New-Object Security.AccessControl.RawSecurityDescriptor($sddl); $rights = @{}; foreach ($ace in $d.DiscretionaryAcl) { $who = $ace.AceType.ToString() + \':\' + $ace.SecurityIdentifier.Value; $rights[$who] = [int]$rights[$who] -bor $ace.AccessMask }; return $d.Owner.Value + \' \' + (($rights.Keys | Sort-Object | ForEach-Object { $_ + \':\' + $rights[$_] }) -join \' \') }',
+      '[ordered]@{ limit = [string]([xml]$task.Xml).Task.Settings.ExecutionTimeLimit; task = Get-Meaning $task.GetSecurityDescriptor(5); folder = Get-Meaning $folder.GetSecurityDescriptor(5) } | ConvertTo-Json -Compress',
+    ].join('\n'),
+  )
+  assert.equal(done.status, 0, `${done.stdout}\n${done.stderr}`)
+  return JSON.parse(done.stdout.trim().split(/\r?\n/).at(-1))
+}
+
+/** What the check reads of the task's action and principal; SYSTEM by either of its names. */
+const whatRuns = now => [now.command, now.arguments, now.user.toUpperCase() === 'SYSTEM' ? 'S-1-5-18' : now.user, now.runLevel]
+
+// An account that is nobody's: a later line of a block run with it would leave its SID in a descriptor.
+const NOBODY = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+
+test('by hand, the redo block after the undo lines: nothing of the setup is left, its Task Scheduler folder neither', options, () => {
+  runBlock('redo', blocks().redo)
+  const now = check()
+  assert.deepEqual([now.task, now.file.exists, ...now.dirs.map(dir => dir.exists)], [false, false, false, false])
+})
+
+test('by hand, the 15-minute block with no task there stops at its first command', options, () => {
+  const done = ps(filled(blocks().longer, 'UserSid', NOBODY))
+  assert.ok(!saidTrue(done), `${done.stdout}\n${done.stderr}`)
+  assert.match(done.stderr, /Get-ScheduledTask/)
+  assert.doesNotMatch(done.stderr, /ExecutionTimeLimit/, 'the next line ran')
+  assert.equal(check().task, false)
+})
+
+test('by hand, steps 2 to 5: each ends with True, the plugin\'s check reads the setup as its own, and the task flushes', options, () => {
+  const { clean, script, log, task } = blocks()
+  runBlock('step 2', clean)
+  runBlock('step 3', filled(script, 'Source', join(ROOT, 'plugins', 'self-flush', 'script', 'flush-file-cache.ps1')))
+  runBlock('step 4', log)
+  runBlock('step 5', filled(task, 'UserSid', sid))
+  const now = check()
+  assert.deepEqual(lib.differences(now, sid, texts.FLUSH_SCRIPT_SHA256), [], JSON.stringify(now))
+  const line = runTask()
+  assert.ok(lib.parseLine(line)?.ok === true, `the flush: ${line}`)
+})
+
+test('by hand, step 5 with the task already there stops before it sets a descriptor', options, () => {
+  const before = taskState()
+  const done = ps(filled(blocks().task, 'UserSid', NOBODY))
+  assert.ok(!saidTrue(done), `${done.stdout}\n${done.stderr}`)
+  assert.match(done.stderr, /Register-ScheduledTask/)
+  assert.deepEqual(taskState(), before)
+})
+
+test('by hand, the 15-minute block raises a 5-minute limit, and leaves the action, the principal and both descriptors as they were', options, () => {
+  const asMade = taskState()
+  const ran = whatRuns(check())
+  const shortened = ps(
+    [
+      "$ErrorActionPreference = 'Stop'",
+      "$task = Get-ScheduledTask -TaskPath '\\MachineAdmin\\' -TaskName 'FlushFileCache' -ErrorAction Stop",
+      "$task.Settings.ExecutionTimeLimit = 'PT5M'",
+      '[void](Set-ScheduledTask -InputObject $task -ErrorAction Stop)',
+    ].join('\n'),
+  )
+  assert.equal(shortened.status, 0, `${shortened.stdout}\n${shortened.stderr}`)
+  assert.equal(taskState().limit, 'PT5M')
+  runBlock('15-minute', filled(blocks().longer, 'UserSid', sid))
+  assert.deepEqual(taskState(), { ...asMade, limit: 'PT15M' })
+  const now = check()
+  assert.deepEqual(whatRuns(now), ran)
+  assert.deepEqual(lib.differences(now, sid, texts.FLUSH_SCRIPT_SHA256), [], JSON.stringify(now))
+})
+
+test('by hand, the redo block takes away a setup made by hand, after the undo lines', options, () => {
+  ps(lib.UNDO.join('\n'))
+  runBlock('redo', blocks().redo)
+  const now = check()
+  assert.deepEqual([now.task, ...now.dirs.map(dir => dir.exists)], [false, false, false])
 })
