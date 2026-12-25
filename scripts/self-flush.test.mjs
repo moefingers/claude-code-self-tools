@@ -263,8 +263,8 @@ const OLD_LINE = '2026-12-01 09:00:00Z flushed; available 100 MB -> 200 MB'
 const NEW_LINE = '2026-12-01 12:04:00Z flushed; available 6144 MB -> 10650 MB'
 
 /** The wait script with its three outside parts swapped for the scene's, each found exactly once. */
-function staged(lib, { polls, since, log, scene }) {
-  let script = lib.waitScript({ polls, since })
+function staged(lib, { polls, seconds = 600, since, log, scene }) {
+  let script = lib.waitScript({ polls, seconds, since })
   const swap = (from, to) => {
     assert.equal(script.split(from).length, 2, `once in the wait script: ${from}`)
     script = script.replace(from, () => to)
@@ -296,16 +296,24 @@ function staged(lib, { polls, since, log, scene }) {
 const ready = (run, result = 0) => `@{ State = 3; LastRunTime = ${run}; LastTaskResult = ${result} }`
 const running = '@{ State = 4; LastRunTime = $runAt; LastTaskResult = 267009 }'
 
+// What a scene writes to standard error, where a throw would be caught by the wait script and never seen.
+const MARK = "[Console]::Error.WriteLine('past its end')"
+const UNREAD = "[Console]::Error.WriteLine('unread'); throw 'unreadable'"
+
 const SCENES = [
   { name: 'a run that takes longer than a minute is waited for while it runs', polls: 240, scene: `if (-not $script:isStarted) { return ${ready('$oldAt')} }; if ($tick -lt 120) { return ${running} }; if ($tick -eq 120) { Write-Line '${NEW_LINE}'; $script:tick++ }; return ${ready('$runAt')}`, exit: 0, out: NEW_LINE, starts: true },
   { name: 'still running when the polls end: its start time', polls: 30, scene: `if (-not $script:isStarted) { return ${ready('$oldAt')} }; return ${running}`, exit: 5, out: /^\{"since":"2026-12-01 12:00:00Z","at":"\d\d:\d\d"\}$/, starts: true },
   { name: 'a task already running is joined, not started', polls: 30, scene: `if ($tick -lt 3) { return ${running} }; if ($tick -eq 3) { Write-Line '${NEW_LINE}'; $script:tick++ }; return ${ready('$runAt')}`, exit: 0, out: NEW_LINE, starts: false },
   { name: 'a joined run whose line is there already', polls: 30, log: NEW_LINE, scene: `if ($tick -lt 3) { return ${running} }; return ${ready('$runAt')}`, exit: 0, out: NEW_LINE, starts: false },
-  { name: 'a run asked for that has finished: its line, at once', polls: 30, since: RUN_AT, log: NEW_LINE, scene: `if ($tick -gt 1) { throw 'polled again' }; return ${ready('$runAt')}`, exit: 0, out: NEW_LINE, starts: false },
+  { name: 'a run asked for that has finished: its line, at once', polls: 30, since: RUN_AT, log: NEW_LINE, scene: `if ($tick -gt 1) { ${MARK} }; return ${ready('$runAt')}`, exit: 0, out: NEW_LINE, starts: false },
   { name: "a run asked for that was ended with no line, an earlier run's line left", polls: 240, since: RUN_AT, scene: `return ${ready('$runAt', 267014)}`, exit: 6, starts: false },
   { name: 'a started run that Windows ends', polls: 240, scene: `if (-not $script:isStarted) { return ${ready('$oldAt')} }; if ($tick -lt 5) { return ${running} }; return ${ready('$runAt', 267014)}`, exit: 6, starts: true },
-  { name: "an old run's cut-off result says nothing of a task that never moved", polls: 240, scene: `if ($tick -gt 30) { throw 'waited past a minute' }; return ${ready('$oldAt', 267014)}`, exit: 3, starts: true },
-  { name: 'a task that is not running and writes no line ends the wait after a minute', polls: 240, scene: `if ($tick -gt 30) { throw 'waited past a minute' }; return ${ready('$oldAt')}`, exit: 3, starts: true },
+  { name: "an old run's cut-off result says nothing of a task that never moved", polls: 240, scene: `if ($tick -gt 30) { ${MARK} }; return ${ready('$oldAt', 267014)}`, exit: 3, starts: true },
+  { name: 'a task that is not running and writes no line ends the wait after a minute', polls: 240, scene: `if ($tick -gt 30) { ${MARK} }; return ${ready('$oldAt')}`, exit: 3, starts: true },
+  // A throw in a scene is a read of the task that fails: each says so on standard error.
+  { name: 'four reads in a row that fail say nothing of the run', polls: 240, scene: `if (-not $script:isStarted) { return ${ready('$oldAt')} }; if ($tick -ge 3 -and $tick -le 6) { ${UNREAD} }; if ($tick -lt 10) { return ${running} }; if ($tick -eq 10) { Write-Line '${NEW_LINE}'; $script:tick++ }; return ${ready('$runAt')}`, exit: 0, out: NEW_LINE, starts: true, unread: 4 },
+  { name: 'five reads in a row that fail end the wait', polls: 240, scene: `if (-not $script:isStarted) { return ${ready('$oldAt')} }; if ($tick -gt 7) { ${MARK} }; if ($tick -ge 3) { ${UNREAD} }; return ${running}`, exit: 3, starts: true, unread: 5 },
+  { name: 'the clock ends the wait before its polls do', polls: 240, seconds: 1, scene: `if ($tick -gt 20) { ${MARK} }; [Threading.Thread]::Sleep(300); if (-not $script:isStarted) { return ${ready('$oldAt')} }; return ${running}`, exit: 5, starts: true },
 ]
 
 test('the wait script, run with a stand-in scheduler: it waits while the task runs, joins a run, says one still runs or was cut off', { skip: process.platform !== 'win32' && 'PowerShell is Windows only' }, async t => {
@@ -322,6 +330,8 @@ test('the wait script, run with a stand-in scheduler: it waits while the task ru
         if (typeof scene.out === 'string') assert.equal(done.stdout.trim(), scene.out)
         else if (scene.out !== undefined) assert.match(done.stdout.trim(), scene.out)
         assert.equal(done.stderr.includes('started'), scene.starts, `started: ${done.stderr}`)
+        assert.ok(!done.stderr.includes('past its end'), `the wait went on past where the scene ends it: ${done.stderr}`)
+        assert.equal(done.stderr.split(/\r?\n/).filter(line => line === 'unread').length, scene.unread ?? 0, `reads that failed: ${done.stderr}`)
       })
     }
   } finally {
@@ -335,7 +345,38 @@ test("the setup gives the task 15 minutes, and the check doesn't read the limit,
   assert.ok(!/ExecutionTimeLimit/.test(lib.CHECK_SCRIPT))
   // The command waits past the task's limit: its processes' polls, in minutes.
   assert.ok((lib.COMMAND_LEGS * lib.LEG_POLLS * lib.POLL_MS) / 60_000 > 15)
+  assert.ok(lib.COMMAND_LEGS * lib.LEG_SECONDS > 15 * 60)
   assert.ok(lib.LEG_POLLS * lib.POLL_MS < lib.LEG_TIMEOUT_MS && lib.LEG_TIMEOUT_MS <= 600_000, 'each process ends by itself, within what the engine gives')
+  // By the clock too, well before the process is cut off: a poll takes longer than its sleep.
+  assert.ok((lib.LEG_SECONDS + 60) * 1000 <= lib.LEG_TIMEOUT_MS && (lib.TOOL_SECONDS + 20) * 1000 <= lib.WAIT_TIMEOUT_MS)
+  assert.ok(lib.START_AND_WAIT_SCRIPT.includes(`if ($watch.Elapsed.TotalSeconds -ge ${lib.TOOL_SECONDS}) { break }`))
+})
+
+test('the README\'s blocks by hand: each stops at a failure, the script keeps no right of the person\'s, and the two extra blocks', () => {
+  const readme = read('README.md').toString('utf8').replace(/\r/g, '')
+  const start = readme.indexOf('### By hand, where the setup is blocked')
+  const section = readme.slice(start, readme.indexOf('\n### ', start + 1))
+  const blocks = [...section.matchAll(/^ *```powershell\n([^]*?)^ *```/gm)].map(found => found[1].split('\n').map(line => line.trim()).filter(line => line !== ''))
+  // The first reads the person's SID and changes nothing; every other one is one block that stops at its first failure.
+  assert.equal(blocks.length, 7)
+  for (const [index, lines] of blocks.slice(1).entries()) {
+    assert.deepEqual([lines[0], lines[1], lines[2], lines.at(-1)], ['& {', "$ErrorActionPreference = 'Stop'", "$env:PSModulePath = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules'", '}'], `block ${index + 2}`)
+    assert.equal(lines.at(-2), "'True'", `block ${index + 2} ends with True`)
+    for (const [at, line] of lines.entries()) if (line.includes('icacls.exe')) assert.match(lines[at + 1], /^if \(\$LASTEXITCODE -ne 0\) \{ throw /, line)
+  }
+  const [, clean, script, log, task, longer, redo] = blocks.map(lines => lines.join('\n'))
+  assert.ok(clean.includes("-contains 'MachineAdmin') { throw"), 'no Task Scheduler folder')
+  // Owner first: what CREATOR OWNER becomes on the reset is the file's owner.
+  const steps = ['Copy-Item -LiteralPath $Source -Destination $Script', "icacls.exe $Script /setowner '*S-1-5-32-544'", 'icacls.exe $Script /reset'].map(step => script.indexOf(step))
+  assert.ok(steps.every((at, index) => at >= 0 && (index === 0 || at > steps[index - 1])), `copy, owner, reset: ${steps}`)
+  assert.ok(!/Move-Item/.test(section))
+  assert.ok(log.includes("throw 'The log folder is already there: stop.'") && log.indexOf('throw \'The log folder is already') < log.indexOf('CreateDirectory'))
+  assert.ok(log.includes('if ($found -cne (& $read $security)) { throw'), 'the log folder is read back')
+  assert.ok(task.includes("$UserSid -notmatch '^S-1-(5-21|12-1)(-\\d+){4}\\z'"))
+  // The 15 minutes alone: no action, principal or registration, and both descriptors again with the setup's values.
+  assert.ok(longer.includes("$task.Settings.ExecutionTimeLimit = 'PT15M'") && !/Register-ScheduledTask|New-ScheduledTask|-Action|-Principal/.test(longer))
+  for (const found of setup.matchAll(/SetSecurityDescriptor\(\((.*)\), 0\)$/gm)) assert.ok(longer.includes(found[1]), found[1])
+  assert.ok(redo.includes('[IO.Directory]::Delete($path)') && !/-Recurse/.test(redo), 'only an empty folder is deleted')
 })
 
 test('the README\'s steps by hand carry setup.ps1\'s own values, its approval first', () => {

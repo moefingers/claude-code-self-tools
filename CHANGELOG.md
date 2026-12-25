@@ -4,14 +4,18 @@ Each entry names a plugin and its version, as `version` in `plugins/<name>/.clau
 
 ## 2026-12-25: a flush that takes minutes is waited for, and a setup by hand is written down: self-flush 0.1.2
 
-- **The wait lasts while the task runs.** `/FlushFileCache` waits up to 16 minutes, in two PowerShell processes of 10 minutes at most each; `flush_file_cache` waits about a minute. A task that isn't running and wrote no line ends the wait as before.
+- **The wait lasts while the task runs.** `/FlushFileCache` waits about 17 minutes at most, in two PowerShell processes, each cut off at 10; `flush_file_cache` waits about a minute. Each process ends its wait by a clock as well as by its polls. A task that isn't running and wrote no line ends the wait as before; a task that can't be read counts as unknown, and only 5 such reads in a row end it.
+- **The check reads the installed script's file** too: an owner other than Administrators, SYSTEM or TrustedInstaller, or a write right for anyone else, is a difference.
+- **`/FlushFileCacheSetup update` sets up again a setup that already matches**, so a task with a 5-minute limit gets 15.
+- **A held run never stands for a flush asked of the tool:** its answer says no new flush was made, and the next call flushes.
+- **By hand, in the README:** each step is one block that stops at its first failure; the copied script keeps no right of the person's; and two blocks more, to give a task 15 minutes and to redo a setup made by hand.
 - **A run still going is said to be,** with its start time. The next call within an hour starts nothing, and reports that run.
 - **A call while the task runs joins that run.**
-- **A run Windows ended** (last result 267014) is named: cut off at the task's time limit.
+- **A run Windows ended** (last result 267014) is named: ended by Windows, most likely at the task's time limit.
 - **A new setup gives the task 15 minutes.** An existing setup with 5 stays valid, and nothing has to be set up again.
 - **By hand, where the setup is blocked:** a README section for someone with the approval of whoever manages the PC, which the setup's answer names where a block may be what stopped it.
 - **The check accepts `C:\Program Files\MachineAdmin` with Program Files' inherited rights** (CREATOR OWNER's entry, which no one holds). The log's folder is held to the same rule as before.
-- **What ran.** No local test suite, type check or build ran: the Windows check is the gate. What ran locally: the embed script, the wait script under Windows PowerShell with the test's stand-in scheduler (no task started), `claude plugin validate` for self-flush, and the control-character scan.
+- **What ran.** No local test suite, type check or build ran: the Windows check is the gate. What ran locally: the embed script; under Windows PowerShell, the wait script with the test's stand-in scheduler (no task started), the check script (it only reads), and a parse of the README's blocks without running them; `claude plugin validate` for self-flush; and the control-character scan.
 
 ## 2026-12-25: dev-run's slot test runs a copy of heavy-slot.sh with its folder moved (tests only, no plugin version)
 

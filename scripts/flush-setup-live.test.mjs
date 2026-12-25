@@ -165,6 +165,16 @@ test('the task started: the log gets its flushed line', options, () => {
   assert.ok(parsed.beforeMb > 0 && parsed.afterMb > 0, line)
 })
 
+test('the plugin\'s own wait script, against the real Task Scheduler: it starts the task and prints the line that run wrote', options, () => {
+  const before = logLines().slice(-1)[0]
+  const done = ps(lib.START_AND_WAIT_SCRIPT, 120_000)
+  assert.equal(done.status, 0, `${done.stdout}\n${done.stderr}`)
+  const line = done.stdout.trim()
+  assert.notEqual(line, before)
+  assert.equal(line, logLines().slice(-1)[0])
+  assert.ok(lib.parseLine(line)?.ok === true, line)
+})
+
 test('a command looked up on the machine PATH: Get-Date.ps1, Get-Counter.ps1 and others planted in a folder on the machine PATH are never run by the task', options, () => {
   const plant = join(work, 'plant')
   mkdirSync(plant)

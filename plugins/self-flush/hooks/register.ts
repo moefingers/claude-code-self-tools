@@ -18,7 +18,11 @@ import {
   CUT_OFF_WORDS,
   finishedWords,
   LEG_POLLS,
+  LEG_SECONDS,
   LEG_TIMEOUT_MS,
+  NO_NEW_FLUSH_WORDS,
+  REDO_WORDS,
+  TOOL_SECONDS,
   parseRunning,
   PENDING_MS,
   POLLS,
@@ -177,7 +181,7 @@ async function flushNow($: EngineInterface, isLong: boolean, since?: string): Pr
   let run = since
   try {
     for (let leg = 1; ; leg += 1) {
-      const call = powershellCall(waitScript({ polls: isLong ? LEG_POLLS : POLLS, since: run }))
+      const call = powershellCall(waitScript({ polls: isLong ? LEG_POLLS : POLLS, seconds: isLong ? LEG_SECONDS : TOOL_SECONDS, since: run }))
       const ran = await $.process.run(call.argv, { stdin: call.stdin, timeoutMs: isLong ? LEG_TIMEOUT_MS : WAIT_TIMEOUT_MS })
       if (ran.exitCode === 2) return { kind: 'refused', why: `Windows would not start the task (${ran.stderr.trim().slice(0, 200) || 'exit code 2'})` }
       if (ran.exitCode === 3) return { kind: 'quiet' }
@@ -208,11 +212,14 @@ async function heldRun($: EngineInterface, held: Held): Promise<Running | undefi
   return age >= 0 && age < PENDING_MS ? held.run : undefined
 }
 
-/** A wait, with what it came to kept in `held`: a run that still runs is held, one that ended is let go. */
+/**
+ * A wait, with what it came to kept in `held`: a run that still runs is held; one that ended, or whose wait failed, is let
+ * go, so that the next call flushes (a task still running is joined by its state).
+ */
 async function flushAndHold($: EngineInterface, isLong: boolean, held: Held, earlier: Running | undefined): Promise<Outcome> {
   const done = await flushNow($, isLong, earlier?.since)
   if (done.kind === 'running') held.run = { ...done.run, heldAt: await $.clock.now() }
-  else if (done.kind === 'done' || done.kind === 'quiet' || done.kind === 'cut' || done.kind === 'missing') held.run = undefined
+  else if (done.kind !== 'refused') held.run = undefined
   return done
 }
 
@@ -251,14 +258,14 @@ async function setupCommand($: EngineInterface, args: string, origin: { readonly
   const check = await readCheck($)
   if (check === undefined) return { text: "Couldn't read what is set up from Windows PowerShell, so nothing was changed." }
   const kind = kindOf(check, sid, FLUSH_SCRIPT_SHA256)
-  if (kind === 'same') return { text: `Already set up, and it is this version's: nothing was changed. The task is ${TASK}.` }
+  if (kind === 'same' && word !== 'update') return { text: `Already set up, and it is this version's: nothing was changed. The task is ${TASK}.` }
   if (kind === 'other' && word !== 'update') return { text: `Already set up another way (the task ${TASK} exists, and it isn't this plugin's: ${differences(check, sid, FLUSH_SCRIPT_SHA256).join('; ')}): it works as it is. Type /FlushFileCacheSetup update to replace it with this plugin's.` }
 
   // What is made and with what rights, and which prompt to press Yes to, asked before anything is written or started: a toast
   // lasts about 4 seconds, and Windows' prompt dims the screen about a second after. Only "Continue" goes on.
   let answer = ''
   try {
-    answer = await $.ui.ask(ASK_QUESTION, ASK_OPTIONS)
+    answer = await $.ui.ask(kind === 'none' ? ASK_QUESTION : `${REDO_WORDS} ${ASK_QUESTION}`, ASK_OPTIONS)
   } catch {
     answer = ''
   }
@@ -280,7 +287,10 @@ async function setupCommand($: EngineInterface, args: string, origin: { readonly
   const line = pasteLine(setupPath, SETUP_SCRIPT_SHA256, sid)
   const ran = await powershell($, launchScript(elevatedArguments(setupPath, SETUP_SCRIPT_SHA256, sid)), 180_000)
   const after = await readCheck($)
-  if (after !== undefined && kindOf(after, sid, FLUSH_SCRIPT_SHA256) === 'same') {
+  const said = ran.ok ? ran.out.trim().split(/\r?\n/).pop() ?? '' : ran.why
+  const words = launchWords(said)
+  // Over a setup that already matched, what stands says nothing: only the setup's own exit code says it ran.
+  if (after !== undefined && kindOf(after, sid, FLUSH_SCRIPT_SHA256) === 'same' && (kind !== 'same' || (ran.ok && words.code === 0))) {
     return {
       text: [
         `Set up. Made: the task ${TASK}, which runs as SYSTEM and which you start without a prompt; its script ${'C:\\Program Files\\MachineAdmin\\flush-file-cache.ps1'} (SHA-256 ${FLUSH_SCRIPT_SHA256}); and its log ${LOG_PATH}. Only administrators can change the two folders. Type /FlushFileCache to empty the cache.`,
@@ -289,9 +299,8 @@ async function setupCommand($: EngineInterface, args: string, origin: { readonly
       ].join('\n'),
     }
   }
-  const said = ran.ok ? ran.out.trim().split(/\r?\n/).pop() ?? '' : ran.why
-  const words = launchWords(said)
-  if (!ran.ok || words.code === undefined) return { text: notDone(`Not set up: ${words.words}.`, line, true) }
+  const notSetUp = kind === 'same' ? 'Not set up again' : 'Not set up'
+  if (!ran.ok || words.code === undefined) return { text: notDone(`${notSetUp}: ${words.words}.`, line, true) }
   if (words.code === 0) {
     // After the reason, what differs, so the person can see why.
     const differs = after === undefined ? '' : ` What differs: ${differences(after, sid, FLUSH_SCRIPT_SHA256).join('; ')}.`
@@ -301,7 +310,7 @@ async function setupCommand($: EngineInterface, args: string, origin: { readonly
   if (words.code === 12) {
     return {
       text: [
-        `Not set up: ${words.words}`,
+        `${notSetUp}: ${words.words}`,
         `To undo it, run these two lines in a terminal opened as administrator (${HOW_TO_ADMIN}). ${UNDO_NOTE}`,
         ...UNDO,
         `To set it up again by hand instead, paste this one line there:\n${line}`,
@@ -309,7 +318,7 @@ async function setupCommand($: EngineInterface, args: string, origin: { readonly
     }
   }
   // The setup's own refusals say what they found; any other end (1, "any other error", among them) may be a block.
-  return { text: notDone(`Not set up: ${words.words}`, line, words.code === 1 || REFUSALS[words.code] === undefined) }
+  return { text: notDone(`${notSetUp}: ${words.words}`, line, words.code === 1 || REFUSALS[words.code] === undefined) }
 }
 
 /** The tool's answer. */
@@ -331,12 +340,15 @@ async function flushTool($: EngineInterface, force: boolean, last: { at: number;
   if (done.kind === 'running') return { text: stillRunningWords(done.run.at, 'Call flush_file_cache'), ran: false }
   if (done.kind === 'late') return { text: lateWords(await readLog($)), ran: false }
   const before = earlier === undefined ? '' : `${finishedWords(earlier.at)} `
-  if (done.kind === 'cut') return { text: `${before}${CUT_OFF_WORDS}`, ran: false }
-  if (done.kind === 'quiet') return { text: `${before}${quietWords(await readLog($))}`, ran: false }
-  if (!done.result.ok) return { text: `${before}The flush failed: ${done.result.why}`, ran: true }
+  // A held run's answer is no flush of this call's: it says so, and is not kept as the last run.
+  const after = earlier === undefined ? '' : ` ${NO_NEW_FLUSH_WORDS}`
+  const isOwn = earlier === undefined
+  if (done.kind === 'cut') return { text: `${before}${CUT_OFF_WORDS}${after}`, ran: false }
+  if (done.kind === 'quiet') return { text: `${before}${quietWords(await readLog($))}${after}`, ran: false }
+  if (!done.result.ok) return { text: `${before}The flush failed: ${done.result.why}${after}`, ran: isOwn }
   const readJustBefore = memory === undefined ? '' : ` (read just before: ${gb(memory.freeMb)} GB)`
   const cache = memory === undefined ? '' : ` The file cache holds ${gb(memory.cacheMb)} GB.`
-  return { text: `${before}Free memory before: ${gb(done.result.beforeMb)} GB${readJustBefore}; after: ${gb(done.result.afterMb)} GB.${cache}`, ran: true }
+  return { text: `${before}Free memory before: ${gb(done.result.beforeMb)} GB${readJustBefore}; after: ${gb(done.result.afterMb)} GB.${cache}${after}`, ran: isOwn }
 }
 
 /** The line a machine that isn't Windows is told, once per machine: kept in the plugin's own store. */
