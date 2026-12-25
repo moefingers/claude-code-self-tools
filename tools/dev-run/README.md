@@ -129,7 +129,8 @@ The tests run dev-run against a fake server (`fixtures/fake-server.mjs`, a small
 - the caps on `--idle-min`, `--floor-gb` and `--compile-floor-gb`;
 - the `--guard` entry refusing, and writing nothing, for files outside the state folder, a bad name, a runner that isn't its parent, another runner's status file, and a link or junction; and leaving a new runner's status alone;
 - a linked state folder refused before anything is written or started;
-- a claim through the real `heavy-slot.sh`, in a slot folder of its own, so it never takes one of the machine's slots.
+- a claim through a copy of the `heavy-slot.sh` that `HEAVY_SLOT_SCRIPT` names, its `ROOT` moved to a temporary folder, so a script that builds its paths from `$ROOT` never takes one of the machine's slots (skipped when none is named, as in CI);
+- that copy: a script that doesn't set `ROOT` once, to a written-out folder it names nowhere else, is refused before anything runs. Slots a script keeps outside `$ROOT` aren't detected: don't name such a script for this test.
 
 Planted faults are each run through the same scenarios, which must fail, each on the check meant for it:
 
