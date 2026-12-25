@@ -4,8 +4,8 @@ Each entry names a plugin and its version, as `version` in `plugins/<name>/.clau
 
 ## 2026-12-24: dev-run takes only a heavy-slot.sh it is told of, runs its guard entry only for a runner's own files, refuses unknown options and caps two open-ended ones (tool, no plugin version)
 
-- **The slot script is named, never searched for.** `--slot-script` or `HEAVY_SLOT_SCRIPT` must give a full path to an existing file called `heavy-slot.sh`, reached through no symbolic link or junction; anything else is refused. With neither, dev-run claims no slot and says so once.
-- **`--guard` runs only for a runner's own guard.** It refuses, and writes nothing, unless the runner's pid is its real parent and both files are `<name>.json` and `<name>.log` of one valid name, directly in the state folder and no link or junction.
+- **The slot script is named, never searched for.** `--slot-script` or `HEAVY_SLOT_SCRIPT` must give a full path to an existing file called `heavy-slot.sh`, reached through no symbolic link or junction; anything else is refused. With neither, dev-run claims no slot and says so once. **If you relied on the search, set `HEAVY_SLOT_SCRIPT` or pass `--slot-script`,** or your servers now run without a slot.
+- **`--guard` runs only for a runner's own guard.** It refuses, and writes nothing, unless the runner's pid is its real parent and both files are `<name>.json` and `<name>.log` of one valid name, directly in the state folder and no link or junction, and the status file names no other runner. A runner whose state folder is a link or junction says so and starts nothing, and an early end of the guard is logged.
 - **Unknown options are refused by name** before anything starts, a name inherited from `Object.prototype` included.
 - **Caps.** `--idle-min` at most 1440; `--floor-gb` and `--compile-floor-gb` at most 256. A value over a cap is refused, not clamped.
 - **What ran.** No local test suite, type check or build ran: the Windows check is the gate. `node --check` ran on the two changed scripts.

@@ -461,6 +461,8 @@ export class DevRun {
 
   async run() {
     const { o } = this
+    const fault = this.d.guard ? stateFilesFault(this.statusPath, this.logPath, this.d.home) : null
+    if (fault !== null) throw new UsageError(`the guard that cleans up after a killed runner can't use the state folder: ${fault}`)
     try {
       if (statSync(this.logPath).size > 1 << 20) renameSync(this.logPath, `${this.logPath}.1`)
     } catch {}
@@ -471,7 +473,7 @@ export class DevRun {
     this.log(`runner ${process.pid}: ${o.command} ${o.args.join(' ')} in ${o.dir}, port ${o.port}; restart every ${o.restartMin} min; ` +
       `idle exit after ${o.idleMin} min; start at ${this.startFloor()} GiB free (floor ${o.floorGb}, compile floor ${o.compileFloorGb}); ` +
       `stop under ${o.stopGb} GiB; heavy slot: ${o.slot}${o.slot === 'off' ? '' : ` through ${o.slotScript}`}`)
-    this.write('waiting', 'starting')
+    this.write('waiting', 'starting', { must: true }) // the guard reads whose status file it is
     this.startGuard()
     let code
     try {
@@ -552,6 +554,7 @@ export class DevRun {
     const { o } = this
     this.log(`claiming a heavy slot ${o.slot === 'life' ? 'for the run' : 'for the first compile'}`)
     this.write('waiting', 'waiting for a heavy slot')
+    checkSlotScript(o.slotScript, 'the slot script') // again at each claim: a folder on the way may have changed
     const claim = this.d.claimSlot({ script: o.slotScript, cwd: o.dir, bash: o.bash, note: line => this.log(line), stopOnly: o.stopOnly })
     const got = await Promise.race([claim.acquired, this.stopSignal.then(() => 'stop')])
     if (got === 'stop' || this.stopReq) {
@@ -752,13 +755,13 @@ export class DevRun {
     }
   }
 
-  write(state, reason) {
+  write(state, reason, opts) {
     this.state = state
     if (reason !== undefined) this.lastReason = reason
-    this.writeStatus()
+    this.writeStatus(opts)
   }
 
-  writeStatus() {
+  writeStatus({ must = false } = {}) {
     const { o } = this
     const s = { v: 1, name: o.name, dir: o.dir, port: o.port, pid: this.pid, state: this.state, startedAt: this.startedAt, lastHitAt: this.lastHitAt,
       restarts: this.restarts, lastReason: this.lastReason, slot: this.slotName, runnerPid: process.pid, at: this.d.now() }
@@ -766,6 +769,7 @@ export class DevRun {
       writeJsonAtomic(this.statusPath, s)
     } catch (e) {
       this.log(`error writing ${this.statusPath}: ${e.message}`)
+      if (must) throw e
     }
     this.events.emit('status', s)
   }
@@ -788,6 +792,9 @@ export class DevRun {
       detached: true, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true,
     })
     this.guardProc.stdin.on('error', () => {})
+    const lost = why => this.guardEnding || this.log(`error: the guard ended early (${why}); if this runner is killed outright, its server may live on`)
+    this.guardProc.once('error', e => lost(e.message))
+    this.guardProc.once('exit', (code, signal) => lost(signal ?? `exit ${code}`))
     this.guardProc.unref()
   }
 
@@ -797,6 +804,7 @@ export class DevRun {
 
   endGuard() {
     const g = this.guardProc
+    this.guardEnding = true
     return g ? new Promise(r => g.stdin.end('done\n', r)) : undefined
   }
 }
@@ -853,29 +861,45 @@ export async function guard(lines, { runner, statusPath, logPath, stopOnly = nul
   }
   note(`runner ${runner} ended; ${reason}`)
   const s = readJson(statusPath)
-  if (s) {
+  if (s && !namesAnother(s, runner)) {
     try {
       writeJsonAtomic(statusPath, { ...s, pid: null, state: 'stopped', slot: null, lastReason: `runner ${runner} ended; ${reason}`, at: Date.now() })
     } catch {}
   }
 }
 
+/** Whether a status file says it is another runner's. One that can't be read, or names none, doesn't: a guard refused over a passing read error would leave its server running. */
+function namesAnother(status, runner) {
+  return Number.isInteger(status?.runnerPid) && status.runnerPid !== Number(runner)
+}
+
 /**
  * Why `--guard <runner pid> <status file> <log file> [stop-only file]` is refused, or null to run it.
- * The entry exists for a runner's own guard and touches only that runner's files, so it needs:
- * the runner's pid to be its real parent's; the two files to be `<name>.json` and `<name>.log`, one
- * valid --name, directly in the state folder (never elsewhere, never another file name); and no
- * link or junction on the files, the state folder or the folder that holds it. Checked before anything
- * is opened, written or read from stdin.
+ * The entry exists for a runner's own guard and touches only that runner's files, so it needs the
+ * runner's pid to be its real parent's, files that stateFilesFault allows, and a status file that
+ * names no other runner. Checked before anything is written or read from stdin.
  */
 export function checkGuardArgs(args, { home = homeDir(), ppid = process.ppid } = {}) {
   const [runner, statusPath, logPath, stopOnly, ...more] = args
   if (more.length || ![runner, statusPath, logPath].every(a => typeof a === 'string') || (stopOnly !== undefined && typeof stopOnly !== 'string'))
     return 'it takes a runner pid, a status file, a log file and at most a stop-only file'
   if (!/^[1-9]\d{0,9}$/.test(runner) || Number(runner) !== ppid) return "it runs only as a runner's own guard: the runner's pid must be its parent's"
+  const fault = stateFilesFault(statusPath, logPath, home)
+  if (fault !== null) return fault
+  return namesAnother(readJson(statusPath), runner) ? `${statusPath} is another runner's` : null
+}
+
+/**
+ * Why a guard can't use these two files, or null: they must be `<name>.json` and `<name>.log`, one
+ * valid --name, directly in the state folder (never elsewhere, never another file name), with no link
+ * or junction on the files, the state folder or the folder that holds it. The runner asks the same
+ * before it starts: a guard that refuses later is heard by no one.
+ */
+export function stateFilesFault(statusPath, logPath, home) {
   const stems = [[statusPath, '.json'], [logPath, '.log']].map(([p, ext]) => (basename(p).endsWith(ext) ? basename(p).slice(0, -ext.length) : null))
   if (stems[0] === null || stems[0] !== stems[1] || !NAME_RE.test(stems[0])) return 'its files must be <name>.json and <name>.log, with one name that passes the --name rule'
   const folder = resolve(home)
+  for (const p of [resolve(statusPath), resolve(logPath), folder, dirname(folder)]) if (isLink(p)) return `${p} is a link or junction`
   for (const p of [statusPath, logPath]) {
     const file = resolve(p)
     if (dirname(file).toLowerCase() !== folder.toLowerCase()) return `${p} is not directly in the state folder`
@@ -887,7 +911,6 @@ export function checkGuardArgs(args, { home = homeDir(), ppid = process.ppid } =
     }
     if (st && !st.isFile()) return `${p} is not a plain file`
   }
-  for (const p of [resolve(statusPath), resolve(logPath), folder, dirname(folder)]) if (isLink(p)) return `${p} is a link or junction`
   return null
 }
 

@@ -568,7 +568,7 @@ async function guardEntryScenario(mod) {
   const status = join(home, 'g.json')
   const log = join(home, 'g.log')
   const content = { [status]: JSON.stringify({ v: 1, state: 'running' }) }
-  for (const [file, text] of [[status, content[status]], [join(elsewhere, 'g.json'), '{"keep":1}'], [join(elsewhere, 'settings.json'), '{"keep":2}'], [join(home, 'Bad.json'), '{"keep":3}'], [join(home, 'g.txt'), 'keep 4']])
+  for (const [file, text] of [[status, content[status]], [join(elsewhere, 'g.json'), '{"keep":1}'], [join(elsewhere, 'settings.json'), '{"keep":2}'], [join(home, 'Bad.json'), '{"keep":3}'], [join(home, 'g.txt'), 'keep 4'], [join(home, 'other.json'), '{"runnerPid":4243}']])
     writeFileSync(file, text)
   mkdirSync(join(home, 'sub'))
   mkdirSync(join(home, 'dir.json'))
@@ -597,6 +597,7 @@ async function guardEntryScenario(mod) {
   await refuse([pid, join(home, `${'a'.repeat(41)}.json`), join(home, `${'a'.repeat(41)}.log`)], /one name/, 'a name over 40 characters')
   await refuse([pid, join(home, 'dir.json'), join(home, 'dir.log')], /not a plain file/, 'a folder named like a status file')
   for (const bad of ['4243', '0', 'abc', '4242 ', '04242', '']) await refuse([bad, status, log], /runner's own guard/, `runner pid ${JSON.stringify(bad)}`)
+  await refuse([pid, join(home, 'other.json'), join(home, 'other.log')], /another runner's/, "another runner's status file")
   await refuse([pid, status, log, join(elsewhere, 'x'), 'extra'], /takes a runner pid/, 'an extra argument')
   await refuse([pid, status], /takes a runner pid/, 'a missing argument')
   await refuse([], /takes a runner pid/, 'no arguments')
@@ -616,7 +617,7 @@ async function guardEntryScenario(mod) {
   } catch (e) {
     if (e instanceof assert.AssertionError) throw e // creating a file link needs a privilege some machines don't give
   }
-  assert.deepEqual(tree(home, elsewhere), { ...before, ...(existsSync(join(home, 'link.json')) ? { [join(home, 'link.json')]: '{"keep":2}' } : {}) }, 'nothing was written')
+  assert.deepEqual(tree(home, elsewhere), { ...before, ...(existsSync(join(home, 'link.json')) ? { [join(home, 'link.json')]: '<folder>' } : {}) }, 'nothing was written')
   assert.equal(readFileSync(join(parentReal, 'dev-run', 'g.json'), 'utf8'), '{"keep":5}')
   assert.equal(existsSync(log), false, 'no log was started')
   // The runner's own files, with its pid as the guard's parent: it runs.
@@ -625,8 +626,38 @@ async function guardEntryScenario(mod) {
   assert.equal(JSON.parse(readFileSync(status, 'utf8')).state, 'stopped')
   assert.match(readFileSync(log, 'utf8'), /guard: runner 4242 ended; no server was running/)
   assert.equal(mod.checkGuardArgs([String(process.ppid), status, log], { home }), null, "the real parent's pid is the default")
+  // A new runner of the same name took the status file while the guard ran: its status is left alone.
+  const taken = JSON.stringify({ v: 1, state: 'running', runnerPid: 4243 })
+  async function* takenOver() {
+    yield 'none'
+    writeFileSync(status, taken)
+  }
+  assert.equal((await attempt([pid, status, log], { lines: takenOver() })).code, 0)
+  assert.equal(readFileSync(status, 'utf8'), taken, "a new runner's status is left alone")
 }
 test('--guard runs only on a runner\'s own <name>.json and <name>.log in the state folder, and otherwise refuses and writes nothing', { skip }, () => guardEntryScenario(real))
+
+// A state folder the guard would refuse: the runner says so and starts nothing, since a guard that
+// refuses after the start is heard by no one, and a killed runner's server would live on.
+async function linkedHomeScenario(mod) {
+  const parent = mkdtempSync(join(TMP, 'linked-home-'))
+  const home = join(parent, 'real')
+  mkdirSync(home)
+  const junction = join(parent, 'junction')
+  symlinkSync(home, junction, 'junction')
+  const o = mod.parseArgs(['--name', 'web', '--dir', FIXTURES, '--port', '3999', '--slot=off', '--', process.execPath])
+  let spawns = 0
+  const spawnNone = () => {
+    spawns++
+    throw new Error('the test starts no server')
+  }
+  const runner = new mod.DevRun(o, { freeGb: async () => 100, portHolders: async () => [], spawn: spawnNone, home: junction, out() {}, err() {} })
+  const e = await runner.run().then(() => null, e => e)
+  assert.ok(e instanceof mod.UsageError && /state folder: .*link or junction/.test(e.message), `a linked state folder is refused at the start (${e?.message})`)
+  assert.equal(spawns, 0)
+  assert.deepEqual(readdirSync(home), [], 'nothing written')
+}
+test('a state folder its guard would refuse stops the runner before it writes or starts anything', { skip }, () => linkedHomeScenario(real))
 
 test('the request and first-compile patterns read Next lines', { skip }, () => {
   const hit = new RegExp(real.HIT_RE, 'i')
@@ -1043,6 +1074,9 @@ const FAULTS = [
   ['a slot script may be reached through a link', 'if (link !== null) throw', 'if (false) throw', slotScriptScenario, /a junction above the file: .* is refused/],
   ['the --guard entry takes files outside the state folder', 'if (dirname(file).toLowerCase() !== folder.toLowerCase()) return', 'if (false) return', guardEntryScenario, /files outside the state folder is refused/],
   ['the --guard entry takes any runner pid', 'Number(runner) !== ppid) return', 'false) return', guardEntryScenario, /runner pid "4243" is refused/],
+  ['the runner starts though its guard would refuse the state folder', 'if (fault !== null) throw', 'if (false) throw', linkedHomeScenario, /a linked state folder is refused at the start/],
+  ["the --guard entry takes another runner's status file", 'return namesAnother(readJson(statusPath), runner) ?', 'return false ?', guardEntryScenario, /another runner's status file is refused/],
+  ["the guard writes over a new runner's status", 'if (s && !namesAnother(s, runner)) {', 'if (s) {', guardEntryScenario, /a new runner's status is left alone/],
   ["DR-7: the guard ignores a root whose start time it wasn't told", 'const from = child ?? spawned', 'const from = child', guardScenario, /deep-equal|the guard to stop the server/],
   ['the heavy slot is never released', 'if (!claim) return', 'return', slotCompileScenario, /ended \(test deadline\) before the slot to be released/],
   ['the heavy slot is released before the compile', ' && this.compiledRe.test(line)', '', slotCompileScenario, /still held once the server is ready/],
